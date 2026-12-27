@@ -2515,7 +2515,7 @@ impl<'a> PageSession<'a> {
                 if let Engine::Live(l) = &mut self.engine {
                     if l.is_primed() {
                         let args = [what.to_owned(), text].map(lean_js::JsValue::String);
-                        l.run(|js| js.bootstrap("world", &args).map(drop));
+                        l.run(|js| js.bootstrap_task("world", &args).map(drop));
                     }
                 }
                 self.after_script();

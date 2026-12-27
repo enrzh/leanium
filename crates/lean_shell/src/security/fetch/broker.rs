@@ -446,7 +446,11 @@ pub(super) fn through(
     };
     let result = SubresourceResponse { response, tainting, redirected: got.redirected, exposed: got.exposed };
     let head = Instant::now();
-    let note = |head, size| page.note_far_timing(request.url.as_str(), request.destination, began, got.timed, head, (&result.response, result.redirected, size));
+    let note = |head, size| {
+        if !request.unseen {
+            page.note_far_timing(request.url.as_str(), request.destination, began, got.timed, head, (&result.response, result.redirected, size));
+        }
+    };
     if more.is_none() {
         note(None, result.response.body.len());
     }
