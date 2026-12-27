@@ -66,7 +66,11 @@
         const entry = portable[name];
         if (entry === undefined || (entry === portable.Blob || entry === portable.File) && !internals.isBlob(v)) refuse(v);
         if (entry === handles) {
-          if (mode === HERE) return keep(v, internals.handleAgain(v));
+          if (mode === HERE) {
+            const again = internals.handleAgain(v);
+            if (again === undefined) refuse(v);
+            return keep(v, again);
+          }
           if (!out.keeps) refuse(v);
         }
         const made = entry[0](v);

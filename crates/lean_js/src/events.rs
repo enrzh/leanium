@@ -817,7 +817,8 @@ fn transfer_args<'a>(t: &'a Transfer, access: TransferAccess, out: &mut Vec<Arg<
     for f in &t.files {
         list.extend([
             Arg::Number(if seen { f.id as f64 } else { 0.0 }),
-            Arg::Text(if seen { f.name.rsplit('/').next().unwrap_or_default() } else { "" }),
+            // A way that is not that inside of a folder is not for the page.
+            Arg::Text(if !seen { "" } else if f.name.starts_with('/') { f.name.rsplit('/').next().unwrap_or_default() } else { &f.name }),
             Arg::Number(if seen { f.size as f64 } else { 0.0 }),
             Arg::Text(&f.mime),
             Arg::Number(if seen { f.modified } else { 0.0 }),

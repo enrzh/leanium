@@ -191,15 +191,17 @@
   define(formOf, labelled);
   // The controls of a form in the order of the tree, also those that are
   // elsewhere and name it.
+  // By the functions of the browser: what a page has put in their place is not asked.
+  const { querySelectorAll: within, matches: isOne } = Element.prototype;
   const controlsOf = (form) => {
     const kinds = ['button, fieldset, input:not([type=image i]), object, output, select, textarea', ...each(formNames)];
     const id = form.id;
     const all = [];
-    for (const e of each(form.querySelectorAll(kinds.join()))) {
+    for (const e of each(apply(within, form, [kinds.join()]))) {
       if (ownAttr(e, 'form') === null || ownAttr(e, 'form') === id) listPush(all, e);
     }
     if (id === '' || !form.isConnected) return all;
-    const others = listFilter([...each(form.getRootNode().querySelectorAll(`[form="${CSS.escape(id)}"]`))], (e) => !form.contains(e) && e.matches(kinds.join()));
+    const others = listFilter([...each(form.getRootNode().querySelectorAll(`[form="${CSS.escape(id)}"]`))], (e) => !form.contains(e) && apply(isOne, e, [kinds.join()]));
     if (others.length === 0) return all;
     return listSort([...each(all), ...each(others)], (a, b) => (a.compareDocumentPosition(b) & 4 ? -1 : 1));
   };
