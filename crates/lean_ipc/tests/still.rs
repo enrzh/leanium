@@ -80,7 +80,7 @@ fn messages_arrive_as_sent() {
     there_and_back(Down::Act(Act::Block(1.0, 2.0)));
     there_and_back(Up::Tell(Tell::Block(Some([1.0, 2.0, 3.0, 4.0]))));
     there_and_back(Down::Resize(window));
-    let bars = lean_ipc::favor::BarStyle { hidden: true, ..Default::default() };
+    let bars = lean_ipc::favor::BarStyle { hide_vertical: true, ..Default::default() };
     there_and_back(Up::Laid(Laid { bars, content: (1600, 9000), background: 0xffffff, title: "t".into(), anchor: Some(12.5), window, pads: vec![fixed(), sticky(), animated()] }));
     let shift = Shift { id: 7, matrix: [1.0, 0.0, 0.0, 1.0, 30.0, 0.0], opacity: 0.25 };
     there_and_back(Up::Shifts(vec![shift; MAX_PADS]));
@@ -281,7 +281,7 @@ fn favors_and_deeds_arrive_as_sent() {
     there_and_back(Up::Favor(Favor::List(None)));
     let area = [1.0, 2.0, 3.0, 4.0];
     let marks = Marks { fixed: true, caret: Some(area), caret_ink: [1, 2, 3, 4], ink: [5, 6, 7], ring: None, selection: vec![area], found: vec![area; 3], found_now: vec![area], composed: Vec::new(), bars: Vec::new(), players: Vec::new() };
-    let bar = ScrollMark { style: lean_ipc::favor::BarStyle { thin: true, colors: Some([123, 456]), hidden: false }, area, clip: area, content: 900.0, offset: 12.5, vertical: true, both: false, wide: true, dark: false, fixed: true, held: false, age: 40 };
+    let bar = ScrollMark { style: lean_ipc::favor::BarStyle { thin: true, colors: Some([123, 456]), hide_vertical: false, hide_horizontal: true }, area, clip: area, content: 900.0, offset: 12.5, vertical: true, both: false, wide: true, dark: false, fixed: true, held: false, age: 40 };
     let player = PlayerMark { area, fixed: false, playing: true, at: 1.5, duration: 60.0, volume: 0.5 };
     there_and_back(Up::Favor(Favor::Marks(Marks { bars: vec![bar; 2], players: vec![player], ..Marks::default() })));
     there_and_back(Up::Favor(Favor::Marks(marks)));

@@ -1344,8 +1344,11 @@ pub(crate) fn url_or_none(input: &mut Parser, cx: &Cx) -> Res<Option<Rc<str>>> {
     }
 }
 
-pub(crate) fn list_image(input: &mut Parser, cx: &Cx) -> Res<Option<ThinStr>> {
-    Ok(url_or_none(input, cx)?.map(|u| (&*u).into()))
+pub(crate) fn list_image(input: &mut Parser, cx: &Cx) -> Res<Option<ListImage>> {
+    Ok(match image(input, cx)? {
+        BackgroundImage::Url(u, d) => Some(ListImage::new(u, d)),
+        _ => None,
+    })
 }
 
 pub(crate) fn text_decoration_line(input: &mut Parser, _: &Cx) -> Res<TextDecorationLine> {

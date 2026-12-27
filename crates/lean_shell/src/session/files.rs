@@ -104,6 +104,14 @@ impl PickedFile {
         self.path.file_name().unwrap_or_default().to_string_lossy().into_owned()
     }
 
+    pub(super) fn label(files: &[Self]) -> Option<String> {
+        match files {
+            [] => None,
+            [one] => Some(one.name()),
+            many => Some(format!("{} files", many.len())),
+        }
+    }
+
     /// Its type, by its name; empty if that is not known.
     pub fn kind(&self) -> &'static str {
         known_type(&self.name()).unwrap_or_default()
@@ -419,6 +427,13 @@ mod tests {
         let path = dir.join(name);
         fs::write(&path, content).unwrap();
         path
+    }
+
+    #[test]
+    fn file_control_labels() {
+        let files = [PickedFile::new("one".into()), PickedFile::new("two".into())];
+        assert_eq!(PickedFile::label(&files[..1]).as_deref(), Some("one"));
+        assert_eq!(PickedFile::label(&files).as_deref(), Some("2 files"));
     }
 
     #[test]
