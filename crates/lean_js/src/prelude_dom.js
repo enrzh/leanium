@@ -1200,10 +1200,33 @@
       const column = i - row;
       return p[row] * q[column] + p[row + 4] * q[column + 1] + p[row + 8] * q[column + 2] + p[row + 12] * q[column + 3];
     });
+    // Around a line through the origin, in degrees.
+    const turn = (x, y, z, angle) => {
+      const length = Math.hypot(x, y, z);
+      if (length === 0) return identity;
+      x /= length;
+      y /= length;
+      z /= length;
+      const c = Math.cos(angle * Math.PI / 180);
+      const s = Math.sin(angle * Math.PI / 180);
+      const t = 1 - c;
+      return [
+        t * x * x + c, t * x * y + s * z, t * x * z - s * y, 0,
+        t * x * y - s * z, t * y * y + c, t * y * z + s * x, 0,
+        t * x * z + s * y, t * y * z - s * x, t * z * z + c, 0,
+        0, 0, 0, 1,
+      ];
+    };
     const parse = (text) => {
       let m = identity;
       for (const { 1: name, 2: list } of each(`${text}`.matchAll(/\b([a-z0-9]+)\(([^()]*)\)/gi))) {
-        const v = listMap(listFilter(list.split(/[\s,]+/), Boolean), parseFloat);
+        const v = listMap(listFilter(list.split(/[\s,]+/), Boolean), (word) => {
+          const n = parseFloat(word);
+          // Angles are told in degrees.
+          const unit = /(?:grad|rad|turn)$/i.exec(word);
+          if (unit !== null) return n * { grad: 0.9, rad: 180 / Math.PI, turn: 360 }[unit[0].toLowerCase()];
+          return /^scale/i.test(name) && word.endsWith('%') ? n / 100 : n;
+        });
         if (listSome(v, Number.isNaN)) throw new DOMException(`cannot parse '${text}'`, 'SyntaxError');
         const step = new DOMMatrix();
         switch (name.toLowerCase()) {
@@ -1212,9 +1235,19 @@
           case 'translatex': m = times(m, step.translate(v[0]).toFloat64Array()); break;
           case 'translatey': m = times(m, step.translate(0, v[0]).toFloat64Array()); break;
           case 'scale': m = times(m, step.scale(...each(v)).toFloat64Array()); break;
+          case 'translatez': m = times(m, step.translate(0, 0, v[0]).toFloat64Array()); break;
+          case 'scale3d': m = times(m, step.scale(v[0], v[1], v[2]).toFloat64Array()); break;
+          case 'scalex': m = times(m, step.scale(v[0], 1).toFloat64Array()); break;
+          case 'scaley': m = times(m, step.scale(1, v[0]).toFloat64Array()); break;
+          case 'scalez': m = times(m, step.scale(1, 1, v[0]).toFloat64Array()); break;
+          case 'skew': m = times(m, from2d([1, Math.tan((v[1] ?? 0) * Math.PI / 180), Math.tan(v[0] * Math.PI / 180), 1, 0, 0])); break;
+          case 'rotatex': m = times(m, turn(1, 0, 0, v[0])); break;
+          case 'rotatey': m = times(m, turn(0, 1, 0, v[0])); break;
+          case 'rotate3d': m = times(m, turn(v[0], v[1], v[2], v[3])); break;
+          case 'perspective': m = times(m, identity.with(11, -1 / Math.max(v[0], 1))); break;
           case 'skewx': m = times(m, step.skewX(v[0]).toFloat64Array()); break;
           case 'skewy': m = times(m, step.skewY(v[0]).toFloat64Array()); break;
-          case 'rotate': m = times(m, step.rotate(v[0]).toFloat64Array()); break;
+          case 'rotate': case 'rotatez': m = times(m, step.rotate(v[0]).toFloat64Array()); break;
           default: throw new DOMException(`cannot parse '${text}'`, 'SyntaxError');
         }
       }
@@ -1238,7 +1271,9 @@
       static fromMatrix(m) {
         if (m == null || m instanceof DOMMatrix) return new this(m);
         const result = new this();
-        result.#m = from2d([m.a ?? m.m11 ?? 1, m.b ?? m.m12 ?? 0, m.c ?? m.m21 ?? 0, m.d ?? m.m22 ?? 1, m.e ?? m.m41 ?? 0, m.f ?? m.m42 ?? 0]);
+        const flat = from2d([m.a ?? m.m11 ?? 1, m.b ?? m.m12 ?? 0, m.c ?? m.m21 ?? 0, m.d ?? m.m22 ?? 1, m.e ?? m.m41 ?? 0, m.f ?? m.m42 ?? 0]);
+        const deep = [2, 3, 6, 7, 8, 9, 10, 11, 14, 15];
+        result.#m = m.is2D === true ? flat : listMap(flat, (v, i) => (listIndexOf(deep, i) < 0 ? v : +(m[`m${(i >> 2) + 1}${i % 4 + 1}`] ?? v)));
         return result;
       }
       static fromFloat32Array(m) { return new this(m); }
@@ -1249,16 +1284,19 @@
       translate(x = 0, y = 0, z = 0) {
         return DOMMatrix.#of(times(this.#m, identity.with(12, x).with(13, y).with(14, z)));
       }
-      scale(x = 1, y = x, z = 1, ox = 0, oy = 0) {
-        const m = times(this.translate(ox, oy).#m, identity.with(0, x).with(5, y).with(10, z));
-        return DOMMatrix.#of(m).translate(-ox, -oy);
+      scale(x = 1, y = x, z = 1, ox = 0, oy = 0, oz = 0) {
+        const m = times(this.translate(ox, oy, oz).#m, identity.with(0, x).with(5, y).with(10, z));
+        return DOMMatrix.#of(m).translate(-ox, -oy, -oz);
       }
+      scale3d(by = 1, ox = 0, oy = 0, oz = 0) { return this.scale(by, by, by, ox, oy, oz); }
       rotate(x = 0, y, z) {
-        // Only around the z axis.
-        const angle = (y === undefined && z === undefined ? x : z ?? 0) * Math.PI / 180;
-        const { 0: c, 1: s } = [Math.cos(angle), Math.sin(angle)];
-        return DOMMatrix.#of(times(this.#m, from2d([c, s, -s, c, 0, 0])));
+        // A single one is around the z axis.
+        if (y === undefined && z === undefined) return DOMMatrix.#of(times(this.#m, turn(0, 0, 1, x)));
+        const m = times(times(this.#m, turn(0, 0, 1, z ?? 0)), turn(0, 1, 0, y ?? 0));
+        return DOMMatrix.#of(times(m, turn(1, 0, 0, x)));
       }
+      rotateAxisAngle(x = 0, y = 0, z = 0, angle = 0) { return DOMMatrix.#of(times(this.#m, turn(x, y, z, angle))); }
+      rotateFromVector(x = 0, y = 0) { return this.rotate(Math.atan2(y, x) * 180 / Math.PI); }
       skewX(x = 0) { return DOMMatrix.#of(times(this.#m, from2d([1, 0, Math.tan(x * Math.PI / 180), 1, 0, 0]))); }
       skewY(y = 0) { return DOMMatrix.#of(times(this.#m, from2d([1, Math.tan(y * Math.PI / 180), 0, 1, 0, 0]))); }
       scaleNonUniform(x = 1, y = 1) { return this.scale(x, y); }
@@ -1285,6 +1323,22 @@
         const m = this.#m;
         return new (the('DOMPoint'))(...each(listMap([0, 1, 2, 3], (r) => m[r] * x + m[r + 4] * y + m[r + 8] * z + m[r + 12] * w)));
       }
+      preMultiplySelf(other) {
+        this.#m = times(DOMMatrix.fromMatrix(other).#m, this.#m);
+        return this;
+      }
+      setMatrixValue(text) {
+        this.#m = parse(text);
+        return this;
+      }
+      toJSON() {
+        const out = {};
+        for (const name in axis) out[name] = this.#m[axis[name]];
+        for (let i = 0; i < 16; i++) out[`m${(i >> 2) + 1}${i % 4 + 1}`] = this.#m[i];
+        out.is2D = this.is2D;
+        out.isIdentity = this.isIdentity;
+        return out;
+      }
       toFloat64Array() { return new Float64Array(this.#m); }
       toFloat32Array() { return new Float32Array(this.#m); }
       toString() {
@@ -1298,7 +1352,7 @@
     const { get, put } = DOMMatrix;
     delete DOMMatrix.get;
     delete DOMMatrix.put;
-    for (const name of each(['multiply', 'translate', 'scale', 'rotate', 'skewX', 'skewY'])) {
+    for (const name of each(['multiply', 'translate', 'scale', 'scale3d', 'rotate', 'rotateAxisAngle', 'rotateFromVector', 'skewX', 'skewY'])) {
       define(DOMMatrix.prototype, {
         [`${name}Self`](...args) {
           listEach(this[name](...each(args)).toFloat64Array(), (v, i) => put(this, i, v));

@@ -94,6 +94,24 @@ fn what_sites_ask_for_first() {
 }
 
 #[test]
+fn matrices_turn_in_space() {
+    let (mut js, host) = page("");
+    check(
+        &mut js,
+        &[
+            ("r = (m) => Array.from(m.toFloat64Array(), (v) => Math.round(v * 100) / 100 + 0).join(); r(new DOMMatrix('rotateX(90deg)'))", "1,0,0,0,0,0,1,0,0,-1,0,0,0,0,0,1"),
+            ("r(new WebKitCSSMatrix('rotateY(0.25turn)'))", "0,0,-1,0,0,1,0,0,1,0,0,0,0,0,0,1"),
+            ("r(new DOMMatrix().rotate(10, 20, 30)) === r(new DOMMatrix('rotateZ(30deg) rotateY(20deg) rotateX(10deg)'))", "true"),
+            ("r(DOMMatrix.fromMatrix(new DOMMatrix('rotateX(30deg)').toJSON())) === r(new DOMMatrix('rotateX(30deg)'))", "true"),
+            ("String(new DOMMatrix([1, 0, 0, 1, 5, 0]).preMultiplySelf(new DOMMatrix().scale(2)))", "matrix(2, 0, 0, 2, 10, 0)"),
+            ("[new DOMMatrix().rotate(30).is2D, new DOMMatrix('perspective(100px)').m34, new DOMMatrix().rotateAxisAngleSelf(1, 0, 0, 5).is2D].join()", "true,-0.01,false"),
+            ("try { new DOMMatrix('foo(1)') } catch (e) { e.name }", "SyntaxError"),
+        ],
+    );
+    assert!(host.0.borrow().errors.is_empty());
+}
+
+#[test]
 fn this_machine_is_as_good_as_https() {
     for (url, secure) in [
         ("http://localhost:8080/", "true"),
