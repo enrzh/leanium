@@ -1855,7 +1855,7 @@ pub(crate) fn clear(scope: &mut v8::PinScope, document: Document, url: &str) -> 
     state.parsing = None;
     state.base = None;
     state.index.arrived.clear();
-    state.index.reactions.clear();
+    state.index.forget_reactions();
     state.index.custom.clear();
     state.sheets = Default::default();
     state.live.clear();

@@ -313,6 +313,27 @@ fn reactions_to_ranges() {
     );
 }
 
+/// What a callback changes calls back at once, but it does not go on with the elements that came
+/// in together with its own. With reddit.com that went deeper until the stack was full.
+#[test]
+fn callbacks_do_not_nest_by_the_number_of_elements() {
+    assert_eq!(
+        run("let depth = 0, most = 0, n = 0; customElements.define('x-in', class extends HTMLElement { connectedCallback() { n++; } }); \
+             customElements.define('x-a', class extends HTMLElement { connectedCallback() { most = Math.max(most, ++depth); this.attachShadow({ mode: 'open' }).innerHTML = '<x-in></x-in>'; if (n % 100 === 0) this.title = n; depth--; } }); \
+             document.body.innerHTML = '<x-a></x-a>'.repeat(5000); [n, most].join()"),
+        "5000,1"
+    );
+    // But each element hears of all in order: the second one is in before its attribute changes,
+    // and that comes before the third.
+    assert_eq!(
+        run("let calls = []; customElements.define('x-a', class extends HTMLElement { static observedAttributes = ['v']; \
+             connectedCallback() { calls.push('in ' + this.id); if (this.id === '1') { this.nextSibling.setAttribute('v', 1); calls.push('done'); } } \
+             attributeChangedCallback(name) { calls.push(name + ' ' + this.id); } disconnectedCallback() { calls.push('out ' + this.id); } }); \
+             document.body.replaceChildren(...[1, 2, 3].map((id) => { const e = document.createElement('x-a'); e.id = id; return e; })); document.body.replaceChildren(); calls.join()"),
+        "in 1,in 2,v 2,done,in 3,out 1,out 2,out 3"
+    );
+}
+
 #[test]
 fn names_with_prefixes() {
     assert_eq!(

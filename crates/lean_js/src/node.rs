@@ -33,10 +33,11 @@ pub(crate) struct TreeIndex {
     pub arrived: Vec<NodeId>,
     /// Names of defined custom elements.
     pub custom: FastSet<Atom>,
-    /// What happened to custom elements since their callbacks last ran. A
-    /// callback that sets off more finds the rest here, so that each element
-    /// hears of everything in order.
+    /// What has just happened to custom elements. Who has made the change takes it
+    /// from here, see [`next_reaction`](Self::next_reaction).
     pub reactions: VecDeque<Reaction>,
+    /// What each element is still to hear of, in order.
+    queued: FastMap<NodeId, VecDeque<Reaction>>,
 }
 
 /// A change that may call a custom element callback.
@@ -260,9 +261,62 @@ impl TreeIndex {
 
     pub fn bytes(&self) -> usize {
         self.connected.capacity() * 8
+            + self.queued.capacity() * (std::mem::size_of::<(NodeId, VecDeque<Reaction>)>() + 1)
             + self.ids.as_ref().map_or(0, |m| {
                 m.capacity() * (std::mem::size_of::<(Atom, IdEntry)>() + 1)
             })
+    }
+
+    /// The next one of the elements in `level`, which are those that one change concerns, after
+    /// what is new was added to them. A change that a callback makes has a level of its own: it
+    /// does not go on with the other elements of the one before, or a page that puts in a
+    /// thousand of them at once would be a thousand callbacks deep. But an element hears of all
+    /// that has happened to it in order, wherever it stands.
+    pub fn next_reaction(&mut self, level: &mut VecDeque<NodeId>) -> Option<Reaction> {
+        if self.reactions.len() == 1 && level.is_empty() && self.queued.is_empty() {
+            return self.reactions.pop_front();
+        }
+        for reaction in self.reactions.drain(..) {
+            let node = reaction.node();
+            level.push_back(node);
+            self.queued.entry(node).or_default().push_back(reaction);
+        }
+        while let Some(node) = level.front() {
+            if let Some(all) = self.queued.get_mut(node) {
+                let next = all.pop_front();
+                if all.is_empty() {
+                    self.queued.remove(node);
+                }
+                if next.is_some() {
+                    return next;
+                }
+            }
+            level.pop_front();
+        }
+        if self.queued.is_empty() && self.queued.capacity() > 256 {
+            self.queued = FastMap::default();
+        }
+        None
+    }
+
+    /// Keeps what the elements in `level` have not heard of for whoever comes next.
+    pub fn put_back(&mut self, level: VecDeque<NodeId>) {
+        let mut all = VecDeque::new();
+        for node in level {
+            all.extend(self.queued.remove(&node).unwrap_or_default());
+        }
+        all.append(&mut self.reactions);
+        self.reactions = all;
+    }
+
+    /// The elements that callbacks are still to be called for.
+    pub fn awaiting(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.reactions.iter().map(Reaction::node).chain(self.queued.keys().copied())
+    }
+
+    pub fn forget_reactions(&mut self) {
+        self.reactions.clear();
+        self.queued.clear();
     }
 }
 
@@ -828,6 +882,7 @@ impl State {
         }
         if self.observers.active()
             || !self.index.reactions.is_empty()
+            || !self.index.queued.is_empty()
             || !self.index.arrived.is_empty()
         {
             self.forget_freed(nodes);
@@ -853,6 +908,9 @@ impl State {
         self.observers.forget(freed);
         if !self.index.reactions.is_empty() {
             self.index.reactions.retain(|r| !freed(r.node()));
+        }
+        if !self.index.queued.is_empty() {
+            self.index.queued.retain(|&n, _| !freed(n));
         }
         if !self.index.arrived.is_empty() {
             self.index.arrived.retain(|&n| !freed(n));

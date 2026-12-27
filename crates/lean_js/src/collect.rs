@@ -114,7 +114,7 @@ fn prepare(scope: &mut v8::PinScope, state: &mut State) -> Vec<Candidate> {
     );
     state.observers.held_nodes(&mut listed);
     state.ranges.held_nodes(&mut state.doc, &mut listed);
-    listed.extend(state.index.reactions.iter().map(|r| r.node()));
+    listed.extend(state.index.awaiting());
     let link = link_key(scope);
     let mut index = 0;
     while index + 1 < state.doc.node_capacity() {

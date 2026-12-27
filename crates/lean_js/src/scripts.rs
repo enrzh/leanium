@@ -2,6 +2,7 @@
 //! resources that inserted elements ask for. After the HTML standard's
 //! "prepare the script element".
 
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use lean_dom::{atoms, Document, NodeId, NodeKind};
@@ -107,15 +108,16 @@ pub(crate) fn settle(scope: &mut v8::PinScope) {
 fn settle_now(scope: &mut v8::PinScope) {
     let shared = ffi::shared(scope);
     let batch = event_loop::Batch::begin(scope);
+    let mut level = VecDeque::new();
     loop {
         let mut idle = true;
         loop {
-            // Taken one by one: see `TreeIndex::reactions`.
-            let next = shared.state.borrow_mut().index.reactions.pop_front();
+            let next = shared.state.borrow_mut().index.next_reaction(&mut level);
             let Some(reaction) = next else { break };
             idle = false;
             react(scope, reaction);
             if batch.is_cut(scope) {
+                shared.state.borrow_mut().index.put_back(level);
                 return settle_later(scope);
             }
         }
