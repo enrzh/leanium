@@ -1531,13 +1531,9 @@ impl<'a> Builder<'a> {
         blank(a::SRC) && blank(a::SRCSET) && !chosen || self.images.has_failed(doc, node)
     }
 
-    /// Adds a box without children.
+    /// Adds a box without children. As a part of a table it stands in a line, like letters.
     fn leaf(&mut self, kind: Kind, aux: u32, node: NodeId, style: u32, class: Class) -> u32 {
-        let class = if matches!(class, Class::Part(_) | Class::Caption) {
-            Class::Block
-        } else {
-            class
-        };
+        let class = whole(class);
         let mut rec = self.record(kind, style, Some(node));
         rec.aux = aux;
         rec.flags |= BFC;
@@ -2985,6 +2981,23 @@ pub fn class_of(st: &ComputedStyle) -> Class {
             }
             _ => Class::Block,
         },
+    }
+}
+
+/// The role of something without a box for its children: it cannot be a part of a table.
+fn whole(class: Class) -> Class {
+    match class {
+        Class::Part(_) | Class::Caption => Class::Inline,
+        _ => class,
+    }
+}
+
+/// [`class_of`] for this element.
+pub fn role_of(doc: &Document, node: NodeId, st: &ComputedStyle) -> Class {
+    let class = class_of(st);
+    match leaf_tag(doc.tag(node).unwrap_or(a::DIV), doc.is_html_element(node)) {
+        true => whole(class),
+        false => class,
     }
 }
 

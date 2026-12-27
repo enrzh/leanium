@@ -1356,7 +1356,7 @@ impl<'a> Update<'a> {
         if hidden && !lone && new {
             return Ok(());
         }
-        let class = st.map(|s| build::class_of(s));
+        let class = st.map(|s| build::role_of(self.doc, node, s));
         let row = class == Some(Class::Part(Kind::Row));
         let boxed = !matches!(
             class,
@@ -1642,7 +1642,8 @@ impl<'a> Update<'a> {
             return None;
         }
         if rows && self.doc.is_element(node) {
-            let class = self.map.get(node).map(|s| build::class_of(s));
+            let class = self.map.get(node);
+            let class = class.map(|s| build::role_of(self.doc, node, s));
             if class != Some(Class::Part(Kind::Row)) {
                 return None;
             }

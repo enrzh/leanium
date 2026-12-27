@@ -1050,6 +1050,22 @@ fn anonymous_table_parts() {
     p.at("b", [40.0, 0.0, 30.0, 10.0]);
 }
 
+/// What has no box for its children is no part of a table, but stands in a line.
+#[test]
+fn pictures_and_fields_as_parts_of_a_table() {
+    for display in ["table-cell", "table-row", "table-row-group", "table-column", "table-caption"] {
+        let p = page(&format!(
+            "<style>img,input,canvas{{display:{display};box-sizing:border-box;margin:0;border:0;padding:0;width:40px;height:20px;vertical-align:top}}</style>\
+             <img id=a><input id=b><canvas id=c></canvas><div style='display:table'><div style='display:table-row'><img id=d><div id=e style='display:table-cell;width:30px'></div></div></div>"
+        ));
+        p.at("a", [0.0, 0.0, 40.0, 20.0]);
+        p.at("b", [40.0, 0.0, 40.0, 20.0]);
+        p.at("c", [80.0, 0.0, 40.0, 20.0]);
+        p.at("d", [0.0, 20.0, 40.0, 20.0]);
+        p.at("e", [40.0, 20.0, 30.0, 20.0]);
+    }
+}
+
 // ----- flex and grid -----
 
 #[test]
