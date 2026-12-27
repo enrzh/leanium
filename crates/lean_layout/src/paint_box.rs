@@ -619,29 +619,59 @@ impl Painter<'_> {
                 self.list.fill_rect(Rect::new(-1.5, -6.0, 1.5, 4.5), ink);
                 self.list.pop_transform();
             }
-            ControlKind::Range if native => {
-                let v = c.value.clamp(0.0, 1.0);
-                let round = CornerRadii::uniform(2.5);
-                let x = r.x + 8.0 + (r.width - 16.0).max(0.0) * v;
-                let track = Rect::new(r.x, mid - 2.5, r.width, 5.0);
-                self.list.fill_rounded_rect(track, round, rail);
-                let done = Rect::new(r.x, mid - 2.5, (x - r.x).max(0.0), 5.0);
-                self.list.fill_rounded_rect(done, round, accent);
-                let knob = Rect::new(x - 8.0, mid - 8.0, 16.0, 16.0);
-                self.list
-                    .fill_rounded_rect(knob, CornerRadii::uniform(8.0), accent);
-            }
-            ControlKind::Progress | ControlKind::Meter if native => {
-                let round = CornerRadii::uniform(r.height.min(8.0) / 2.0);
-                self.list.fill_rounded_rect(r, round, rail);
+            ControlKind::Range | ControlKind::Progress | ControlKind::Meter
+                if native || c.kind != ControlKind::Meter =>
+            {
+                let [track, thumb] = c.parts.map(|i| self.r.styles.get(i as usize).map(|s| &**s));
+                let range = c.kind == ControlKind::Range;
                 let v = if c.value < 0.0 { 0.3 } else { c.value.min(1.0) };
-                let done = Rect::new(r.x, r.y, r.width * v, r.height);
-                let fill = match c.kind {
-                    ControlKind::Meter => Color::rgb(16, 124, 16),
-                    _ => accent,
+                let height = track
+                    .and_then(|s| s.layout.height.resolve(r.height))
+                    .unwrap_or(if range { 5.0 } else { r.height })
+                    .clamp(0.0, 100000.0);
+                let bar = Rect::new(r.x, mid - height / 2.0, r.width, height);
+                let round = CornerRadii::uniform(height.min(8.0) / 2.0);
+                let mut part = |style: Option<&ComputedStyle>, area: Rect, corners, fallback| {
+                    let (ink, corners) = match style {
+                        Some(s) if s.layout.display == lean_style::Display::None => return,
+                        Some(s) => (color(s.visual.background_color, s), radii(s, area)),
+                        None => (fallback, corners),
+                    };
+                    if area.width > 0.0 && area.height > 0.0 && ink.a > 0 {
+                        self.list.fill_rounded_rect(area, corners, ink);
+                    }
                 };
-                if done.width > 0.0 {
-                    self.list.fill_rounded_rect(done, round, fill);
+                if native
+                    || track.is_some()
+                    || range
+                    || color(st.visual.background_color, st).a == 0
+                {
+                    part(track, bar, round, rail);
+                }
+                if range {
+                    let w = thumb
+                        .and_then(|s| s.layout.width.resolve(r.width))
+                        .unwrap_or(16.0)
+                        .clamp(0.0, 100000.0);
+                    let h = thumb
+                        .and_then(|s| s.layout.height.resolve(r.height))
+                        .unwrap_or(16.0)
+                        .clamp(0.0, 100000.0);
+                    let left = r.x + (r.width - w).max(0.0) * v;
+                    if track.is_none() {
+                        let done = Rect::new(bar.x, bar.y, left + w / 2.0 - bar.x, height);
+                        part(None, done, round, accent);
+                    }
+                    let knob = Rect::new(left, mid - h / 2.0, w, h);
+                    part(thumb, knob, CornerRadii::uniform(8.0), accent);
+                } else {
+                    let done = Rect::new(bar.x, bar.y, bar.width * v, height);
+                    let fill = if c.kind == ControlKind::Meter {
+                        Color::rgb(16, 124, 16)
+                    } else {
+                        accent
+                    };
+                    part(thumb, done, round, fill);
                 }
             }
             ControlKind::Color => {

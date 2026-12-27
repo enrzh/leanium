@@ -887,6 +887,7 @@ impl Remote<'_> {
             content: (css(g.content.0), css(g.content.1)),
             content_px: g.content,
             background: 0xff00_0000 | laid.background,
+            bars: laid.bars,
             url: self.url.clone(),
             title: laid.title.clone(),
             anchor: laid.anchor,

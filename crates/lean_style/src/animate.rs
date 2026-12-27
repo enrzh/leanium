@@ -3176,7 +3176,7 @@ impl StyleMap {
             return false;
         }
         styles[which] = to;
-        let [most, seldom] = PseudoStyles::of(node, styles);
+        let [most, seldom, _] = PseudoStyles::of(node, styles);
         let entry = if which < 3 { most } else { seldom };
         self.update_pseudo(vec![entry]);
         true
@@ -4038,5 +4038,5 @@ fn script_frames(
     }))
 }
 
-/// How many parts [`AnimatedPart`] knows besides the element.
-const _: () = assert!(AnimatedPart::ALL.len() == PSEUDOS + 1);
+/// Scrollbars and control parts do not animate independently.
+const _: () = assert!(AnimatedPart::ALL.len() - 1 == PSEUDOS - 3);

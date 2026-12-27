@@ -5806,6 +5806,31 @@ fn half_of_white_space() {
 }
 
 #[test]
+fn control_parts_only_match_their_own_controls() {
+    let p = Page::new(
+        "<style>::-webkit-slider-thumb{width:12px}
+         ::-webkit-progress-value{width:24px}
+         ::file-selector-button{width:32px}
+         ::-webkit-file-upload-button{height:16px}
+         ::-webkit-scrollbar{display:none}</style>
+         <input type=range id=r><input type=file id=f><progress id=p></progress><div id=d></div>",
+    );
+    let parts = |id| p.map.control_parts(p.node(id));
+    let width = |s: &ComputedStyle| s.layout.width.resolve(100.0);
+    assert_eq!(width(parts("r")[1].unwrap()), Some(12.0));
+    assert_eq!(width(parts("p")[1].unwrap()), Some(24.0));
+    let button = parts("f")[0].unwrap();
+    assert_eq!(width(button), Some(32.0));
+    assert_eq!(button.layout.height.resolve(100.0), Some(16.0));
+    assert!(parts("f")[1].is_none());
+    assert_eq!(parts("d"), [None, None]);
+    assert_eq!(
+        p.map.scrollbar(p.node("f")).unwrap().layout.display,
+        Display::None
+    );
+}
+
+#[test]
 fn styles_of_pseudo_elements_on_request() {
     let doc = parse_html(
         b"<!doctype html><style>::selection { background: lime } #a::selection { color: red }

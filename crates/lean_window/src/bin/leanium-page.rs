@@ -943,6 +943,7 @@ fn measure(session: &PageSession<'_>, window: Window) -> Laid {
     Laid {
         content: (px(size.0, window.width, MAX_WIDTH), px(size.1, window.height, MAX_HEIGHT)),
         background: color,
+        bars: session.viewport_bars(),
         title: session.title().to_owned(),
         anchor: None,
         window,

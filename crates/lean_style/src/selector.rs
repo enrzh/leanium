@@ -227,6 +227,12 @@ pub(crate) enum PseudoElement {
     Backdrop,
     FirstLetter,
     FirstLine,
+    FileButton,
+    Scrollbar,
+    SliderThumb,
+    SliderTrack,
+    ProgressBar,
+    ProgressValue,
     /// One of [`APART`], whose styles only scripts ask for.
     Apart(u8),
     /// `::highlight(name)`, see [`highlight_named`].
@@ -235,16 +241,13 @@ pub(crate) enum PseudoElement {
     Other,
 }
 
-/// See [`StyleMap::pseudo_style`](crate::StyleMap::pseudo_style). The
-/// highlights come last.
-const APART: [&str; 5] = [
-    "file-selector-button",
+/// Highlights queried through [`StyleMap::pseudo_style`](crate::StyleMap::pseudo_style).
+const APART: [&str; 4] = [
     "selection",
     "target-text",
     "grammar-error",
     "spelling-error",
 ];
-const FIRST_HIGHLIGHT: u8 = 1;
 
 /// Names of highlights that all sheets of the process may have together. Others match nothing.
 const MAX_HIGHLIGHTS: usize = 20_000;
@@ -271,6 +274,24 @@ pub(crate) fn is_text_control(doc: &Document, id: NodeId) -> bool {
 }
 
 impl PseudoElement {
+    /// Only one kind of control can own the two slots on a given element.
+    pub fn control_slot(self, doc: &Document, id: NodeId) -> Option<usize> {
+        let input = |kind: &str| {
+            doc.tag(id) == Some(atoms::INPUT)
+                && doc
+                    .attr(id, atoms::TYPE)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(kind))
+        };
+        match self {
+            Self::FileButton if input("file") => Some(0),
+            Self::SliderTrack if input("range") => Some(0),
+            Self::SliderThumb if input("range") => Some(1),
+            Self::ProgressBar if doc.tag(id) == Some(atoms::PROGRESS) => Some(0),
+            Self::ProgressValue if doc.tag(id) == Some(atoms::PROGRESS) => Some(1),
+            _ => None,
+        }
+    }
+
     /// By its name without colons.
     pub fn by_name(name: &str) -> Option<Self> {
         let is = |s: &str| name.eq_ignore_ascii_case(s);
@@ -282,6 +303,13 @@ impl PseudoElement {
             _ if is("backdrop") => PseudoElement::Backdrop,
             _ if is("first-letter") => PseudoElement::FirstLetter,
             _ if is("first-line") => PseudoElement::FirstLine,
+            _ if is("file-selector-button") => PseudoElement::FileButton,
+            _ if is("-webkit-scrollbar") => PseudoElement::Scrollbar,
+            _ if is("-webkit-slider-thumb") => PseudoElement::SliderThumb,
+            _ if is("-webkit-slider-runnable-track") => PseudoElement::SliderTrack,
+            _ if is("-webkit-progress-bar") => PseudoElement::ProgressBar,
+            _ if is("-webkit-progress-value") => PseudoElement::ProgressValue,
+            _ if is("-webkit-file-upload-button") => PseudoElement::FileButton,
             _ => PseudoElement::Apart(APART.iter().position(|s| is(s))? as u8),
         })
     }
@@ -293,7 +321,7 @@ impl PseudoElement {
 
     /// Whether it inherits from that of the element around.
     pub fn is_highlight(self) -> bool {
-        matches!(self, PseudoElement::Apart(FIRST_HIGHLIGHT..) | PseudoElement::Highlight(_))
+        matches!(self, PseudoElement::Apart(_) | PseudoElement::Highlight(_))
     }
 }
 
@@ -529,18 +557,12 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
 
     fn parse_pseudo_element(&self, name: &str) -> SelRes<PseudoElement> {
         const KNOWN: &[&str] = &[
-            "-webkit-file-upload-button",
-            "-webkit-scrollbar",
             "-webkit-scrollbar-thumb",
             "-webkit-scrollbar-track",
             "-webkit-scrollbar-track-piece",
             "-webkit-scrollbar-button",
             "-webkit-scrollbar-corner",
             "-webkit-resizer",
-            "-webkit-slider-thumb",
-            "-webkit-slider-runnable-track",
-            "-webkit-progress-bar",
-            "-webkit-progress-value",
             "-webkit-search-cancel-button",
             "-webkit-inner-spin-button",
             "-webkit-outer-spin-button",

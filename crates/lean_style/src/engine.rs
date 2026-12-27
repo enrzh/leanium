@@ -1549,7 +1549,7 @@ impl Styler {
             if which == 4 {
                 i = self.letter(i);
             }
-            if MOVES && (self.has_motion || self.animations.is_some()) {
+            if which < 6 && MOVES && (self.has_motion || self.animations.is_some()) {
                 if let Some(a) = &mut self.animations {
                     a.note_parent(element);
                 }
@@ -1565,7 +1565,7 @@ impl Styler {
                 _ => NONE,
             }
         };
-        let pseudo = [0, 1, 2, 3, 4, 5].map(&mut pseudo);
+        let pseudo = std::array::from_fn(&mut pseudo);
         self.containers.user(id, asked, inside);
         Styled { element, pseudo }
     }

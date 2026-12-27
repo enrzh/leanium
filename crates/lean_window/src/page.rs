@@ -177,6 +177,8 @@ pub struct LayoutInfo {
     pub content_px: (u32, u32),
     /// Colour behind the page as `0xffRRGGBB`.
     pub background: u32,
+    /// CSS for the viewport scrollbars.
+    pub bars: lean_ipc::favor::BarStyle,
     /// The URL after redirects. Scripts can have changed it since; see
     /// [`Update::SameDocument`].
     pub url: String,
@@ -1312,6 +1314,7 @@ impl Worker<'_, '_> {
             false => self.session.fixed_boxes(),
         };
         let window = self.window();
+        let bars = self.session.viewport_bars();
         let sent = self.session.paint(|result, fonts, _| {
             let scale = viewport.device_pixel_ratio;
             let content = result.content_size();
@@ -1331,6 +1334,7 @@ impl Worker<'_, '_> {
                 content: (content.width.max(viewport.width), content.height.max(viewport.height)),
                 content_px: geometry.content,
                 background: u32::from_be_bytes([255, c.r, c.g, c.b]),
+                bars,
                 url: self.url.clone(),
                 title: String::new(),
                 anchor: None,

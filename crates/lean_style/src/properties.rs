@@ -1237,6 +1237,9 @@ impl ComputedStyle {
         let effects = [r.isolation, r.will_change];
         r.opacity < 1.0
             || self.holds_fixed()
+            || r.extra
+                .as_ref()
+                .is_some_and(|x| x.backface_visibility == BackfaceVisibility::Hidden)
             || effects != [Effect::None; 2]
             || r.moving != 0
             || r.mix_blend_mode != BlendMode::Normal

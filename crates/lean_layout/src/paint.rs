@@ -589,6 +589,30 @@ impl<'a> Painter<'a> {
         (self.pins, self.marks_pins) = (pins, marks);
     }
 
+    // The third column is the transformed Z axis. Carry it through
+    // preserve-3d parents before projecting onto the screen.
+    fn faces_away(&self, mut id: u32) -> bool {
+        let mut axis = [0.0_f64, 0.0, 1.0, 0.0];
+        loop {
+            let b = self.t.b(id);
+            let st = self.st(id);
+            if st.is_transformed() {
+                let m = st.matrix(b.w, b.h);
+                axis = std::array::from_fn(|row| {
+                    (0..4)
+                        .map(|col| f64::from(m[col * 4 + row]) * axis[col])
+                        .sum()
+                });
+            }
+            id = b.parent;
+            if id == NONE
+                || self.st(id).extra().transform_style != lean_style::TransformStyle::Preserve3d
+            {
+                return axis[2] < -1e-7;
+            }
+        }
+    }
+
     fn layer_at(&mut self, l: &Layer, x: f32, y: f32) {
         let id = l.id;
         if self.leaves_out(id) || self.is_unseen(l) {
@@ -612,6 +636,11 @@ impl<'a> Painter<'a> {
         }
         let st = self.st(id);
         let b = *self.t.b(id);
+        if st.extra().backface_visibility == lean_style::BackfaceVisibility::Hidden
+            && self.faces_away(id)
+        {
+            return;
+        }
         let around = self.apart.as_ref().map(|a| a.around);
         let (x, y) = if self.pinned(id) {
             if !self.paints_pin(id) {

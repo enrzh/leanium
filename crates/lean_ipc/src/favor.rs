@@ -78,10 +78,42 @@ pub struct Marks {
     pub players: Vec<PlayerMark>,
 }
 
+/// CSS of overlay scrollbars, with unpremultiplied RGBA colours.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BarStyle {
+    /// Scroll without a bar.
+    pub hidden: bool,
+    /// Use a narrower thumb and track.
+    pub thin: bool,
+    /// Thumb and track, or the system colours.
+    pub colors: Option<[u32; 2]>,
+}
+
+impl BarStyle {
+    pub(crate) fn write(&self, to: &mut Writer) {
+        to.bool(self.hidden);
+        to.bool(self.thin);
+        to.option(self.colors, |to, [thumb, track]| {
+            to.u32(thumb);
+            to.u32(track);
+        });
+    }
+
+    pub(crate) fn read(from: &mut Reader<'_>) -> Result<Self, Fault> {
+        Ok(Self {
+            hidden: from.bool()?,
+            thin: from.bool()?,
+            colors: from.option(|from| Ok([from.u32()?, from.u32()?]))?,
+        })
+    }
+}
+
 /// A scrollbar inside the page. How much is seen of it the browser finds out
 /// from its age.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScrollMark {
+    /// What the page asks for.
+    pub style: BarStyle,
     /// What is seen of the content.
     pub area: Area,
     /// The rest of the page hides what is outside.
@@ -483,6 +515,7 @@ impl Marks {
             to.f32(bar.content);
             to.f32(bar.offset);
             [bar.vertical, bar.both, bar.wide, bar.dark, bar.fixed, bar.held].into_iter().for_each(|v| to.bool(v));
+            bar.style.write(to);
             to.u32(bar.age);
         });
         to.list(&self.players[..self.players.len().min(MAX_BARS)], |to, player| {
@@ -515,6 +548,7 @@ impl Marks {
                 dark: from.bool()?,
                 fixed: from.bool()?,
                 held: from.bool()?,
+                style: BarStyle::read(from)?,
                 age: from.u32()?,
             })
         })?;

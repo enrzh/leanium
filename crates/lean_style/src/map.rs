@@ -83,7 +83,8 @@ impl fmt::Debug for StyleMap {
 }
 
 /// How many pseudo-elements have a style.
-pub(crate) const PSEUDOS: usize = 6;
+pub(crate) const PSEUDOS: usize = 9;
+const PARTS: u32 = 1 << 30;
 
 /// Set in the node of an entry for `::backdrop`, `::first-letter` and
 /// `::first-line`, which so few elements have that the others do not keep room
@@ -92,18 +93,18 @@ const SELDOM: u32 = 1 << 31;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PseudoStyles {
-    /// The index of the node, with [`SELDOM`] or not.
+    /// The index of the node, optionally tagged with [`SELDOM`] or [`PARTS`].
     node: u32,
     /// `::before`, `::after` and `::marker`, or `::backdrop`,
-    /// `::first-letter` and `::first-line`; each may be `NONE`.
+    /// `::first-letter` and `::first-line`, or scrollbar and two control parts.
     pub styles: [u32; 3],
 }
 
 impl PseudoStyles {
-    /// The two entries for the pseudo-elements of a node.
-    pub fn of(id: NodeId, all: [u32; PSEUDOS]) -> [Self; 2] {
+    /// The sparse entries for the pseudo-elements of a node.
+    pub fn of(id: NodeId, all: [u32; PSEUDOS]) -> [Self; 3] {
         let node = id.index() as u32;
-        let [before, after, marker, backdrop, letter, line] = all;
+        let [before, after, marker, backdrop, letter, line, bar, track, thumb] = all;
         [
             PseudoStyles {
                 node,
@@ -112,6 +113,10 @@ impl PseudoStyles {
             PseudoStyles {
                 node: node | SELDOM,
                 styles: [backdrop, letter, line],
+            },
+            PseudoStyles {
+                node: node | PARTS,
+                styles: [bar, track, thumb],
             },
         ]
     }
@@ -123,7 +128,7 @@ impl PseudoStyles {
 
     /// The index of the node.
     pub fn index(&self) -> usize {
-        (self.node & !SELDOM) as usize
+        (self.node & !(SELDOM | PARTS)) as usize
     }
 
     /// What entries are sorted by.
@@ -255,7 +260,25 @@ impl StyleMap {
             false => None,
         };
         let [backdrop, letter, line] = seldom.map_or([NONE; 3], |p| p.styles);
-        [before, after, marker, backdrop, letter, line]
+        let [bar, track, thumb] = self
+            .entry(id.index() as u32 | PARTS)
+            .map_or([NONE; 3], |p| p.styles);
+        [
+            before, after, marker, backdrop, letter, line, bar, track, thumb,
+        ]
+    }
+
+    /// The WebKit scrollbar pseudo-element of a box.
+    pub fn scrollbar(&self, id: NodeId) -> Option<&Rc<ComputedStyle>> {
+        self.at(self.entry(id.index() as u32 | PARTS)?.styles[0])
+    }
+
+    /// Track and thumb, progress bar and value, or file button and nothing.
+    pub fn control_parts(&self, id: NodeId) -> [Option<&Rc<ComputedStyle>>; 2] {
+        let Some(p) = self.entry(id.index() as u32 | PARTS) else {
+            return [None; 2];
+        };
+        [self.at(p.styles[1]), self.at(p.styles[2])]
     }
 
     /// The style of `::before`, if it generates content.

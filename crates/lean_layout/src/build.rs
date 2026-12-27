@@ -1433,6 +1433,7 @@ impl<'a> Builder<'a> {
                     measure: (0, 0),
                     value: 0.0,
                     hint: NONE,
+                    parts: [NONE; 2],
                 };
                 self.control(node, style, class, c, &text, gray);
             }
@@ -1455,6 +1456,7 @@ impl<'a> Builder<'a> {
                     measure: (0, 0),
                     value,
                     hint: NONE,
+                    parts: [NONE; 2],
                 };
                 self.control(node, style, class, c, "", false);
             }
@@ -1562,6 +1564,7 @@ impl<'a> Builder<'a> {
             measure: (0, 0),
             value: 0.0,
             hint: NONE,
+            parts: [NONE; 2],
         };
         let checked = f32::from(u8::from(attr(a::CHECKED).is_some()));
         match kind.as_str() {
@@ -1571,12 +1574,20 @@ impl<'a> Builder<'a> {
                 r.broken = r.image.is_none();
                 self.replaced(node, style, class, r);
             }
-            "submit" | "reset" | "button" | "file" => {
+            "file" => {
+                c.kind = ControlKind::Push;
+                // The value attribute cannot select a file.
+                let name = doc
+                    .typed_value(node)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("No file chosen");
+                self.control(node, style, class, c, name, false);
+            }
+            "submit" | "reset" | "button" => {
                 c.kind = ControlKind::Push;
                 let fallback = match kind.as_str() {
                     "submit" => "Submit",
                     "reset" => "Reset",
-                    "file" => "Choose File  No file chosen",
                     _ => "",
                 };
                 self.control(node, style, class, c, value.unwrap_or(fallback), false);
@@ -1671,6 +1682,7 @@ impl<'a> Builder<'a> {
             measure,
             value: 0.0,
             hint: NONE,
+            parts: [NONE; 2],
         };
         let first = first.filter(|_| !doc.shows_no_option(node));
         self.control(node, style, class, c, &label(chosen.or(first)), false);
@@ -1686,6 +1698,7 @@ impl<'a> Builder<'a> {
         is_hint: bool,
     ) {
         let map = self.map;
+        c.parts = map.control_parts(node).map(|part| part.map_or(NONE, |s| self.intern(s)));
         let own = map.placeholder(self.doc, node).filter(|_| is_hint && !text.is_empty());
         if let Some(st) = own {
             c.hint = self.intern(st);
@@ -1718,6 +1731,14 @@ impl<'a> Builder<'a> {
         // A context of its own, so that it does not disturb the open ones.
         let outer = std::mem::take(&mut self.ctx);
         self.ctx.push(Ctx::new(child, inner, Kind::Block));
+        if c.kind == ControlKind::Push && c.parts[0] != NONE {
+            let button = c.parts[0];
+            if self.styles[button as usize].layout.display != Display::None {
+                self.open(Kind::Block, Class::Inline, button, None, BFC);
+                self.text_run("Choose File", button, NONE, None, None);
+                self.close_ctx();
+            }
+        }
         self.text_run(text, inner, lines, None, None);
         self.close_ctx();
         self.ctx = outer;

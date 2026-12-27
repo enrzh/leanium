@@ -1438,6 +1438,74 @@ fn masked_icons_are_no_squares() {
 }
 
 #[test]
+fn controls_without_appearance_paint_their_parts() {
+    let p = page(
+        "<style>input,progress{appearance:none;display:block;width:100px;height:20px}
+         ::-webkit-slider-runnable-track{background:red;height:6px}
+         ::-webkit-slider-thumb{background:lime;width:12px;height:14px;border-radius:4px}
+         ::-webkit-progress-bar{background:blue}
+         ::-webkit-progress-value{background:red;border-radius:2px}</style>
+         <input type=range value=50><progress value=25 max=100></progress>",
+    );
+    assert_eq!(p.fills(), [RED, BLUE]);
+    let list = p.paint();
+    let rounded = list.rounded_rects();
+    assert!(rounded
+        .iter()
+        .any(|r| (r.rect.width, r.rect.height) == (12.0, 14.0)));
+    assert!(rounded.iter().any(|r| r.rect.width == 25.0));
+
+    let plain = page("<input type=range style='appearance:none'><progress value=1 style='appearance:none'></progress>");
+    assert!(plain.paint().rounded_rects().len() >= 5);
+}
+
+#[test]
+fn file_button_has_its_own_box() {
+    for selector in ["file-selector-button", "-webkit-file-upload-button"] {
+        let p = page(&format!(
+            "<style>input::{selector}{{background:red;border:0;border-radius:0;padding:8px}}</style>
+             <input id=f type=file value=ignored>"
+        ));
+        assert!(p.fills().contains(&RED));
+        assert!(p.rect("f").height > 25.0);
+        let lines = p.lines();
+        assert!(lines.iter().any(|s| s == "Choose File"));
+        assert!(lines.iter().any(|s| s == "No file chosen"));
+    }
+    let mut doc = lean_dom::parse_html(b"<!doctype html><input type=file>", None);
+    let file = doc
+        .descendants(doc.root())
+        .find(|&n| doc.tag_name(n) == Some("input"))
+        .unwrap();
+    doc.set_typed_value(file, Some("report.txt")).unwrap();
+    assert!(lay_out(doc).lines().iter().any(|s| s == "report.txt"));
+}
+
+#[test]
+fn hidden_backfaces_follow_preserve_3d() {
+    let card = |angle| {
+        page(&format!(
+            "<style>section,div{{width:80px;height:80px}}
+         section{{transform-style:preserve-3d;transform:rotateY({angle}deg)}}
+         div{{position:absolute;backface-visibility:hidden;background:red}}
+         #back{{transform:rotateY(180deg);background:blue}}</style>
+         <section><div id=front></div><div id=back></div></section>"
+        ))
+    };
+    for (angle, face, color) in [(0, "front", RED), (180, "back", BLUE)] {
+        let p = card(angle);
+        assert_eq!(p.fills(), [color]);
+        let view = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let hit = p
+            .out
+            .hit_test(&p.doc, &fonts(), view, Point::new(40.0, 40.0));
+        assert_eq!(hit.map(|h| h.node), Some(p.node(face)));
+    }
+    let flat = page("<div style='transform:rotateX(180deg)'><div style='height:20px;background:red;backface-visibility:hidden'></div></div>");
+    assert_eq!(flat.fills(), [RED]);
+}
+
+#[test]
 fn controls_look_modern() {
     let p = page(
         "<input><input style='border:1px solid red'><video controls></video><hr>
