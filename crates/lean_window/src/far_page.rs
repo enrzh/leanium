@@ -122,15 +122,18 @@ impl Under<'_> {
             Lead::Turned { corner, size, back } => return self.lay_turned(over, row, (corner, size, back)),
             Lead::Nowhere => return,
         }
+        // Only where it is: a frame that moves comes with each picture of the screen.
+        let first = left.max(self.clip[0]).clamp(0, width.into());
+        let last = left.saturating_add(wide).min(self.clip[0].saturating_add(self.clip[2])).clamp(first, width.into());
         for (y, line) in over.chunks_exact_mut(row).enumerate() {
             let down = (y as i64).saturating_sub(top);
             if !(0..high).contains(&down) || !has(self.clip[1], self.clip[3], y as i64) {
                 continue;
             }
-            for (x, to) in line.chunks_exact_mut(4).enumerate() {
-                let right = (x as i64).saturating_sub(left);
+            for (x, to) in line[first as usize * 4..last as usize * 4].chunks_exact_mut(4).enumerate() {
+                let right = (first + x as i64).saturating_sub(left);
                 let through = 255 - u32::from(to[3]);
-                if through == 0 || !(0..wide).contains(&right) || !has(self.clip[0], self.clip[2], x as i64) {
+                if through == 0 {
                     continue;
                 }
                 let color = match self.picture {

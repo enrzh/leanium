@@ -1325,6 +1325,10 @@ fn a_tab_that_has_stopped_ends_the_processes_of_its_frames() {
     t.steps();
     assert_eq!(processes(), 4);
     t.b.select_tab(0, Instant::now());
+    // The picture that was kept is there before the process is.
+    t.colored((250, 150), 0xff_0000);
+    t.until("all processes again", |_| processes() == 5);
+    t.steps();
     t.colored((250, 150), 0xff_0000);
     assert_eq!(processes(), 5);
 }

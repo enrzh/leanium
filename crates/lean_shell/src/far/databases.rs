@@ -30,6 +30,10 @@ const MAX_NAME: usize = 4 << 10;
 const MAX_STORES: usize = 2000;
 /// Entries that a record has in indexes.
 const MAX_ENTRIES: usize = 500_000;
+/// Records that the process collects before it hands them over, so that not each of many small
+/// ones waits for an answer, and how many bytes they have.
+const MOST_COLLECTED: usize = 128;
+const COLLECTED_BYTES: usize = 256 << 10;
 /// Requests, connections and transactions of a process at a time.
 const MAX_WAITING: usize = 50_000;
 /// Documents and workers of a process that use databases at a time.
@@ -77,13 +81,106 @@ struct Far(Option<u32>);
 
 impl DatabaseLine for Far {
     fn begin(&self, ring: Arc<dyn Fn() + Send + Sync>) -> Option<Box<dyn DatabaseEnd>> {
-        Some(Box::new(End(keep::begin_desk(self.0?, ring)?)))
+        let rung = Arc::new(AtomicBool::new(true));
+        let bell = rung.clone();
+        let ring = Arc::new(move || {
+            bell.store(true, Ordering::Release);
+            ring();
+        });
+        Some(Box::new(End { line: Line(keep::begin_desk(self.0?, ring)?), collected: Collected::default(), rung }))
     }
 }
 
-struct End(u64);
+struct End {
+    line: Line,
+    collected: Collected,
+    /// Something has happened since it was asked for last. Script looks after each request.
+    rung: Arc<AtomicBool>,
+}
 
 impl DatabaseEnd for End {
+    fn ask(&mut self, ask: DatabaseAsk) -> DatabaseAnswer {
+        let is_poll = matches!(ask, DatabaseAsk::Poll);
+        // Before it is asked: what comes after that rings again.
+        if is_poll && !self.rung.swap(false, Ordering::AcqRel) {
+            return Ok(DatabaseSaid::Events(Vec::new()));
+        }
+        let said = self.collected.ask(ask, &mut |ask| self.line.ask(ask));
+        if is_poll && !matches!(&said, Ok(DatabaseSaid::Events(events)) if events.is_empty()) {
+            // There may be more than what fits in one answer.
+            self.rung.store(true, Ordering::Release);
+        }
+        said
+    }
+}
+
+/// Records of one transaction that the browser does not have yet. Only those of which nothing
+/// can go wrong but that there is no room: then the transaction ends without a trace, and who
+/// asks for more of it, or for its end, hears why.
+#[derive(Default)]
+pub(super) struct Collected {
+    of: u32,
+    puts: Vec<DatabaseAsk>,
+    bytes: usize,
+    failed: HashMap<u32, DatabaseFail>,
+}
+
+impl Collected {
+    pub(super) fn ask(&mut self, ask: DatabaseAsk, line: &mut dyn FnMut(DatabaseAsk) -> DatabaseAnswer) -> DatabaseAnswer {
+        let small = match &ask {
+            DatabaseAsk::Put { transaction, key, value, entries, add: false, .. } if !entries.iter().any(|e| e.unique) => {
+                Some((*transaction, value.len().saturating_add(size(key, entries)))).filter(|s| s.1 < COLLECTED_BYTES)
+            }
+            _ => None,
+        };
+        if small.is_none_or(|(of, _)| of != self.of) {
+            self.hand_over(line);
+        }
+        let of = match &ask {
+            DatabaseAsk::Put { transaction, .. }
+            | DatabaseAsk::Index { transaction, .. }
+            | DatabaseAsk::Delete { transaction, .. }
+            | DatabaseAsk::Clear { transaction, .. }
+            | DatabaseAsk::DropIndex { transaction, .. }
+            | DatabaseAsk::Generator { transaction, .. }
+            | DatabaseAsk::Describe { transaction, .. }
+            | DatabaseAsk::Scan { transaction, .. }
+            | DatabaseAsk::Commit { transaction, .. }
+            | DatabaseAsk::Abort(transaction) => Some(*transaction),
+            _ => None,
+        };
+        if let Some((of, why)) = of.and_then(|of| Some((of, self.failed.get(&of)?.clone()))) {
+            let is_abort = matches!(ask, DatabaseAsk::Abort(_));
+            if is_abort || matches!(ask, DatabaseAsk::Commit { .. }) {
+                self.failed.remove(&of);
+                let said = line(DatabaseAsk::Abort(of));
+                return if is_abort { said } else { Err(why) };
+            }
+            return Err(why);
+        }
+        let Some((of, bytes)) = small else { return line(ask) };
+        self.of = of;
+        self.bytes += bytes;
+        self.puts.push(ask);
+        if self.puts.len() >= MOST_COLLECTED || self.bytes >= COLLECTED_BYTES {
+            self.hand_over(line);
+        }
+        self.failed.get(&of).map_or(Ok(DatabaseSaid::Nothing), |why| Err(why.clone()))
+    }
+
+    fn hand_over(&mut self, line: &mut dyn FnMut(DatabaseAsk) -> DatabaseAnswer) {
+        self.bytes = 0;
+        let mut puts = std::mem::take(&mut self.puts);
+        let ask = if puts.len() > 1 { DatabaseAsk::Many(puts) } else { let Some(one) = puts.pop() else { return }; one };
+        if let Err(why) = line(ask) {
+            self.failed.insert(self.of, why);
+        }
+    }
+}
+
+struct Line(u64);
+
+impl Line {
     fn ask(&mut self, ask: DatabaseAsk) -> DatabaseAnswer {
         let Some(question) = pack(&ask) else { return Err(DatabaseFail::Full) };
         drop(ask);
@@ -93,7 +190,7 @@ impl DatabaseEnd for End {
     }
 }
 
-impl Drop for End {
+impl Drop for Line {
     fn drop(&mut self) {
         keep::end_desk(self.0);
     }
@@ -212,14 +309,19 @@ fn room_for(id: u64, ask: &DatabaseAsk, desks: &Desks, all: &mut Held) -> Result
             return Err(DatabaseFail::TooMany);
         }
     }
+    let record = |ask: &DatabaseAsk| match ask {
+        DatabaseAsk::Put { key, value, entries, .. } => value.len().saturating_add(size(key, entries)),
+        _ => 0,
+    };
     let more = match ask {
+        DatabaseAsk::Many(all) => all.iter().map(record).fold(0, usize::saturating_add),
         DatabaseAsk::Open { name, .. } => {
             let open: HashSet<(usize, &str)> = desks.values().flat_map(|(desk, _)| desk.databases()).collect();
             let is_open = desks.get(&id).is_some_and(|(desk, _)| open.contains(&(desk.whose(), name.as_str())));
             return if is_open || open.len() < MAX_OPEN { Ok(()) } else { Err(DatabaseFail::TooMany) };
         }
         DatabaseAsk::Begin { stores, .. } => 4 * stores.len(),
-        DatabaseAsk::Put { key, value, entries, .. } => value.len().saturating_add(size(key, entries)),
+        DatabaseAsk::Put { .. } => record(ask),
         DatabaseAsk::Index { key, entries, .. } => size(key, entries),
         DatabaseAsk::Describe { text, .. } => text.len(),
         DatabaseAsk::Generator { .. } => 64,
@@ -285,6 +387,7 @@ pub(super) fn pack(ask: &DatabaseAsk) -> Option<Vec<u8>> {
         DatabaseAsk::Abort(id) => (16, *id),
         DatabaseAsk::Detach => (17, 0),
         DatabaseAsk::Attach => (18, 0),
+        DatabaseAsk::Many(_) => (19, 0),
     };
     to.u8(kind);
     to.u32(number);
@@ -334,6 +437,10 @@ pub(super) fn pack(ask: &DatabaseAsk) -> Option<Vec<u8>> {
             to.u32(*limit);
         }
         DatabaseAsk::Commit { durable, .. } => to.bool(*durable),
+        DatabaseAsk::Many(all) => {
+            let all: Vec<Vec<u8>> = all.iter().map(pack).collect::<Option<_>>()?;
+            to.list(&all, |to, ask| to.bytes(ask));
+        }
         DatabaseAsk::Poll
         | DatabaseAsk::Acknowledge(_)
         | DatabaseAsk::Close(_)
@@ -387,6 +494,11 @@ pub(super) fn unpack(question: &[u8]) -> Result<DatabaseAsk, Fault> {
         16 => DatabaseAsk::Abort(id),
         17 => DatabaseAsk::Detach,
         18 => DatabaseAsk::Attach,
+        19 => DatabaseAsk::Many(from.list(MOST_COLLECTED, "records", |from| {
+            let one = from.bytes(MAX_QUERY, "a record")?;
+            // Nothing else, and so none in one another.
+            if one.first() == Some(&7) { unpack(one) } else { Err(Fault::Value("question to a database")) }
+        })?),
         _ => return Err(Fault::Value("question to a database")),
     };
     end(from)?;
