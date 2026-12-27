@@ -318,6 +318,7 @@ impl Browser {
                 ui::Sound::Camera => ", uses the camera",
                 ui::Sound::Microphone => ", uses the microphone",
                 ui::Sound::Both => ", uses the camera and the microphone",
+                ui::Sound::Screen => ", sees the screen",
             });
             p.add(strip, id, Role::Tab, &says, place(Zone::Tab(i)));
             p.set(true, state::PRESSABLE | state::SELECTABLE);
@@ -325,7 +326,7 @@ impl Browser {
             p.button(strip, id + 1, &format!("Close {title}"), place(Zone::CloseTab(i)), true);
             if t.sound != ui::Sound::None {
                 let is_on = super::capture::is_capture(t.sound);
-                let what = if is_on { "Turn off camera and microphone of" } else if t.muted { "Unmute" } else { "Mute" };
+                let what = if is_on { "Turn off camera, microphone and sharing of" } else if t.muted { "Unmute" } else { "Mute" };
                 p.button(strip, id + 2, &format!("{what} {title}"), place(Zone::Sound(i)), true);
             }
         }

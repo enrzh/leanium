@@ -48,6 +48,8 @@ if (location.pathname === '/call') navigator.mediaDevices.getUserMedia({ audio: 
   const sender = a.addTrack(s.getTracks()[0], s);
   await a.setLocalDescription(); await b.setRemoteDescription(a.localDescription); await b.setLocalDescription(); await a.setRemoteDescription(b.localDescription);
 }).catch((e) => say(e));
+const share = () => navigator.mediaDevices.getDisplayMedia().then((s) => { const [t] = s.getTracks(); t.onended = () => say('over'); say(`shares ${t.label}`); }, (e) => say(e.name));
+if (location.pathname === '/share') { w.onclick = share; share(); }
 if (location.pathname === '/film') navigator.mediaDevices.getUserMedia({ video: true }).then(async (s) => {
   const a = new RTCPeerConnection(), b = new RTCPeerConnection(), v = document.createElement('video');
   for (const [from, to] of [[a, b], [b, a]]) from.onicecandidate = (e) => to.addIceCandidate(e.candidate);
@@ -724,4 +726,24 @@ fn a_call_carries_pictures() {
     t.asked(&format!("{at} wants to use your camera"));
     t.answer(true);
     t.titled("1 sees video true");
+}
+
+/// The picker of the system is made up here, as is what it gives.
+#[test]
+fn the_screen_is_shared_after_a_click_with_a_sign() {
+    lean_sys::capture::make_up();
+    let at = serve();
+    let mut t = Bench::new(false, None);
+    t.open(&format!("{at}/share"));
+    t.titled("1 NotAllowedError");
+    assert_eq!(t.b.sounds(), [Sound::None]);
+    t.click(WRITE);
+    t.titled("2 shares Screen");
+    t.until("the sign", |t| t.b.sounds() == [Sound::Screen]);
+    let sign = place_of(Zone::Sound(0), SIZE.0 as f32, Ends::default(), TabRow { tabs: 1, ..TabRow::default() }, false);
+    t.press(sign.x + sign.width / 2.0, sign.y + sign.height / 2.0);
+    t.titled("3 over");
+    t.until("no sign", |t| t.b.sounds() == [Sound::None]);
+    t.b.eval("share()");
+    t.titled("4 NotAllowedError");
 }

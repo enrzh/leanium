@@ -186,6 +186,7 @@ pub(crate) fn asked(what: u8, title: String, body: String) -> PermissionAsk {
         // Which film it is only the page has to know.
         8 => PermissionAsk::Small(Some(NodeId::DOCUMENT)),
         9 => PermissionAsk::Small(None),
+        14 => PermissionAsk::Screen,
         10..=13 => PermissionAsk::Capture { sound: what & 1 != 0, pictures: what >= 12 },
         _ => PermissionAsk::Notify { title, body },
     }
@@ -242,7 +243,8 @@ pub fn tell(update: Update) -> Option<Tell> {
                 PermissionAsk::Files(text) => (7, String::new(), text),
                 PermissionAsk::Small(film) => (if film.is_some() { 8 } else { 9 }, String::new(), String::new()),
                 PermissionAsk::StayAwake(on) => (if on { 4 } else { 5 }, String::new(), String::new()),
-                PermissionAsk::Capture { sound, pictures } => (10 | u8::from(sound) | if pictures { 4 } else { 0 }, String::new(), String::new()),
+                PermissionAsk::Capture { sound, pictures } => (10 + u8::from(sound) + 2 * u8::from(pictures), String::new(), String::new()),
+                PermissionAsk::Screen => (14, String::new(), String::new()),
             };
             Tell::Permission { number: wish.number, what, title, body }
         }
@@ -278,4 +280,20 @@ pub fn tell(update: Update) -> Option<Tell> {
         Update::SameDocument { url, state, push } if url.len() <= MAX_URL => Tell::SameDocument { url, state, push },
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lean_shell::security::WantsPermission;
+
+    #[test]
+    fn wishes_to_see_and_hear_come_back_as_they_were() {
+        let all = [(true, false), (false, true), (true, true)].map(|(sound, pictures)| PermissionAsk::Capture { sound, pictures });
+        for ask in all.into_iter().chain([PermissionAsk::Screen]) {
+            let wish = WantsPermission { number: 1, origin: String::new(), ask: ask.clone() };
+            let Some(Tell::Permission { what, title, body, .. }) = tell(Update::Permission(Box::new(wish))) else { panic!("no word") };
+            assert_eq!(asked(what, title, body), ask);
+        }
+    }
 }

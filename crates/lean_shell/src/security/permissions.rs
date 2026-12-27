@@ -35,6 +35,7 @@ impl PageSecurity {
                 let (hears, sees) = self.allows_capture();
                 (hears || !sound) && (sees || !pictures)
             },
+            PermissionAsk::Screen => self.allows_sharing(),
             PermissionAsk::Notifications | PermissionAsk::Notify { .. } | PermissionAsk::Files(_) | PermissionAsk::Small(_) => true,
         };
         let url = lean_style::Url::parse(&self.origin().to_string()).ok()?;
@@ -76,10 +77,11 @@ mod tests {
             let page = PageSecurity::new(&lean_style::Url::parse("https://a.test/").unwrap(), &headers, None);
             assert_eq!(page.asks_as(&PermissionAsk::WriteClipboard(String::new())).is_some(), may, "{value}");
         }
-        let headers = [("Permissions-Policy".to_owned(), "camera=(), microphone=(self)".to_owned())];
+        let headers = [("Permissions-Policy".to_owned(), "camera=(), microphone=(self), display-capture=()".to_owned())];
         let page = PageSecurity::new(&lean_style::Url::parse("https://a.test/").unwrap(), &headers, None);
         let may = |sound, pictures| page.asks_as(&PermissionAsk::Capture { sound, pictures }).is_some();
         assert_eq!((may(true, false), may(false, true), may(true, true)), (true, false, false));
+        assert!(page.asks_as(&PermissionAsk::Screen).is_none());
         let headers = [("Permissions-Policy".to_owned(), "screen-wake-lock=(), geolocation=()".to_owned())];
         let page = PageSecurity::new(&lean_style::Url::parse("https://a.test/").unwrap(), &headers, None);
         assert!(page.asks_as(&PermissionAsk::StayAwake(true)).is_none() && page.asks_as(&PermissionAsk::Place).is_none() && page.asks_as(&PermissionAsk::Notifications).is_some());

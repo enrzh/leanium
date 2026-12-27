@@ -414,11 +414,22 @@ impl TrackHost for Tracks {
     }
 
     fn open(&self, id: u32, wish: TrackWish, ear: TrackEar) -> bool {
-        let shape = if wish.sound { (0, 0, 0.0) } else { wish.shape };
+        // The screen comes in the size that is wanted, and nothing is cut off.
+        let (shape, size) = match wish.shape {
+            _ if wish.sound => ((0, 0, 0.0), (0, 0)),
+            (width, height, rate) if wish.screen => ((0, 0, rate), (width, height)),
+            shape => (shape, (shape.0, shape.1)),
+        };
         let track = Track::new(wish.sound, shape, ear);
         lock(&self.all).insert(id, track.clone());
         let origin = self.origin();
         let started = spawn(move || {
+            if wish.screen {
+                // A name of its own, as the user chooses each time.
+                let device = capture::Device { kind: Kind::Screen, id: format!("screen {}", track.number), label: "Screen".into() };
+                let own = Wish { kind: Kind::Screen, device: Some(device.id.clone()), size, clean: false };
+                return begin(&track, own, known(&origin, &device));
+            }
             let kind = if wish.sound { Kind::Microphone } else { Kind::Camera };
             let of_kind: Vec<capture::Device> = capture::devices().into_iter().filter(|d| d.kind == kind).collect();
             let chosen = of_kind.iter().find(|d| !wish.device.is_empty() && disguised(&origin, &d.id) == wish.device);
@@ -426,7 +437,7 @@ impl TrackHost for Tracks {
                 return fail(&track, "OverconstrainedError");
             }
             let Some(device) = chosen.or(of_kind.first()) else { return fail(&track, "NotFoundError") };
-            let own = Wish { kind, device: Some(device.id.clone()), size: (shape.0, shape.1), clean: wish.clean };
+            let own = Wish { kind, device: Some(device.id.clone()), size, clean: wish.clean };
             begin(&track, own, known(&origin, device));
         });
         if !started {
@@ -606,12 +617,12 @@ mod tests {
         let open = |id: u32, device: &str, is_exact: bool| {
             let (tell, told) = channel();
             let tell = Mutex::new(tell);
-            let wish = TrackWish { sound: false, device: device.into(), is_exact, shape: (160, 120, 0.0), clean: true };
+            let wish = TrackWish { sound: false, screen: device == "screen", device: device.into(), is_exact, shape: (160, 120, 0.0), clean: true };
             assert!(tracks.open(id, wish, Box::new(move |n| drop(lock(&tell).send(n)))));
             (told.recv_timeout(Duration::from_secs(5)).unwrap(), told)
         };
         assert_eq!(open(1, "", false).0, TrackNews::Failed("NotAllowedError"));
-        capture::allow(JOB, capture::Live { camera: true, microphone: false });
+        capture::allow(JOB, capture::Live { camera: true, ..Default::default() });
         let camera = list().into_iter().find(|d| !d.sound).unwrap();
         assert_eq!((camera.label.as_str(), camera.id.len()), ("Made-up camera", 64));
         assert_eq!(open(2, "nothing", true).0, TrackNews::Failed("OverconstrainedError"));
@@ -619,6 +630,14 @@ mod tests {
         assert_eq!(first, TrackNews::Open(camera));
         assert_eq!(told.recv_timeout(Duration::from_secs(5)), Ok(TrackNews::Size(160, 120)));
         assert!(tracks.is_live() && capture::live(JOB).camera);
+        // The screen is shared one time for each answer, and a copy of it is the same.
+        assert_eq!(open(5, "screen", false).0, TrackNews::Failed("NotAllowedError"));
+        capture::allow(JOB, capture::Live { screen: true, ..Default::default() });
+        let (first, seen) = open(5, "screen", false);
+        assert!(matches!(first, TrackNews::Open(d) if d.label == "Screen" && !d.sound));
+        assert_eq!(seen.recv_timeout(Duration::from_secs(5)), Ok(TrackNews::Size(160, 120)));
+        assert_eq!(open(6, "screen", false).0, TrackNews::Failed("NotAllowedError"));
+        tracks.stop(5);
         assert!(tracks.copy(3, 4, Box::new(|_| {})) && !tracks.copy(9, 10, Box::new(|_| {})));
         capture::end(JOB);
         assert_eq!(told.recv_timeout(Duration::from_secs(5)), Ok(TrackNews::Ended));

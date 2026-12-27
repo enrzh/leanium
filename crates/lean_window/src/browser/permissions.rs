@@ -217,10 +217,11 @@ impl Browser {
                 return answer.into_iter().for_each(|a| self.answer_wish(index, from_loading, number, a));
             }
             PermissionAsk::Small(film) => return self.heed_small(index, from_loading, number, &origin, film.is_some(), now),
-            PermissionAsk::Capture { .. } if from_loading => return self.answer_wish(index, true, number, None),
+            PermissionAsk::Capture { .. } | PermissionAsk::Screen if from_loading => return self.answer_wish(index, true, number, None),
             PermissionAsk::Capture { sound, pictures } => {
-                return self.heed_capture(index, number, origin, lean_sys::capture::Live { camera: pictures, microphone: sound }, now);
+                return self.heed_capture(index, number, origin, lean_sys::capture::Live { camera: pictures, microphone: sound, screen: false }, now);
             }
+            PermissionAsk::Screen => return self.heed_sharing(index, number, origin, now),
             PermissionAsk::StayAwake(on) => return self.stay_awake(index, from_loading, number, on),
             PermissionAsk::Notify { title, body } => {
                 let shown = self.notify(&origin, &title, &body, now);

@@ -1,4 +1,4 @@
-//! The camera and the microphone: which page may turn them on, and how the user sees and ends that.
+//! The camera, the microphone and the screen: which page may turn them on, and how the user sees and ends that.
 //!
 //! A page asks in front, at first without a click, as pages of calls do. The answer is kept for its
 //! site, but not in a private window, which asks each time. `lean_sys::capture` turns on nothing for a page
@@ -53,7 +53,7 @@ fn kind_of(what: Live) -> Kind {
 /// What a question is about.
 fn meant(kind: Kind) -> Live {
     let both = kind == Kind::CameraAndMicrophone;
-    Live { camera: both || kind == Kind::Camera, microphone: both || kind == Kind::Microphone }
+    Live { camera: both || kind == Kind::Camera, microphone: both || kind == Kind::Microphone, screen: false }
 }
 
 /// What the tab shows, if anything is on.
@@ -61,7 +61,12 @@ pub(super) fn sign(tab: &Tab) -> Option<Sound> {
     let live = tab.pages().into_iter().filter(|p| *p != 0).map(capture::live).fold(Live::default(), |a, b| Live {
         camera: a.camera || b.camera,
         microphone: a.microphone || b.microphone,
+        screen: a.screen || b.screen,
     });
+    if live.screen {
+        // That says the most.
+        return Some(Sound::Screen);
+    }
     match (live.camera, live.microphone) {
         (true, true) => Some(Sound::Both),
         (true, false) => Some(Sound::Camera),
@@ -112,7 +117,7 @@ impl Browser {
             self.let_capture(page, origin, wants, wants);
             return self.answer_wish(index, false, number, Some(String::new()));
         }
-        let asks = Live { camera: wants.camera && camera == Permission::Ask, microphone: wants.microphone && microphone == Permission::Ask };
+        let asks = Live { camera: wants.camera && camera == Permission::Ask, microphone: wants.microphone && microphone == Permission::Ask, screen: false };
         if is_fresh {
             self.captures.asked.push(page);
         }
@@ -124,6 +129,21 @@ impl Browser {
             t.wish = Some(Question { page, numbers: vec![number], kind: kind_of(asks), origin, until: now + PATIENCE, since: None, about: None });
             self.toolbar_dirty = true;
         }
+    }
+
+    /// A page that is there wants to see the screen. The picker of the system is the question, and it comes only after
+    /// a click on the page.
+    pub(super) fn heed_sharing(&mut self, index: usize, number: u32, origin: String, now: Instant) {
+        let (front, since) = (index == self.active && self.in_front, self.in_front_since);
+        let is_apart = self.shared.page_processes;
+        let shown = self.tabs.get_mut(index).and_then(|t| t.shown.as_mut()).filter(|_| front && !is_apart);
+        let touched = |s: &mut super::Shown| s.touched.take().filter(|at| *at >= since && now.saturating_duration_since(*at) < ACTIVATION).is_some();
+        let page = shown.and_then(|s| touched(s).then_some(s.page.id));
+        if let Some(page) = page {
+            self.leave_fullscreen();
+            self.let_capture(page, origin, Live { screen: true, ..Live::default() }, Live::default());
+        }
+        self.answer_wish(index, false, number, page.map(|_| String::new()));
     }
 
     fn let_capture(&mut self, page: PageId, origin: String, what: Live, kept: Live) {
@@ -152,9 +172,9 @@ impl Browser {
         if allowed {
             self.captures.asked.retain(|p| *p != q.page);
             let [camera, microphone] = self.said(&q.origin).map(|said| said == Permission::Granted);
-            let kept = Live { camera, microphone };
+            let kept = Live { camera, microphone, screen: false };
             // The rest of what the page wanted was allowed before.
-            what = Live { camera: what.camera || camera, microphone: what.microphone || microphone };
+            what = Live { camera: what.camera || camera, microphone: what.microphone || microphone, screen: false };
             self.let_capture(q.page, q.origin.clone(), what, kept);
         }
         q.numbers.iter().for_each(|number| self.answer_wish(self.active, false, *number, allowed.then(String::new)));
@@ -213,6 +233,7 @@ impl Browser {
             Sound::Camera => "\u{25cf} Camera on",
             Sound::Microphone => "\u{25cf} Microphone on",
             Sound::Both => "\u{25cf} Camera and microphone on",
+            Sound::Screen => "\u{25cf} The screen is shared",
             _ => return None,
         };
         let (pixels, size) = self.toolbar.panel(&[line.into()], self.scale);
@@ -223,7 +244,7 @@ impl Browser {
 
 /// Whether this sign says that something is on, and not only that it is heard.
 pub(super) fn is_capture(sound: Sound) -> bool {
-    matches!(sound, ui::Sound::Camera | ui::Sound::Microphone | ui::Sound::Both)
+    matches!(sound, ui::Sound::Camera | ui::Sound::Microphone | ui::Sound::Both | ui::Sound::Screen)
 }
 
 #[cfg(test)]
@@ -233,7 +254,7 @@ mod tests {
     #[test]
     fn a_question_is_about_what_it_says() {
         for (camera, microphone) in [(true, false), (false, true), (true, true)] {
-            let what = Live { camera, microphone };
+            let what = Live { camera, microphone, screen: false };
             assert_eq!(meant(kind_of(what)), what);
         }
         assert_eq!(meant(Kind::Clipboard), Live::default());

@@ -92,6 +92,8 @@ pub enum Sound {
     Microphone,
     /// Both.
     Both,
+    /// It sees what the user shares of the screen, and maybe more.
+    Screen,
 }
 
 /// The tabs in the row.
@@ -832,10 +834,14 @@ impl Toolbar {
 
     /// The sign of sound, with a line through it if it is silenced.
     fn note(&self, l: &mut DisplayList, at: Rect, sound: Sound, ink: Color) {
-        if matches!(sound, Sound::Camera | Sound::Microphone | Sound::Both) {
+        if matches!(sound, Sound::Camera | Sound::Microphone | Sound::Both | Sound::Screen) {
             let red = Color::rgb(0xd9, 0x30, 0x25);
             // Of the size of the sign.
             let part = |x: f32, y: f32, w: f32, h: f32| Rect::new(at.x + x * at.width, at.y + y * at.height, w * at.width, h * at.height);
+            if sound == Sound::Screen {
+                l.fill_rounded_rect(part(0.05, 0.18, 0.9, 0.52), CornerRadii::uniform(at.width * 0.08), red);
+                return l.fill_rect(part(0.3, 0.78, 0.4, 0.09), red);
+            }
             let (seen, heard) = (sound != Sound::Microphone, sound != Sound::Camera);
             if seen {
                 let (left, wide) = if heard { (0.0, 0.42) } else { (0.12, 0.52) };
@@ -1315,7 +1321,7 @@ mod tests {
         }
         let at = |x| wish_answer_at(800.0 - BUTTON, x);
         assert_eq!([at(640.0), at(720.0), at(300.0)], [Some(true), Some(false), None]);
-        for sounds in [Sound::On, Sound::Muted, Sound::Camera, Sound::Microphone, Sound::Both].map(|s| [s, Sound::None]) {
+        for sounds in [Sound::On, Sound::Muted, Sound::Camera, Sound::Microphone, Sound::Both, Sound::Screen].map(|s| [s, Sound::None]) {
             let before = t.pixels().pixels.to_vec();
             t.draw(&State { sounds: &sounds, ..state }, 1600, 2.0);
             assert!(t.pixels().pixels != before, "{sounds:?}");
