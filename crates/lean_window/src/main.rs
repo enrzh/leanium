@@ -1520,7 +1520,7 @@ fn main() -> ExitCode {
     // Someone who starts it twice, or two versions of it, would lose what the
     // second one should have kept.
     #[cfg(target_os = "macos")]
-    if plain && args.profile.is_none() && args.options.profile.as_ref().is_some_and(|p| p.mode() == ProfileMode::ReadOnly) {
+    if plain && !args.offscreen && args.profile.is_none() && args.options.profile.as_ref().is_some_and(|p| p.mode() == ProfileMode::ReadOnly) {
         let goes_on = lean_sys::ask_early(
             "Leanium is already open",
             "Another copy of Leanium is using your profile. If you go on, this one keeps nothing: no history, no logins, no downloads list. To use this one, quit the other first.",
