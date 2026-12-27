@@ -155,3 +155,20 @@ fn nobody_else_makes_them() {
     check(&mut p.0, &[("said.join()", "TypeError,TypeError,TypeError,TypeError,DataCloneError")]);
     assert!(p.1 .0.borrow().is_empty());
 }
+
+#[test]
+fn write_permission_does_not_consult_the_pages_promise_constructor() {
+    let mut p = Page::new();
+    p.click();
+    p.run("tell(showOpenFilePicker())");
+    p.answer("open\n0", "+0 f a.txt");
+    p.run("const [file] = said[0]; said = [];
+        const proto = Promise.prototype, saved = Object.getOwnPropertyDescriptor(proto, 'constructor');
+        let reads = 0;
+        Object.defineProperty(proto, 'constructor', { configurable: true, get() { reads++; return Promise } });
+        const pending = file.createWritable();
+        Object.defineProperty(pending, 'constructor', saved); tell(pending)");
+    p.answer("may\n0", "+denied");
+    p.run("Object.defineProperty(proto, 'constructor', saved); 0");
+    check(&mut p.0, &[("[reads, ...said].join()", "0,NotAllowedError")]);
+}

@@ -38,6 +38,8 @@ const COPIES: &str = "extensions";
 
 #[derive(Default)]
 struct Inner {
+    /// Preserve the unreadable list before replacing it.
+    unreadable: bool,
     all: Vec<Arc<Extension>>,
     /// Those that cannot be read now: the line of the list, and why.
     broken: Vec<(Json, String)>,
@@ -93,8 +95,9 @@ fn remove_copy(profile: &Profile, dir: &Path) {
 impl Extensions {
     /// What the profile has.
     pub fn load(profile: &Profile, languages: &[String]) -> Extensions {
-        let mut inner = Inner::default();
         let list = profile.read_own(LIST, MAX_LIST).and_then(|b| Json::parse(&String::from_utf8(b).ok()?));
+        let unreadable = !matches!(list, Some(Json::List(_))) && profile.has_own(LIST);
+        let mut inner = Inner { unreadable, ..Inner::default() };
         for line in list.iter().flat_map(Json::items).take(MOST) {
             let of = |name: &str| line.get(name).and_then(Json::text).unwrap_or_default();
             let is = |name: &str| line.get(name).is_some_and(Json::is_true);
@@ -285,7 +288,7 @@ impl Extensions {
     fn save(&self, profile: &Profile) {
         let text = |t: &str| Json::Text(t.to_owned());
         let list = |all: &[String]| Json::List(all.iter().map(|t| text(t)).collect());
-        let inner = self.lock();
+        let mut inner = self.lock();
         let lines = inner.all.iter().map(|e| {
             Json::Object(vec![
                 ("id".into(), text(&e.id)),
@@ -299,8 +302,17 @@ impl Extensions {
             ])
         });
         let lines = lines.chain(inner.broken.iter().map(|b| b.0.clone())).collect();
+        let saved = (|| {
+            if inner.unreadable {
+                profile.set_aside_own(LIST)?;
+                inner.unreadable = false;
+            }
+            profile.write_own(LIST, Json::List(lines).write().as_bytes())
+        })();
         drop(inner);
-        let _ = profile.write_own(LIST, Json::List(lines).write().as_bytes());
+        if let Err(why) = saved {
+            eprintln!("leanium: could not save the list of extensions: {why}");
+        }
         self.changed();
     }
 
@@ -543,4 +555,26 @@ fn says(permissions: &[String], sites: Option<Vec<String>>) -> Vec<String> {
         });
     }
     out
+}
+
+#[test]
+fn adding_preserves_an_unreadable_extension_list() {
+    let dir = std::env::temp_dir().join(format!("leanium-list-{}", random_id().unwrap()));
+    std::fs::create_dir(&dir).unwrap();
+    let profile = Profile::open(dir.join("profile")).unwrap();
+    std::fs::write(dir.join("manifest.json"), r#"{"manifest_version":3,"name":"Test","version":"1"}"#).unwrap();
+    profile.write_own(LIST, b"[broken").unwrap();
+    let extensions = Extensions::load(&profile, &[]);
+    // No destination for the backup. A later save must try again.
+    for suffix in ["old", "old2", "old3"] {
+        std::fs::create_dir(dir.join(format!("profile/own-extensions.{suffix}"))).unwrap();
+    }
+    extensions.save(&profile);
+    assert_eq!(profile.read_own(LIST, MAX_LIST).unwrap(), b"[broken");
+    std::fs::remove_dir(dir.join("profile/own-extensions.old")).unwrap();
+    extensions.add(&profile, &dir).unwrap();
+    assert_eq!(std::fs::read(dir.join("profile/own-extensions.old")).unwrap(), b"[broken");
+    assert_eq!(Extensions::load(&profile, &[]).lock().all.len(), 1);
+    drop(profile);
+    std::fs::remove_dir_all(dir).unwrap();
 }

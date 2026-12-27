@@ -7,6 +7,33 @@
 use super::*;
 use crate::frames::Order;
 
+impl World {
+    /// Keep the approved address with the injection through IPC and the frame mailbox.
+    /// Ordinary messages are JSON. Serialized URLs contain no literal newline.
+    pub fn for_frame(url: &str, text: &str) -> String {
+        format!("@{url}\n{text}")
+    }
+
+    pub(super) fn delivered(mut text: String, url: &str) -> Option<String> {
+        if let Some(marked) = text.strip_prefix('@') {
+            let (approved, _) = marked.split_once('\n')?;
+            if approved != url {
+                return None;
+            }
+            text.drain(..url.len() + 2);
+        }
+        Some(text)
+    }
+}
+
+#[test]
+fn frame_injection_checks_the_address_at_delivery() {
+    let words = r#"{"do":"inject"}"#;
+    let queued = World::for_frame("https://a.test/", words);
+    assert_eq!(World::delivered(queued.clone(), "https://b.test/"), None);
+    assert_eq!(World::delivered(queued, "https://a.test/").as_deref(), Some(words));
+}
+
 /// What an extension in a frame says.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameSaid {

@@ -235,12 +235,19 @@ impl Host {
         words.push(("main", Json::Bool(main)));
         words.push(("off", Json::Bool(name == "scripting.removeCSS")));
         let words = object(words).write();
-        if words.len() > MAX_TEXT {
+        let too_long = targets.iter().filter_map(|d| self.frames.get(d)).any(|f| f.url.len().saturating_add(2) > MAX_TEXT.saturating_sub(words.len()));
+        if words.len() > MAX_TEXT || too_long {
             self.asked.remove(&n);
             return Err("the script is too long to be put into a page later".into());
         }
         for document in targets {
-            let url = if frame_of(document) == 0 { self.tabs.iter().find(|t| t.pages.contains(&document)).map(|t| t.url.clone()) } else { None };
+            if frame_of(document) != 0 {
+                if let Some(frame) = self.frames.get(&document) {
+                    self.send(document, lean_shell::session::World::for_frame(&frame.url, &words));
+                }
+                continue;
+            }
+            let url = self.tabs.iter().find(|t| t.pages.contains(&document)).map(|t| t.url.clone());
             if let Some(url) = url.filter(|u| !e.is_for(u)) {
                 // It is not in the page yet.
                 let (text, _) = joined(vec![(String::new(), e.for_page(&url, self.private, Place::Page, &[]))]);
