@@ -18,7 +18,7 @@
   const {
     document, location, Event, PointerEvent, MediaQueryListEvent, DOMException, WeakRef,
   } = window;
-  const { defineProperty, getOwnPropertyDescriptor: own, assign, freeze } = Object;
+  const { defineProperty, getOwnPropertyDescriptor: own, freeze } = Object;
   const { apply } = Reflect;
   const method = (target, key, value) =>
     defineProperty(target, key, { __proto__: null, value, writable: true, configurable: true, enumerable: true });
@@ -145,10 +145,6 @@
   };
   method(window, 'matchMedia', matchMedia);
 
-  // How the page is seen, and `visualViewport` once that was anything but usual.
-  let look = { __proto__: null, scale: 1, left: 0, top: 0 };
-  let lens;
-
   // ----- what the browser calls -----
 
   const api = {
@@ -175,26 +171,19 @@
       innerWidth = width;
       innerHeight = height;
       pixelRatio = ratio;
-      const seen = window.visualViewport ?? {};
-      assign(seen, { width: width / look.scale, height: height / look.scale });
       api.fire('resize');
-      if (seen === lens) apply(send, lens, [new Event('resize')]);
+      if (values.visualViewport) apply(send, values.visualViewport, [new Event('resize')]);
       api.asked();
     },
     // The user has magnified the page, or moves in it then.
     looks(scale, left, top) {
-      if (!lens) {
-        lens = window.visualViewport;
-        if (!lens || typeof lens !== 'object') return void (lens = undefined);
-        getters(lens, {
-          get pageLeft() { return window.scrollX + look.left; },
-          get pageTop() { return window.scrollY + look.top; },
-        });
-      }
+      const lens = the('visualViewport');
+      const look = recordOf(lens, 'VisualViewport');
       const larger = scale !== look.scale;
-      const moved = left !== look.left || top !== look.top;
-      look = { __proto__: null, scale, left, top };
-      assign(lens, { scale, offsetLeft: left, offsetTop: top, width: innerWidth / scale, height: innerHeight / scale });
+      const moved = left !== look.offsetLeft || top !== look.offsetTop;
+      look.scale = scale;
+      look.offsetLeft = left;
+      look.offsetTop = top;
       if (larger) apply(send, lens, [new Event('resize')]);
       if (moved) apply(send, lens, [new Event('scroll')]);
     },

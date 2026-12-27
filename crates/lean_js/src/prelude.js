@@ -347,7 +347,7 @@
   let credentialsEnabled = false;
   // Always the same list; `configure` forgets it.
   let languageList = null;
-  const languagesNow = () => languageList ??= freeze(languages.split(','));
+  const languagesNow = () => languageList ??= freeze(apply(split, languages, [',']));
   // What V8 has put on the global object.
   const languageNames = listFilter(ownKeys(window), (name) => typeof name === 'string'
     && !/^(HTML|SVG|Node|Document|Element$|EventTarget$|CharacterData$|Text$|Comment$|document$|\w+AnimationFrame$)/.test(name));
@@ -395,19 +395,53 @@
   const isA = (name, value) => values[name] !== undefined && value instanceof values[name];
   // Gives an object the prototype of a lazy interface.
   const as = (name, object) => setPrototypeOf(object, the(name).prototype);
+  const InvocationError = window.TypeError;
+  const badReceiver = () => { throw new InvocationError('Illegal invocation'); };
+  // One weak table, only when an instance needs it. Keep the data separate
+  // from page properties, including when the page replaces a prototype.
+  let recordsByObject;
+  const saveRecord = (object, kind, data) => {
+    setPrototypeOf(data, null);
+    defineProperty(data, 'interfaceName', { __proto__: null, value: kind });
+    (recordsByObject ??= new WeakMap()).set(object, data);
+    return object;
+  };
+  const makeRecord = (kind, data) => saveRecord(create(the(kind).prototype), kind, data);
+  const recordOf = (object, kind) => {
+    const data = recordsByObject?.get(object) ?? native.kinOf(0, object)?.internals.recordData(object);
+    const actual = data?.interfaceName;
+    if (actual === kind || (kind === 'PerformanceResourceTiming' && actual === 'PerformanceNavigationTiming')
+        || (kind === 'PerformanceEntry' && data?.entryType !== undefined)
+        || (kind === 'DOMRectReadOnly' && actual === 'DOMRect')
+        || (kind === 'DOMPointReadOnly' && actual === 'DOMPoint')) return data;
+    return badReceiver();
+  };
+  // Install before tag() so borrowed accessors use the receiver's realm.
+  const recordFields = (cls, names, writable = false) => {
+    const kind = cls.name;
+    for (const key of each(apply(split, names, [' ']))) {
+      const d = getOwnPropertyDescriptor({
+        get [key]() { return recordOf(this, kind)[key]; },
+        set [key](value) { recordOf(this, kind)[key] = +value; },
+      }, key);
+      d.enumerable = false;
+      if (!writable) d.set = undefined;
+      defineProperty(cls.prototype, key, setPrototypeOf(d, null));
+    }
+  };
   // A part of a string keeps all of it in memory. A name of a property does not.
   const copied = (text) => ownKeys({ [text]: 0 })[0];
   const define = (target, members) => {
     for (const key of each(ownKeys(members))) {
       const d = getOwnPropertyDescriptor(members, key);
       d.enumerable = typeof key === 'string';
-      defineProperty(target, key, d);
+      defineProperty(target, key, setPrototypeOf(d, null));
     }
   };
   // Numbers the names in a list, as properties of an interface.
-  const constants = (cls, list) => listEach(list.split(' '), (key, value) => {
+  const constants = (cls, list) => listEach(apply(split, list, [' ']), (key, value) => {
     if (key === '-') return;
-    for (const target of each([cls, cls.prototype])) defineProperty(target, key, { value, enumerable: true });
+    for (const target of each([cls, cls.prototype])) defineProperty(target, key, { __proto__: null, value, enumerable: true });
   });
   // The prototypes of interfaces. Their objects are not plain ones to
   // `structuredClone`.
@@ -575,6 +609,9 @@
         },
         is: (e) => typeof e === 'object' && e !== null && #type in e,
         busy: (e) => e.#busy(),
+        recordData: (object) => recordsByObject?.get(object),
+        eventTarget: (e) => e.#target,
+        eventType: (e) => e.#type,
         field: (e, name) => e.#init?.[name],
         setFields(e, fields) { e.#init = fields; },
         begin(e, target, path, trusted) {
@@ -611,10 +648,45 @@
   }
   // An event class whose fields come from the init dictionary.
   const eventClass = (name, parent, fields) => {
-    const cls = { [name]: class extends parent {} }[name];
-    for (const key in fields) {
+    const mouse = name === 'MouseEvent' || name === 'PointerEvent' || name === 'WheelEvent';
+    let check;
+    const cls = mouse ? { [name]: class extends parent {
+      #brand;
+      static {
+        check = (e) => {
+          if (e === null || typeof e !== 'object' || !(#brand in e)) badReceiver();
+        };
+      }
+    } }[name] : { [name]: class extends parent {} }[name];
+    for (const key of each(ownKeys(fields))) {
       const fallback = fields[key];
-      define(cls.prototype, { get [key]() { return internals.field(this, key) ?? fallback; } });
+      const d = getOwnPropertyDescriptor({
+        get [key]() {
+          if (check) check(this);
+          return internals.field(this, key) ?? fallback;
+        },
+      }, key);
+      d.enumerable = false;
+      defineProperty(cls.prototype, key, setPrototypeOf(d, null));
+    }
+    if (mouse) {
+      const member = (key, read) => {
+        const d = getOwnPropertyDescriptor({ get [key]() { check(this); return read(this); } }, key);
+        d.enumerable = false;
+        defineProperty(cls.prototype, key, setPrototypeOf(d, null));
+      };
+      if (name === 'MouseEvent') {
+        const from = (e) => internals.eventType(e) === 'mouseover' || internals.eventType(e) === 'mouseenter';
+        member('fromElement', (e) => from(e) ? internals.field(e, 'relatedTarget') ?? null : internals.eventTarget(e));
+        member('toElement', (e) => from(e) ? internals.eventTarget(e) : internals.field(e, 'relatedTarget') ?? null);
+        member('layerX', (e) => Math.floor(internals.field(e, 'offsetX') ?? internals.field(e, 'clientX') ?? 0));
+        member('layerY', (e) => Math.floor(internals.field(e, 'offsetY') ?? internals.field(e, 'clientY') ?? 0));
+      } else if (name === 'WheelEvent') {
+        const delta = (e, key) => -(internals.field(e, key) ?? 0) | 0;
+        member('wheelDeltaX', (e) => delta(e, 'deltaX'));
+        member('wheelDeltaY', (e) => delta(e, 'deltaY'));
+        member('wheelDelta', (e) => delta(e, 'deltaY') || delta(e, 'deltaX'));
+      }
     }
     defineProperty(cls, 'length', { value: 1 });
     tag(cls, name);
@@ -677,13 +749,13 @@
     };
     const pointer = {
       pointerId: 0, width: 1, height: 1, pressure: 0, tiltX: 0, tiltY: 0, pointerType: '',
-      isPrimary: false,
+      isPrimary: false, azimuthAngle: 0, altitudeAngle: Math.PI / 2, tangentialPressure: 0, twist: 0, persistentDeviceId: 0,
     };
     return {
       UIEvent: ['Event', { view: null, detail: 0, which: 0 }],
       MouseEvent: ['UIEvent', mouse],
       PointerEvent: ['MouseEvent', pointer],
-      WheelEvent: ['MouseEvent', { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0 }],
+      WheelEvent: ['MouseEvent', { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0, momentum: false }],
       DragEvent: ['MouseEvent', { dataTransfer: null }],
       KeyboardEvent: ['UIEvent', key],
       FocusEvent: ['UIEvent', { relatedTarget: null }],
@@ -784,11 +856,12 @@
   };
   // Whether a handler for the window belongs to an element: 1 if the window has
   // it, 2 if nobody does, as the document has no window.
+  const ownerOfNode = getOwnPropertyDescriptor(Node.prototype, 'ownerDocument').get;
   onName.standsFor = (target, type) => {
     if (!windowEvents.has(type) || target === window || !(target instanceof HTMLElement)) return 0;
-    const { localName } = target;
+    const localName = apply(localNameOf, target, []);
     if (localName !== 'body' && localName !== 'frameset') return 0;
-    return target.ownerDocument === document ? 1 : 2;
+    return apply(ownerOfNode, target, []) === document ? 1 : 2;
   };
 
   // Notes in an object of the prelude which document has asked for a callback, if
@@ -1155,8 +1228,10 @@
   });
 
   // `on*` properties. One accessor pair per event, shared by all targets.
-  const handlerAccessor = (type) => ({
+  const handlerAccessor = (type, check) => ({
+    __proto__: null,
     get() {
+      if (check) check(this);
       const target = this ?? window;
       const place = onName.standsFor(target, type);
       if (place > 0) return place === 1 ? window['on' + type] : null;
@@ -1164,6 +1239,7 @@
       return handlerOf(target, type)?.value ?? null;
     },
     set(value) {
+      if (check) check(this);
       const target = this ?? window;
       const place = onName.standsFor(target, type);
       if (place === 1) window['on' + type] = value;
@@ -1172,10 +1248,10 @@
     enumerable: true,
     configurable: true,
   });
-  const defineHandlers = (targets, types) => {
+  const defineHandlers = (targets, types, check) => {
     for (let type of each(types)) {
       type = copied(type);
-      const accessor = handlerAccessor(type);
+      const accessor = handlerAccessor(type, check);
       for (const target of each(targets)) defineProperty(target, 'on' + type, accessor);
     }
   };
@@ -1651,54 +1727,56 @@
     return { History };
   });
 
+  const checkNavigator = (self) => { if (!self || self !== values.navigator) badReceiver(); };
   section('Navigator', () => {
     let plugins, mimeTypes;
     class Navigator {
-      constructor(key) { guard(key); }
-      get userAgent() { return userAgent; }
-      get appVersion() { return userAgent.replace(/^Mozilla\//, ''); }
-      get appName() { return 'Netscape'; }
-      get appCodeName() { return 'Mozilla'; }
-      get product() { return 'Gecko'; }
+      constructor(key = undefined) { guard(key); }
+      get userAgent() { checkNavigator(this); return userAgent; }
+      get appVersion() { checkNavigator(this); return begins(userAgent, 'Mozilla/') ? apply(cut, userAgent, [8]) : userAgent; }
+      get appName() { checkNavigator(this); return 'Netscape'; }
+      get appCodeName() { checkNavigator(this); return 'Mozilla'; }
+      get product() { checkNavigator(this); return 'Gecko'; }
       // The fixed names that go with the system in the User-Agent, which says no more.
       get platform() {
-        if (userAgent.includes('Macintosh')) return 'MacIntel';
-        if (userAgent.includes('Windows')) return 'Win32';
-        return userAgent.includes('Linux') ? 'Linux x86_64' : '';
+        checkNavigator(this);
+        if (apply(includes, userAgent, ['Macintosh'])) return 'MacIntel';
+        if (apply(includes, userAgent, ['Windows'])) return 'Win32';
+        return apply(includes, userAgent, ['Linux']) ? 'Linux x86_64' : '';
       }
-      get vendor() { return ''; }
-      get language() { return languagesNow()[0]; }
-      get languages() { return languagesNow(); }
-      get onLine() { return true; }
-      get cookieEnabled() { return true; }
-      get hardwareConcurrency() { return 1; }
-      get maxTouchPoints() { return 0; }
-      get webdriver() { return false; }
-      get productSub() { return '20030107'; }
-      get vendorSub() { return ''; }
-      get doNotTrack() { return null; }
-      get plugins() { return plugins ??= as('PluginArray', {}); }
-      get mimeTypes() { return mimeTypes ??= as('MimeTypeArray', {}); }
-      get userActivation() { the('UserActivation'); return values.userActivation; }
-      get pdfViewerEnabled() { return false; }
+      get vendor() { checkNavigator(this); return ''; }
+      get language() { checkNavigator(this); return languagesNow()[0]; }
+      get languages() { checkNavigator(this); return languagesNow(); }
+      get onLine() { checkNavigator(this); return true; }
+      get cookieEnabled() { checkNavigator(this); return true; }
+      get hardwareConcurrency() { checkNavigator(this); return 1; }
+      get maxTouchPoints() { checkNavigator(this); return 0; }
+      get webdriver() { checkNavigator(this); return false; }
+      get productSub() { checkNavigator(this); return '20030107'; }
+      get vendorSub() { checkNavigator(this); return ''; }
+      get doNotTrack() { checkNavigator(this); return null; }
+      get plugins() { checkNavigator(this); return plugins ??= as('PluginArray', {}); }
+      get mimeTypes() { checkNavigator(this); return mimeTypes ??= as('MimeTypeArray', {}); }
+      get userActivation() { checkNavigator(this); the('UserActivation'); return values.userActivation; }
+      get pdfViewerEnabled() { checkNavigator(this); return false; }
       javaEnabled() { return false; }
-      get clipboard() { the('Clipboard'); return internals.clipboard(); }
-      get mediaSession() { the('MediaSession'); return values.mediaSession; }
-      get mediaCapabilities() { the('MediaCapabilities'); return values.mediaCapabilities; }
-      get locks() { the('LockManager'); return values.lockManager; }
-      get mediaDevices() { the('MediaDevices'); return values.mediaDevices; }
-      get geolocation() { the('Geolocation'); return values.geolocation; }
-      get wakeLock() { the('WakeLock'); return values.wakeLock; }
-      get permissions() { the('Permissions'); return values.permissions; }
-      get storage() { the('StorageManager'); return values.storageManager; }
+      get clipboard() { checkNavigator(this); the('Clipboard'); return internals.clipboard(); }
+      get mediaSession() { checkNavigator(this); the('MediaSession'); return values.mediaSession; }
+      get mediaCapabilities() { checkNavigator(this); the('MediaCapabilities'); return values.mediaCapabilities; }
+      get locks() { checkNavigator(this); the('LockManager'); return values.lockManager; }
+      get mediaDevices() { checkNavigator(this); the('MediaDevices'); return values.mediaDevices; }
+      get geolocation() { checkNavigator(this); the('Geolocation'); return values.geolocation; }
+      get wakeLock() { checkNavigator(this); the('WakeLock'); return values.wakeLock; }
+      get permissions() { checkNavigator(this); the('Permissions'); return values.permissions; }
+      get storage() { checkNavigator(this); the('StorageManager'); return values.storageManager; }
       canShare(data = undefined) { return sharing().fits(data); }
       share(data = undefined) { return sharing().share(data); }
       sendBeacon(url, data = null) { return net().beacon(url, data); }
-      vibrate() { return false; }
+      vibrate(pattern) { return false; }
     }
     tag(Navigator);
     if (services === 1) addServices(Navigator.prototype);
-    if (credentialsEnabled) addCredentials(Navigator.prototype);
+    if (credentialsEnabled) addSecureNavigator(Navigator.prototype);
     return { Navigator };
   });
 
@@ -1735,11 +1813,9 @@
   section('Performance performance', () => {
     // Times of the document since the origin. What has not happened is 0.
     let navigated = null;
-    const timing = {};
-    for (const name of each(['navigationStart', 'fetchStart', 'domainLookupStart', 'domainLookupEnd',
-      'connectStart', 'connectEnd', 'secureConnectionStart', 'redirectStart', 'redirectEnd', 'unloadEventStart', 'unloadEventEnd', 'requestStart', 'responseStart', 'responseEnd', 'domLoading',
-      'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete',
-      'loadEventStart', 'loadEventEnd'])) timing[name] = 0;
+    const timing = create(null);
+    for (const name of each(apply(split, timingNames, [' ']))) timing[name] = 0;
+    let legacyTiming, navigation;
     const startTiming = () => {
       for (const name in timing) timing[name] = /^(dom[CI]|load|unload|redirect|secure)/.test(name) ? 0 : timeOrigin;
     };
@@ -1749,25 +1825,26 @@
         if (timing[kind]) return;
         timing[kind] = Math.round(timeOrigin + now);
         if (navigated === null) return;
-        navigated[kind] = now;
+        const data = recordOf(navigated, 'PerformanceNavigationTiming');
+        data[kind] = now;
         if (kind === 'loadEventEnd') {
-          navigated.duration = now;
+          data.duration = now;
           internals.measured?.(navigated);
         }
         return;
       }
       n = listMap(n, (v) => Math.floor(v * 10) / 10);
       const common = { name, entryType: kind, startTime: Math.max(0, n[0]), duration: 0 };
-      const toJSON = function toJSON() { return { ...this, toJSON: undefined }; };
       let made;
-      if (kind === 'paint') made = as('PerformancePaintTiming', { ...common, toJSON });
+      if (kind === 'paint') made = makeRecord('PerformancePaintTiming', { ...common, paintTime: common.startTime });
       else if (kind === 'largest-contentful-paint') {
-        made = as('LargestContentfulPaint', {
+        const data = {
           ...common, name: '', url: name, id: held?.deref()?.id ?? '', size: n[1],
-          renderTime: common.startTime, loadTime: name === '' ? 0 : common.startTime, toJSON,
-        });
-        // The entry does not keep the element.
-        defineProperty(made, 'element', { get: () => (held?.deref()?.isConnected ? held.deref() : null), configurable: true });
+          renderTime: common.startTime, loadTime: name === '' ? 0 : common.startTime, paintTime: common.startTime,
+        };
+        // Do not retain or serialize the element.
+        defineProperty(data, 'element', { __proto__: null, get: () => (held?.deref()?.isConnected ? held.deref() : null) });
+        made = makeRecord('LargestContentfulPaint', data);
       } else {
         const { 0: start, 1: end, 2: requestStart, 3: responseStart, 4: responseStatus, 5: transferSize, 6: encodedBodySize, 7: decodedBodySize } = n;
         const early = requestStart && start;
@@ -1776,7 +1853,7 @@
           redirectEnd: 0, fetchStart: start, domainLookupStart: early, domainLookupEnd: early, connectStart: early,
           connectEnd: requestStart, secureConnectionStart: early, requestStart, responseStart, responseEnd: end,
           transferSize, encodedBodySize, decodedBodySize, responseStatus, serverTiming: [],
-          renderBlockingStatus: 'non-blocking', toJSON,
+          renderBlockingStatus: 'non-blocking',
         };
         if (kind === 'navigation') {
           if (navigated !== null) return;
@@ -1784,7 +1861,7 @@
           startTiming();
           for (const key in timing) if (request[key] > 0) timing[key] = Math.round(timeOrigin + request[key]);
           timing.domLoading = timing.responseStart;
-          navigated = as('PerformanceNavigationTiming', {
+          navigated = makeRecord('PerformanceNavigationTiming', {
             ...request, initiatorType: 'navigation', duration: 0, unloadEventStart: 0, unloadEventEnd: 0,
             domInteractive: 0, domContentLoadedEventStart: 0, domContentLoadedEventEnd: 0, domComplete: 0,
             loadEventStart: 0, loadEventEnd: 0, type: 'navigate', redirectCount: 0, activationStart: 0,
@@ -1792,16 +1869,16 @@
           addEntry(navigated);
           return;
         }
-        made = as('PerformanceResourceTiming', request);
+        made = makeRecord('PerformanceResourceTiming', request);
       }
       addEntry(made);
       internals.measured?.(made);
     };
     const entry = (name, entryType, startTime, duration, detail = null) =>
-      as(entryType === 'mark' ? 'PerformanceMark' : 'PerformanceMeasure', {
-        name: `${name}`, entryType, startTime, duration, detail, toJSON() { return { ...this }; },
+      makeRecord(entryType === 'mark' ? 'PerformanceMark' : 'PerformanceMeasure', {
+        name: `${name}`, entryType, startTime, duration, detail,
       });
-    const isTiming = (name) => Object.hasOwn(timing, name);
+    const isTiming = (name) => name !== 'interfaceName' && Object.hasOwn(timing, name);
     const marked = internals.marked = (name, options) => {
       name = `${name}`;
       if (!inWorker && isTiming(name)) throw new DOMException(`'${name}' is a name of the browser`, 'SyntaxError');
@@ -1827,8 +1904,8 @@
       static { performance = new Performance(only); addEntry = (e) => performance.#add(e); }
       now() { return native.now(); }
       get timeOrigin() { return timeOrigin; }
-      get timing() { return timing; }
-      get navigation() { return { type: 0, redirectCount: 0 }; }
+      get timing() { if (this !== performance) badReceiver(); return legacyTiming ??= makeRecord('PerformanceTiming', timing); }
+      get navigation() { if (this !== performance) badReceiver(); return navigation ??= makeRecord('PerformanceNavigation', { type: 0, redirectCount: 0 }); }
       mark(name, options = undefined) {
         need(arguments, 1);
         const e = marked(name, options);
@@ -1871,6 +1948,9 @@
       getEntriesByType(type) { return listFilter(this.getEntries(), (e) => e.entryType === type); }
       toJSON() { return { timeOrigin }; }
     }
+    defineHandlers([Performance.prototype], ['resourcetimingbufferfull'], (self) => {
+      if (self !== performance) badReceiver();
+    });
     tag(Performance);
     const known = journal;
     journal = null;

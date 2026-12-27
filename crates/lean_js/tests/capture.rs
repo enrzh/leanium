@@ -183,6 +183,12 @@ fn a_page_is_refused() {
     rest(&mut js);
     answer(&mut js, 1, false);
     assert_eq!((run(&mut js, "take()"), room.said()), ("NotAllowedError".into(), "Capture { sound: true, pictures: false }".into()));
+    run(
+        &mut js,
+        "navigator.getUserMedia({}, note, sorry); navigator.webkitGetUserMedia({}, note, sorry)",
+    );
+    rest(&mut js);
+    assert_eq!(run(&mut js, "take()"), "TypeError,TypeError");
     run(&mut js, "md.getUserMedia({}).then(note, sorry); md.getUserMedia().then(note, sorry)");
     rest(&mut js);
     assert_eq!((run(&mut js, "take()"), room.said()), ("TypeError,TypeError".into(), String::new()));

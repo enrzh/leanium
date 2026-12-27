@@ -339,8 +339,8 @@ pub struct MediaSessionInfo {
 /// The players of a document, and the pictures that script waits for.
 #[derive(Default)]
 pub(crate) struct Players {
-    /// In the order they were opened; the element keeps its player.
-    open: Vec<(MediaId, v8::Weak<v8::Object>)>,
+    /// In opening order, with the last frame count even without a callback.
+    open: Vec<(MediaId, v8::Weak<v8::Object>, u32)>,
     pictures: HashSet<NodeId>,
     /// Those whose next picture script waits for.
     films: HashSet<MediaId>,
@@ -355,7 +355,7 @@ pub(crate) struct Players {
 /// Ends all. The host is told, as it lives on when a document is replaced.
 pub(crate) fn clear(shared: &Shared) {
     let players = std::mem::take(&mut *shared.players.borrow_mut());
-    for (id, _) in players.open {
+    for (id, _, _) in players.open {
         shared.host.borrow_mut().media_close(id);
     }
 }
@@ -366,7 +366,7 @@ pub(crate) fn sweep(shared: &Shared) {
     if let Some(audio) = &mut shared.players.borrow_mut().audio {
         audio.sweep();
     }
-    shared.players.borrow_mut().open.retain(|(id, element)| {
+    shared.players.borrow_mut().open.retain(|(id, element, _)| {
         let there = !element.is_empty();
         if !there {
             gone.push(*id);
@@ -499,7 +499,12 @@ impl JsRuntime {
             }
             MediaUpdate::Frame { at, size, count } => {
                 // Once for each time that it is asked for.
-                if !self.shared().players.borrow_mut().films.remove(&id) {
+                let mut players = self.shared().players.borrow_mut();
+                let Some(player) = players.open.iter_mut().find(|p| p.0 == id) else {
+                    return;
+                };
+                player.2 = *count;
+                if !players.films.remove(&id) {
                     return;
                 }
                 (11, vec![*at, size.0.into(), size.1.into(), (*count).into()], None)
@@ -520,7 +525,7 @@ impl JsRuntime {
             }
         };
         let players = &self.shared().players;
-        if players.borrow().open.iter().all(|(open, _)| *open != id) {
+        if players.borrow().open.iter().all(|p| p.0 != id) {
             return;
         }
         let mut args = vec![Arg::Player(id), Arg::Number(what.into())];
@@ -676,7 +681,7 @@ pub(crate) fn element_of<'s>(
     id: MediaId,
 ) -> Option<v8::Local<'s, v8::Object>> {
     let players = ffi::shared(scope).players.borrow();
-    let (_, element) = players.open.iter().find(|(open, _)| *open == id)?;
+    let (_, element, _) = players.open.iter().find(|p| p.0 == id)?;
     element.to_local(scope)
 }
 
@@ -757,23 +762,27 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
     };
     if shared.host.borrow_mut().media_open(&state.view(), request) {
         let element = v8::Weak::new(scope, element);
-        shared.players.borrow_mut().open.push((id, element));
+        shared.players.borrow_mut().open.push((id, element, 0));
         rv.set_uint32(id.0);
     }
 }
 
 /// `player(what, id, …)`: 6 closes, 7 plays, 8 pauses, 9 seeks to a time, 10
-/// sets the rate and whether the pitch stays, 11 the volume, 14 asks for the next picture.
-fn command(scope: Scope, args: Args, _rv: Ret) {
+/// sets the rate and whether the pitch stays, 11 the volume, 14 asks for the next picture,
+/// 15 reads the number shown.
+fn command(scope: Scope, args: Args, mut rv: Ret) {
     let id = MediaId(args.get(1).uint32_value(scope).unwrap_or(0));
     let value = args.get(2).number_value(scope).unwrap_or(0.0);
     let what = args.get(0).uint32_value(scope);
     let shared = ffi::shared(scope);
     {
         let players = &mut shared.players.borrow_mut().open;
-        let Some(at) = players.iter().position(|(open, _)| *open == id) else {
+        let Some(at) = players.iter().position(|p| p.0 == id) else {
             return;
         };
+        if what == Some(15) {
+            return rv.set_uint32(players[at].2);
+        }
         if what == Some(6) {
             players.remove(at);
         }

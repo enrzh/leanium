@@ -1,7 +1,17 @@
+  const addSecureNavigator = (prototype) => {
+    const capture = (self, constraints, success, failure) => {
+      checkNavigator(self);
+      if (typeof success !== 'function' || typeof failure !== 'function') throw new InvocationError('Expected callbacks');
+      the('MediaDevices');
+      whenSettled(apply(internals.getUserMedia, values.mediaDevices, [constraints]), success, failure);
+    };
+    define(prototype, {
+      getUserMedia(constraints, success, failure) { capture(this, constraints, success, failure); },
+      webkitGetUserMedia(constraints, success, failure) { capture(this, constraints, success, failure); },
+      get credentials() { checkNavigator(this); the('CredentialsContainer'); return values.credentialsContainer; },
+    });
+  };
   // No credential providers are enabled. Never collect, persist or return a secret.
-  const addCredentials = (prototype) => define(prototype, {
-    get credentials() { the('CredentialsContainer'); return values.credentialsContainer; },
-  });
   section('Credential CredentialsContainer', () => {
     class Credential {
       constructor(key) { guard(key); }
