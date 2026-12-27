@@ -8,7 +8,7 @@
 // controls), prelude_html.js (interfaces per tag), prelude_net.js (URL, fetch,
 // encodings), prelude_more.js, prelude_work.js
 // (messages, workers), prelude_canvas.js, prelude_webgl.js, prelude_idb.js, prelude_events.js,
-// prelude_media.js, prelude_mse.js, prelude_frames.js, prelude_service.js, prelude_locks.js, prelude_audio.js, prelude_url_pattern.js, prelude_user.js, prelude_handles.js, what `bootstrap.list` names, and
+// prelude_media.js, prelude_mse.js, prelude_frames.js, prelude_service.js, prelude_locks.js, prelude_audio.js, prelude_url_pattern.js, prelude_user.js, prelude_handles.js, prelude_sites.js, what `bootstrap.list` names, and
 // prelude_end.js. Classes that not every page uses sit
 // behind `lazy` or `section`, so that a page pays only for those it touches.
 (function (native, window) {
@@ -1590,6 +1590,7 @@
       get locks() { the('LockManager'); return values.lockManager; }
       get geolocation() { the('Geolocation'); return values.geolocation; }
       get wakeLock() { the('WakeLock'); return values.wakeLock; }
+      get permissions() { the('Permissions'); return values.permissions; }
       get storage() { the('StorageManager'); return values.storageManager; }
       sendBeacon(url, data = null) { return net().beacon(url, data); }
       vibrate() { return false; }
