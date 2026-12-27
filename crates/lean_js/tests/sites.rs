@@ -128,3 +128,57 @@ fn this_machine_is_as_good_as_https() {
         assert_eq!(run(&mut js, "isSecureContext"), secure, "{url}");
     }
 }
+
+#[test]
+fn own_unforgeable_properties() {
+    let (mut js, _) = page("");
+    let result = run(&mut js, r#"
+        const fixed = (o,k) => {
+          const d = Object.getOwnPropertyDescriptor(o,k);
+          return d && !d.configurable && d.enumerable && !Reflect.deleteProperty(o,k);
+        };
+        const keys = 'href protocol host hostname port pathname search hash origin assign replace reload ancestorOrigins toString'.split(' ');
+        const copied = {...location};
+        [keys.every(k => fixed(location,k) && Object.hasOwn(copied,k)), copied.pathname,
+         [Symbol.toPrimitive,'valueOf'].every(k => {
+           const d = Object.getOwnPropertyDescriptor(location,k);
+           return d && !d.configurable && !d.enumerable && !d.writable;
+         }), String(location) === location.href, location.valueOf() === location,
+         ['window','document','location','top'].every(k => fixed(window,k)),
+         fixed(document,'location'), fixed(new Event('x'),'isTrusted'),
+         Reflect.set(location,'assign',null), Reflect.set(new Event('x'),'isTrusted',true)].join()
+    "#);
+    assert_eq!(result, "true,/a/b,true,true,true,true,true,true,false,false");
+}
+
+#[test]
+fn credentials_have_no_provider() {
+    let (mut js, _) = page("");
+    assert_eq!(settled(&mut js, "const c = navigator.credentials;
+        return [c === navigator.credentials, c instanceof CredentialsContainer, typeof Credential,
+                typeof PublicKeyCredential, (await c.get()) === null, (await c.preventSilentAccess()) === undefined]"),
+        "true,true,function,undefined,true,true");
+    for call in ["get({publicKey:{}})", "get({identity:{}})", "create({publicKey:{}})", "store({})"] {
+        assert_eq!(settled(&mut js, &format!("return navigator.credentials.{call}")), "NotSupportedError");
+    }
+    js.replace_document(lean_dom::Document::new(), "http://example.com/").unwrap();
+    assert_eq!(run(&mut js, "['credentials' in navigator, typeof Credential, typeof CredentialsContainer].join()"), "false,undefined,undefined");
+}
+
+#[test]
+fn reporting_parsing_and_fullscreen_names() {
+    let (mut js, _) = page("<div></div>");
+    let result = run(&mut js, r#"
+        const observer = new ReportingObserver(() => {}, {types:['deprecation','intervention'], buffered:true});
+        observer.observe(); observer.disconnect();
+        const doc = Document.parseHTMLUnsafe('<p>a</p>');
+        const e = doc.querySelector('p');
+        e.setHTMLUnsafe('<b>b</b>');
+        [observer.takeRecords().length, e.firstChild.localName, e.textContent, doc.location === null,
+         document.webkitFullscreenEnabled === document.fullscreenEnabled,
+         document.webkitFullscreenElement === null, document.webkitCurrentFullScreenElement === null,
+         document.webkitIsFullScreen, typeof e.webkitRequestFullscreen, typeof e.webkitRequestFullScreen,
+         typeof document.webkitExitFullscreen, typeof document.webkitCancelFullScreen].join()
+    "#);
+    assert_eq!(result, "0,b,b,true,true,true,true,false,function,function,function,function");
+}

@@ -165,9 +165,22 @@
     settle();
     if (workerPort !== undefined) return work().enterWorker(workerPort, workerName);
     settleServices();
+    const trustedOrigin = (origin) => {
+      if (begins(origin, 'https:')) return true;
+      return begins(origin, 'http:') && isLoopback.test(native.url(origin)?.[5] ?? '');
+    };
+    credentialsEnabled = (parts.protocol === 'file:' || trustedOrigin(ownOrigin)) &&
+      listEvery(ancestorOrigins(), trustedOrigin);
+    defineProperty(window, 'isSecureContext', { value: credentialsEnabled });
+    if (!credentialsEnabled) {
+      delete window.Credential;
+      delete window.CredentialsContainer;
+    } else if (values.Navigator !== undefined) addCredentials(values.Navigator.prototype);
     // Pages look whether it is there, and then go another way.
     if (!takesSources) for (const name of each(['MediaSource', 'SourceBuffer', 'SourceBufferList'])) delete window[name];
-    defineProperty(window, 'document', { configurable: false });
+    defineProperty(window, 'window', { get: () => window, enumerable: true, configurable: false });
+    defineProperty(window, 'document', { get: () => document, enumerable: true, configurable: false });
+    defineProperty(window, 'location', { configurable: false });
     defineProperty(window, 'top', { configurable: false });
   };
   const configure = () => {

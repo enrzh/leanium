@@ -21,8 +21,11 @@ pub(crate) fn fetch_for_service(
     options: FetchOptions,
     timeout: Duration,
     max_bytes: usize,
-) -> Result<SubresourceResponse, String> {
-    super::run(client, page, request, timeout, max_bytes, None, Some((options, false))).map_err(|failure| failure.tell(page, request))
+) -> Result<SubresourceResponse, (&'static str, String)> {
+    super::run(client, page, request, timeout, max_bytes, None, Some((options, false))).map_err(|failure| {
+        let name = if matches!(failure, Failure::Mime(_)) { "SecurityError" } else { "TypeError" };
+        (name, failure.tell(page, request))
+    })
 }
 
 /// Takes the answer of a service worker for a request to `asked`.

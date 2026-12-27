@@ -536,7 +536,7 @@ fn two_documents_decide_about_javascript_urls() {
     const WAYS: &[&str] = &[
         "frames[0].location.href = U", "frames[0].location = U", "frames[0].location.replace(U)", "frames[0].location.assign(U)",
         "open(U, 'inner')", "frames[0].location.assign.call(frames[0].location, U)",
-        "Location.prototype.assign.call(frames[0].location, U)", "frames[0].open(U, '_self')",
+        "location.assign.call(frames[0].location, U)", "frames[0].open(U, '_self')",
     ];
     for (outer, inner) in [(false, false), (true, false), (false, true)] {
         for way in WAYS {

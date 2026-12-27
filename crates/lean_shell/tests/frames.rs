@@ -659,3 +659,27 @@ fn pages_know_that_fonts_load() {
         assert_eq!(hits.lock().unwrap()["/f"], 1);
     });
 }
+
+#[test]
+fn css_face_failure_reaches_the_live_set() {
+    let top = "<style>@font-face{font-family:Unused;src:url(/bad);unicode-range:U+E001}</style>
+      <script>onload = async () => {
+        const f = document.fonts;
+        await f.ready;
+        const face = [...f][0], before = f.ready;
+        f.addEventListener('loading', () => heard.push('start'));
+        f.addEventListener('loadingdone', e => heard.push('done'+e.fontfaces.length));
+        f.addEventListener('loadingerror', e => heard.push('error'+(e.fontfaces[0] === face)));
+        const p = face.load();
+        heard.push(face.status,f.status,before !== f.ready);
+        await p.catch(e => heard.push(e.name));
+        await f.ready;
+        heard.push(face.status,f.status);
+      }</script>";
+    visit(top, vec![("/bad", "invalid".into())], |p, hits| {
+        p.wait("font error", |p| p.eval("heard.join()").contains("errortrue"));
+        assert_eq!(p.eval("heard.slice(0,3).join()"), "loading,loading,true");
+        assert_eq!(p.eval("heard.slice(3).sort().join()"), "NetworkError,done0,error,errortrue,loaded,start");
+        assert_eq!(hits.lock().unwrap()["/bad"], 1);
+    });
+}

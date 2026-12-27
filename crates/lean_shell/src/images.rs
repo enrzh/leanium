@@ -214,7 +214,12 @@ pub(crate) fn image_job(mut request: SubresourceRequest, opts: &LoadOptions) -> 
 /// The job for the font of a rule, from its first usable source from
 /// `source` on.
 pub(crate) fn font_job(rules: &[FontFace], rule: usize, source: usize, opts: &LoadOptions) -> Option<(Asset, Job)> {
-    let (source, request) = fonts::source(rules.get(rule)?, source)?;
+    face_job(rules.get(rule)?, rule, source, opts)
+}
+
+/// Same job when the caller already knows the face and its session index.
+pub(crate) fn face_job(face: &FontFace, rule: usize, source: usize, opts: &LoadOptions) -> Option<(Asset, Job)> {
+    let (source, request) = fonts::source(face, source)?;
     let asset = Asset::Font { rule, source, url: request.url.to_string() };
     Some((asset, Job { request, max_bytes: opts.max_font_bytes, timeout: opts.font_deadline }))
 }

@@ -344,6 +344,8 @@ impl PageSecurity {
 pub(super) enum Failure {
     /// A rule forbids it.
     Refused(String),
+    /// The response MIME type cannot be used for this destination.
+    Mime(String),
     /// The network's fault.
     Network(String),
 }
@@ -411,7 +413,7 @@ impl Failure {
     /// Notes for the developer what a rule has forbidden.
     fn tell(self, page: &PageSecurity, request: &SubresourceRequest) -> String {
         match self {
-            Failure::Refused(why) => {
+            Failure::Refused(why) | Failure::Mime(why) => {
                 page.warn(format!("{}: {why}", short(request.url.as_str())));
                 why
             }
@@ -728,7 +730,7 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
                     let judged = judge(head).and_then(|v| {
                         let Verdict::Last { exposed, unfollowed } = &v else { return Ok(v) };
                         if (200..300).contains(&head.status) {
-                            type_check(head, request.destination).map_err(Failure::Refused)?;
+                            type_check(head, request.destination).map_err(Failure::Mime)?;
                         }
                         let tainting = if *unfollowed { Tainting::Opaque } else { tainting };
                         let first = SubresourceResponse {
@@ -843,7 +845,7 @@ fn complete(
     let (response, tainting) = (&result.response, result.tainting);
     // Other statuses are errors for the caller anyway.
     if (200..300).contains(&response.status) {
-        type_check(response, request.destination).map_err(Failure::Refused)?;
+        type_check(response, request.destination).map_err(Failure::Mime)?;
         for integrity in request.integrity.iter().filter(|i| !parse_integrity(i).is_empty()) {
             if tainting == Tainting::Opaque {
                 return refuse("integrity can only be checked with CORS; the element needs a crossorigin attribute");

@@ -2014,6 +2014,8 @@
     get shadowRoot() { return native.shadowRoot(this, false); },
     attachShadow(init) { return attachShadow(this, init); },
     get assignedSlot() { return native.assignedSlot(this); },
+    webkitRequestFullscreen() { whenSettled(fullscreen().enter(this), undefined, () => {}); },
+    webkitRequestFullScreen() { whenSettled(fullscreen().enter(this), undefined, () => {}); },
     requestFullscreen(options = undefined) { return fullscreen().enter(this, options); },
     requestPointerLock(options = undefined) { return pointerLock().enter(this, options); },
   });
@@ -2129,7 +2131,11 @@
   const fullscreen = () => fullscreen.made ??= (() => {
     // Promises until the host says what has become of it: `[element or null, resolve, reject]`.
     let waiting = [];
-    const fire = (type, element) => dispatch(element !== null && element.isConnected ? element : document, new Event(type, { bubbles: true, composed: true }), true);
+    const fire = (type, element) => {
+      const target = element !== null && element.isConnected ? element : document;
+      dispatch(target, new Event(type, { bubbles: true, composed: true }), true);
+      dispatch(target, new Event('webkit' + type, { bubbles: true, composed: true }), true);
+    };
     const refuse = (element, reject) => {
       later(() => fire('fullscreenerror', element));
       reject(new TypeError('the element cannot fill the screen'));
@@ -3774,6 +3780,13 @@
     get hidden() { return inert.has(this); },
     get fullscreenElement() { return fullscreenIn(this); },
     get pointerLockElement() { return seenIn(pointerLock.made?.element() ?? null, this); },
+    get fullscreen() { return fullscreenIn(this) !== null; },
+    get webkitFullscreenEnabled() { return this === document && rare(8).fullscreen(1); },
+    get webkitFullscreenElement() { return fullscreenIn(this); },
+    get webkitCurrentFullScreenElement() { return fullscreenIn(this); },
+    get webkitIsFullScreen() { return fullscreenIn(this) !== null; },
+    webkitExitFullscreen() { whenSettled(fullscreen().leave(this), undefined, () => {}); },
+    webkitCancelFullScreen() { whenSettled(fullscreen().leave(this), undefined, () => {}); },
     get fullscreenEnabled() { return this === document && rare(8).fullscreen(1); },
     // Made with the first film that goes there.
     get pictureInPictureElement() { return this === document ? internals.small?.film() ?? null : null; },
@@ -3821,7 +3834,7 @@
       if (inert.has(this)) inert.get(this).sheets = [...each(v)];
       else adoptedBy(document).replace(v);
     },
-    get fonts() { return values.fonts ?? (the('FontFace'), values.fonts); },
+    get fonts() { the('FontFace'); return internals.documentFonts(); },
     get timeline() { return { currentTime: native.now() }; },
     hasFocus() { return !inert.has(this); },
     createEvent(kind) {
@@ -3940,8 +3953,8 @@
       function get() { return (this.body && ownAttr(this.body, attribute)) ?? ''; },
       function set(v) { if (this.body) putAttr(this.body, attribute, v === null ? '' : v); });
   }
-  section('FontFace', () => {
-    // The host loads and shows the fonts. `document.fonts` lists those of script only.
+  section('FontFace FontFaceSet FontFaceSetLoadEvent', () => {
+    // The host owns the rules and font bytes. Only materialize faces on demand.
     const LOAD = 0, SHOW = 1, HIDE = 2;
     let last = 0;
     // Who waits for an answer of the host, and the faces that are shown, by number.
@@ -4001,12 +4014,12 @@
     };
     class FontFace {
       #s;
-      constructor(family, source, descriptors) {
+      constructor(family, source, descriptors = undefined, key = undefined) {
         need(arguments, 2);
         const isFile = source instanceof ArrayBuffer || ArrayBuffer.isView(source);
         const text = (key, fallback) => { const v = descriptors?.[key]; return v === undefined ? fallback : `${v}`; };
         const s = this.#s = {
-          number: ++last, status: 'unloaded', family: `${family}`, source: isFile ? bytesOf(source) : `${source}`,
+          css: key === only, number: key === only ? 0 : ++last, status: 'unloaded', family: `${family}`, source: isFile ? bytesOf(source) : `${source}`,
           style: text('style', 'normal'), weight: text('weight', 'normal'), stretch: text('stretch', 'normal'),
           unicodeRange: text('unicodeRange', 'U+0-10FFFF'), display: text('display', 'auto'),
           variant: text('variant', 'normal'), featureSettings: text('featureSettings', 'normal'),
@@ -4017,13 +4030,15 @@
         s.loaded = new Promise((resolve, reject) => { s.resolve = resolve; s.reject = reject; });
         // Nobody has to look at it.
         whenSettled(s.loaded, undefined, () => {});
+        if (key === only) return;
         if (isFile) start(this);
         else if (!/^\s*(?:url|local)\(/i.test(s.source)) settle(this, false, 'SyntaxError');
       }
       get status() { return this.#s.status; }
       get loaded() { return this.#s.loaded; }
       load() {
-        start(this);
+        if (this.#s.css) requestFace(this);
+        else start(this);
         return this.#s.loaded;
       }
       static { stateOf = (face) => face.#s; }
@@ -4037,7 +4052,11 @@
     }
     tag(FontFace);
 
-    const fonts = new EventTarget();
+    class FontFaceSet extends EventTarget {
+      constructor(key) { super(); guard(key); }
+    }
+    tag(FontFaceSet);
+    const fonts = new FontFaceSet(only);
     const fontSet = new Set();
     let came = [];
     let lost = [];
@@ -4049,15 +4068,18 @@
     const wait = () => {
       ready = new Promise((resolve) => { done = resolve; });
     };
-    internals.fontsChanged = () => {
-      let now = rare(8).fontsLoading(0);
+    const transition = () => {
+      // A host can defer ready until first layout, even if none of its
+      // declared faces turns out to be needed.
+      const pending = rare(8).fontsLoading(0);
+      let now = (pending && !css.length) || listSome(css, (face) => stateOf(face).status === 'loading');
       fontSet.forEach((face) => { now ||= stateOf(face).status === 'loading'; });
-      if (now && !loading) {
+      if ((now || came.length || lost.length) && !loading) {
         loading = true;
         if (done === null) wait();
         native.task(() => dispatch(fonts, fontEvent('loading'), true));
       }
-      if (now || document.readyState !== 'complete') return;
+      if (now || pending || document.readyState !== 'complete') return;
       if (done !== null) done(fonts);
       done = null;
       const { 0: here, 1: gone } = [came, lost];
@@ -4076,37 +4098,90 @@
       settled?.(now);
     };
     const FontFaceSetLoadEvent = eventClass('FontFaceSetLoadEvent', Event, { fontfaces: [] });
-    const fontEvent = (type, fontfaces = []) => new FontFaceSetLoadEvent(type, { fontfaces });
+    const fontEvent = (type, fontfaces = []) => new FontFaceSetLoadEvent(type, { fontfaces: freeze(fontfaces) });
+    // A rule can move when another sheet arrives. Keep the same object and
+    // promise, including for several ranges of the same family and weight.
+    let css = [], byRule = new Map(), connected = new Map(), observed = false;
+    const sync = (rows = rare(8).fontsFor()) => {
+      observed = true;
+      const next = new Map(), counts = new Map();
+      css = [];
+      byRule = new Map();
+      for (let i = 0; i < rows.length; i += 7) {
+        const rule = rows[i], family = rows[i + 2], style = rows[i + 3], weight = rows[i + 4];
+        const unicodeRange = rows[i + 5], status = rows[i + 6];
+        const key = rows[i + 1] + ':' + style + ':' + weight + ':' + unicodeRange + ':' + family;
+        const n = counts.get(key) ?? 0;
+        counts.set(key, n + 1);
+        const id = n + ':' + key;
+        let face = connected.get(id);
+        const known = face !== undefined;
+        if (!known) face = new FontFace(family, '', { __proto__: null, style, weight, unicodeRange }, only);
+        const s = stateOf(face);
+        s.rule = rule;
+        if (s.status !== status && s.status !== 'loaded' && s.status !== 'error') {
+          if (status === 'loaded' || status === 'error') {
+            if (known) listPush(status === 'loaded' ? came : lost, face);
+            if (status === 'loaded') s.resolve(face);
+            else s.reject(failed('NetworkError'));
+          }
+          if (status !== 'unloaded') s.status = status;
+        }
+        next.set(id, face);
+        byRule.set(rule, face);
+        listPush(css, face);
+      }
+      connected = next;
+      transition();
+    };
+    const requestFace = (face) => {
+      const s = stateOf(face);
+      if (s.status !== 'unloaded') return;
+      sync();
+      if (s.status !== 'unloaded') return;
+      if (byRule.get(s.rule) !== face) return settle(face, false);
+      s.status = 'loading';
+      transition();
+      const rows = rare(8).fontsFor(s.rule);
+      sync(rows);
+      if (s.status === 'loading' && !listSome(rows, (v, i) =>
+        i % 7 === 0 && v === s.rule && rows[i + 6] === 'loading')) {
+        settle(face, false);
+        listPush(lost, face);
+        transition();
+      }
+    };
+    internals.fontsChanged = () => observed ? sync() : transition();
+    internals.documentFonts = () => {
+      if (!observed) sync();
+      return fonts;
+    };
+    const members = () => {
+      sync();
+      return listConcat(css, [...each(fontSet)]);
+    };
     wait();
-    internals.fontsChanged();
     defineHandlers([fonts], ['loading', 'loadingdone', 'loadingerror']);
 
-    // Faces of style sheets that script was told of.
-    const ofSheets = new Map();
-    const faceOfSheet = (family, style, weight) => {
-      const key = [family, style, weight].join('\n');
-      let face = ofSheets.get(key);
-      if (face === undefined) {
-        face = new FontFace(family, 'local(x)', { style, weight });
-        const s = stateOf(face);
-        s.status = 'loaded';
-        s.resolve(face);
-        ofSheets.set(key, face);
-      }
-      return face;
-    };
     // The faces for a text in a font. With a number, they are loaded; nothing
     // if that takes a while.
     const facesFor = (font, text, number) => {
       const f = canvas2d().parseFont(`${font}`, null);
       if (f === null) throw new DOMException(`'${font}' is not a font`, 'SyntaxError');
-      // A space is in every font; which one is meant, a letter tells.
-      text = `${text}`.trim() || 'a';
+      text = `${text}`;
       const list = rare(8).fontsFor(f.size, f.weight, f.italic, f.families, text, number);
+      sync();
       if (list === undefined) return undefined;
       const out = [];
-      for (let i = 0; i < list.length; i += 5) {
-        const face = list[i] === 0 ? faceOfSheet(list[i + 2], list[i + 3], list[i + 4]) : shown.get(list[i]);
+      for (let i = 0; i < list.length; i += 6) {
+        let face = list[i] === 0 ? byRule.get(list[i + 5]) : shown.get(list[i]);
+        // Embedders without a rule list can still answer a text query.
+        if (list[i] === 0 && !face && list[i + 1]) {
+          face = new FontFace(list[i + 2], 'local(x)', { style: list[i + 3], weight: list[i + 4] }, only);
+          stateOf(face).css = false;
+          settle(face, true);
+        }
+        if (!face && !list[i + 1]) listPush(out, { here: false });
         if (face !== undefined) listPush(out, { face, here: list[i + 1] });
       }
       return out;
@@ -4123,9 +4198,9 @@
       if (!(face instanceof FontFace)) throw new TypeError('not a FontFace');
       return face;
     };
-    define(fonts, {
-      get status() { return loading ? 'loading' : 'loaded'; },
-      get ready() { return ready; },
+    define(FontFaceSet.prototype, {
+      get status() { sync(); return loading ? 'loading' : 'loaded'; },
+      get ready() { sync(); return ready; },
       check(font, text = ' ') {
         need(arguments, 1);
         return listEvery(facesFor(font, text, 0), (f) => f.here) && onTheirWay(font).length === 0;
@@ -4135,7 +4210,26 @@
         const number = ++last;
         const answer = new Promise((resolve) => { waiting.set(number, resolve); });
         try {
-          if (facesFor(font, text, number) === undefined) await answer;
+          font = `${font}`;
+          text = `${text}`;
+          // Even a synchronous host can finish in this call. Start the new
+          // ready cycle before it does, and keep the original matched objects.
+          const matches = facesFor(font, text, 0);
+          for (const match of each(matches)) {
+            if (!match.face || match.here) continue;
+            const s = stateOf(match.face);
+            if (s.css && s.status === 'unloaded') s.status = 'loading';
+          }
+          transition();
+          const requested = facesFor(font, text, number);
+          if (requested === undefined) {
+            // A particular load need not wait for unrelated fonts. Older
+            // embedders only have the aggregate callback.
+            if (matches.length && listEvery(matches, (m) => m.face && stateOf(m.face).css)) {
+              return await Promise.all(listMap(matches, (m) => stateOf(m.face).loaded));
+            }
+            await answer;
+          }
         } finally {
           waiting.delete(number);
         }
@@ -4146,7 +4240,8 @@
       },
       // Without waiting for text that needs it: then it is there at once.
       add(face) {
-        if (fontSet.has(mine(face))) return fonts;
+        if (stateOf(mine(face)).css) throw new DOMException('a CSS-connected face', 'InvalidModificationError');
+        if (fontSet.has(face)) return fonts;
         fontSet.add(face);
         const { status } = stateOf(face);
         if (status === 'unloaded') start(face);
@@ -4165,13 +4260,13 @@
         fontSet.clear();
         internals.fontsChanged();
       },
-      has: (face) => fontSet.has(face),
-      forEach(callback, self) { fontSet.forEach((face) => { apply(callback, self, [face, face, fonts]); }); },
-      get size() { return fontSet.size; },
-      entries: () => listMap([...each(fontSet)], (face) => [face, face]).values(),
-      keys: () => [...each(fontSet)].values(),
-      values: () => [...each(fontSet)].values(),
-      [Symbol.iterator]: () => [...each(fontSet)].values(),
+      has(face) { return listIndexOf(members(), mine(face)) !== -1; },
+      forEach(callback, self) { listEach(members(), (face) => apply(callback, self, [face, face, fonts])); },
+      get size() { sync(); return css.length + fontSet.size; },
+      entries: () => listMap(members(), (face) => [face, face]).values(),
+      keys: () => members().values(),
+      values: () => members().values(),
+      [Symbol.iterator]: () => members().values(),
     });
-    return { FontFace, fonts };
+    return { FontFace, FontFaceSet, FontFaceSetLoadEvent, fonts };
   });

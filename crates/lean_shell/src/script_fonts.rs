@@ -37,6 +37,13 @@ pub(crate) struct Own {
 
 #[derive(Default)]
 pub(crate) struct ScriptFonts {
+    /// Rules sent for by the session, indexed by Asset::Font::rule.
+    /// The flag stays set through source retries and until registration.
+    pub requested: Vec<(FontFace, bool)>,
+    /// Specific faces requested by FontFace.load().
+    pub explicit: Vec<FontFace>,
+    pub observed: bool,
+    pub dirty: bool,
     /// By the number of the `FontFace`.
     here: HashMap<u32, Own>,
     /// Those that are fetched.
@@ -56,9 +63,29 @@ pub(crate) struct ScriptFonts {
 }
 
 impl ScriptFonts {
+    /// Record a direct request once, independently of text already in the layout.
+    pub fn request(&mut self, face: &FontFace) -> bool {
+        if self.explicit.len() >= 4096 || self.explicit.contains(face) || self.requested(face) {
+            return false;
+        }
+        self.explicit.push(face.clone());
+        true
+    }
+
+    pub fn requested(&self, face: &FontFace) -> bool {
+        self.requested.iter().any(|(f, _)| f == face)
+    }
+
+    pub fn finished(&mut self, rule: usize) {
+        if let Some((_, pending)) = self.requested.get_mut(rule) {
+            *pending = false;
+            self.dirty = true;
+        }
+    }
+
     /// Whether the session has something to do for them.
     pub fn is_due(&self) -> bool {
-        !(self.jobs.is_empty() && self.waits.is_empty() && self.answers.is_empty())
+        (self.observed && self.dirty) || !(self.jobs.is_empty() && self.waits.is_empty() && self.answers.is_empty())
     }
 
     /// The font of a rule from [`sheet`](Self::sheet).
@@ -260,12 +287,76 @@ impl Services {
         true
     }
 
+    /// Only consulted by the lazy CSS Font Loading bindings.
+    pub fn sheet_list(&self, rules: &[FontFace], fonts: Option<&FontContext>) -> Vec<lean_js::SheetFont> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let origin = self.font_origin();
+        let own = &self.script_fonts;
+        let mut out = Vec::new();
+        let mut bytes = 0usize;
+        for (rule, face) in rules.iter().enumerate().take(4096) {
+            if own.of_rule(face).is_some() {
+                continue;
+            }
+            let mut range = String::new();
+            for &(a, b) in &face.unicode_range {
+                if range.len() > 4 << 20 {
+                    return out;
+                }
+                if !range.is_empty() {
+                    range.push_str(", ");
+                }
+                let _ = write!(range, "U+{a:X}");
+                if a != b {
+                    let _ = write!(range, "-{b:X}");
+                }
+            }
+            if range.is_empty() {
+                range.push_str("U+0-10FFFF");
+            }
+            bytes = bytes.saturating_add(range.len()).saturating_add(face.family.len());
+            if bytes > 4 << 20 {
+                break;
+            }
+            let mut key = DefaultHasher::new();
+            for source in &face.sources {
+                match source {
+                    FontSource::Url { url, format } => (url, format).hash(&mut key),
+                    FontSource::Local(name) => name.hash(&mut key),
+                }
+            }
+            let (low, high) = face.weight;
+            let status = if fonts.is_some_and(|f| fonts::is_here(f, &origin, face)) {
+                "loaded"
+            } else if let Some((_, pending)) = own.requested.iter().find(|(f, _)| f == face) {
+                if *pending { "loading" } else { "error" }
+            } else if self.canvas_fonts.done.contains(face) {
+                "error"
+            } else if own.explicit.contains(face) {
+                "loading"
+            } else {
+                "unloaded"
+            };
+            out.push(lean_js::SheetFont {
+                rule,
+                key: key.finish().to_string(),
+                family: face.family.to_string(),
+                style: face.style.as_ref().map_or("normal", word),
+                weight: if low == high { low.to_string() } else { format!("{low} {high}") },
+                range,
+                status,
+            });
+        }
+        out
+    }
+
     /// The faces of `rules` that a text needs, and whether they are in `fonts`.
     pub fn found_fonts(&self, rules: &[FontFace], fonts: Option<&FontContext>, font: &CanvasFont, text: &str) -> Vec<FoundFont> {
         let origin = self.font_origin();
-        let found = fonts::needed_by(rules, font, text).into_iter().filter_map(|i| rules.get(i));
+        let found = fonts::needed_by(rules, font, text).into_iter().filter_map(|i| rules.get(i).map(|face| (i, face)));
         found
-            .map(|face| FoundFont {
+            .map(|(rule, face)| FoundFont {
+                rule,
                 number: self.script_fonts.number(face),
                 here: fonts.is_some_and(|f| fonts::is_here(f, &origin, face)),
                 family: face.family.to_string(),

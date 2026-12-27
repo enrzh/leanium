@@ -17,6 +17,16 @@
   let viewIds = new WeakMap();
   let framesMade;
   const viewOf = (id) => id === ownFrame ? window : (framesMade ??= makeViews())(id);
+  const ancestorOrigins = () => {
+    const list = [];
+    let id = ownFrame;
+    for (;;) {
+      const parent = native.frameParent(id);
+      if (parent === undefined || parent === id) return list;
+      listPush(list, native.frameParent(id, true) ?? 'null');
+      id = parent;
+    }
+  };
   const topOf = (id) => {
     for (;;) {
       const above = native.frameParent(id);
@@ -181,6 +191,7 @@
           // A proxy may only say so about its target.
           const copy = { ...d, configurable: true };
           if ('value' in copy) copy.value = same(peer, key);
+          else if (key === 'window') copy.get = () => view;
           return copy;
         },
         defineProperty(_, key, d) {

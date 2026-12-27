@@ -677,8 +677,12 @@ impl Services {
         if known.faces.is_empty() {
             return;
         }
+        let faces = crate::fonts::needed_by(&known.faces, font, text).into_iter().filter_map(|i| known.faces.get(i).cloned()).collect();
+        self.fetch_faces(faces);
+    }
+
+    fn fetch_faces(&mut self, faces: Vec<lean_style::FontFace>) {
         let Some(loader) = self.pictures.loader.as_ref().filter(|l| l.opts.load_fonts) else { return };
-        let faces: Vec<_> = crate::fonts::needed_by(&known.faces, font, text).into_iter().map(|i| known.faces[i].clone()).collect();
         let origin = self.page.security.url().origin().ascii_serialization();
         for face in faces {
             // Those of script were registered when they were shown.
@@ -1935,6 +1939,16 @@ impl JsHost for ShellHost {
         services.boxes.layout = None;
         (services.boxes.style_version, services.boxes.layout_version) = (u64::MAX, u64::MAX);
         Some(done)
+    }
+
+    fn sheet_fonts(&mut self, view: &DomView, load: Option<usize>) -> Vec<lean_js::SheetFont> {
+        let services = &mut *self.services.borrow_mut();
+        services.canvas_fonts.used = true;
+        services.know_fonts(&self.cx, view.document);
+        if let Some(face) = load.and_then(|i| services.canvas_fonts.faces.get(i)).cloned() {
+            services.fetch_faces(vec![face]);
+        }
+        services.sheet_list(&services.canvas_fonts.faces, services.fonts.as_ref())
     }
 
     fn fonts_for(&mut self, view: &DomView, font: &CanvasFont, text: &str, load: Option<u32>) -> Option<Vec<FoundFont>> {

@@ -77,6 +77,7 @@ fn serve() -> (SocketAddr, Shared) {
         ("/n?1", js, "export {}"),
         ("/n?2", js, "export {}"),
         ("/many.js", js, many.as_str()),
+        ("/missing-type.js", "X-Content-Type-Options: nosniff", "0"),
         ("/text.js", "Content-Type: text/plain", "0"),
         ("/throws.js", js, "throw new Error('no')"),
         ("/kept", "Content-Type: text/plain", "from the server"),
@@ -223,7 +224,8 @@ fn what_cannot_be_registered() {
         assert_eq!(register("'/sw.js', { scope: 'http://b.localhost/' }"), "SecurityError");
         assert_eq!(register("'/dir/sw.js', { scope: '/' }"), "SecurityError");
         assert_eq!(register("'/dir%2fsw.js'"), "TypeError");
-        assert_eq!(register("'/text.js'"), "TypeError");
+        assert_eq!(register("'/text.js'"), "SecurityError");
+        assert_eq!(register("'/missing-type.js'"), "SecurityError");
         assert_eq!(register("'/throws.js'"), "TypeError");
         assert_eq!(register("'/dir/sw.js'"), "http://a.localhost/dir/");
         assert_eq!(register("'/wide/sw.js', { scope: '/x' }"), "http://a.localhost/x");

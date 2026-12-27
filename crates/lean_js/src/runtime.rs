@@ -70,6 +70,7 @@ pub(crate) static PRELUDE: v8::OneByteConst = v8::String::create_external_onebyt
         include_str!("prelude_handles.js"),
         include_str!("prelude_highlights.js"),
         include_str!("prelude_sites.js"),
+        include_str!("prelude_compat.js"),
         include_str!(concat!(env!("OUT_DIR"), "/bootstrap.js")),
         include_str!("prelude_end.js"),
     )
@@ -1126,8 +1127,13 @@ impl JsRuntime {
     /// the first one is asked for, and when the last one is there or has
     /// failed.
     pub fn set_fonts_loading(&mut self, loading: bool) {
+        self.update_fonts(loading, false);
+    }
+
+    /// Also notify observers of individual faces when the aggregate status stays the same.
+    pub fn update_fonts(&mut self, loading: bool, changed: bool) {
         let live = self.shared.state.borrow().live.clone();
-        if live.fonts.replace(loading) != loading && !self.is_bare() {
+        if (live.fonts.replace(loading) != loading || changed) && !self.is_bare() {
             self.call_host(crate::events::Call::Fonts, &[]);
         }
     }

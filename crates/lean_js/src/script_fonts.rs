@@ -62,10 +62,30 @@ pub(crate) fn script_font(scope: Scope, args: Args, mut rv: Ret) {
     }
 }
 
-/// `fontsFor(size, weight, italic, families, text, number)`: the faces for a text, five values
-/// for each: its number or 0, whether it is here, family, style and weight. With a number they
+/// `fontsFor(size, weight, italic, families, text, number)`: the faces for a text, six values
+/// for each: its number or 0, whether it is here, family, style, weight and rule index. With a number they
 /// are loaded, and it is `undefined` if that takes a while.
 pub(crate) fn fonts_for(scope: Scope, args: Args, mut rv: Ret) {
+    // With no font shorthand, list the rules. A single argument asks for a
+    // specific face, even if its unicode-range contains no printable character.
+    if args.length() <= 1 {
+        let load = (args.length() == 1).then(|| args.get(0).uint32_value(scope)).flatten().map(|n| n as usize);
+        let faces = {
+            let shared = ffi::shared(scope);
+            let state = &mut *shared.state.borrow_mut();
+            let mut host = shared.host.borrow_mut();
+            host.sheet_fonts(&state.view(), load)
+        };
+        let mut values: Vec<v8::Local<v8::Value>> = Vec::new();
+        for f in faces {
+            values.push(v8::Integer::new_from_unsigned(scope, f.rule as u32).into());
+            for text in [f.key.as_str(), &f.family, f.style, &f.weight, &f.range, f.status] {
+                values.push(js_str(scope, text).into());
+            }
+        }
+        rv.set(v8::Array::new_with_elements(scope, &values).into());
+        return;
+    }
     let (Some(families), Some(text)) = (to_text(scope, args.get(3)), to_text(scope, args.get(4))) else { return };
     let font = CanvasFont {
         size: args.get(0).number_value(scope).unwrap_or(10.0) as f32,
@@ -82,7 +102,7 @@ pub(crate) fn fonts_for(scope: Scope, args: Args, mut rv: Ret) {
         host.fonts_for(&state.view(), &font, &text, number)
     };
     let Some(found) = found else { return };
-    let mut values: Vec<v8::Local<v8::Value>> = Vec::with_capacity(found.len() * 5);
+    let mut values: Vec<v8::Local<v8::Value>> = Vec::with_capacity(found.len() * 6);
     for f in &found {
         let (low, high) = f.weight;
         let weight = if low == high { low.to_string() } else { format!("{low} {high}") };
@@ -91,6 +111,7 @@ pub(crate) fn fonts_for(scope: Scope, args: Args, mut rv: Ret) {
         values.push(js_str(scope, &f.family).into());
         values.push(js_str(scope, f.style).into());
         values.push(js_str(scope, &weight).into());
+        values.push(v8::Integer::new_from_unsigned(scope, f.rule as u32).into());
     }
     rv.set(v8::Array::new_with_elements(scope, &values).into());
 }

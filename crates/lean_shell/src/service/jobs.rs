@@ -71,6 +71,10 @@ fn is_odd(url: &Url) -> bool {
 
 /// Fetches a script. Nothing answers this but the network.
 pub(super) fn fetch(client: &Arc<Client>, page: &PageSecurity, request: &SubresourceRequest, fresh: bool, follows: bool, most: usize) -> Result<SubresourceResponse, String> {
+    fetch_script(client, page, request, fresh, follows, most).map_err(|(_, why)| why)
+}
+
+fn fetch_script(client: &Arc<Client>, page: &PageSecurity, request: &SubresourceRequest, fresh: bool, follows: bool, most: usize) -> Result<SubresourceResponse, Refusal> {
     let options = FetchOptions {
         cache: if fresh { FetchCache::NoCache } else { FetchCache::Default },
         redirect: if follows { FetchRedirect::Follow } else { FetchRedirect::Error },
@@ -288,8 +292,9 @@ impl Hub {
             parser_inserted: false,
             ..SubresourceRequest::new(job.url.clone(), Destination::Worker)
         };
-        let response = fetch(&net, job.page.as_ref().unwrap_or(&own), &request, stale || job.via != "all", false, MAX_SCRIPT);
-        let (script, headers) = response.and_then(text_of).map_err(|why| failed(format!("the script cannot be used: {why}")))?;
+        let response = fetch_script(&net, job.page.as_ref().unwrap_or(&own), &request, stale || job.via != "all", false, MAX_SCRIPT);
+        let (script, headers) = response.and_then(|r| text_of(r).map_err(failed))
+            .map_err(|(name, why)| (name, format!("the script cannot be used: {why}")))?;
         let allowed = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("service-worker-allowed"));
         let widest = job.url.join(allowed.map_or("./", |(_, path)| path.trim())).map_err(|e| insecure(&e.to_string()))?;
         let scope = Url::parse(&job.scope).map_err(|e| failed(e.to_string()))?;

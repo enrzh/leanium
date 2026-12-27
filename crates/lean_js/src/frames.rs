@@ -1600,13 +1600,23 @@ fn frame_count(scope: Scope, args: Args, mut rv: Ret) {
 }
 
 /// `frameParent(id)`: the number of the parent; that of the page is its own.
+/// With a second argument, the origin of that ancestor if known locally.
 fn frame_parent(scope: Scope, args: Args, mut rv: Ret) {
     let Some((frames, _)) = here(scope) else {
         return;
     };
     if let Some(found) = frame_arg(scope, &frames, args.get(0)) {
         let above = frames.remotes.above().filter(|_| found.place.is_main());
-        rv.set_uint32(above.unwrap_or(found.place.parent));
+        let parent = above.unwrap_or(found.place.parent);
+        if args.get(1).is_true() {
+            if let Some(ancestor) = frames.get(parent) {
+                rv.set(js_str(scope, ancestor.origin().text()).into());
+            }
+        } else {
+            rv.set_uint32(parent);
+        }
+    } else if args.get(1).is_true() {
+        return;
     } else if let Some((parent, _)) = remote_arg(scope, &frames, args.get(0)) {
         rv.set_uint32(parent);
     }

@@ -33,7 +33,7 @@ impl JsHost for Host {
             return None;
         }
         let here = &*font.families == "Sheet";
-        Some(vec![FoundFont { number: 0, here, family: font.families.to_string(), style: "italic", weight: (400, 700) }])
+        Some(vec![FoundFont { rule: 0, number: 0, here, family: font.families.to_string(), style: "italic", weight: (400, 700) }])
     }
 }
 
@@ -103,7 +103,7 @@ fn load_waits_for_the_host_and_lists_the_faces() {
         "out = []; document.fonts.load('italic bold 20px Sheet').then((l) => out.push(l.length, l[0].family, l[0].weight, l[0].status, l[0] instanceof FontFace));
          document.fonts.load('20px Gone', 'q').catch((e) => out.push(e.name)); document.fonts.load('nonsense').catch((e) => out.push(e.name))",
     );
-    assert_eq!(asked(&host), "wait 1 700 Sheet a; wait 2 400 Gone q");
+    assert_eq!(asked(&host), "wait 1 700 Sheet  ; wait 2 400 Gone q");
     check(&mut js, &[("out.join()", "SyntaxError")]);
     js.font_answered(1, true);
     js.font_answered(2, true);
@@ -150,4 +150,50 @@ fn nobody_waits_for_a_font_that_is_none() {
     // Each would be a promise, its function and an entry of a map, more than 100 bytes.
     assert!(after.saturating_sub(before) < COUNT * 40, "{before} {after}");
     assert_eq!(asked(&host), "");
+}
+
+#[test]
+fn css_loads_have_individual_promises_and_one_ready_cycle() {
+    struct Sheets(Rc<Cell<[&'static str; 2]>>);
+    impl JsHost for Sheets {
+        no_trusted_types!();
+        fn log(&mut self, _: LogLevel, _: &str) {}
+        fn sheet_fonts(&mut self, _: &DomView, load: Option<usize>) -> Vec<lean_js::SheetFont> {
+            let mut states = self.0.get();
+            if let Some(s) = load.and_then(|i| states.get_mut(i)) {
+                *s = "loading";
+                self.0.set(states);
+            }
+            states.into_iter().enumerate().map(|(rule, status)| lean_js::SheetFont {
+                rule,
+                key: "shared".into(),
+                family: "Icons".into(),
+                style: "normal",
+                weight: "400".into(),
+                range: format!("U+4{rule}"),
+                status,
+            }).collect()
+        }
+    }
+
+    let states = Rc::new(Cell::new(["unloaded"; 2]));
+    let mut js = JsRuntime::new(
+        JsConfig::default(), Box::new(Sheets(states.clone())),
+        lean_dom::parse_html(b"<p>", None), "https://example.test/",
+    ).unwrap();
+    js.fire_load();
+    eval(&mut js, "var out = [], f = document.fonts, [a,b] = f, old = f.ready;
+        for (const t of ['loading','loadingdone','loadingerror']) f.addEventListener(t, e =>
+          out.push(t + e.fontfaces.map(x => x.unicodeRange).join()));
+        a.load().then(x => out.push(x === a)); b.load().catch(e => out.push(e.name));
+        f.ready.then(() => out.push('ready'))");
+    check(&mut js, &[("[a.status,b.status,f.status,old === f.ready,out].join()", "loading,loading,loading,false,loading")]);
+    states.set(["loaded", "loading"]);
+    js.update_fonts(true, true);
+    js.run_until_idle(Duration::from_millis(50));
+    check(&mut js, &[("[a.status,b.status,out].join()", "loaded,loading,loading,true")]);
+    states.set(["loaded", "error"]);
+    js.update_fonts(false, true);
+    js.run_until_idle(Duration::from_millis(50));
+    check(&mut js, &[("out.join()", "loading,true,NetworkError,ready,loadingdoneU+40,loadingerrorU+41")]);
 }

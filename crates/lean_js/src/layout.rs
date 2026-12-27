@@ -56,9 +56,9 @@ enum Watched {
 enum Last {
     /// The size reported last. NaN, which equals nothing, before that.
     Size(Watched, [f64; 2]),
-    /// The number of thresholds that were reached; `None` before the first
-    /// report.
-    Reached(Option<usize>),
+    /// Previous threshold index and isIntersecting, independent in the
+    /// Intersection Observer update algorithm.
+    Reached(Option<(usize, bool)>),
 }
 
 struct Target {
@@ -377,18 +377,14 @@ fn look_for_intersections(
                 Some(_) if size == 0.0 => 1.0,
                 Some(p) => (p[2] * p[3] / size).clamp(0.0, 1.0),
             };
-            // An element that has not reached the lowest threshold counts as
-            // out of sight, which is what other browsers tell pages.
-            let reached = match part {
-                Some(_) => thresholds.partition_point(|&t| t <= ratio),
-                None => 0,
-            };
+            let intersects = part.is_some();
+            let reached = (thresholds.partition_point(|&t| t <= ratio), intersects);
             if last.replace(reached) == Some(reached) {
                 continue;
             }
             entries.push(Seen {
                 node,
-                intersects: reached > 0,
+                intersects,
                 ratio,
                 bounds: bounds.unwrap_or_default(),
                 part: part.unwrap_or_default(),

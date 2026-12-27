@@ -68,6 +68,9 @@ impl JsHost for Host {
     fn frame_source_set(&mut self, _: &DomView, element: NodeId) {
         self.0.borrow_mut().frames.push(element);
     }
+    fn match_media(&mut self, query: &str) -> bool {
+        query == "(min-width: 1px)"
+    }
     fn can_play_type(&mut self, mime: &str) -> MediaSupport {
         match mime {
             "video/mp4" => MediaSupport::Maybe,
@@ -361,7 +364,7 @@ fn autoplay_loop_and_controls() {
     assert_eq!(host.commands(), "0 volume 0");
     ready(&mut js, host.last());
     let got = log(&mut js);
-    assert!(got.ends_with("canplay,canplaythrough,play,playing"), "{got}");
+    assert!(got.ends_with("canplay,play,playing,canplaythrough"), "{got}");
     assert_eq!(host.commands(), "0 play");
     js.media_update(host.last(), &MediaUpdate::Ended);
     assert_eq!(host.commands(), "0 seek 0");
@@ -667,4 +670,37 @@ fn damaged_media_end_a_media_source() {
     run(&mut js, "b.appendBuffer(new Uint8Array([2]))");
     assert_eq!(log(&mut js), "updatestart,error,updateend,sourceended,sourceclose,error");
     check(&mut js, &[("[v.error.code, ms.readyState, tried(() => b.appendBuffer(new Uint8Array([7])))].join()", "4,closed,InvalidStateError")]);
+}
+
+#[test]
+fn inline_autoplay_filters_sources_and_retries_when_muted() {
+    let (mut js, host) = player("<video autoplay playsinline preload=none>
+        <source media='(max-width: 0px)' src=small.mp4 type=video/mp4>
+        <source media='(min-width: 1px)' src=big.mp4 type=video/mp4></video>");
+    host.0.borrow_mut().silent_only = true;
+    run(&mut js, "v.load()");
+    log(&mut js);
+    assert_eq!(host.0.borrow().players.len(), 1);
+    assert!(host.0.borrow().players[0].url.ends_with("/big.mp4"));
+    assert_eq!(host.0.borrow().players[0].preload, MediaPreload::Auto);
+    ready(&mut js, host.last());
+    assert!(log(&mut js).ends_with("canplaythrough"));
+    assert_eq!(host.commands(), "");
+    run(&mut js, "v.muted = true; settle(v.play())");
+    assert_eq!(log(&mut js), "volumechange,play,playing,ok");
+    assert_eq!(host.commands(), "0 volume 0,0 play");
+    check(&mut js, &[("v.playsInline && !v.paused", "true")]);
+}
+
+#[test]
+fn script_mutes_before_or_after_src() {
+    for source in ["v.muted=true; v.src='a.mp4'", "v.src='a.mp4'; v.muted=true", "v.src='a.mp4'; v.setAttribute('muted','')"] {
+        let (mut js, host) = player("<video autoplay playsinline></video>");
+        host.0.borrow_mut().silent_only = true;
+        run(&mut js, source);
+        log(&mut js);
+        ready(&mut js, host.last());
+        assert!(log(&mut js).ends_with("canplay,play,playing,canplaythrough"));
+        assert_eq!(host.commands(), "0 volume 0,0 play");
+    }
 }

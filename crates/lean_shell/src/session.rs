@@ -104,7 +104,7 @@ use crate::engine::Js;
 use crate::frames::{end_guests, Inline, Launch, Seat};
 use crate::fonts;
 use crate::canvas::SharedCanvases;
-use crate::images::{self, asset_fetcher, font_job, image_job, Asset, AssetFetcher, Body};
+use crate::images::{self, asset_fetcher, face_job, image_job, Asset, AssetFetcher, Body};
 use crate::incremental::{for_layout, Look, MANY_CHANGES};
 use crate::codestore::{PageCode, SiteCode};
 use crate::options::{Budget, LoadOptions, Viewport};
@@ -1252,8 +1252,6 @@ pub(crate) fn random_name() -> String {
 struct Assets {
     fetcher: Option<AssetFetcher>,
     in_flight: usize,
-    /// The rules whose fonts were sent for.
-    faces: Vec<FontFace>,
     fonts_in_flight: usize,
     /// Rules whose text is not to be seen in another font for a moment.
     held: std::collections::HashSet<usize>,
@@ -2047,7 +2045,7 @@ impl<'a> PageSession<'a> {
             if let (Some(fonts), Some(styles)) = (&v.fonts, &v.styles) {
                 let rules = styles.font_faces();
                 let here = fonts::reuse(fonts, &self.security, &origin(&self.page_url), rules);
-                self.assets.faces.extend(here.into_iter().map(|i| rules[i].clone()));
+                services.script_fonts.requested.extend(here.into_iter().map(|i| (rules[i].clone(), false)));
             }
         }
         // The styles are up to date from here on.
@@ -3581,7 +3579,7 @@ impl<'a> PageSession<'a> {
             let v = &mut *self.view.borrow_mut();
             let Some(styles) = &v.styles else { return };
             let services = &mut *self.services.borrow_mut();
-            let (pictures, asked, own) = (&mut services.pictures, &services.canvas_fonts.asked, &services.script_fonts);
+            let (pictures, asked, own) = (&mut services.pictures, &services.canvas_fonts.asked, &mut services.script_fonts);
             services.canvas_fonts.is_new = false;
             let assets = &mut self.assets;
             let (registered, origin) = (v.fonts.as_ref(), origin(&self.page_url));
@@ -3589,15 +3587,25 @@ impl<'a> PageSession<'a> {
             let mut brought = Vec::new();
             self.engine.doc(|doc| {
                 let rules = styles.font_faces();
-                if opts.load_fonts && rules.iter().any(|r| !assets.faces.contains(r)) {
+                let explicit = std::mem::take(&mut own.explicit);
+                if opts.load_fonts && rules.iter().any(|r| !own.requested(r)) {
                     let mut needed = fonts::needed(doc, styles, roots);
                     needed.extend(asked.iter().flat_map(|(font, text)| fonts::needed_by(rules, font, text)));
+                    if !explicit.is_empty() {
+                        needed.extend(rules.iter().enumerate().filter(|(_, rule)| explicit.contains(rule)).map(|(i, _)| i));
+                    }
                     for i in needed {
-                        if !assets.faces.contains(&rules[i]) {
-                            assets.faces.push(rules[i].clone());
-                            let rule = assets.faces.len() - 1;
+                        if !own.requested(&rules[i]) {
+                            let rule = own.requested.len();
+                            own.requested.push((rules[i].clone(), false));
                             let Some(font) = own.of_rule(&rules[i]) else {
-                                jobs.extend(font_job(&assets.faces, rule, 0, opts));
+                                own.dirty = true;
+                                if let Some(job) = face_job(&rules[i], rule, 0, opts) {
+                                    if let Some((_, pending)) = own.requested.last_mut() {
+                                        *pending = true;
+                                    }
+                                    jobs.push(job);
+                                }
                                 continue;
                             };
                             // It is here, unless the page before had others.
@@ -3700,7 +3708,7 @@ impl<'a> PageSession<'a> {
             let known = match &asset {
                 Asset::Font { rule, source, url } => {
                     let shows_another = |f: &FontFace| matches!(&*f.display, "swap" | "fallback");
-                    if !self.assets.shown && self.assets.faces.get(*rule).is_some_and(|f| !shows_another(f)) {
+                    if !self.assets.shown && self.services.borrow().script_fonts.requested.get(*rule).is_some_and(|(f, _)| !shows_another(f)) {
                         self.assets.held.insert(*rule);
                     }
                     self.assets.early.want(url, *rule, *source)
@@ -3838,18 +3846,24 @@ impl<'a> PageSession<'a> {
         match result {
             Ok(data) => {
                 self.assets.held.remove(&rule);
-                let face = self.assets.faces[rule].clone();
+                let Some((face, _)) = self.services.borrow().script_fonts.requested.get(rule).cloned() else { return };
                 // `optional` means: now or not on this visit.
                 if !(self.assets.shown && &*face.display == "optional") {
                     self.assets.fonts.push(PendingFont { rule, face, url, data });
                     self.assets.fonts_since.get_or_insert_with(Instant::now);
+                } else {
+                    self.services.borrow_mut().script_fonts.finished(rule);
                 }
             }
             Err(_) => {
-                let next = font_job(&self.assets.faces, rule, source + 1, &self.options.load);
+                let next = self.services.borrow().script_fonts.requested.get(rule)
+                    .and_then(|(face, _)| face_job(face, rule, source + 1, &self.options.load));
                 match next {
                     Some((asset, job)) => self.fetch(asset, job),
-                    None => _ = self.assets.held.remove(&rule),
+                    None => {
+                        self.assets.held.remove(&rule);
+                        self.services.borrow_mut().script_fonts.finished(rule);
+                    }
                 }
             }
         }
@@ -3908,12 +3922,17 @@ impl<'a> PageSession<'a> {
     /// not in use yet.
     fn tell_fonts(&mut self) {
         let some = self.assets.fonts_in_flight > 0 || !self.assets.fonts.is_empty();
-        if some == self.services.borrow().fonts_told || self.view.borrow().styles.is_none() {
+        let changed = {
+            let services = &mut *self.services.borrow_mut();
+            let own = &mut services.script_fonts;
+            std::mem::take(&mut own.dirty) && own.observed
+        };
+        if (!changed && some == self.services.borrow().fonts_told) || self.view.borrow().styles.is_none() {
             return;
         }
         let Engine::Live(l) = &mut self.engine else { return };
         self.services.borrow_mut().fonts_told = some;
-        l.run(|js| js.set_fonts_loading(some));
+        l.run(|js| js.update_fonts(some, changed));
         self.after_script();
     }
 
@@ -3931,6 +3950,7 @@ impl<'a> PageSession<'a> {
         let context = v.fonts.get_or_insert_with(FontContext::new);
         let origin = origin(&self.page_url);
         for f in new {
+            self.services.borrow_mut().script_fonts.finished(f.rule);
             self.pending.layout |= fonts::register(context, &origin, &f.face, &f.url, f.data);
         }
         v.images.drawings.borrow().use_fonts(&v.images.store, context);

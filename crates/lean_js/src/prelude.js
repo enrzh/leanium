@@ -8,7 +8,7 @@
 // controls), prelude_html.js (interfaces per tag), prelude_net.js (URL, fetch,
 // encodings), prelude_more.js, prelude_work.js
 // (messages, workers), prelude_canvas.js, prelude_webgl.js, prelude_idb.js, prelude_events.js,
-// prelude_media.js, prelude_mse.js, prelude_frames.js, prelude_service.js, prelude_locks.js, prelude_audio.js, prelude_capture.js, prelude_calls.js, prelude_url_pattern.js, prelude_user.js, prelude_handles.js, prelude_sites.js, what `bootstrap.list` names, and
+// prelude_media.js, prelude_mse.js, prelude_frames.js, prelude_service.js, prelude_locks.js, prelude_audio.js, prelude_capture.js, prelude_calls.js, prelude_url_pattern.js, prelude_user.js, prelude_handles.js, prelude_sites.js, prelude_compat.js, what `bootstrap.list` names, and
 // prelude_end.js. Classes that not every page uses sit
 // behind `lazy` or `section`, so that a page pays only for those it touches.
 (function (native, window) {
@@ -16,6 +16,7 @@
   const { apply, ownKeys } = window.Reflect;
   const { assign, defineProperty, defineProperties, create, freeze, getPrototypeOf, setPrototypeOf, getOwnPropertyDescriptor } = window.Object;
   const objectPrototype = window.Object.prototype;
+  const objectValueOf = objectPrototype.valueOf;
   // The static functions as they are now: from here on, these names do not mean
   // what a page may have made of them.
   const keepStatics = (from, to) => {
@@ -327,6 +328,7 @@
   // `let`: a runtime made from a snapshot sets them again in `configure`.
   let { 0: userAgent, 1: languages, 2: startUrl, 3: innerWidth, 4: innerHeight, 5: pixelRatio, 6: workerPort, 7: workerName, 8: ownOrigin, 9: takesSources, 10: services } = native.environment();
   let inWorker = false;
+  let credentialsEnabled = false;
   // Always the same list; `configure` forgets it.
   let languageList = null;
   const languagesNow = () => languageList ??= freeze(languages.split(','));
@@ -454,7 +456,9 @@
   let internals;
   // Events from `createEvent` that `initEvent` has not been called for.
   let blankEvents = null;
+  const trustedProperty = { __proto__: null, enumerable: true, configurable: false, get: undefined };
   class Event {
+    static { trustedProperty.get = function () { return this.#trusted; }; }
     #type; #bubbles; #cancelable; #composed; #init;
     #target = null; #current = null; #phase = 0; #path = null;
     #prevented = false; #stop = false; #stopNow = false; #passive = false;
@@ -463,6 +467,7 @@
     #run = 0;
     constructor(type, init = undefined) {
       if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
+      defineProperty(this, 'isTrusted', trustedProperty);
       this.#type = `${type}`;
       this.#bubbles = !!init?.bubbles;
       this.#cancelable = !!init?.cancelable;
@@ -483,7 +488,6 @@
     get cancelable() { return this.#cancelable; }
     get composed() { return this.#composed; }
     get defaultPrevented() { return this.#prevented; }
-    get isTrusted() { return this.#trusted; }
     get timeStamp() { return this.#time; }
     get returnValue() { return !this.#prevented; }
     set returnValue(v) { if (!v) this.preventDefault(); }
@@ -511,6 +515,7 @@
       if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
       if (this.#busy()) return;
       if (blankEvents !== null) blankEvents.delete(this);
+      this.#trusted = false;
       this.#type = `${type}`;
       this.#bubbles = !!bubbles;
       this.#cancelable = !!cancelable;
@@ -1143,7 +1148,7 @@
     defineHandlers([window], listFilter([...each(windowEvents)], (type) => !handlerNames.includes(type)));
   }
   defineHandlers([Document.prototype], ['readystatechange', 'visibilitychange', 'pointerlockchange', 'pointerlockerror']);
-  defineHandlers([Document.prototype, Element.prototype], ['fullscreenchange', 'fullscreenerror']);
+  defineHandlers([Document.prototype, Element.prototype], ['fullscreenchange', 'fullscreenerror', 'webkitfullscreenchange', 'webkitfullscreenerror']);
 
   section('AbortSignal AbortController', () => {
     const signalKey = {};
@@ -1469,10 +1474,14 @@
       assign(to) { placeOf(this).navigate(to); }
       replace(to) { placeOf(this).navigate(to, 1); }
       reload() { placeOf(this).reload(); }
-      get ancestorOrigins() { return []; }
+      get ancestorOrigins() { return placeOf(this).ancestors; }
     }
     // The functions of one document work for the location of another.
-    const own = { get parts() { return parts; }, navigate, reload };
+    let ancestors;
+    const own = {
+      get parts() { return parts; }, navigate, reload,
+      get ancestors() { return ancestors ??= asList('DOMStringList', ancestorOrigins()); },
+    };
     const placeOf = (self) => {
       if (self === values.location) return own;
       const other = native.kinOf(0, self)?.placeOf(self);
@@ -1495,11 +1504,23 @@
     }
     tag(Location);
     const location = new Location(only);
+    for (const key of each(Object.getOwnPropertyNames(Location.prototype))) {
+      if (key === 'constructor') continue;
+      const d = getOwnPropertyDescriptor(Location.prototype, key);
+      d.configurable = false;
+      if ('value' in d) d.writable = false;
+      if (key === 'origin') d.set = undefined;
+      defineProperty(location, key, d);
+      delete Location.prototype[key];
+    }
+    // HTML Location exotic object, including its non-enumerable conversion hooks.
+    defineProperty(location, 'valueOf', { __proto__: null, value: objectValueOf });
+    defineProperty(location, Symbol.toPrimitive, { __proto__: null, value: undefined });
     return { Location, location };
   });
   const fixedLocation = { get: () => values.location ?? (the('Location'), values.location), set(v) { navigate(v); }, enumerable: true, configurable: true };
   defineProperty(window, 'location', fixedLocation);
-  defineProperty(document, 'location', fixedLocation);
+  defineProperty(document, 'location', { get: fixedLocation.get, set: fixedLocation.set, enumerable: true });
 
   let historyState = null;
   // The entries of this document as `navigation` shows them: their number, URL
@@ -1639,6 +1660,7 @@
     }
     tag(Navigator);
     if (services === 1) addServices(Navigator.prototype);
+    if (credentialsEnabled) addCredentials(Navigator.prototype);
     return { Navigator };
   });
 

@@ -1217,6 +1217,18 @@ impl JsHost for LiveHost {
         Some(done)
     }
 
+    fn sheet_fonts(&mut self, dom: &DomView, load: Option<usize>) -> Vec<lean_js::SheetFont> {
+        self.update(dom, false);
+        let services = &mut *self.services.borrow_mut();
+        let v = self.view.borrow();
+        let rules = v.styles.as_ref().map_or(&[][..], |s| s.font_faces());
+        services.script_fonts.observed = true;
+        if let Some(face) = load.and_then(|i| rules.get(i)).filter(|_| services.loads_fonts()) {
+            services.canvas_fonts.is_new |= services.script_fonts.request(face);
+        }
+        services.sheet_list(rules, v.fonts.as_ref())
+    }
+
     fn fonts_for(&mut self, dom: &DomView, font: &CanvasFont, text: &str, load: Option<u32>) -> Option<Vec<FoundFont>> {
         if !self.services.borrow().loads_fonts() {
             return Some(Vec::new());
@@ -1228,7 +1240,10 @@ impl JsHost for LiveHost {
         let found = services.found_fonts(rules, v.fonts.as_ref(), font, text);
         if let Some(number) = load.filter(|_| found.iter().any(|f| !f.here)) {
             // The session sends for what is missing.
-            services.canvas_fonts.ask(font, text);
+            let own = &mut services.script_fonts;
+            for face in found.iter().filter(|f| !f.here).filter_map(|f| rules.get(f.rule)) {
+                own.request(face);
+            }
             services.canvas_fonts.is_new = true;
             services.script_fonts.waits.push(number);
             return None;

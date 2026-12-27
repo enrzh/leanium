@@ -386,11 +386,13 @@ pub(crate) fn blob_of(scope: &mut v8::PinScope, url: &str) -> Option<BlobData> {
 /// Whether [`source_set`] is to be told of an attribute.
 #[inline]
 pub(crate) fn is_source(tag: Option<Atom>, name: Atom) -> bool {
-    (name == atoms::SRC || name == atoms::SRCSET)
-        && matches!(
-            tag,
-            Some(atoms::IMG | atoms::IFRAME | atoms::VIDEO | atoms::AUDIO)
-        )
+    match tag {
+        Some(atoms::VIDEO | atoms::AUDIO) => {
+            matches!(name, atoms::SRC | atoms::AUTOPLAY | atoms::PRELOAD | atoms::MUTED)
+        }
+        Some(atoms::IMG | atoms::IFRAME) => matches!(name, atoms::SRC | atoms::SRCSET),
+        _ => false,
+    }
 }
 
 /// Tells the host which nodes are gone, before it hears of one that may have the
@@ -402,7 +404,7 @@ pub(crate) fn tell_freed(shared: &Shared) {
     }
 }
 
-/// Script has set `src` or `srcset`, perhaps to what it was. Called with
+/// Script has set a source or a media loading attribute. Called with
 /// nothing borrowed.
 pub(crate) fn source_set(scope: &mut v8::PinScope, node: NodeId, name: Atom) {
     let shared = ffi::shared(scope);
@@ -450,8 +452,14 @@ pub(crate) fn source_set(scope: &mut v8::PinScope, node: NodeId, name: Atom) {
                 crate::events::call_prelude(scope, Call::PictureAsked, &args);
             }
         }
-        Some(atoms::VIDEO | atoms::AUDIO) if name == atoms::SRC && !windowless => {
-            crate::events::call_prelude(scope, Call::MediaSource, &[Arg::Node(node)]);
+        Some(atoms::VIDEO | atoms::AUDIO) if !windowless && name != atoms::SRCSET => {
+            let change = match name {
+                atoms::AUTOPLAY => 1.0,
+                atoms::PRELOAD => 2.0,
+                atoms::MUTED => 3.0,
+                _ => 0.0,
+            };
+            crate::events::call_prelude(scope, Call::MediaSource, &[Arg::Node(node), Arg::Number(change)]);
         }
         _ => {}
     }

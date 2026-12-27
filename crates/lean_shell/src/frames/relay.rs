@@ -240,6 +240,9 @@ impl JsHost for Relay {
         self.0.borrow_mut().script_font(view, number, order)
     }
 
+    fn sheet_fonts(&mut self, view: &DomView, load: Option<usize>) -> Vec<lean_js::SheetFont> {
+        self.0.borrow_mut().sheet_fonts(view, load)
+    }
     fn fonts_for(&mut self, view: &DomView, font: &CanvasFont, text: &str, load: Option<u32>) -> Option<Vec<FoundFont>> {
         self.0.borrow_mut().fonts_for(view, font, text, load)
     }

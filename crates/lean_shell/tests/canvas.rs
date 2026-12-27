@@ -433,3 +433,27 @@ fn script_brings_fonts() {
     let s = shot(html, vec![("/mine.ttf", "Content-Type: font/ttf", impact)]);
     assert_eq!(s.text(), "true,true,true,true,true,loaded,true,true,true,true,NetworkError,SyntaxError,error");
 }
+
+#[test]
+fn sheet_faces_in_rule_order_and_individual_loads() {
+    let Ok(data) = std::fs::read("/System/Library/Fonts/Supplemental/Impact.ttf") else { return };
+    let html = r#"<!doctype html><style>
+      @font-face {font-family: Icons; src:url(a.ttf); font-weight:700; font-style:italic; unicode-range:U+41}
+      @font-face {font-family: Icons; src:url(b.ttf); font-weight:700; font-style:italic; unicode-range:U+42}
+      </style><p></p><script>
+      (async () => {
+        const f = document.fonts, all = [];
+        f.forEach((face, key, set) => { if (key === face && set === f) all.push(face); });
+        const [a,b] = all, spec = 'italic 700 16px Icons';
+        const out = [f.size,a.family,a.weight,a.style,a.unicodeRange,b.unicodeRange,a.status,
+          f.check(spec,'A'),f.check(spec,'C'),f.delete(a)];
+        try { f.add(b); } catch (e) { out.push(e.name); }
+        f.clear();
+        out.push(f.size, (await f.load(spec,'A'))[0] === a, a.status, f.check(spec,'A'), b.status);
+        await b.load().catch(e => out.push(e.name,b.status));
+        document.querySelector('p').textContent = out;
+      })()</script>"#;
+    let s = shot(html, vec![("/a.ttf", "Content-Type: font/ttf", data), ("/b.ttf", "Content-Type: font/ttf", vec![0])]);
+    assert_eq!(s.text(), "2,Icons,700,italic,U+41,U+42,unloaded,false,true,false,InvalidModificationError,2,true,loaded,true,unloaded,NetworkError,error");
+    assert_eq!((s.hits("/a.ttf"), s.hits("/b.ttf")), (1, 1));
+}

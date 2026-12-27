@@ -189,6 +189,17 @@ fn intersections() {
 }
 
 #[test]
+fn video_enters_before_the_first_threshold() {
+    let (mut js, host) = start("<video id=v data-box='0 730 100 100'></video>");
+    run(&mut js, "new IntersectionObserver(seen, {threshold: 0.75}).observe($('v'))");
+    assert_eq!(frame(&mut js), "v-0");
+    host.0.borrow_mut().offsets[0][1] = 35.0;
+    assert_eq!(frame(&mut js), "v+0.25");
+    host.0.borrow_mut().offsets[0][1] = 85.0;
+    assert_eq!(frame(&mut js), "v+0.75");
+}
+
+#[test]
 fn intersection_options() {
     let (mut js, host) = start(LIST);
     run(
@@ -200,7 +211,7 @@ fn intersection_options() {
          var sm = new IntersectionObserver(seen, { scrollMargin: '100%' }); sm.observe($('c'));
          var low = new IntersectionObserver(seen, { threshold: 0.9 }); low.observe($('b'))",
     );
-    assert_eq!(frame(&mut js), "b+0.5 d+0.64 c+0 d-0 s-0 c+1 b-0.5");
+    assert_eq!(frame(&mut js), "b+0.5 d+0.64 c+0 d-0 s-0 c+1 b+0.5");
     host.0.borrow_mut().offsets[1][1] = 10.0;
     assert_eq!(frame(&mut js), "");
     host.0.borrow_mut().offsets[1][1] = 50.0;

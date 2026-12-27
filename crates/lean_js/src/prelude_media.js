@@ -159,6 +159,7 @@
     const open = (el, s, url, type) => {
       s.src = url;
       const preload = ownAttr(el, 'autoplay') !== null || !s.paused ? 2 : ['none', 'metadata', 'auto'].indexOf(el.preload);
+      s.preload = preload;
       // Only a page that has made a `MediaSource` has `feedOf`.
       const feed = internals.feedOf?.(s.object ?? objectUrls.get(beforeHash(url)));
       // Nor `streamOf` one without a `MediaStream`.
@@ -188,6 +189,8 @@
     const trySources = (el, s, n) => {
       for (; n !== null; n = firstSource(n.nextElementSibling)) {
         s.source = n;
+        const query = ownAttr(n, 'media');
+        if (query && !rare(8).media(query)) continue;
         const src = ownAttr(n, 'src');
         const type = ownAttr(n, 'type') ?? '';
         const url = src ? native.resolve(src) : null;
@@ -306,11 +309,16 @@
         if (!s.paused) notifyPlaying(el, s);
       }
       if (ready < 4) return;
+      autoplay(el, s);
       event(el, s, 'canplaythrough');
-      if (s.autoplaying && s.paused && ownAttr(el, 'autoplay') !== null && rare(8).player(3, el, s.muted || s.volume === 0)) {
+    };
+    const autoplay = (el, s) => {
+      if (s.ready >= 4 && s.id !== 0 && s.autoplaying && s.paused && ownAttr(el, 'autoplay') !== null && rare(8).player(3, el, s.muted || s.volume === 0)) {
+        s.autoplaying = false;
         begin(el, s);
         notifyPlaying(el, s);
         tell(s, PLAY);
+        hold(el, s);
       }
     };
     const duration = (el, s, value) => {
@@ -407,6 +415,7 @@
         }
         close(s);
         s.error = as('MediaError', { code, message });
+        if (s.promises.length) settlePlays(s, unplayable());
         s.network = IDLE;
         event(el, s, 'error');
       },
@@ -451,6 +460,7 @@
     const volume = (el, s) => {
       event(el, s, 'volumechange');
       tell(s, VOLUME, s.muted ? 0 : s.volume);
+      if (s.muted || s.volume === 0) autoplay(el, s);
       // What began without sound does not get one without the user.
       if (!s.paused && !s.muted && s.volume > 0 && !rare(8).player(3, el, false)) stop(el, s);
     };
@@ -505,6 +515,7 @@
       get muted() { return stateOf(this).muted; },
       set muted(v) {
         const s = stateOf(this);
+        s.muteSet = true;
         if (s.muted === !!v) return;
         s.muted = !!v;
         volume(this, s);
@@ -569,7 +580,24 @@
     const host = [
       pictureAsked,
       pictureDone,
-      (el) => load(el, stateOf(el, false)),
+      (el, change) => {
+        if (!change) return load(el, stateOf(el, false));
+        // Before selection the attributes themselves are the initial state.
+        if (!states.has(el) && ownAttr(el, 'src') === null && firstSource(el.firstElementChild) === null) return;
+        const s = stateOf(el);
+        if (change === 3) {
+          if (!s.muteSet && !s.muted && ownAttr(el, 'muted') !== null) {
+            s.muted = true;
+            volume(el, s);
+          }
+          return;
+        }
+        // A deferred player has no data to advance readyState until opened again.
+        if (s.id && s.preload === 0 && s.paused && (ownAttr(el, 'autoplay') !== null || el.preload !== 'none')) {
+          return load(el, s);
+        }
+        autoplay(el, s);
+      },
       (el, what, ...args) => {
         const s = stateOf(el);
         updates[what](el, s, ...each(args));
@@ -578,7 +606,8 @@
       // By the numbers in `media_control`.
       (el, what, value) => {
         const s = stateOf(el);
-        if (what === 1) start(el, s);
+        if (what === 0 && s.network === EMPTY && firstSource(el.firstElementChild) !== null) select(el, s);
+        else if (what === 1) start(el, s);
         else if (what === 2) stop(el, s);
         else if (what === 3) seek(el, s, value);
         else if (what === 4) el.volume = value;

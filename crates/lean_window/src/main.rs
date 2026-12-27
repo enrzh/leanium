@@ -116,9 +116,15 @@ fn seconds(text: &str) -> Result<Duration, String> {
     time.filter(|d| d.as_secs() < 1 << 30).ok_or(format!("not a time: {text}"))
 }
 
+// Scripted windows have the same language preferences. Only interactive
+// services (pickers, prompts, etc.) depend on the presence of a script.
+fn window_options() -> Options {
+    Options { languages: lean_sys::languages(), page_processes: lean_window::PAGE_PROCESSES, ..Options::default() }
+}
+
 fn parse_args() -> Result<Args, String> {
     let mut a = Args {
-        options: Options { page_processes: lean_window::PAGE_PROCESSES, ..Options::default() },
+        options: window_options(),
         size: (1280, 800),
         size_given: false,
         scale: None,
@@ -258,7 +264,6 @@ fn parse_args() -> Result<Args, String> {
         a.options.file_opener = Some(lean_window::downloads::FileOpener::of_system());
         a.options.network = Some(lean_window::Network::of_system());
         a.options.pasteboard = Some(lean_window::Pasteboard::of_system());
-        a.options.languages = lean_sys::languages();
         a.options.authenticator = lean_window::Authenticator::of_system();
     }
     a.options.windows = a.script.is_none();
@@ -1620,6 +1625,11 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn languages_are_selected_before_the_script_is_parsed() {
+        assert_eq!(super::window_options().languages, lean_sys::languages());
+    }
+
     #[test]
     fn the_profile_of_the_user() {
         // Only the path; opening it would touch the real one.

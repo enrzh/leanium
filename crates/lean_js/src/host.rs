@@ -1012,6 +1012,12 @@ pub trait JsHost {
         Some(false)
     }
 
+    /// CSS-connected faces in rule order. With a rule index, also request that face.
+    fn sheet_fonts(&mut self, view: &DomView, load: Option<usize>) -> Vec<SheetFont> {
+        let _ = (view, load);
+        Vec::new()
+    }
+
     /// The web fonts that a text needs, for `document.fonts`: those of style sheets, and those
     /// of script that are shown. With `load`, those that are missing are fetched: `None` if
     /// [`JsRuntime::font_answered`](crate::JsRuntime::font_answered) is called with that number
@@ -1789,9 +1795,29 @@ pub struct FontText {
     pub display: String,
 }
 
+/// One CSS-connected face. The source URL is deliberately not exposed.
+pub struct SheetFont {
+    /// Index among the document's font rules.
+    pub rule: usize,
+    /// Opaque identity of the rule, independent of its position.
+    pub key: String,
+    /// CSS family name.
+    pub family: String,
+    /// Serialized font style.
+    pub style: &'static str,
+    /// Weight or variable weight interval.
+    pub weight: String,
+    /// Inclusive ranges in CSS notation.
+    pub range: String,
+    /// CSS Font Loading status.
+    pub status: &'static str,
+}
+
 /// See [`JsHost::fonts_for`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FoundFont {
+    /// Index of the matching rule, for CSS-connected faces.
+    pub rule: usize,
     /// That of the `FontFace`, or 0 for a face of a style sheet.
     pub number: u32,
     /// Whether text uses it already.

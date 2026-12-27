@@ -286,6 +286,10 @@ pub(crate) fn needed_by(faces: &[FontFace], font: &CanvasFont, text: &str) -> Ve
         .collect();
     let mut characters = Characters::default();
     characters.add(text, TextTransform::None);
+    // FontFaceSet uses a space by default, including for unicode-range matching.
+    for c in text.chars().filter(|c| c.is_whitespace()) {
+        characters.insert(c);
+    }
     let mut out = vec![false; faces.len()];
     choose(faces, &by_family(faces), &names, (font.weight, font.italic, font_width(font.stretch)), characters, &mut out);
     (0..faces.len()).filter(|i| out[*i]).collect()
