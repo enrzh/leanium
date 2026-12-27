@@ -1976,6 +1976,7 @@ impl Browser {
         self.downloads.forget();
         self.store().zooms.clear(self.shared.client.profile());
         self.store().permissions.clear(self.shared.client.profile());
+        self.store().shelved.clear(self.shared.client.profile());
         let (shared, lost) = (self.shared.clone(), self.house.list_lost());
         // The disk may be slow. Other windows go on meanwhile, and write what they have.
         let _ = std::thread::Builder::new().name("clear".into()).spawn(move || {

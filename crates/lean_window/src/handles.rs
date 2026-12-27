@@ -6,7 +6,11 @@
 //! |---|---|---|
 //! | `open` several, `save` name, `folder` | the dialogs, see `browser/handles.rs` | handles |
 //! | `allow` handle | asks the user whether it may be changed | as with `may` |
-//! | `may` handle | | `granted` or `prompt` |
+//! | `may` handle | whether it may be changed | `granted` or `prompt` |
+//! | `keep` handle, name | the page has it in a database, by this name | |
+//! | `take` name | what this origin has kept so | handle |
+//! | `show` handle | asks the user whether it may be read, if it was kept | as with `sees` |
+//! | `sees` handle | whether it may be read | `granted` or `prompt` |
 //! | `file` handle | the file as it is now | see `FOR_HANDLE` |
 //! | `list` folder, last name | what comes after that name | handles, or nothing at the end |
 //! | `child` folder, `f` or `d` and 1 to make it, name | | handle |
@@ -21,7 +25,7 @@
 //! no link is followed, and names have no way in them. Places that belong to the system or to
 //! other programs cannot be chosen.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
@@ -145,6 +149,8 @@ pub(crate) struct Shelf {
     numbers: HashMap<PathBuf, usize>,
     /// What the user lets it change, with all that is inside.
     changes: Vec<PathBuf>,
+    /// What comes from a database, and the user has not said again that the page may read it.
+    asleep: HashSet<PathBuf>,
     /// Files that are not written to their end, as they are called until then.
     begun: Vec<PathBuf>,
     /// The page is gone, and nothing is begun any more.
@@ -168,7 +174,7 @@ impl Shelf {
         Shelf { own: Own::new(home, profile), first, ..Shelf::default() }
     }
 
-    /// The words for one that the page may know. `None` if it has too many.
+    /// The words for one that the page may read. `None` if it has too many.
     fn tell(&mut self, path: PathBuf, is_folder: bool) -> Option<String> {
         let name = path.file_name()?.to_str()?.to_owned();
         let number = match self.numbers.get(&path) {
@@ -180,6 +186,7 @@ impl Shelf {
                 self.all.len() - 1
             }
         };
+        self.asleep.remove(&path);
         self.all.get_mut(number)?.is_folder = is_folder;
         Some(format!("{} {} {name}", self.first.saturating_add(number as u64), if is_folder { 'd' } else { 'f' }))
     }
@@ -189,12 +196,53 @@ impl Shelf {
         place.and_then(|n| self.all.get(n)).cloned().ok_or(BROKEN)
     }
 
+    /// The same, to do something with it.
+    fn open(&self, number: &str) -> Result<Known, Fault> {
+        self.get(number).and_then(|known| if self.asleep.contains(&known.path) { Err(REFUSED) } else { Ok(known) })
+    }
+
+    /// Where this one is, and whether it is a folder, to keep that.
+    pub fn place(&self, number: &str) -> Option<(PathBuf, bool)> {
+        self.open(number).ok().map(|known| (known.path, known.is_folder))
+    }
+
+    /// Gives the page one again that it has kept. It cannot do anything with it before the user
+    /// agrees, unless it has it already.
+    pub fn recall(&mut self, path: PathBuf, is_folder: bool) -> Reply {
+        if if is_folder { is_closed_folder(&path, &self.own) } else { is_closed(&path, &self.own) } {
+            return Reply::Failed(CLOSED.0, CLOSED.1);
+        }
+        let sleeps = !self.may_change(&path) && (self.asleep.contains(&path) || !self.numbers.contains_key(&path));
+        match self.tell(path.clone(), is_folder) {
+            Some(line) => {
+                if sleeps {
+                    self.asleep.insert(path);
+                }
+                Reply::Done(line)
+            }
+            None => Reply::Failed(CROWDED.0, CROWDED.1),
+        }
+    }
+
+    /// Whether the page may read it.
+    pub fn sees(&self, number: &str) -> bool {
+        self.open(number).is_ok()
+    }
+
+    /// Lets the page read it, with all that is inside, as the user says.
+    pub fn wake(&mut self, number: &str) {
+        if let Ok(known) = self.get(number) {
+            self.asleep.retain(|p| !p.starts_with(&known.path));
+        }
+    }
+
     fn may_change(&self, path: &Path) -> bool {
         self.changes.iter().any(|c| path.starts_with(c))
     }
 
     /// Lets the page change it, as the user says.
     pub fn allow(&mut self, number: &str) {
+        self.wake(number);
         if let Ok(known) = self.get(number) {
             if !self.may_change(&known.path) {
                 self.changes.push(known.path);
@@ -317,8 +365,13 @@ impl Worker {
                 let may = shelf.may_change(&shelf.get(one)?.path);
                 done(if may { "granted" } else { "prompt" }.into())
             }
+            "sees" => {
+                let shelf = lock(shelf);
+                shelf.get(one)?;
+                done(if shelf.sees(one) { "granted" } else { "prompt" }.into())
+            }
             "file" => {
-                let known = lock(shelf).get(one)?;
+                let known = lock(shelf).open(one)?;
                 if known.is_folder {
                     return Err(UNFIT);
                 }
@@ -372,7 +425,7 @@ impl Worker {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let known = {
             let shelf = lock(shelf);
-            let known = shelf.get(number)?;
+            let known = shelf.open(number)?;
             if !shelf.may_change(&known.path) {
                 return Err(REFUSED);
             }
@@ -426,7 +479,7 @@ fn end(shelf: &Mutex<Shelf>, swap: &Swap) -> Result<(), Fault> {
 
 /// The folder with this number, if it is there still.
 fn folder(shelf: &Mutex<Shelf>, number: &str) -> Result<PathBuf, Fault> {
-    let known = lock(shelf).get(number)?;
+    let known = lock(shelf).open(number)?;
     if !known.is_folder {
         return Err(UNFIT);
     }
@@ -609,6 +662,33 @@ mod tests {
             Reply::Failed(name, _) => format!("!{name}"),
             Reply::File(path) => format!("file {}", path.file_name().unwrap().to_string_lossy()),
         }
+    }
+
+    #[test]
+    fn what_was_kept_is_asleep_until_the_user_agrees() {
+        let dir = scratch("kept");
+        let shelf = Mutex::new(Shelf { first: 0, ..Shelf::new(Some(&dir.join("nobody")), None) });
+        let mut worker = Worker::default();
+        assert_eq!(said(lock(&shelf).recall(dir.join("in"), true)), "0 d in");
+        let mut ask = |words: &str| said(worker.work(&shelf, words));
+        assert_eq!((ask("sees\n0"), ask("may\n0")), ("prompt".into(), "prompt".into()));
+        for words in ["list\n0\n", "child\n0\nf0\na.txt", "remove\n0\n1\na.txt", "file\n0", "start\n0\n0"] {
+            assert_eq!(ask(words), "!NotAllowedError", "{words}");
+        }
+        assert!(lock(&shelf).place("0").is_none());
+        lock(&shelf).wake("0");
+        assert_eq!((ask("sees\n0"), ask("may\n0"), ask("list\n0\n")), ("granted".into(), "prompt".into(), "1 f a.txt\n2 d deep".into()));
+        // One that it has already stays as it is, and to change it is to read it.
+        assert_eq!(said(lock(&shelf).recall(dir.join("in/a.txt"), false)), "1 f a.txt");
+        assert_eq!(ask("sees\n1"), "granted");
+        assert_eq!(said(lock(&shelf).recall(dir.join("in/deep/b.txt"), false)), "3 f b.txt");
+        assert_eq!(ask("sees\n3"), "prompt");
+        lock(&shelf).allow("0");
+        assert_eq!((ask("sees\n3"), ask("may\n3")), ("granted".into(), "granted".into()));
+        // Places that are closed by now, and numbers that mean nothing.
+        assert_eq!(said(lock(&shelf).recall("/etc/hosts".into(), false)), "!SecurityError");
+        assert_eq!(ask("sees\n9"), "!InvalidStateError");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

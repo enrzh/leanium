@@ -193,6 +193,41 @@ fn a_page_has_the_files_that_the_user_gives_it() {
     }
 }
 
+/// What a page has put into a database is there for the next page of the site, which gets to read
+/// it when the user agrees.
+#[test]
+fn a_database_keeps_files_for_the_next_page() {
+    const DATABASE: &str = "globalThis.db = (f) => new Promise((done, fail) => { const r = indexedDB.open('d'); r.onerror = () => fail(r.error); r.onupgradeneeded = () => r.result.createObjectStore('s');
+        r.onsuccess = () => { const q = f(r.result.transaction('s', 'readwrite').objectStore('s')); q.onerror = () => fail(q.error); q.onsuccess = () => done(q.result); }; }); 0";
+    for page_processes in [false, true] {
+        let at = serve();
+        let mut t = Bench::new("keeps", page_processes);
+        t.open(&format!("{at}/"));
+        t.click(OPEN);
+        t.titled("1 a.txt one prompt");
+        t.b.eval(DATABASE);
+        t.b.eval("db((s) => s.put(file, 1)).then(() => file.isSameEntry(file)).then(say, (e) => say(e.name)); 0");
+        t.titled("2 true");
+        t.open(&format!("{at}/next"));
+        t.b.eval(DATABASE);
+        t.b.eval("db((s) => s.get(1)).then(async (f) => { file = f; return f.name + ' ' + await f.queryPermission() + ' ' + await f.getFile().catch((e) => e.name); }).then(say, (e) => say(e.name)); 0");
+        t.titled("1 a.txt prompt NotAllowedError");
+        // Without a click nobody is asked.
+        t.b.eval("w.onclick = go(async () => { const may = await file.requestPermission(); return may + ' ' + (may === 'granted' ? await (await file.getFile()).text() : ''); }); w.onclick(); 0");
+        t.titled("2 NotAllowedError");
+        t.click(WRITE);
+        t.asked_for(&format!("{at} wants to read \u{201c}a.txt\u{201d}"));
+        assert!(t.b.answer_permission(true));
+        t.titled("3 granted one");
+        // Another site has another database, and nothing of this.
+        let other = serve();
+        t.open(&format!("{other}/"));
+        t.b.eval(DATABASE);
+        t.b.eval("db((s) => s.get(1)).then((f) => say(String(f))); 0");
+        t.titled("1 undefined");
+    }
+}
+
 #[test]
 fn files_go_along_to_another_window() {
     for page_processes in [false, true] {

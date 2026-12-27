@@ -14,6 +14,8 @@
       if (window[name]) viewTypes[name] = window[name];
     }
     const errorTypes = { EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };
+    // Files and folders of the user. Only a database can have them.
+    const handles = [(h) => internals.handleParts(h), (p) => (the('FileSystemHandle'), internals.handleFrom(p))];
     // Interfaces that can be cloned: what they consist of, and back.
     const portable = {
       __proto__: null,
@@ -25,6 +27,8 @@
       DOMRectReadOnly: [(r) => [r.x, r.y, r.width, r.height], (p) => new (the('DOMRectReadOnly'))(...each(p))],
       DOMPoint: [(r) => [r.x, r.y, r.z, r.w], (p) => new (the('DOMPoint'))(...each(p))],
       DOMPointReadOnly: [(r) => [r.x, r.y, r.z, r.w], (p) => new (the('DOMPointReadOnly'))(...each(p))],
+      FileSystemFileHandle: handles,
+      FileSystemDirectoryHandle: handles,
       ImageData: [(i) => [i.data, i.width, i.height], (p) => new (the('ImageData'))(...each(p))],
     };
     const interfaceOf = (v) => {
@@ -61,7 +65,12 @@
       const special = (v, name) => {
         const entry = portable[name];
         if (entry === undefined || (entry === portable.Blob || entry === portable.File) && !internals.isBlob(v)) refuse(v);
+        if (entry === handles) {
+          if (mode === HERE) return keep(v, internals.handleAgain(v));
+          if (!out.keeps) refuse(v);
+        }
         const made = entry[0](v);
+        if (made === undefined) refuse(v);
         if (mode === OUT) {
           const c = keep(v, {});
           listPush(out.specials, [c, name, ...each(listMap(made, copy))]);
@@ -145,9 +154,9 @@
       const list = iterator in options ? options : options.transfer;
       return list == null ? [] : [...each(pageSequence(list))];
     };
-    // Turns a value into something the native serialiser takes.
-    const pack = (value, transfer) => {
-      const out = { size: 0, specials: [], buffers: [] };
+    // Turns a value into something the native serialiser takes. `keeps`: it is for a database.
+    const pack = (value, transfer, keeps = false) => {
+      const out = { size: 0, specials: [], buffers: [], keeps };
       const seen = new Map();
       const ports = [];
       for (const t of each(transfer)) {

@@ -80,6 +80,16 @@ pub(crate) fn wants_to_change_short(is_folder: bool) -> &'static str {
     if is_folder { ": change whole folder?" } else { Kind::Files.short() }
 }
 
+/// The same for one that the page has had before, and wants to read again.
+pub(crate) fn wants_to_see(name: &str, is_folder: bool) -> String {
+    let what = if is_folder { " wants to read everything in the folder" } else { " wants to read" };
+    format!("{what} \u{201c}{name}\u{201d}")
+}
+
+pub(crate) fn wants_to_see_short(is_folder: bool) -> &'static str {
+    if is_folder { ": read whole folder?" } else { ": read file?" }
+}
+
 /// What the user has said, the latest last. Whom he has not been asked about is not here.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Permissions(Vec<(String, Kind, bool)>);

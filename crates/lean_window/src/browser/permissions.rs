@@ -19,7 +19,7 @@ use lean_sys::Place;
 use super::asks::{Which, PATIENCE};
 use super::{Above, Browser, ACTIVATION};
 use crate::page::{PageId, Shared};
-use crate::permissions::{wants_to_change, wants_to_change_short, Kind};
+use crate::permissions::{wants_to_change, wants_to_change_short, wants_to_see, wants_to_see_short, Kind};
 use crate::ui;
 
 /// Most notifications in [`NOTICES_PER`], of all pages.
@@ -148,6 +148,8 @@ pub(super) struct About {
     /// As the user reads it.
     pub(super) name: String,
     pub(super) is_folder: bool,
+    /// The page is only to see it.
+    pub(super) sees: bool,
     pub(super) handle: String,
 }
 
@@ -159,12 +161,12 @@ pub(super) struct State(Vec<Instant>, Option<(Instant, usize)>, Option<(PageId, 
 impl Question {
     /// What the page wants, after its origin.
     fn wants(&self) -> String {
-        self.about.as_ref().map_or_else(|| self.kind.wants().to_owned(), |a| wants_to_change(&a.name, a.is_folder))
+        self.about.as_ref().map_or_else(|| self.kind.wants().to_owned(), |a| if a.sees { wants_to_see(&a.name, a.is_folder) } else { wants_to_change(&a.name, a.is_folder) })
     }
 
     /// The same where there is little room.
     fn wants_short(&self) -> &'static str {
-        self.about.as_ref().map_or_else(|| self.kind.short(), |a| wants_to_change_short(a.is_folder))
+        self.about.as_ref().map_or_else(|| self.kind.short(), |a| if a.sees { wants_to_see_short(a.is_folder) } else { wants_to_change_short(a.is_folder) })
     }
 }
 
@@ -465,7 +467,7 @@ impl Browser {
         self.toolbar_dirty = true;
         // That is for this file and this page only.
         if let Some(about) = &q.about {
-            let answer = self.let_change(q.page, &about.handle, allowed);
+            let answer = self.let_have(q.page, about, allowed);
             q.numbers.iter().for_each(|number| self.answer_wish(self.active, false, *number, Some(answer.clone())));
             return true;
         }

@@ -111,7 +111,17 @@ impl Browser {
             "open" => Choice::Open,
             "save" => Choice::Save,
             "folder" => Choice::Folder,
-            "allow" => return self.ask_to_change(index, page, (number, origin, rest), now),
+            "allow" => return self.ask_about(index, page, (number, origin, rest), false, now),
+            "show" => return self.ask_about(index, page, (number, origin, rest), true, now),
+            "keep" => return Some(self.keep_handle(page, &origin, rest)),
+            "take" => {
+                let found = self.store().shelved.get(&origin, rest);
+                let reply = match found {
+                    Some((path, is_folder)) => self.drawer(page).shelf.lock().unwrap_or_else(PoisonError::into_inner).recall(path, is_folder),
+                    None => Reply::Failed("NotFoundError", "the browser does not know this file any more"),
+                };
+                return reply.text();
+            }
             _ => {
                 // Before a dialog there is nothing to do anything with.
                 if self.handles.drawers.iter().all(|d| d.page != page) {
@@ -177,6 +187,24 @@ impl Browser {
         None
     }
 
+    /// The page has put one into a database, by a name of its own.
+    fn keep_handle(&mut self, page: PageId, origin: &str, words: &str) -> String {
+        let drawer = self.handles.drawers.iter().find(|d| d.page == page);
+        let place = words.split_once('\n').zip(drawer).and_then(|((handle, name), d)| {
+            let (path, is_folder) = d.shelf.lock().unwrap_or_else(PoisonError::into_inner).place(handle)?;
+            Some((name, path, is_folder))
+        });
+        let mut store = self.store();
+        let kept = place.is_some_and(|(name, path, is_folder)| store.shelved.put(origin, name, &path, is_folder));
+        if kept {
+            // A private window has it as long as it is open.
+            store.shelved.keep(self.shared.client.profile());
+            "+".into()
+        } else {
+            "-NotAllowedError:this cannot be kept".into()
+        }
+    }
+
     /// Whether the user has just done something in the page in front. It counts once.
     fn just_used(&mut self, index: usize, now: Instant) -> bool {
         let (front, since) = (index == self.active && self.in_front, self.in_front_since);
@@ -184,12 +212,17 @@ impl Browser {
         touched.is_some_and(|at| at >= since && now.saturating_duration_since(at) < ACTIVATION)
     }
 
-    fn ask_to_change(&mut self, index: usize, page: PageId, (number, origin, handle): (u32, String, &str), now: Instant) -> Option<String> {
+    /// Asks the user whether the page may change this, or only see it.
+    fn ask_about(&mut self, index: usize, page: PageId, (number, origin, handle): (u32, String, &str), sees: bool, now: Instant) -> Option<String> {
         let refused = || Some("-NotAllowedError:the page may not ask for this now".to_owned());
         let drawer = self.handles.drawers.iter_mut().find(|d| d.page == page);
         let Some(drawer) = drawer else { return refused() };
-        let about = drawer.shelf.lock().unwrap_or_else(PoisonError::into_inner).about(handle);
+        let (about, seen) = {
+            let shelf = drawer.shelf.lock().unwrap_or_else(PoisonError::into_inner);
+            (shelf.about(handle), shelf.sees(handle))
+        };
         let Some((name, is_folder, may)) = about else { return refused() };
+        let may = if sees { seen } else { may && seen };
         if may {
             return Some("+granted".into());
         }
@@ -206,16 +239,18 @@ impl Browser {
             let end = name.chars().rev().take(MAX_SHOWN / 2).collect::<Vec<_>>();
             name = name.chars().take(MAX_SHOWN / 2 - 1).chain(['\u{2026}']).chain(end.into_iter().rev()).collect();
         }
-        let question = Question { page, numbers: vec![number], kind: Kind::Files, origin, until: now + PATIENCE, since: None, about: Some(About { name, is_folder, handle: handle.to_owned() }) };
+        let question = Question { page, numbers: vec![number], kind: Kind::Files, origin, until: now + PATIENCE, since: None, about: Some(About { name, is_folder, sees, handle: handle.to_owned() }) };
         self.tabs.get_mut(index)?.wish = Some(question);
         self.toolbar_dirty = true;
         None
     }
 
-    /// The user has said whether the page may change this. Returns the answer for the page.
-    pub(super) fn let_change(&mut self, page: PageId, handle: &str, allowed: bool) -> String {
+    /// The user has said whether the page may change this, or see it. Returns the answer for the
+    /// page.
+    pub(super) fn let_have(&mut self, page: PageId, about: &About, allowed: bool) -> String {
         if allowed {
-            self.drawer(page).shelf.lock().unwrap_or_else(PoisonError::into_inner).allow(handle);
+            let mut shelf = self.drawer(page).shelf.lock().unwrap_or_else(PoisonError::into_inner);
+            if about.sees { shelf.wake(&about.handle) } else { shelf.allow(&about.handle) }
         }
         if allowed { "+granted".into() } else { "+denied".into() }
     }

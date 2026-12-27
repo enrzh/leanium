@@ -336,7 +336,7 @@
       return out;
     };
     const { pack, unpack } = work();
-    const freeze = (value) => lent.idbPack(0, pack(value, []).plain);
+    const freeze = (value) => lent.idbPack(0, pack(value, [], true).plain);
     const thaw = (bytes) => unpack(lent.idbUnpack(0, bytes), []);
 
     // ----- databases -----

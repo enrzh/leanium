@@ -1466,6 +1466,8 @@ fn main() -> ExitCode {
         }
         let client = Client::new(ClientConfig { profile: Some(profile), ..ClientConfig::default() });
         let done = lean_shell::clear_data(&client, ClearWhat::All, None);
+        // They were in the databases.
+        let _ = client.profile().remove_own(lean_window::SHELVED);
         client.profile().flush();
         return match done {
             Ok(()) => ExitCode::SUCCESS,

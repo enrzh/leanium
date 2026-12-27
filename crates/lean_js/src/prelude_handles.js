@@ -2,7 +2,8 @@
 
   // Script knows each by a number that the browser has given it for one that the user has chosen,
   // or for one in such a folder. The browser does all there is to do, and says what came of it:
-  // see handles.rs in lean_window for the words. Nothing of this is kept beyond the page.
+  // see handles.rs in lean_window for the words. In a database there is only a name that is made up
+  // here; what it stands for, and whether the page gets to see that again, is up to the browser.
   section('FileSystemHandle FileSystemFileHandle FileSystemDirectoryHandle FileSystemWritableFileStream '
     + 'showOpenFilePicker showSaveFilePicker showDirectoryPicker', () => {
     // Bytes that go to the browser at once, and most wishes that wait there.
@@ -41,6 +42,44 @@
       facts.set(handle, { id: apply(cut, line, [0, first]), isFolder, name: apply(cut, line, [first + 3]) });
       return handle;
     };
+    // What a number is to be had for: one from a database has none before it is used.
+    const idOf = async (handle) => {
+      const its = factsOf(handle);
+      if (its.id === '') {
+        const line = await ask(`take\n${its.token}`);
+        its.id = apply(cut, line, [0, apply(indexOf, line, [' '])]);
+      }
+      return its.id;
+    };
+    const shelve = async ({ id, token }) => {
+      try {
+        await ask(`keep\n${id}\n${token}`);
+      } catch {
+        // It is not there the next time.
+      }
+    };
+    // For databases: a name for it and what script sees of it; undefined if it is none.
+    internals.handleParts = (handle) => {
+      const its = facts.get(handle);
+      if (its === undefined) return undefined;
+      if (its.token === undefined) {
+        its.token = the('crypto').randomUUID();
+        shelve(its);
+      }
+      return [its.token, its.name, its.isFolder];
+    };
+    internals.handleFrom = ({ 0: token, 1: name, 2: isFolder }) => {
+      const handle = new (isFolder ? FileSystemDirectoryHandle : FileSystemFileHandle)(only);
+      facts.set(handle, { id: '', isFolder, name, token });
+      return handle;
+    };
+    // Another one for the same.
+    internals.handleAgain = (handle) => {
+      const its = factsOf(handle);
+      const again = new (its.isFolder ? FileSystemDirectoryHandle : FileSystemFileHandle)(only);
+      facts.set(again, its);
+      return again;
+    };
     const handlesOf = (text) => (text === '' ? [] : listMap(parted(text, '\n'), handleOf));
     const fileName = (name) => {
       name = `${name}`;
@@ -52,11 +91,17 @@
       if (`${mode}` !== 'read' && `${mode}` !== 'readwrite') throw new TypeError(`'${mode}' is not a mode`);
       return `${mode}`;
     };
-    const now = async (handle) => ask(`may\n${factsOf(handle).id}`);
+    const now = async (handle) => ask(`may\n${await idOf(handle)}`);
+    // Whether it may be read: only one from a database may not.
+    const seen = async (handle) => (factsOf(handle).token === undefined ? 'granted' : ask(`sees\n${await idOf(handle)}`));
+    const mayRead = async (handle) => {
+      const before = await seen(handle);
+      return before === 'prompt' ? ask(`show\n${await idOf(handle)}`) : before;
+    };
     // Asks the user if he has not said yes before.
     const mayWrite = async (handle) => {
       const before = await now(handle);
-      return before === 'prompt' ? ask(`allow\n${factsOf(handle).id}`) : before;
+      return before === 'prompt' ? ask(`allow\n${await idOf(handle)}`) : before;
     };
     const needWrite = async (handle) => {
       if (await mayWrite(handle) !== 'granted') throw new DOMException('the user does not allow it', 'NotAllowedError');
@@ -66,9 +111,11 @@
       constructor(key) { guardHeir(key); }
       get kind() { return factsOf(this).isFolder ? 'directory' : 'file'; }
       get name() { return factsOf(this).name; }
-      async isSameEntry(other) { return factsOf(this).id === factsOf(other).id; }
-      async queryPermission(options = undefined) { return modeOf(options) === 'read' ? 'granted' : now(this); }
-      async requestPermission(options = undefined) { return modeOf(options) === 'read' ? 'granted' : mayWrite(this); }
+      async isSameEntry(other) {
+        return factsOf(this) === factsOf(other) || await idOf(this) === await idOf(other);
+      }
+      async queryPermission(options = undefined) { return modeOf(options) === 'read' ? seen(this) : now(this); }
+      async requestPermission(options = undefined) { return modeOf(options) === 'read' ? mayRead(this) : mayWrite(this); }
     }
     tag(FileSystemHandle);
 
@@ -78,7 +125,8 @@
         super(heir);
       }
       async getFile() {
-        const { id, name } = factsOf(this);
+        const { name } = factsOf(this);
+        const id = await idOf(this);
         const { 0: numbers, 1: type } = parted(await ask(`file\n${id}`), '\n');
         const { 0: file, 1: size, 2: lastModified } = parted(numbers, ' ');
         return new (the('File'))(only, name, { file: [+file, 0, +size], type, lastModified: +lastModified });
@@ -86,7 +134,7 @@
       async createWritable(options = undefined) {
         const keep = !!options?.keepExistingData;
         await needWrite(this);
-        const swap = await ask(`start\n${factsOf(this).id}\n${keep ? 1 : 0}`);
+        const swap = await ask(`start\n${await idOf(this)}\n${keep ? 1 : 0}`);
         return new FileSystemWritableFileStream(only, { swap, at: 0 });
       }
     }
@@ -94,7 +142,7 @@
 
     // The names after each other, so that a large folder is not in memory at once.
     async function* walk(handle, give) {
-      const { id } = factsOf(handle);
+      const id = await idOf(handle);
       let last = '';
       for (;;) {
         const some = handlesOf(await ask(`list\n${id}\n${last}`));
@@ -104,9 +152,9 @@
       }
     }
     const child = async (handle, kind, name, options) => {
-      const { id } = factsOf(handle);
       name = fileName(name);
       const create = !!options?.create;
+      const id = await idOf(handle);
       const get = (make) => ask(`child\n${id}\n${kind}${make}\n${name}`);
       if (!create) return handleOf(await get(0));
       try {
@@ -128,13 +176,13 @@
       async getFileHandle(name, options = undefined) { return child(this, 'f', name, options); }
       async getDirectoryHandle(name, options = undefined) { return child(this, 'd', name, options); }
       async removeEntry(name, options = undefined) {
-        const { id } = factsOf(this);
         name = fileName(name);
+        const id = await idOf(this);
         await needWrite(this);
         await ask(`remove\n${id}\n${options?.recursive ? 1 : 0}\n${name}`);
       }
       async resolve(other) {
-        const answer = await ask(`where\n${factsOf(this).id}\n${factsOf(other).id}`);
+        const answer = await ask(`where\n${await idOf(this)}\n${await idOf(other)}`);
         return answer === '' ? null : answer === '.' ? [] : parted(apply(cut, answer, [2]), '/');
       }
     }

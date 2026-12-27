@@ -70,6 +70,7 @@ pub mod script;
 pub mod sealed;
 pub mod scroll;
 mod settings;
+mod shelved;
 pub mod stand_ins;
 pub mod stats;
 pub mod streams;
@@ -90,6 +91,7 @@ pub use browser::{Answer, Authenticator, Browser, Checker, Chooser, FolderChoose
 pub use clipboard::{keep_inside, Pasteboard};
 pub use keep::Recovery;
 pub use passwords::FILE as PASSWORDS;
+pub use shelved::FILE as SHELVED;
 pub use placement::Placement;
 pub use settings::PAGE_PROCESSES;
 pub use lifecycle::{Return, TabState};

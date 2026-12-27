@@ -12,6 +12,7 @@ use crate::pages::{data_url, escape, STYLE};
 use crate::passwords::Passwords;
 use crate::recover::Saved;
 use crate::permissions::Permissions;
+use crate::shelved::Shelved;
 use crate::updates::Updates;
 use crate::visits::Visits;
 use crate::zoom::Zooms;
@@ -107,6 +108,7 @@ pub(crate) struct Store {
     pub visits: Visits,
     pub zooms: Zooms,
     pub permissions: Permissions,
+    pub shelved: Shelved,
     pub passwords: Passwords,
     pub filters: Arc<Filters>,
     /// None if this program cannot have any.
@@ -137,6 +139,7 @@ impl Store {
             visits: Visits::load(profile),
             zooms: Zooms::load(profile),
             permissions: Permissions::load(profile),
+            shelved: Shelved::load(profile),
             passwords: Passwords::load(profile),
             filters: Filters::of(profile),
             updates: Updates::of(profile),

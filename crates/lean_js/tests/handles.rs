@@ -96,6 +96,36 @@ fn a_file_is_chosen_read_and_written() {
 }
 
 #[test]
+fn a_database_keeps_a_handle() {
+    let mut p = Page::new();
+    p.click();
+    p.run("tell(showOpenFilePicker())");
+    p.answer("open\n0", "+0 f a.txt");
+    // Only a database: a message or an entry of the history does not.
+    p.run("[a] = said[0]; said = []; for (const f of [() => structuredClone(a, { transfer: [new ArrayBuffer(1)] }), () => postMessage(a), () => history.pushState(a, '')]) try { f(); said.push('no') } catch (e) { said.push(e.name) }");
+    check(&mut p.0, &[("said.join()", "DataCloneError,DataCloneError,DataCloneError")]);
+    p.run(
+        "said = []; tell(new Promise((done, fail) => { const r = indexedDB.open('d'); r.onerror = () => fail(r.error); r.onupgradeneeded = () => r.result.createObjectStore('s'); r.onsuccess = () => {
+            const t = r.result.transaction('s', 'readwrite'); t.onabort = () => fail(t.error); const s = t.objectStore('s');
+            s.put({ files: [a] }, 1); s.get(1).onsuccess = (e) => { b = e.target.result.files[0]; }; t.oncomplete = () => done(b.name + b.kind + (b instanceof FileSystemFileHandle) + (a === b)); } }))",
+    );
+    let (number, words) = p.1 .0.borrow_mut().remove(0);
+    let name = words.strip_prefix("keep\n0\n").unwrap_or_else(|| panic!("{words}")).to_owned();
+    p.0.permission_answered(number, Some("+"));
+    p.0.run_until_idle(Duration::from_millis(200));
+    check(&mut p.0, &[("said.join()", "a.txtfiletruefalse")]);
+    // It gets a number when it is used, and is read when the user agrees.
+    p.run("said = []; tell(b.requestPermission()); tell(b.isSameEntry(b))");
+    p.answer(&format!("take\n{name}"), "+5 f a.txt");
+    p.answer("sees\n5", "+prompt");
+    p.answer("show\n5", "+granted");
+    check(&mut p.0, &[("said.join()", "true,granted")]);
+    p.run("said = []; tell(b.getFile())");
+    p.answer("file\n5", "-NotAllowedError:no");
+    check(&mut p.0, &[("said.join()", "NotAllowedError")]);
+}
+
+#[test]
 fn a_folder_is_walked() {
     let mut p = Page::new();
     p.click();
