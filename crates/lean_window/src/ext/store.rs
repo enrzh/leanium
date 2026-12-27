@@ -304,9 +304,10 @@ impl Extensions {
         Some(says)
     }
 
-    /// What an extension has stored.
+    /// What an extension has stored: nothing that can be read if there is something else.
     pub fn stored(profile: &Profile, id: &str) -> Option<String> {
-        String::from_utf8(profile.read_own(id, MAX_STORED)?).ok()
+        let text = profile.read_own(id, MAX_STORED).and_then(|t| String::from_utf8(t).ok());
+        text.or_else(|| profile.has_own(id).then(String::new))
     }
 
     /// The part of `about:settings`.

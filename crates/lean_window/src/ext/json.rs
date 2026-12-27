@@ -29,6 +29,20 @@ impl Json {
         Reader { bytes: text.as_bytes(), text, at: 0, left: MAX_VALUES, comments: false }.whole()
     }
 
+    /// The same for a text of our own, which may have so many values.
+    pub fn parse_own(text: &str, most: usize) -> Option<Json> {
+        Reader { bytes: text.as_bytes(), text, at: 0, left: most, comments: false }.whole()
+    }
+
+    /// How many values it consists of, as they are counted when it is read.
+    pub fn count(&self) -> usize {
+        1 + match self {
+            Json::List(all) => all.iter().map(Json::count).sum(),
+            Json::Object(all) => all.iter().map(|(_, v)| v.count()).sum(),
+            _ => 0,
+        }
+    }
+
     /// The same for a manifest, which may have comments that begin with `//`.
     pub fn parse_with_comments(text: &str) -> Option<Json> {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);

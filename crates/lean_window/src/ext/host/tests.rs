@@ -140,3 +140,41 @@ fn a_port_ends_with_its_page() {
     s.h.gone(50);
     assert!(matches!(&s.sent()[..], [(99, t)] if t.contains("close")));
 }
+
+#[test]
+fn what_is_stored_can_be_read_again() {
+    let e = extension("many", ALL);
+    let mut s = set(&e);
+    let zeros = format!("[{}0]", "0,".repeat(99_999));
+    for key in ["a", "b", "c"] {
+        s.page(&format!(r#"{{"do":"call","n":1,"name":"storage.local.set","args":[{{"{key}":{zeros}}}]}}"#));
+        let sent = s.sent();
+        assert!(!sent[0].1.contains("quota"), "{key}: {}", &sent[0].1[..80.min(sent[0].1.len())]);
+    }
+    let text = s.h.unwritten(s.now, true).remove(0).1;
+    let now = s.now;
+    let begin = |text: &str| {
+        let mut h = Host::new(false);
+        h.set_extensions(vec![e.clone()], now, |_| Some(text.to_owned()));
+        h
+    };
+    let mut again = begin(&text);
+    assert_eq!(again.states[X].areas[0].keys().collect::<Vec<_>>(), ["a", "b", "c"]);
+    assert_eq!(again.states[X].areas[0]["c"].2, 100_001);
+    assert!(again.unwritten(s.now, true).is_empty());
+
+    // Nor is a file written over that cannot be read, or the extension told that it is new.
+    let mut broken = begin(r#"{"local":"#);
+    assert!(broken.unwritten(s.now, true).is_empty());
+    let mut new = Host::new(false);
+    new.set_extensions(vec![e.clone()], s.now, |_| None);
+    assert_eq!(new.unwritten(s.now, true).len(), 1);
+
+    // More than can be read again is not taken.
+    for i in 0..12 {
+        s.page(&format!(r#"{{"do":"call","n":1,"name":"storage.local.set","args":[{{"k{i}":{zeros}}}]}}"#));
+    }
+    assert!(s.sent().last().unwrap().1.contains("too many values"));
+    let text = s.h.unwritten(s.now, true).remove(0).1;
+    assert_eq!(begin(&text).states[X].areas[0].len(), 9);
+}

@@ -24,6 +24,12 @@ impl Profile {
         }
     }
 
+    /// Whether there is something under that name, even if [`read_own`](Self::read_own) finds nothing.
+    pub fn has_own(&self, name: &str) -> bool {
+        let Some((dir, file)) = self.st().dir.as_ref().zip(file(name).ok()) else { return false };
+        dir.join(file).exists()
+    }
+
     /// Keeps `bytes` under `name` in the profile directory, in place of what
     /// was there. The write is atomic and not forced to the device.
     ///

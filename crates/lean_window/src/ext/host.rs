@@ -28,6 +28,9 @@ const WRITES: Duration = Duration::from_secs(2);
 const LEAST_ALARM: Duration = Duration::from_secs(30);
 /// Bytes that an extension may store in an area, and with `unlimitedStorage`.
 const MAX_AREA: (usize, usize) = (10 << 20, 64 << 20);
+/// Values that an extension may store in an area, so that they can be read again. A set of
+/// numbers is as good as one text for this, but not for memory.
+const MAX_KEPT: usize = 1_000_000;
 /// Longest text that goes to a page: `lean_ipc::act::MAX_PASTE`.
 const MAX_TEXT: usize = 1 << 20;
 /// Most messages that wait for a page to be ready, answers, ports, alarms and entries.
@@ -128,7 +131,7 @@ struct Alarm {
     every: Option<Duration>,
 }
 
-type Area = BTreeMap<String, (Json, usize)>;
+type Area = BTreeMap<String, (Json, usize, usize)>;
 
 #[derive(Default)]
 struct State {
@@ -237,11 +240,13 @@ impl Host {
                 continue;
             }
             let mut state = State::default();
-            let kept = stored(&e.id).and_then(|t| Json::parse(&t));
+            let kept = stored(&e.id);
+            // What is there and cannot be read is not written over.
             let is_new = kept.is_none();
+            let kept = kept.and_then(|t| Json::parse_own(&t, 2 * MAX_KEPT + 3));
             for (area, name) in state.areas.iter_mut().zip(AREAS).take(2) {
                 for (key, value) in kept.iter().filter_map(|k| k.get(name)).flat_map(Json::members) {
-                    area.insert(key.clone(), (value.clone(), key.len() + value.write().len()));
+                    area.insert(key.clone(), (value.clone(), key.len() + value.write().len(), value.count()));
                 }
             }
             state.unwritten = is_new.then(|| now + WRITES);
@@ -943,8 +948,13 @@ impl Host {
                 if new.iter().fold(kept, |sum, w| sum.saturating_add(w.2)) > most {
                     return Err("QUOTA_BYTES quota exceeded".into());
                 }
+                let kept: usize = there.iter().filter(|(n, _)| !new.iter().any(|w| w.0 == **n)).map(|(_, v)| v.2).sum();
+                if at < 2 && new.iter().fold(kept, |sum, w| sum.saturating_add(w.1.count())) > MAX_KEPT {
+                    return Err("QUOTA_BYTES quota exceeded: too many values".into());
+                }
                 for (name, value, size) in new {
-                    let old = there.insert(name.clone(), (value.clone(), size)).map(|o| o.0);
+                    let count = value.count();
+                    let old = there.insert(name.clone(), (value.clone(), size, count)).map(|o| o.0);
                     if old.as_ref() != Some(&value) {
                         changes.push((name, old, Some(value)));
                     }
@@ -952,7 +962,7 @@ impl Host {
             }
             "remove" => {
                 for (name, _) in names.unwrap_or_default() {
-                    if let Some((old, _)) = there.remove(&name) {
+                    if let Some((old, ..)) = there.remove(&name) {
                         changes.push((name, Some(old), None));
                     }
                 }
