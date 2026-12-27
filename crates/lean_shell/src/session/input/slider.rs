@@ -11,6 +11,8 @@ pub(super) struct Sliding {
     node: NodeId,
     /// Its value when the button went down.
     before: String,
+    /// Horizontal offset from the thumb centre, set on the first pointer sample.
+    grab: Option<f32>,
 }
 
 fn number(text: &str) -> Option<f64> {
@@ -141,7 +143,11 @@ impl PageSession<'_> {
             return false;
         }
         let before = self.engine.doc(|d| forms::value(d, node));
-        self.input.sliding = Some(Sliding { node, before });
+        self.input.sliding = Some(Sliding {
+            node,
+            before,
+            grab: None,
+        });
         true
     }
 
@@ -152,14 +158,45 @@ impl PageSession<'_> {
             self.input.sliding = None;
             return false;
         }
-        let (Some((scale, _)), Some((r, fixed))) = (self.slider(node), self.rect_of(node)) else { return true };
-        let scroll = if fixed { 0.0 } else { self.scroll().0 };
-        let width = {
-            let view = self.view.borrow();
-            let thumb = view.styles.as_ref().and_then(|s| s.control_parts(node)[1]);
-            lean_layout::slider_thumb_width(thumb.map(|s| &**s), r.width)
+        let (Some((scale, now)), Some((r, fixed))) = (self.slider(node), self.rect_of(node)) else {
+            return true;
         };
-        let part = (self.input.point.0 + scroll - r.x - width / 2.0) / (r.width - width).max(1.0);
+        let (sx, sy) = if fixed { (0.0, 0.0) } else { self.scroll() };
+        let (width, height) = {
+            let view = self.view.borrow();
+            let thumb = view
+                .styles
+                .as_ref()
+                .and_then(|s| s.control_parts(node)[1])
+                .map(|s| &**s);
+            let width = lean_layout::slider_thumb_width(thumb, r.width);
+            let height = lean_layout::slider_thumb_height(thumb, r.height);
+            let hidden = thumb.is_some_and(|s| s.layout.display == lean_style::Display::None);
+            (width, if hidden { 0.0 } else { height })
+        };
+        let travel = r.width - width;
+        if travel <= 0.0 || scale.most <= scale.least {
+            return true;
+        }
+        let x = self.input.point.0 + sx - r.x - width / 2.0;
+        let y = self.input.point.1 + sy - r.y - r.height / 2.0;
+        let Some(sliding) = self.input.sliding.as_mut() else {
+            return false;
+        };
+        let grab = if let Some(grab) = sliding.grab {
+            grab
+        } else {
+            let offset = x - travel * ((now - scale.least) / (scale.most - scale.least)) as f32;
+            if width > 0.0 && height > 0.0 && offset.abs() <= width / 2.0 && y.abs() <= height / 2.0
+            {
+                // Even with step=any, a press alone must never round the value.
+                sliding.grab = Some(offset);
+                return true;
+            }
+            sliding.grab = Some(0.0);
+            0.0
+        };
+        let part = (x - grab) / travel;
         let part = f64::from(part.clamp(0.0, 1.0));
         self.slide(node, scale.least * (1.0 - part) + scale.most * part);
         true
@@ -167,7 +204,9 @@ impl PageSession<'_> {
 
     /// The button came up.
     pub(super) fn end_slide(&mut self) {
-        let Some(Sliding { node, before }) = self.input.sliding.take() else { return };
+        let Some(Sliding { node, before, .. }) = self.input.sliding.take() else {
+            return;
+        };
         if self.slider(node).is_some() && self.engine.doc(|d| forms::value(d, node)) != before {
             self.slid(node);
         }

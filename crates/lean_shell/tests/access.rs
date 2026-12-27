@@ -446,9 +446,12 @@ fn viewport_scrollbar_prefers_body_and_falls_back_to_root() {
 fn pointer_follows_a_custom_thumb() {
     with(
         "<style>*{margin:0}input{appearance:none;width:200px;height:20px;display:block}
-        ::-webkit-slider-thumb{width:40px;background:red}</style><input id=s type=range>",
+        ::-webkit-slider-thumb{width:40px;background:red}</style><input id=s type=range value=50>",
         |p| {
             for (kind, x, value) in [
+                (MouseKind::Down(0), 116.0, "50"),
+                (MouseKind::Move, 132.0, "60"),
+                (MouseKind::Up(0), 132.0, "60"),
                 (MouseKind::Down(0), 20.0, "0"),
                 (MouseKind::Move, 60.0, "25"),
                 (MouseKind::Move, 180.0, "100"),

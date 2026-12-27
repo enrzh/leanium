@@ -810,7 +810,11 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
         BorderSpacing(v) => pair(px(v.x), px(v.y));
         BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius
         | BorderBottomLeftRadius(v) => pair(length(&v.x), length(&v.y));
-        TransformOrigin | ObjectPosition(v) => position(&v);
+        ObjectPosition(v) => position(&v);
+        TransformOrigin(v) => {
+            let xy = format!("{} {}", length(&v.x), length(&v.y));
+            if v.z == 0.0 { xy } else { format!("{xy} {}", px(v.z)) }
+        };
         BackgroundPosition | MaskPosition(v) => match &*v {
             [] => "0% 0%".into(),
             v => all(v, ", ", position),

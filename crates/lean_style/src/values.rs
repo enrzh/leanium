@@ -1521,7 +1521,53 @@ pub struct CornerRadius {
     pub y: LengthPercentage,
 }
 
-/// A 2D position: `background-position`, `object-position`, `transform-origin`.
+/// The pivot of a transform, including the optional depth in CSS pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Position3D {
+    /// From the left.
+    pub x: LengthPercentage,
+    /// From the top.
+    pub y: LengthPercentage,
+    /// Towards the viewer.
+    pub z: f32,
+}
+
+/// Shared transform origin. The usual centre needs no allocation.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pivot(pub(crate) Option<Rc<Position3D>>);
+
+impl Pivot {
+    const CENTER: &'static Position3D = &Position3D {
+        x: LengthPercentage::Percent(0.5),
+        y: LengthPercentage::Percent(0.5),
+        z: 0.0,
+    };
+
+    pub(crate) fn new(p: Position3D) -> Self {
+        Self((&p != Self::CENTER).then(|| Rc::new(p)))
+    }
+}
+
+impl Deref for Pivot {
+    type Target = Position3D;
+
+    fn deref(&self) -> &Position3D {
+        self.0.as_deref().unwrap_or(Self::CENTER)
+    }
+}
+
+impl Field for Pivot {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        (**self).feed(h)
+    }
+    fn heap(&self) -> usize {
+        self.0
+            .as_ref()
+            .map_or(0, |p| 16 + size_of::<Position3D>() + p.heap())
+    }
+}
+
+/// A 2D position for `background-position` and `object-position`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Position2D {
     /// From the left.
@@ -2117,6 +2163,7 @@ struct_fields! {
     BorderSpacing { x, y }
     CornerRadius { x, y }
     Position2D { x, y }
+    Position3D { x, y, z }
     Shadow { x, y, blur, spread, color, inset }
     AspectRatio { auto, ratio }
     ClipRect { top, right, bottom, left }

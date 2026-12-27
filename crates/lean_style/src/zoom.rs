@@ -454,7 +454,12 @@ fn rare(r: &mut RareStyle, z: f32) {
     r.mask_size.zoom(z);
     r.translate.zoom(z);
     r.transform.zoom(z);
-    r.transform_origin.zoom(z);
+    if let Some(p) = &mut r.transform_origin.0 {
+        let p = Rc::make_mut(p);
+        p.x.zoom(z);
+        p.y.zoom(z);
+        p.z.zoom(z);
+    }
     r.box_shadow.zoom(z);
     line(&mut r.outline_width, z);
     r.outline_offset.zoom(z);

@@ -2134,10 +2134,10 @@ fn any_position(input: &mut Parser, cx: &Cx, counts: &[usize]) -> Res<Position2D
     })
 }
 
-pub(crate) fn transform_origin(input: &mut Parser, cx: &Cx) -> Res<Position2D> {
+pub(crate) fn transform_origin(input: &mut Parser, cx: &Cx) -> Res<Position3D> {
     // A third value (z) would be read as a third position part, so look for
     // that first.
-    let with_z = |input: &mut Parser| -> Res<Position2D> {
+    let with_z = |input: &mut Parser| -> Res<Position3D> {
         let one = |i: &mut Parser| -> Res<(Option<bool>, LengthPercentage)> {
             let side = try_ident(i, |s| match () {
                 _ if s.eq_ignore_ascii_case("left") => Some((Some(true), 0.0)),
@@ -2153,18 +2153,19 @@ pub(crate) fn transform_origin(input: &mut Parser, cx: &Cx) -> Res<Position2D> {
             }
         };
         let (a, b) = (one(input)?, one(input)?);
-        length(input, cx)?;
+        let z = length(input, cx)?;
         input.expect_exhausted()?;
         match (a.0, b.0) {
             (Some(false), Some(false)) | (Some(true), Some(true)) => err(),
-            (Some(false), _) | (_, Some(true)) => Ok(Position2D { x: b.1, y: a.1 }),
-            _ => Ok(Position2D { x: a.1, y: b.1 }),
+            (Some(false), _) | (_, Some(true)) => Ok(Position3D { x: b.1, y: a.1, z }),
+            _ => Ok(Position3D { x: a.1, y: b.1, z }),
         }
     };
     if let Ok(p) = input.try_parse(with_z) {
         return Ok(p);
     }
-    any_position(input, cx, &[1, 2])
+    let Position2D { x, y } = any_position(input, cx, &[1, 2])?;
+    Ok(Position3D { x, y, z: 0.0 })
 }
 
 fn shadow(input: &mut Parser, cx: &Cx, is_box: bool) -> Res<Shadow> {

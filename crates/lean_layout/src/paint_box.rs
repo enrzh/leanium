@@ -161,6 +161,14 @@ pub fn slider_thumb_width(thumb: Option<&ComputedStyle>, width: f32) -> f32 {
         .clamp(0.0, 100000.0)
 }
 
+/// Height of the slider thumb in CSS pixels, shared with pointer input.
+pub fn slider_thumb_height(thumb: Option<&ComputedStyle>, height: f32) -> f32 {
+    thumb
+        .and_then(|s| s.layout.height.resolve(height))
+        .unwrap_or(16.0)
+        .clamp(0.0, 100000.0)
+}
+
 impl Painter<'_> {
     /// Shadows, background and border of a box at `r`.
     pub fn decorate(&mut self, id: u32, r: Rect, ends: Ends) {
@@ -655,45 +663,71 @@ impl Painter<'_> {
                     .clamp(0.0, 100000.0);
                 let bar = Rect::new(r.x, mid - height / 2.0, r.width, height);
                 let round = CornerRadii::uniform(height.min(8.0) / 2.0);
-                let mut part = |index: u32, knob: bool, area: Rect, corners, fallback| {
+                // The progress value belongs to the bar. Range parts are siblings.
+                let bar_opacity = if range {
+                    1.0
+                } else {
+                    track.map_or(1.0, |s| s.rare.opacity)
+                };
+                if bar_opacity <= 0.0
+                    || !range
+                        && track.is_some_and(|s| s.layout.display == lean_style::Display::None)
+                {
+                    return;
+                }
+                if bar_opacity < 1.0 {
+                    self.list.push_opacity(bar_opacity);
+                }
+                let part = |painter: &mut Self, slot: usize, area: Rect, corners, fallback| {
+                    let Some(&index) = c.parts.get(slot) else {
+                        return;
+                    };
                     if area.width <= 0.0 || area.height <= 0.0 {
                         return;
                     }
-                    if let Some(s) = styles.get(index as usize) {
-                        if s.layout.display == lean_style::Display::None {
-                            return;
-                        }
-                        // The thumb can opt out independently. A cursor-only
-                        // rule also computes to the initial appearance (none).
-                        let custom = if knob {
+                    let style = styles.get(index as usize);
+                    let opacity = style
+                        .filter(|_| range || slot == 1)
+                        .map_or(1.0, |s| s.rare.opacity);
+                    if opacity <= 0.0
+                        || style.is_some_and(|s| s.layout.display == lean_style::Display::None)
+                    {
+                        return;
+                    }
+                    if opacity < 1.0 {
+                        painter.list.push_opacity(opacity);
+                    }
+                    // A cursor-only rule also computes to the initial appearance (none).
+                    let custom = style.is_some_and(|s| {
+                        if range && slot == 1 {
                             s.rare.appearance == Appearance::None
                                 && (!native || !crate::inline::plain(s))
                         } else {
                             !native
-                        };
-                        if custom {
-                            self.decorate_style(id, index, area, WHOLE, Some(r.width));
-                            return;
                         }
-                    } else if !native {
-                        return;
+                    });
+                    if custom {
+                        painter.decorate_style(id, index, area, WHOLE, Some(r.width));
+                    } else if native {
+                        painter.list.fill_rounded_rect(area, corners, fallback);
                     }
-                    self.list.fill_rounded_rect(area, corners, fallback);
+                    if opacity < 1.0 {
+                        painter.list.pop_layer();
+                    }
                 };
-                part(c.parts[0], false, bar, round, rail);
+                part(self, 0, bar, round, rail);
                 if range {
                     let w = slider_thumb_width(thumb, r.width);
-                    let h = thumb
-                        .and_then(|s| s.layout.height.resolve(r.height))
-                        .unwrap_or(16.0)
-                        .clamp(0.0, 100000.0);
+                    let h = slider_thumb_height(thumb, r.height);
                     let left = r.x + (r.width - w).max(0.0) * v;
                     if native && track.is_none() {
                         let done = Rect::new(bar.x, bar.y, left + w / 2.0 - bar.x, height);
-                        part(NONE, false, done, round, accent);
+                        if done.width > 0.0 && height > 0.0 {
+                            self.list.fill_rounded_rect(done, round, accent);
+                        }
                     }
                     let knob = Rect::new(left, mid - h / 2.0, w, h);
-                    part(c.parts[1], true, knob, CornerRadii::uniform(8.0), accent);
+                    part(self, 1, knob, CornerRadii::uniform(8.0), accent);
                 } else {
                     let done = Rect::new(bar.x, bar.y, bar.width * v, height);
                     let fill = if c.kind == ControlKind::Meter {
@@ -701,7 +735,10 @@ impl Painter<'_> {
                     } else {
                         accent
                     };
-                    part(c.parts[1], false, done, round, fill);
+                    part(self, 1, done, round, fill);
+                    if bar_opacity < 1.0 {
+                        self.list.pop_layer();
+                    }
                 }
             }
             ControlKind::Color => {
