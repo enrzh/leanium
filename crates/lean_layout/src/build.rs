@@ -1809,10 +1809,11 @@ impl<'a> Builder<'a> {
             return NONE;
         }
         self.place(Class::Inline);
+        let mask = letters::mask(&self.styles[style as usize]);
         let Some(buf) = self.buf() else { return NONE };
         let start = buf.text.len();
         let changed;
-        let text = match (letters::mask(&self.styles[style as usize]), st.text_transform) {
+        let text = match (mask, st.text_transform) {
             (Some(mask), _) => {
                 changed = letters::masked(text, mask, !collapses(ws));
                 &changed

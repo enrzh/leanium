@@ -1376,7 +1376,7 @@ impl Engine<'_> {
                                 let st = self.st(id);
                                 let rtl = st.text.direction == Direction::Rtl;
                                 let (l, r) = fl.line_room(cx, cx + cw);
-                                alone(align_last(st), rtl, l, r)
+                                self::alone(align_last(st), rtl, l, r)
                             }
                             false => cx,
                         };
