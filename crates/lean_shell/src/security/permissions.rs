@@ -25,6 +25,11 @@ pub struct WantsPermission {
 impl PageSecurity {
     /// The origin by which the document may ask for this, if it may.
     pub(crate) fn asks_as(&self, ask: &PermissionAsk) -> Option<String> {
+        if let PermissionAsk::Pointer(_) = ask {
+            // Nothing is told or taken, so any page may ask, also one without a name.
+            let boxed = self.policies().iter().any(|p| p.sandboxes("allow-pointer-lock"));
+            return (!boxed).then(|| self.origin().to_string());
+        }
         let (reads, writes) = self.allows_clipboard();
         let allowed = match ask {
             PermissionAsk::ReadClipboard => reads,
@@ -56,6 +61,18 @@ impl Judge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn any_page_may_hold_the_pointer() {
+        let of = |url: &str, policy: &str| {
+            let headers = [("Content-Security-Policy".to_owned(), policy.to_owned())];
+            let page = PageSecurity::new(&lean_style::Url::parse(url).unwrap(), &headers, None);
+            page.asks_as(&PermissionAsk::Pointer(None)).is_some()
+        };
+        for url in ["https://a.test/", "http://a.test/", "data:text/html,x"] {
+            assert!(of(url, "img-src *") && of(url, "sandbox allow-pointer-lock") && !of(url, "sandbox allow-scripts"), "{url}");
+        }
+    }
 
     #[test]
     fn only_a_page_with_a_name_may_ask() {

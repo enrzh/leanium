@@ -78,6 +78,7 @@ mod pictures;
 mod playlists;
 mod pipeline;
 mod places;
+mod range_rects;
 pub mod prints;
 mod pseudo_values;
 mod pool;

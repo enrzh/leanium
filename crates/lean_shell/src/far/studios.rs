@@ -449,7 +449,12 @@ mod tests {
         }
         assert!(opened && lean_sys::capture::live(JOB).camera);
         drop(all);
-        assert!(!lean_sys::capture::live(JOB).camera);
+        // Its light goes out when the thread of the camera has stopped it.
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while lean_sys::capture::live(JOB).camera {
+            assert!(std::time::Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         lean_sys::capture::end(JOB);
     }
 

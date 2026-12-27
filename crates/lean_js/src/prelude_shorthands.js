@@ -121,7 +121,7 @@
     if (m) return `${m[1]}-inline-${m[2]}`;
     if (name.startsWith('-webkit-column-break-')) return name.slice(15);
     // The others with this prefix are properties of their own.
-    return /^-webkit-(?:text-(?:fill|stroke)|line-clamp|tap-|font-smoothing|box-(?!shadow|sizing|decoration)|overflow-scrolling|user-drag|touch-callout|locale|rtl-)/.test(name)
+    return /^-webkit-(?:text-(?:fill|stroke|security)|line-clamp|tap-|font-smoothing|box-(?!shadow|sizing|decoration)|overflow-scrolling|user-drag|touch-callout|locale|rtl-)/.test(name)
       ? name : name.slice(8);
   }
 

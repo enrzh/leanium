@@ -1793,6 +1793,10 @@ impl JsHost for ShellHost {
         self.ask(view, |p| p.bounds(node))
     }
 
+    fn range_rects(&mut self, view: &DomView, range: &lean_dom::StaticRange) -> Option<Vec<[f64; 4]>> {
+        self.ask(view, |p| Some(p.range_rects(range)))
+    }
+
     fn observes_layout(&mut self) -> bool {
         true
     }

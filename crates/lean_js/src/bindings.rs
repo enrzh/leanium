@@ -859,7 +859,7 @@ const RARE: &[(u32, &str)] = &[
     ),
     (
         7,
-        "edit rangeGet rangeInsert rangeNew rangeOrder rangePoint rangeRects rangeSet rangeTake \
+        "edit highlight rangeGet rangeInsert rangeNew rangeOrder rangePoint rangeRects rangeSet rangeTake \
          select selection selectionHas",
     ),
     (

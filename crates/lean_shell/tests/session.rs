@@ -511,25 +511,27 @@ fn lists() {
 /// Neither a control of that name nor a method of the page is in the way.
 #[test]
 fn a_list_can_show_nothing() {
-    let html = "<form id=f action='https://f.test/s'><input name=q value=1><select id=s name=s><option>One<option>Two</select></form>";
+    let html = "<form id=f action='https://f.test/s'><input name=q value=1><select id=s name=s><option>One<option>Two</select></form><script>0</script>";
     with(html, |p| {
-        assert!(p.shows("One"));
+        // The text of a page has all options in it, whatever its lists show.
+        let runs = |p: &mut Page| p.s.paint(|l, f, _| l.display_list(f, lean_paint::Rect::new(0.0, 0.0, 600.0, 400.0)).text_runs().len()).unwrap();
+        let before = runs(p);
         assert_eq!(p.eval("s.selectedIndex = -1; [s.value, s.selectedIndex, s.selectedOptions.length].join()"), ",-1,0");
-        assert!(!p.shows("One") && !p.shows("Two"));
+        assert_eq!(runs(p), before - 1);
         p.eval("f.submit()");
         assert_eq!(p.navigations(), [("https://f.test/s?q=1".into(), false)]);
         // Until something is chosen, or the form is as it was.
         assert_eq!(p.eval("s.selectedIndex = 1; s.value"), "Two");
-        assert!(p.shows("Two"));
+        assert_eq!(runs(p), before);
         assert_eq!(p.eval("s.selectedIndex = -1; f.reset(); s.value"), "One");
-        assert!(p.shows("One"));
+        assert_eq!(runs(p), before);
     });
 }
 
 #[test]
 fn sizes_are_told_without_zoom() {
     let html = "<body style='margin:0'><div id=o style='zoom:2;position:relative'>\
-        <div id=a style='width:100px;height:40px;margin-left:10px;border:1px solid;overflow:auto'><p style='margin:0;height:300px'></div></div>";
+        <div id=a style='width:100px;height:40px;margin-left:10px;border:1px solid;overflow:auto'><p style='margin:0;height:300px'></div></div><script>0</script>";
     with(html, |p| {
         assert_eq!(p.eval("[a.offsetWidth, a.offsetHeight, a.offsetLeft, a.clientWidth, a.scrollHeight].join()"), "102,42,10,100,300");
         assert_eq!(p.eval("[a.currentCSSZoom, document.body.currentCSSZoom, a.getBoundingClientRect().width].join()"), "2,1,204");
@@ -541,7 +543,7 @@ fn sizes_are_told_without_zoom() {
 
 #[test]
 fn drawings_follow_variables_in_attributes() {
-    let html = "<style>:root{--c:#f00}</style><p>x</p><svg id=s width=20 height=20><rect width=20 height=20 fill='var(--c)'/></svg>";
+    let html = "<style>:root{--c:#f00}</style><p>x</p><svg id=s width=20 height=20><rect width=20 height=20 fill='var(--c)'/></svg><script>0</script>";
     with(html, |p| {
         let before = drawn(p);
         p.eval("document.documentElement.style.setProperty('--c', '#00f')");
@@ -2297,7 +2299,8 @@ fn a_pattern_without_an_end() {
 fn keys_scroll_what_was_clicked() {
     let page = "<style>body{margin:0}.s{overflow:auto;height:200px}.t{height:3000px}</style>\
         <div class=s id=o><div class=s id=i><p id=p style='margin:0'>text</p><div class=t></div></div><div class=t></div></div><div class=t></div>";
-    with(page, |p| {
+    // Only pages with scripts have anything to run them.
+    with(&format!("{page}<script>0</script>"), |p| {
         let moved = |p: &mut Page| {
             p.key(Key::Down);
             p.eval("now = [o.scrollTop > 0, i.scrollTop > 0].join(); o.scrollTop = i.scrollTop = 0; now")
@@ -2310,8 +2313,8 @@ fn keys_scroll_what_was_clicked() {
         assert!(!to_page(p));
         p.eval("p.remove(); 0");
         assert_eq!(moved(p), "false,true");
-        p.eval("i.remove(); 0");
-        assert_eq!(p.eval("i.isConnected"), "false");
+        p.eval("gone = i; i.remove(); 0");
+        assert_eq!(p.eval("gone.isConnected"), "false");
         p.key(Key::Down);
         assert_eq!(p.eval("o.scrollTop > 0"), "true");
         // Beside all of them it is the page again.
@@ -2402,7 +2405,7 @@ fn ranges_are_painted_as_highlights() {
         p.eval("CSS.highlights.delete('none'); CSS.highlights.set('a', h); 0");
         let wide = p.eval("Math.round(r.getBoundingClientRect().width)").parse::<i32>().unwrap();
         let (red, lime, yellow) = seen(p);
-        assert!(red == 1 && lime == [wide] && yellow.is_empty(), "{red} {lime:?} {yellow:?}");
+        assert!(red == 1 && lime == [wide] && yellow.is_empty(), "{red} {lime:?} {yellow:?}, want {wide}");
         assert!(!p.s.is_dirty());
         // It goes along, and is another one if script says so.
         p.eval("t.insertData(0, 'a longer start: '); 0");
@@ -2418,6 +2421,34 @@ fn ranges_are_painted_as_highlights() {
         p.eval("CSS.highlights.clear(); 0");
         assert_eq!(seen(p), nothing);
         assert!(!p.s.is_dirty());
+    });
+}
+
+/// `Range.getClientRects`: the pieces of text, and elements that are in it as a whole.
+#[test]
+fn a_range_has_the_boxes_of_its_text() {
+    let page = "<p id=p style='margin:0;width:300px'>one \u{1f600}two <b id=b>three</b></p><p id=m style='margin:0;float:left'></p>\
+        <div id=s style='clear:both;overflow:auto;height:40px'><p id=q style='margin:0;height:300px'>far</p></div>\
+        <div id=f style='position:fixed;left:50px;top:70px'>held</div><div style='height:3000px'></div><script>
+        const of = (a, i, b, j) => { const r = new Range(); r.setStart(a, i); r.setEnd(b, j); return r; };
+        const wide = (text) => { m.textContent = text; return m.getBoundingClientRect().width; };
+        const near = (a, b) => Math.abs(a - b) < 1.5;
+        const show = (r) => [...r.getClientRects()].map((b) => [b.x, b.y, b.width, b.height].map(Math.round).join(' ')).join();</script>";
+    with(page, |p| {
+        let is = |p: &mut Page, js: &str| assert_eq!(p.eval(js), "true", "{js}");
+        p.eval("t = p.firstChild; one = of(t, 6, t, 9).getBoundingClientRect(); 0");
+        is(p, "near(one.x, wide('one \u{1f600}')) && near(one.width, wide('two')) && one.y === 0 && one.height === 20");
+        // A place between two letters has no width, also at the end.
+        is(p, "c = of(t, 6, t, 6).getClientRects(); c.length === 1 && c[0].width === 0 && near(c[0].x, one.x)");
+        is(p, "d = of(t, 10, t, 10).getBoundingClientRect(); d.width === 0 && d.x > one.right");
+        // Both texts and the element.
+        is(p, "of(p, 0, p, 2).getClientRects().length === 3");
+        is(p, "of(t, 6, b.firstChild, 2).getClientRects().length === 2");
+        assert_eq!(p.eval("of(p, 1, p, 1).getClientRects().length + show(new Range())"), "0");
+        assert_eq!(p.eval("m.textContent = ''; show(of(q, 0, q, 1)).split(' ').slice(0, 2).join()"), "0,20");
+        assert_eq!(p.eval("s.scrollTop = 5; show(of(q, 0, q, 1)).split(' ').slice(0, 2).join()"), "0,15");
+        assert_eq!(p.eval("scrollTo(0, 10); show(of(q, 0, q, 1)).split(' ').slice(0, 2).join()"), "0,5");
+        assert_eq!(p.eval("show(of(f, 0, f, 1)).split(' ').slice(0, 2).join()"), "50,70");
     });
 }
 

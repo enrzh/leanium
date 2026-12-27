@@ -1140,6 +1140,11 @@ impl JsHost for LiveHost {
         self.ask(dom, |p| p.layout_of(node))
     }
 
+    fn range_rects(&mut self, dom: &DomView, range: &lean_dom::StaticRange) -> Option<Vec<[f64; 4]>> {
+        self.reveal(dom, range.start.node);
+        self.ask(dom, |p| Some(p.range_rects(range)))
+    }
+
     fn clipping_ancestor(&mut self, dom: &DomView, node: NodeId) -> Option<NodeId> {
         self.ask(dom, |p| p.clipping_ancestor(node))
     }
