@@ -518,6 +518,7 @@ impl BlobStore {
     }
 }
 
+#[derive(Debug)]
 pub(crate) enum PutError {
     ReadOnly,
     Name,
