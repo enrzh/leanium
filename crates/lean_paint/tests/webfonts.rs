@@ -331,6 +331,23 @@ fn faces_of_the_system_are_chosen_by_width() {
     assert!(long(&request.clone().with_width(0.75)) < long(&request) * 0.9);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn size_adjust_preserves_legacy_ascent() {
+    let Some(data) = serif() else { return };
+    let fonts = context();
+    let mut face = FontFace::new("Times");
+    face.metrics = FaceMetrics::new([Some(1.25), None, None, Some(0.0)]);
+    fonts.register_font_face(data, face).unwrap();
+    let id = fonts.primary_font(&named("Times"), 20.0).unwrap();
+    let m = fonts.metrics(id, 20.0);
+    let (a, d) = (m.ascent.round(), m.descent.round());
+    assert_eq!(
+        fonts.line_extent(id, 20.0),
+        (a + ((a + d) * 0.15).round(), d)
+    );
+}
+
 #[test]
 fn face_metrics_and_glyph_size() {
     let Some(data) = serif() else { return };

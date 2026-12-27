@@ -219,6 +219,21 @@ fn restyling_does_not_start_from_animated_values() {
 }
 
 #[test]
+fn mixes_follow_transition_color() {
+    let mut p = Page::new(
+        "<style>#a {color:black;transition:color 1s linear;
+          background:color-mix(in srgb,currentcolor,black);
+          border:1px solid color-mix(in srgb,currentcolor,rgb(0,200,0))}
+          #a.on {color:rgb(200,0,0)}</style><div id=a></div>",
+    );
+    p.set("a", "class", "on");
+    p.tick(0.0);
+    p.tick(500.0);
+    assert_eq!(p.style("a").background_color(), Rgba::rgb(50, 0, 0));
+    assert_eq!(p.style("a").border_color().top, Rgba::rgb(50, 100, 0));
+}
+
+#[test]
 fn inherited_values_reach_the_children() {
     let mut p = Page::new(
         "<style>#a { color: rgb(0,0,0); transition: color 1s linear } .on { color: rgb(200,0,0) !important }\

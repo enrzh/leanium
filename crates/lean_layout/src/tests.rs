@@ -1323,6 +1323,31 @@ fn local_face_line_height() {
 }
 
 #[test]
+fn local_face_changes_without_element_changes() {
+    let mut p = page(
+        "<style>@media (min-width:900px) { @font-face { font-family:Alias;
+        src:local(Arial);size-adjust:125% } }</style><div style='font:20px Alias'>Hello</div>",
+    );
+    let mut cx = lean_style::StyleContext::new(800.0, 600.0);
+    let sheets = lean_style::collect_sheets(&p.doc, &cx);
+    let mut styles = lean_style::compute_styles_with(&p.doc, &cx, &sheets);
+    for width in [950.0, 800.0] {
+        cx.viewport.0 = width;
+        let result = styles.restyle(&p.doc, &cx, &sheets, &[]);
+        assert!(!result.changed.is_empty());
+        assert_eq!(styles.font_faces().len(), usize::from(width > 900.0));
+        assert_eq!(
+            p.out.update(&p.doc, &styles, &fonts(), &Pictures, &[]),
+            Updated::Rebuilt
+        );
+        assert_eq!(
+            p.out.update(&p.doc, &styles, &fonts(), &Pictures, &[]),
+            Updated::Nothing
+        );
+    }
+}
+
+#[test]
 fn dark_canvas() {
     let p = page("<style>html{color-scheme:dark}</style>Hello<input type=checkbox>");
     assert_eq!(p.out.canvas_color(), Color::rgb(18, 18, 18));
@@ -1336,12 +1361,45 @@ fn dark_canvas() {
 }
 
 #[test]
+fn frame_canvas_uses_a_base_only_across_schemes() {
+    let fill = |html: &str, dark| {
+        let p = page(html);
+        let list = p
+            .out
+            .frame_display_list(&fonts(), Rect::new(0.0, 0.0, 100.0, 100.0), dark);
+        list.commands().iter().find_map(|c| match c {
+            Command::FillRect(_, ink) => Some(*ink),
+            _ => None,
+        })
+    };
+    let dark = "<style>html{color-scheme:dark}</style>";
+    assert_eq!(fill("", false), None);
+    assert_eq!(fill(dark, true), None);
+    assert_eq!(fill("", true), Some(Color::WHITE));
+    assert_eq!(fill(dark, false), Some(Color::rgb(18, 18, 18)));
+    assert_eq!(
+        fill("<style>body{background:#fff8}</style>", false),
+        Some(Color::rgba(255, 255, 255, 136))
+    );
+}
+
+#[test]
 fn canvas_background() {
     let p = page("<style>body{background:red}</style>");
     assert_eq!(p.fills(), [RED]);
     assert_eq!(p.out.canvas_color(), Color::rgb(255, 0, 0));
     let p = page("<style>html{background:lime} body{background:blue;height:10px}</style>");
     assert_eq!(p.fills(), [LIME, BLUE]);
+}
+
+#[test]
+fn image_set_density_is_per_layer() {
+    let list = page("<div style='height:80px;background:image-set(url(http://x/a-60x40.png) 2x),url(http://x/a-60x40.png)'></div>").paint();
+    let tiles = list.tiled_images();
+    assert_eq!(tiles[0].tiling.tile, Rect::new(0.0, 0.0, 60.0, 40.0));
+    assert_eq!(tiles[1].tiling.tile, Rect::new(0.0, 0.0, 30.0, 20.0));
+    let mask = page("<div style='height:80px;background:red;mask-image:image-set(url(http://x/a-60x40.png) 2x)'></div>").paint();
+    assert_eq!(mask.tiled_images()[0].tiling.tile, tiles[1].tiling.tile);
 }
 
 #[test]

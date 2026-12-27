@@ -311,7 +311,7 @@ pub(crate) fn style_urls(style: &ComputedStyle) -> impl Iterator<Item = &str> {
     let border = style.rare.extra.as_deref().map(|x| &x.border_image_source);
     let layers = style.visual.background_image.iter().chain(style.rare.mask_image.iter()).chain(border);
     let layers = layers.filter_map(|layer| match layer {
-        BackgroundImage::Url(u) => Some(&**u),
+        BackgroundImage::Url(u, _) => Some(&**u),
         _ => None,
     });
     let items = match &style.rare.content {

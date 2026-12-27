@@ -448,6 +448,7 @@ fn words_about_far_frames() {
     for word in [
         Word::Size(window),
         Word::Shown(true),
+        Word::EmbedderDark(true),
         Word::Freeze,
         Word::Focus(7, true),
         Word::Take(8),

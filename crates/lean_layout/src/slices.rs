@@ -194,7 +194,7 @@ pub fn advance(
     least: usize,
     ask: &mut dyn FnMut() -> bool,
 ) -> Progress {
-    if let Some(u) = r.zoom(all, changes, viewport) {
+    if let Some(u) = r.full_update(all, changes, viewport) {
         return Progress::Done(u);
     }
     let mut p = match r.pending.take() {
@@ -250,6 +250,7 @@ impl LayoutResult {
             styles: self.styles.clone(),
             images: self.images.clone(),
             texts: self.texts.get_mut().fork().into(),
+            font_faces: self.font_faces.clone(),
             derived: self.derived.clone(),
             shown: self.shown.clone(),
             scrolled: self.scrolled.clone(),

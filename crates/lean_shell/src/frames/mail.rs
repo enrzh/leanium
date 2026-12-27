@@ -96,6 +96,7 @@ pub(crate) enum Order {
     /// Input, and what else a page is told.
     Command(Command),
     Size(Viewport),
+    EmbedderDark(bool),
     /// Whether it is close to what the user sees.
     Shown(bool),
     /// The tab went to the back or came to the front.
@@ -281,6 +282,7 @@ impl Mailbox {
             matches!(
                 (old, &order),
                 (Order::Size(_), Order::Size(_))
+                    | (Order::EmbedderDark(_), Order::EmbedderDark(_))
                     | (Order::Shown(_), Order::Shown(_))
                     | (Order::ReduceMotion(_), Order::ReduceMotion(_))
                     | (Order::Covered(_), Order::Covered(_))
@@ -303,7 +305,7 @@ impl Mailbox {
         }
         if s.orders.len() >= MAX_ORDERS {
             // Of the others, there are only a few.
-            let input = |o: &Order| !matches!(o, Order::Size(_) | Order::Shown(_) | Order::Visible(_) | Order::Covered(_) | Order::DarkMode(_) | Order::ReduceMotion(_) | Order::Go(_) | Order::Command(Command::Fullscreen(_)));
+            let input = |o: &Order| !matches!(o, Order::Size(_) | Order::EmbedderDark(_) | Order::Shown(_) | Order::Visible(_) | Order::Covered(_) | Order::DarkMode(_) | Order::ReduceMotion(_) | Order::Go(_) | Order::Command(Command::Fullscreen(_)));
             if let Some(i) = s.orders.iter().position(input) {
                 s.orders.remove(i);
             }

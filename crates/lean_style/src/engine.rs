@@ -158,7 +158,7 @@ pub(crate) fn compute_in(
     before: Option<(&Rc<StyleMap>, Box<Animations>)>,
 ) -> (StyleMap, Questions) {
     let mut map = StyleMap {
-        font_faces: sheets.font_faces(cx),
+        font_faces: Rc::new(sheets.font_faces(cx)),
         counter_styles: counter_styles(cx, sheets, cx.shadow.filter(|_| doc.has_shadow_roots())),
         basis: Basis::new(doc, cx, sheets),
         top: cx.states.map_or(&[][..], |s| s.top_layer()).into(),
@@ -170,7 +170,7 @@ pub(crate) fn compute_in(
     }
     let shadow = cx.shadow.filter(|_| doc.has_shadow_roots());
     if let Some(s) = shadow {
-        map.font_faces.extend(s.font_faces(cx));
+        Rc::make_mut(&mut map.font_faces).extend(s.font_faces(cx));
         for e in s.scopes().flat_map(|(_, s)| &s.set.entries) {
             map.dropped.merge(&e.sheet.dropped);
         }

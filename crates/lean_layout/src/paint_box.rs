@@ -329,13 +329,23 @@ impl Painter<'_> {
     }
 
     /// The background of the canvas, on all of `area`.
-    pub fn canvas(&mut self, area: Rect) {
+    pub fn canvas(&mut self, area: Rect, embedder_dark: Option<bool>) {
         let c = self.r.canvas;
         if c.source == NONE {
+            if embedder_dark.unwrap_or(false) != c.dark {
+                self.list.fill_rect(area, c.color);
+            }
             return;
         }
-        self.list.fill_rect(area, c.color);
         let st = self.st(c.source);
+        let ink = if embedder_dark == Some(c.dark) {
+            color(st.visual.background_color, st)
+        } else {
+            c.color
+        };
+        if ink.a != 0 {
+            self.list.fill_rect(area, ink);
+        }
         let root = crate::finish::root_box(self.t);
         let id = if root == NONE { c.source } else { root };
         let r = self.r.page_rect(id);

@@ -66,6 +66,8 @@ pub(crate) struct Cx<'a> {
     pub size_relative: Cell<bool>,
     /// A length refers to `line`.
     pub uses_line: Cell<bool>,
+    /// A colour calculation read the current colour.
+    pub uses_current: Cell<bool>,
     /// In the calculation of a `calc-size()`, where `size` is a length.
     pub sized: Cell<bool>,
     /// The place of the element among its siblings, from 1, and how many
@@ -145,6 +147,7 @@ impl<'a> Cx<'a> {
             size_keyword: Cell::new(false),
             size_relative: Cell::new(false),
             uses_line: Cell::new(false),
+            uses_current: Cell::new(false),
             sized: Cell::new(false),
             siblings: Some((1, 1)),
             sees_siblings: Cell::new(false),
@@ -907,6 +910,7 @@ pub(crate) fn text_color(input: &mut Parser, cx: &Cx) -> Res<Rgba> {
         Color::Rgba(c) => Ok(c),
         Color::Current => {
             cx.dependent.set(true);
+            cx.uses_current.set(true);
             Ok(cx.current)
         }
     }
@@ -1335,7 +1339,7 @@ pub(crate) fn url_or_none(input: &mut Parser, cx: &Cx) -> Res<Option<Rc<str>>> {
         return Ok(None);
     }
     match image(input, cx)? {
-        BackgroundImage::Url(u) => Ok(Some(u)),
+        BackgroundImage::Url(u, _) => Ok(Some(u)),
         _ => Ok(None),
     }
 }
@@ -1395,7 +1399,7 @@ fn parse_image(input: &mut Parser, cx: &Cx, allow_set: bool) -> Res<BackgroundIm
         return Ok(BackgroundImage::None);
     }
     if let Ok(u) = input.try_parse(|i| i.expect_url()) {
-        return Ok(BackgroundImage::Url(cx.url(&u)));
+        return Ok(BackgroundImage::Url(cx.url(&u), 1.0));
     }
     let name = input.expect_function()?.clone();
     let name = name.to_ascii_lowercase();
@@ -1440,10 +1444,15 @@ fn parse_image(input: &mut Parser, cx: &Cx, allow_set: bool) -> Res<BackgroundIm
 fn old_linear(i: &mut Parser, cx: &Cx) -> Res<BackgroundImage> {
     i.expect_ident_matching("linear")?;
     i.expect_comma()?;
-    let a = position_2d(i, cx)?;
+    let mut a = position_2d(i, cx)?;
     i.expect_comma()?;
-    let b = position_2d(i, cx)?;
+    let mut b = position_2d(i, cx)?;
     let start = LengthPercentage::Percent(0.0);
+    for edge in [&mut a.x, &mut a.y, &mut b.x, &mut b.y] {
+        if *edge == LengthPercentage::Px(0.0) {
+            *edge = start.clone();
+        }
+    }
     let end = LengthPercentage::Percent(1.0);
     let angle = match () {
         _ if a.y == b.y && a.x == start && b.x == end => 90.0,
@@ -1502,7 +1511,7 @@ fn image_set(i: &mut Parser, cx: &Cx) -> Res<BackgroundImage> {
     let mut density = -1.0;
     loop {
         let candidate = match i.try_parse(|i| i.expect_url_or_string()) {
-            Ok(u) => BackgroundImage::Url(cx.url(&u)),
+            Ok(u) => BackgroundImage::Url(cx.url(&u), 1.0),
             Err(_) => parse_image(i, cx, false)?,
         };
         if matches!(candidate, BackgroundImage::None) {
@@ -1543,7 +1552,12 @@ fn image_set(i: &mut Parser, cx: &Cx) -> Res<BackgroundImage> {
             r >= cx.pixel_ratio && r < density
         };
         if supported != Some(false) && better {
-            best = candidate;
+            best = match candidate {
+                BackgroundImage::Url(url, _) if r.is_finite() && r > 0.0 => {
+                    BackgroundImage::Url(url, r)
+                }
+                other => other,
+            };
             density = r;
         }
         if i.is_exhausted() {

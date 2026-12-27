@@ -117,7 +117,12 @@ fn pieces(dots: &str, left: bool) -> Vec<(&str, bool)> {
     out
 }
 
-pub fn paint(r: &LayoutResult, fonts: &FontContext, visible: Rect) -> DisplayList {
+pub fn paint(
+    r: &LayoutResult,
+    fonts: &FontContext,
+    visible: Rect,
+    embedder_dark: Option<bool>,
+) -> DisplayList {
     // A picture of more than the window shows boxes where they are in a
     // window at its top.
     let size = r.viewport;
@@ -130,7 +135,9 @@ pub fn paint(r: &LayoutResult, fonts: &FontContext, visible: Rect) -> DisplayLis
         clip: visible,
         fixed: true,
     };
-    run(r, fonts, &view, None).list
+    let mut p = painter(r, fonts, &view, None);
+    p.draw_over(embedder_dark);
+    p.list
 }
 
 /// Paints, or looks for what is at a point of the clip area.
@@ -264,8 +271,12 @@ fn around(p: Point) -> Rect {
 impl<'a> Painter<'a> {
     /// Paints the page.
     pub fn draw(&mut self) {
+        self.draw_over(None);
+    }
+
+    fn draw_over(&mut self, embedder_dark: Option<bool>) {
         if self.probe.is_none() {
-            self.canvas(self.visible);
+            self.canvas(self.visible, embedder_dark);
         }
         self.atomic(0, -self.origin.x, -self.origin.y);
     }

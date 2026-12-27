@@ -342,6 +342,7 @@ pub struct LayoutResult {
     pub(crate) styles: Vec<Rc<ComputedStyle>>,
     pub(crate) images: HashMap<Rc<str>, (ResolvedImage, IntrinsicSize)>,
     pub(crate) texts: RefCell<text::TextCache>,
+    font_faces: Rc<Vec<lean_style::FontFace>>,
     pub(crate) viewport: Size,
     pub(crate) content: Size,
     pub(crate) canvas: finish::Canvas,
@@ -507,6 +508,7 @@ fn from_boxes(
     LayoutResult {
         images: built.images,
         tree,
+        font_faces: styles.font_face_snapshot(),
         texts: RefCell::new(text::TextCache::for_page(
             built.styles.len(),
             styles.font_faces(),
@@ -515,6 +517,7 @@ fn from_boxes(
         viewport,
         content: viewport,
         canvas: finish::Canvas {
+            dark: false,
             color: Color::WHITE,
             source: boxes::NONE,
         },
@@ -582,7 +585,17 @@ impl LayoutResult {
     /// what a window shows, use [`display_view`](Self::display_view).
     /// The list starts by filling the canvas if the page has a background.
     pub fn display_list(&self, fonts: &FontContext, visible: Rect) -> DisplayList {
-        paint::paint(self, fonts, visible)
+        paint::paint(self, fonts, visible, None)
+    }
+
+    /// Records a frame over the embedding element's used colour scheme.
+    pub fn frame_display_list(
+        &self,
+        fonts: &FontContext,
+        visible: Rect,
+        embedder_dark: bool,
+    ) -> DisplayList {
+        paint::paint(self, fonts, visible, Some(embedder_dark))
     }
 
     /// Records a part of the page for a window that is scrolled to some place.
@@ -711,7 +724,7 @@ impl LayoutResult {
             images,
         };
         let viewport = clean(viewport);
-        if let Some(u) = self.zoom(&all, changes, viewport) {
+        if let Some(u) = self.full_update(&all, changes, viewport) {
             return u;
         }
         while self.pending.is_some() {
@@ -787,20 +800,22 @@ impl LayoutResult {
         )
     }
 
-    /// The whole update of a page with a `zoom` somewhere, or with anchors,
-    /// which has styles of its own every time. `None` for others.
-    pub(crate) fn zoom(
+    /// Full updates for zoom, anchors or new font rules, before either resize path.
+    pub(crate) fn full_update(
         &mut self,
         all: &slices::Inputs,
         changes: &[Change],
         size: Size,
     ) -> Option<Updated> {
         let zoomed = self.zoomed || all.map.has_zoom();
-        if !zoomed && !self.tree.anchored && !all.map.has_anchors() {
+        let faces = all.map.font_faces();
+        let new_faces =
+            !std::ptr::eq(self.font_faces.as_slice(), faces) && self.font_faces.as_slice() != faces;
+        if !new_faces && !zoomed && !self.tree.anchored && !all.map.has_anchors() {
             return None;
         }
         let done = self.pending.take().is_none() && changes.is_empty();
-        if done && size == self.viewport && !self.stale {
+        if !new_faces && done && size == self.viewport && !self.stale {
             return Some(Updated::Nothing);
         }
         let before = follow::Before {
@@ -813,7 +828,13 @@ impl LayoutResult {
             all.doc, all.map, all.fonts, all.images, size, false, skips, before,
         );
         *self = page.0;
-        self.rebuilt = Some(if zoomed { "zoom" } else { "anchors" });
+        self.rebuilt = Some(if new_faces {
+            "font faces"
+        } else if zoomed {
+            "zoom"
+        } else {
+            "anchors"
+        });
         Some(Updated::Rebuilt)
     }
 

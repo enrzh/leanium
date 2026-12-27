@@ -248,6 +248,8 @@ pub enum Word {
     Covered(bool),
     /// The system is in dark mode.
     Dark(bool),
+    /// The embedding element uses the dark colour scheme.
+    EmbedderDark(bool),
     /// The user wants less motion.
     Motion(bool),
     /// Rest until it is seen again.
@@ -577,6 +579,7 @@ impl Word {
             Word::Visible(on) => flag(to, 2, *on),
             Word::Covered(on) => flag(to, 3, *on),
             Word::Dark(on) => flag(to, 4, *on),
+            Word::EmbedderDark(on) => flag(to, 32, *on),
             Word::Motion(on) => flag(to, 5, *on),
             Word::Freeze => to.u8(6),
             Word::Focus(turn, back) => numbered(to, 7, *turn, *back),
@@ -740,6 +743,7 @@ impl Word {
             29 => Word::Paper(from.u32()?, from.f32()?),
             30 => Word::Sheet(from.option(|from| Ok((from.u32()?, from.u32()?)))?),
             31 => Word::Relieve(from.bool()?),
+            32 => Word::EmbedderDark(from.bool()?),
             _ => return Err(Fault::Value("word")),
         })
     }

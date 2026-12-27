@@ -172,7 +172,10 @@ impl Fonts for FontContext {
     }
 
     fn font_metrics(&self, id: FontId, size_px: f32) -> FontMetrics {
-        self.metrics(id, size_px)
+        // The shaped run already includes size-adjust.
+        self.share(id).map_or_else(FontMetrics::default, |f| {
+            scaled_metrics(&f.font, clean_size(size_px))
+        })
     }
 
     fn cache(&self) -> &RefCell<GlyphCache> {
@@ -555,6 +558,28 @@ fn bitmap_glyph(font: &Font, glyph: u16, ppem: f32) -> Option<GlyphImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoration_metrics_use_the_run_size_once() {
+        let fonts = FontContext::new();
+        let name = if cfg!(target_os = "macos") {
+            "Arial"
+        } else {
+            "DejaVu Sans"
+        };
+        let metrics = crate::FaceMetrics::new([Some(1.5), None, None, None]);
+        let request = crate::FontRequest::new([crate::FontFamily::Local(name.into(), metrics)]);
+        let Some(id) = fonts.primary_font(&request, 20.0) else {
+            return;
+        };
+        if fonts.family_name(id).as_deref() != Some(name) {
+            return;
+        }
+        let expected = fonts.metrics(id, 20.0);
+        let actual = fonts.font_metrics(id, 30.0);
+        assert_eq!(actual.underline_thickness, expected.underline_thickness);
+        assert_eq!(actual.strikeout_offset, expected.strikeout_offset);
+    }
 
     fn polygon(points: &[(f32, f32)]) -> Path {
         let mut b = PathBuilder::new();

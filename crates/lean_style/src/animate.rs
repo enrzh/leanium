@@ -1862,6 +1862,7 @@ fn exact(ms: f64) -> f64 {
 /// What it costs when a property moves.
 fn cost_of(id: P, base: &ComputedStyle) -> Cost {
     match id {
+        P::Color if base.rare.uses_current => Cost::Restyle,
         P::Opacity => Cost::Compositor,
         id if is_transform(id) => Cost::Compositor,
         // These have a say in other values, or in the children's.
@@ -2765,7 +2766,9 @@ impl Styler {
                         if matches!(id, P::Opacity | P::ClipPath | P::MaskImage) {
                             moving |= 1;
                         }
-                        if is_for_units(*id) {
+                        // Feed the sampled colour into dependent declarations.
+                        // The second pass still records its exact interpolation.
+                        if is_for_units(*id) || (*id == P::Color && base_style.rare.uses_current) {
                             let v = fold(list_all, &t.animations, s, &base_style, &by);
                             if let Val::Long(v) = v {
                                 declared[usize::from(is_transition(s))].push(Decl::Value(v));
@@ -2793,7 +2796,12 @@ impl Styler {
                     continue;
                 }
                 fix |= matches!(id, P::Position | P::Float | P::Display);
-                let found = fold_color(list_all, &t.animations, s, &again, &by);
+                let underlying = if *id == P::Color && base_style.rare.uses_current {
+                    &*base_style
+                } else {
+                    &again
+                };
+                let found = fold_color(list_all, &t.animations, s, underlying, &by);
                 if let (Val::Long(v), exact) = found {
                     let v = snapped(v, self.pixel_ratio);
                     style.set(&v);

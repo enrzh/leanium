@@ -170,7 +170,7 @@ impl Painter<'_> {
         );
         let source = &x.border_image_source;
         let picture = match source {
-            BackgroundImage::Url(url) => match self.r.images.get(url) {
+            BackgroundImage::Url(url, _) => match self.r.images.get(url) {
                 Some(p) => Some(*p),
                 None => return false,
             },

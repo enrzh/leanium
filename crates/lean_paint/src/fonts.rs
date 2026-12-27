@@ -1048,7 +1048,7 @@ impl Inner {
                 Some(Source::Web(i)) => self.web.get(i as usize).is_some_and(|w| old(&w.face.family)),
                 None => false,
             };
-            if old && self.adjustments(id) == FaceMetrics::default() {
+            if old && !self.adjustments(id).overrides_ascent_or_descent() {
                 ascent += ((ascent + descent) * 0.15 + 0.5).floor();
             }
         }

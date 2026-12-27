@@ -201,6 +201,7 @@ impl Birth {
         group.number(me, None);
         group.set_bytes(me, 0);
         line.say(Word::Claim(me));
+        line.say(Word::EmbedderDark(state.embedder_dark));
         if let Some(size) = state.size {
             line.say(Word::Size(window(size)));
             mail.show(boxes(size));
@@ -223,6 +224,10 @@ impl Birth {
                         state.size = Some(size);
                         line.say(Word::Size(window(size)));
                         mail.show(boxes(size));
+                    }
+                    Order::EmbedderDark(on) => {
+                        state.embedder_dark = on;
+                        line.say(Word::EmbedderDark(on));
                     }
                     Order::Shown(on) => {
                         state.shown = on;

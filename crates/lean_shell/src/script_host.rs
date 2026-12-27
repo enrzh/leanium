@@ -544,9 +544,11 @@ impl Services {
             .into_iter()
             .filter_map(|node| {
                 let rect = layout.node_rect_with(node, &mut index)?;
-                let r = crate::session::content_box(rect, styles.get(node)?);
+                let style = styles.get(node)?;
+                let r = crate::session::content_box(rect, style);
+                let embedder_dark = style.fine().color_scheme.used_dark();
                 // It may be a capture of the whole page.
-                Some((node, Place { size: (r.width, r.height), ratio, near: r.y < far, shown: true }))
+                Some((node, Place { size: (r.width, r.height), ratio, embedder_dark, near: r.y < far, shown: true }))
             })
             .collect();
         let find = |node: NodeId| places.get(&node).copied().unwrap_or(Place { ratio, ..Place::default() });
