@@ -312,7 +312,7 @@ impl Host {
             let kept = stored(&e.id);
             // What is there and cannot be read is not written over.
             let is_new = kept.is_none();
-            let kept = kept.and_then(|t| Json::parse_own(&t, 2 * MAX_KEPT + 3));
+            let kept = kept.and_then(|t| Json::parse_own(&t, 3 * MAX_KEPT));
             for (area, name) in state.areas.iter_mut().zip(AREAS).take(2) {
                 for (key, value) in kept.iter().filter_map(|k| k.get(name)).flat_map(Json::members) {
                     area.insert(key.clone(), (value.clone(), key.len() + value.write().len(), value.count()));
@@ -322,6 +322,9 @@ impl Host {
             state.unwritten = is_new.then(|| now + WRITES);
             self.states.insert(e.id.clone(), state);
             self.tell_rules(&e);
+            if let Some(scripts) = kept.as_ref().and_then(|k| k.get("scripts")) {
+                self.restore_scripts(&e, scripts);
+            }
             // It runs once, so that it is known what it listens to.
             self.tell_back(&e, event(&e.id, "runtime.onStartup", Vec::new(), None), now);
             if is_new {
@@ -953,7 +956,7 @@ impl Host {
             _ if name.starts_with("declarativeNetRequest.") && e.has("declarativeNetRequest") => self.net_rules(e, name, &arg(0), now),
             _ if name.starts_with("idle.") && e.has("idle") => self.idle(e, name, &arg(0)),
             _ if name.starts_with("permissions.") => self.rights(e, from, tab, name, &arg(0), now),
-            _ if name.starts_with("scripting.") && e.has("scripting") => self.scripting(e, from, name, &arg(0)),
+            _ if name.starts_with("scripting.") && e.has("scripting") => self.scripting(e, from, name, &arg(0), now),
             _ if name.starts_with("webNavigation.") && e.has("webNavigation") => self.ways(e, name, &arg(0)).map(Came::Now),
             _ if name.starts_with("alarms.") && e.has("alarms") => self.alarm(e, name, &arg(0), &arg(1), now, ms).map(Came::Now),
             _ if name.starts_with("contextMenus.") && e.has("contextMenus") => self.change_menu(e, name, &arg(0), &arg(1)).map(|()| Came::Now(Json::Null)),
@@ -1116,6 +1119,8 @@ impl Host {
                 let area = |a: &Area| Json::Object(a.iter().map(|(n, v)| (n.clone(), v.0.clone())).collect());
                 let mut all = vec![("local", area(&s.areas[0])), ("sync", area(&s.areas[1]))];
                 all.extend(s.rules.kept().map(|r| ("rules", r)));
+                let version = self.extensions.iter().find(|e| e.id == *id).map_or("", |e| &e.manifest.version);
+                all.extend(frames::kept_scripts(&s.added, version).map(|k| ("scripts", k)));
                 out.push((id.clone(), object(all).write()));
             }
         }

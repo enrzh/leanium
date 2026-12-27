@@ -64,6 +64,12 @@ impl PageSession<'_> {
         self.updates.push(update);
     }
 
+    /// Tells the browser which frames of this document with extensions in them are gone.
+    pub(super) fn tell_lost(&mut self) {
+        let lost = std::mem::take(&mut self.services.borrow_mut().frames.lost);
+        self.updates.extend(lost.into_iter().map(|frame| Update::ExtensionIn(Box::new(FrameSaid::gone(frame)))));
+    }
+
     /// The browser says something to an extension in a frame of the page.
     pub(super) fn tell_frame(&mut self, frame: u32, text: String) {
         let group = self.services.borrow().frames.seat.group.clone();

@@ -631,6 +631,10 @@ impl Page {
         if self.session.has_screen() {
             self.mail.news(News::Fullscreen(self.number, None));
         }
+        // If the frame goes as well, the document around it says so.
+        if !matches!(after, After::End) && self.seat.group.takes_world(self.seat.me) {
+            self.mail.news(News::Extension(Box::new(crate::session::FrameSaid::gone(self.seat.me))));
+        }
         self.mail.set_document(0);
         self.mail.set_places(Vec::new());
         self.session.close();

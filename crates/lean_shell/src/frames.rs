@@ -183,6 +183,8 @@ pub(crate) struct Frames {
     /// Elements whose document was loaded.
     loads: Vec<NodeId>,
     news: Vec<(NodeId, News)>,
+    /// Frames that are gone, and that the browser knows as some with extensions.
+    pub lost: Vec<u32>,
     hidden: bool,
     /// See [`cover`](Self::cover).
     covered: bool,
@@ -318,7 +320,7 @@ impl Frames {
         let nodes: Vec<NodeId> = below(doc, doc.root()).filter(|&n| is_frame(doc, n)).take(MAX_ELEMENTS).collect();
         let mut changed = false;
         let group = self.seat.group.clone();
-        let dying = &mut self.dying;
+        let (dying, lost) = (&mut self.dying, &mut self.lost);
         self.list.retain_mut(|f| {
             let stays = nodes.contains(&f.node);
             if !stays {
@@ -328,7 +330,7 @@ impl Frames {
                 }
                 dying.extend(f.near.take().map(|n| *n));
                 // It has nothing to say any more, so nobody waits for it.
-                group.remove(f.id);
+                lost.extend(group.remove(f.id));
                 canvases.close_frame(f.node, f.surface());
             }
             stays

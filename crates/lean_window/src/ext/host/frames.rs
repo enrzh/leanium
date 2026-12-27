@@ -12,6 +12,18 @@ use super::*;
 
 /// Most frames of one page that are kept.
 const MOST_FRAMES: usize = 100;
+/// Most values in all that an extension says of the scripts it adds.
+const MOST_VALUES: usize = 100_000;
+/// How script calls what `ContentScript::parse` reads.
+const NAMES: [&str; 5] = ["excludeMatches", "allFrames", "matchAboutBlank", "matchOriginAsFallback", "runAt"];
+
+/// What is kept of the scripts that an extension has added, for the next time. `None` if that is
+/// nothing.
+pub(super) fn kept_scripts(added: &[(String, Json, ContentScript)], version: &str) -> Option<Json> {
+    let stays = |one: &&Json| one.get("persistAcrossSessions") != Some(&Json::Bool(false));
+    let list: Vec<Json> = added.iter().map(|a| &a.1).filter(stays).cloned().collect();
+    (!list.is_empty()).then(|| object(vec![("version", text(version)), ("list", Json::List(list))]))
+}
 
 /// A document in a frame.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,13 +68,17 @@ impl Host {
         if said.frame == 0 {
             return;
         }
-        if said.gone || said.text.is_empty() {
-            self.gone_alone(document);
-        }
         if said.gone {
+            // With all that is in it.
+            let mut open = vec![document];
+            while let Some(d) = open.pop() {
+                self.gone_alone(d);
+                open.extend(self.frames_of(page).into_iter().filter(|f| self.frames.get(f).is_some_and(|f| f.parent == frame_of(d))));
+            }
             return;
         }
         if said.text.is_empty() {
+            self.gone_alone(document);
             if self.frames_of(page).len() < MOST_FRAMES {
                 self.frames.insert(document, Framed { parent: said.parent, url: said.url.clone() });
                 self.tell_way(document, &["webNavigation.onCommitted", "webNavigation.onDOMContentLoaded", "webNavigation.onCompleted"], now, ms);
@@ -81,10 +97,10 @@ impl Host {
 
     // ----- what is put into pages -----
 
-    pub(super) fn scripting(&mut self, e: &Extension, from: (PageId, f64), name: &str, info: &Json) -> Called {
+    pub(super) fn scripting(&mut self, e: &Extension, from: (PageId, f64), name: &str, info: &Json, now: Instant) -> Called {
         match name {
             "scripting.executeScript" | "scripting.insertCSS" | "scripting.removeCSS" => self.inject(e, from, info, name),
-            "scripting.registerContentScripts" | "scripting.updateContentScripts" => self.add_scripts(e, info, name.contains("update")),
+            "scripting.registerContentScripts" | "scripting.updateContentScripts" => self.add_scripts(e, info, name.contains("update"), now),
             "scripting.getRegisteredContentScripts" => {
                 let ids = info.get("ids").map(|_| info.texts("ids"));
                 let all = self.states.get(&e.id).map(|s| s.added.iter().filter(|a| ids.as_ref().is_none_or(|i| i.contains(&a.0))).map(|a| a.1.clone()).collect());
@@ -97,6 +113,7 @@ impl Host {
                         return Err(format!("Nonexistent script ID '{lost}'"));
                     }
                     s.added.retain(|a| ids.as_ref().is_some_and(|i| !i.contains(&a.0)));
+                    s.unwritten.get_or_insert(now + WRITES);
                 }
                 self.tell_added(e);
                 Ok(Came::Now(Json::Null))
@@ -110,7 +127,27 @@ impl Host {
         self.orders.push_back(Order::Scripts(e.id.clone(), all));
     }
 
-    fn add_scripts(&mut self, e: &Extension, list: &Json, is_update: bool) -> Called {
+    /// Takes the scripts back that were kept when the browser was last closed. Those of another
+    /// version of the extension are not: it registers them again when it is installed.
+    pub(super) fn restore_scripts(&mut self, e: &Extension, kept: &Json) {
+        if !e.has("scripting") || kept.get("version").and_then(Json::text) != Some(&e.manifest.version) {
+            return;
+        }
+        let list = kept.get("list").map(Json::items).unwrap_or_default();
+        let read = |one: &Json| {
+            let id = one.get("id").and_then(Json::text)?.to_owned();
+            let script = ContentScript::parse(one, NAMES).ok()?;
+            // Its files may have gone.
+            (!script.matches.is_empty() && script.js.iter().chain(&script.css).all(|f| e.file(f).is_some())).then(|| (id, one.clone(), script))
+        };
+        let added: Vec<_> = list.iter().take(MOST).filter_map(read).collect();
+        if let Some(s) = self.states.get_mut(&e.id).filter(|_| !added.is_empty()) {
+            s.added = added;
+            self.tell_added(e);
+        }
+    }
+
+    fn add_scripts(&mut self, e: &Extension, list: &Json, is_update: bool, now: Instant) -> Called {
         let Some(s) = self.states.get_mut(&e.id) else { return Err("the extension is off".into()) };
         let mut added = s.added.clone();
         for one in list.items().iter().take(MOST) {
@@ -129,7 +166,7 @@ impl Host {
                 None if is_update => return Err(format!("Nonexistent script ID '{id}'")),
                 None => {}
             }
-            let script = ContentScript::parse(&whole, ["excludeMatches", "allFrames", "matchAboutBlank", "matchOriginAsFallback", "runAt"])?;
+            let script = ContentScript::parse(&whole, NAMES)?;
             if script.matches.is_empty() {
                 return Err(format!("Script with ID '{id}' must specify 'matches'"));
             }
@@ -138,10 +175,11 @@ impl Host {
             }
             added.push((id.to_owned(), whole, script));
         }
-        if added.len() > MOST {
+        if added.len() > MOST || added.iter().map(|a| a.1.count()).sum::<usize>() > MOST_VALUES {
             return Err("there are too many scripts".into());
         }
         s.added = added;
+        s.unwritten.get_or_insert(now + WRITES);
         self.tell_added(e);
         Ok(Came::Now(Json::Null))
     }

@@ -243,6 +243,16 @@ fn frames_have_numbers_and_rights_of_their_own() {
     assert!(s.sent()[0].1.contains(r#"[{"frameId":0,"result":7},{"frameId":2,"result":7}]"#));
     s.back(r#"{"do":"call","n":6,"name":"scripting.executeScript","args":[{"target":{"tabId":5,"frameIds":[3]},"code":"1"}]}"#);
     assert!(s.sent()[0].1.contains("not allowed this site"));
+    // One that is removed takes along what is in it, and nothing else.
+    let inner = lean_shell::session::FrameSaid { parent: 2, ..said(4, "https://f.test/in", "") };
+    s.h.hear_in(50, &inner, now, 1e12);
+    assert!(s.h.frames.contains_key(&at(50, 4)));
+    s.h.hear_in(50, &lean_shell::session::FrameSaid { frame: 2, gone: true, ..Default::default() }, now, 1e12);
+    assert_eq!(s.h.frames.keys().copied().collect::<Vec<_>>(), [at(50, 3)]);
+    s.back(r#"{"do":"call","n":7,"name":"webNavigation.getAllFrames","args":[{"tabId":5}]}"#);
+    let sent = s.sent();
+    // The one that was asked and is gone has given its last answer, too.
+    assert!(sent.len() == 2 && sent[1].1.contains(r#""frameId":0"#) && !sent[1].1.contains("f.test"), "{sent:?}");
     // With the page, all of them go.
     s.h.gone(50);
     assert!(s.h.frames.is_empty() && s.h.heeds.is_empty());
@@ -657,4 +667,24 @@ fn what_becomes_of_a_notification_is_told() {
         make(&mut s, &i.to_string());
     }
     assert!(!s.h.has_notice(X, "9") && s.h.has_notice(X, "10") && s.h.has_notice(X, "19"));
+}
+
+#[test]
+fn scripts_that_were_added_are_there_the_next_time() {
+    let e = extension("again", ALL);
+    let mut s = set(&e);
+    s.back(r#"{"do":"call","n":1,"name":"scripting.registerContentScripts","args":[[{"id":"one","matches":["https://a.test/*"],"js":["b.js"],"allFrames":true},{"id":"two","matches":["https://a.test/*"],"js":["b.js"],"persistAcrossSessions":false}]]}"#);
+    s.sent();
+    let kept = s.h.unwritten(s.now, true).swap_remove(0).1;
+    let begin = |text: &str, e: &Arc<Extension>| {
+        let mut h = Host::new(false);
+        h.set_extensions(vec![e.clone()], s.now, |_| Some(text.to_owned()));
+        let given = h.take_orders(|_| true).into_iter().find_map(|o| if let Order::Scripts(_, all) = o { Some(all) } else { None });
+        (h.states[X].added.iter().map(|a| a.0.clone()).collect::<Vec<_>>(), given.map(|g| (g.len(), g[0].frames)))
+    };
+    assert_eq!(begin(&kept, &e), (vec!["one".to_owned()], Some((1, true))));
+    // Not for another version, nor without the right, nor if a file is not there any more.
+    assert_eq!(begin(&kept.replace(r#""version":"1""#, r#""version":"0""#), &e), (vec![], None));
+    assert_eq!(begin(&kept, &extension("noright", "")), (vec![], None));
+    assert_eq!(begin(&kept.replace("b.js", "c.js"), &e), (vec![], None));
 }

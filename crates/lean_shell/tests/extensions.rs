@@ -145,3 +145,37 @@ fn messages_go_both_ways() {
     let (title, told) = run("<title>-</title><p>x", "start", code, &[message], |_, told| extension(told).iter().any(|t| t.contains("heard")));
     assert_eq!(title, "hello", "{:?}", extension(&told));
 }
+
+#[test]
+fn a_frame_that_goes_is_told() {
+    // One is removed with the frame in it, the other gets another document; both had extensions.
+    let world = |_: &str, _: bool| {
+        Some((false, r#"{"worlds":[{"id":"abc","key":"k1","base":"https://abc.extension.invalid/","manifest":{"name":"T"},"messages":{},"locale":"en","private":false,"css":[],"scripts":[{"when":"document_end","files":[{"name":"a.js","code":"1"}]}]}]}"#.to_owned()))
+    };
+    let client = Arc::new(Client::new(ClientConfig { own_worlds: Some(OwnWorlds(Arc::new(world))), ..ClientConfig::default() }));
+    let page = "<iframe id=a srcdoc='<iframe srcdoc=x></iframe>'></iframe><iframe id=b srcdoc=y></iframe><script>
+        setTimeout(() => { a.remove(); b.srcdoc = 'z'; }, 700);</script>";
+    let mut arrived = Arrived::fetch(&client, &Navigation::to(serve(page)), SessionOptions::default()).unwrap();
+    let mut s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+    let (end, mut told) = (Instant::now() + Duration::from_secs(5), Vec::new());
+    let of = |told: &[Update]| -> Vec<(u32, u32, bool)> { told.iter().filter_map(|u| if let Update::ExtensionIn(s) = u { (s.gone || s.text.is_empty()).then_some((s.frame, s.parent, s.gone)) } else { None }).collect() };
+    while Instant::now() < end {
+        s.run(Instant::now());
+        s.refresh();
+        told.extend(s.take_updates());
+        let all = of(&told);
+        // Three begin, three go, and one begins again.
+        if all.iter().filter(|f| f.2).count() >= 3 && all.iter().filter(|f| !f.2).count() >= 4 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let all = of(&told);
+    let there = all.iter().fold(Vec::new(), |mut there: Vec<u32>, (frame, _, gone)| {
+        there.retain(|f| f != frame);
+        there.extend((!gone).then_some(*frame));
+        there
+    });
+    assert_eq!(all.iter().filter(|f| f.2).count(), 3, "{all:?}");
+    assert_eq!(there.len(), 1, "{all:?}");
+}

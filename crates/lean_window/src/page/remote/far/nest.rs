@@ -269,6 +269,10 @@ impl Far {
         self.end_screen(Some(number), true);
         self.unseek(number);
         let Some(frame) = self.frames.get(&number) else { return };
+        if let Some(me) = frame.me.filter(|_| frame.open) {
+            // Extensions may be in it.
+            self.out.push(Update::ExtensionIn(Box::new(FrameSaid { frame: me, gone: true, ..FrameSaid::default() })));
+        }
         self.say(frame, Word::Close);
         if let Some(site) = self.site(frame.site).filter(|_| frame.open) {
             site.documents.unembed(frame.room);

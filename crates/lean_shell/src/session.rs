@@ -1858,6 +1858,7 @@ impl<'a> PageSession<'a> {
         if self.framed && self.options.world.is_some() {
             // Before anything that they say.
             let begun = self.frame_said(String::new());
+            self.services.borrow().frames.seat.group.has_world(begun.frame);
             self.updates.push(Update::ExtensionIn(Box::new(begun)));
         }
         let (services, view) = (&self.services, &self.view);
