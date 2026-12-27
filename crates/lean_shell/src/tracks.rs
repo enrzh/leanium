@@ -150,6 +150,14 @@ impl Track {
         lock(&self.sinks).iter().map(|s| s.1.clone()).collect()
     }
 
+    fn caught(&self, piece: Caught) {
+        match piece {
+            Caught::Sound(samples) => self.hear(&samples),
+            Caught::Picture(picture) => self.see(&picture),
+            Caught::Ended => self.end(true),
+        }
+    }
+
     /// Samples have come.
     pub fn hear(&self, samples: &Arc<[f32]>) {
         if self.is_over() {
@@ -343,20 +351,47 @@ fn listen(track: &Arc<Track>) -> capture::Ear {
     let to = Arc::downgrade(track);
     Box::new(move |caught| {
         let Some(track) = to.upgrade() else { return };
-        match caught {
-            Caught::Sound(samples) => track.hear(&samples),
-            Caught::Picture(picture) => track.see(&picture),
-            Caught::Ended => track.end(true),
-        }
+        track.caught(caught);
     })
 }
 
 /// Turns a device on for a track, and tells script. On a thread of its own.
 fn begin(track: &Arc<Track>, wish: Wish, device: TrackDevice) {
-    match capture::open(&wish, listen(track)) {
+    // A shared device can deliver even before open returns. Keep only the latest
+    // piece (or the end) until script knows the device, without stalling other tracks.
+    #[derive(Default)]
+    struct Opening {
+        ready: bool,
+        pending: Option<Caught>,
+    }
+    let opening = Arc::<Mutex<Opening>>::default();
+    let state = opening.clone();
+    let deliver = listen(track);
+    let ear = Box::new(move |piece| {
+        let mut start = lock(&state);
+        if start.ready {
+            drop(start);
+            deliver(piece);
+        } else if !matches!(start.pending, Some(Caught::Ended)) {
+            start.pending = Some(piece);
+        }
+    });
+    match capture::open(&wish, ear) {
         Ok(running) => {
-            (track.ear)(TrackNews::Open(device));
             track.take(Source::Device(wish, running));
+            if track.is_over() {
+                return;
+            }
+            (track.ear)(TrackNews::Open(device));
+            loop {
+                let mut start = lock(&opening);
+                let Some(piece) = start.pending.take() else {
+                    start.ready = true;
+                    break;
+                };
+                drop(start);
+                track.caught(piece);
+            }
         }
         Err(fault) => fail(track, match fault {
             Fault::Denied => "NotAllowedError",
