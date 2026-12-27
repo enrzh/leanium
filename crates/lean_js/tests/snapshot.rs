@@ -67,7 +67,7 @@ fn runtimes_from_one_snapshot_are_independent() {
             ("document.getElementById('x').textContent", "b"),
         ],
     );
-    for (system, platform) in [("Macintosh; Intel Mac OS X 10_15_7", "MacIntel"), ("Windows NT 10.0; Win64; x64", "Win32"), ("X11; Linux x86_64", "Linux x86_64"), ("compatible", "")] {
+    for (system, platform) in [("Macintosh", "MacIntel"), ("Macintosh; Intel Mac OS X 10_15_7", "MacIntel"), ("Windows NT 10.0; Win64; x64", "Win32"), ("X11; Linux x86_64", "Linux x86_64"), ("compatible", "")] {
         let (mut js, _) = page_with(config(&format!("Mozilla/5.0 ({system})"), 800), "");
         check(&mut js, &[("navigator.platform + typeof navigator.userAgentData", &format!("{platform}undefined"))]);
     }
