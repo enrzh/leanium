@@ -202,6 +202,11 @@ fn a_film_in_a_small_window() {
         t.until("the window", |t| t.tools.film.lock().unwrap().is_some());
         t.press(StageKey::SmallClose);
         t.until("the end", |t| t.b.title().matches("leftnull").count() == 2 && t.tools.film.lock().unwrap().is_none());
+        // Once more, for a film that rests where it was then: its picture comes again.
+        t.click(25.0);
+        t.until("the window", |t| t.tools.film.lock().unwrap().is_some());
+        t.press(StageKey::SmallClose);
+        t.until("the end", |t| t.b.title().matches("leftnull").count() == 3 && t.tools.film.lock().unwrap().is_none());
         // It goes with its page. The film rests since it was closed.
         t.click(25.0);
         t.until("the window", |t| t.tools.film.lock().unwrap().is_some());

@@ -213,6 +213,11 @@ impl Screen {
         }
     }
 
+    /// See [`Film::again`](crate::film::Film::again).
+    fn again(&mut self) {
+        self.given = None;
+    }
+
     /// The picture that is due at `time`, if it is another one than before. An
     /// error is what cannot be decoded at all.
     fn frame_at(&mut self, time: i64) -> Result<Option<Frame>, ()> {
@@ -628,6 +633,9 @@ impl Show {
                 self.halt();
                 (self.ended, self.mute, self.seeking) = (false, false, true);
                 self.at = to.max(0.0);
+                if let Some(screen) = &mut self.screen {
+                    screen.again();
+                }
                 if let Some(feeder) = &mut self.feeder {
                     if let Some((duration, _)) = self.known {
                         self.at = self.at.min(duration);
@@ -808,6 +816,8 @@ mod tests {
             "it is not red"
         );
         assert!(screen.frame_at(0).unwrap().is_none(), "the same once more");
+        screen.again();
+        assert!(screen.frame_at(0).unwrap().is_some() && screen.frame_at(0).unwrap().is_none());
         // On, far on, and back.
         for at in [120_000, 720_000, 200_000] {
             assert!(screen.frame_at(at).unwrap().is_some(), "{at}");

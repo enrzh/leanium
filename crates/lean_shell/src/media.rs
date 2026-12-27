@@ -1126,6 +1126,9 @@ impl Player {
         self.at = to.max(0.0);
         if self.has_content() {
             self.at = self.at.min(self.duration());
+            if let Some(film) = &mut self.film {
+                film.again();
+            }
             self.draw();
         }
         if self.has_content() || self.broken {

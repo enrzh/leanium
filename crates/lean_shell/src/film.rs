@@ -108,6 +108,12 @@ impl Film {
         }
     }
 
+    /// The next picture that is asked for is given out also if it is the same: somebody has gone to
+    /// where the film rests, and wants to see it.
+    pub fn again(&mut self) {
+        self.given = None;
+    }
+
     /// The picture that is due at `time`, if it is another one than before.
     pub fn frame_at(&mut self, time: f64) -> Option<Frame> {
         let time = time.max(0.0) + NEAR;
@@ -306,6 +312,8 @@ mod tests {
         assert!(film.decoder.is_none() && film.waiting.is_empty() && !film.is_lost());
         // The same picture is still on the page; an earlier one is not.
         assert!(film.frame_at(later).is_none() && film.given == given);
+        film.again();
+        assert!(film.frame_at(later).is_some() && film.given == given && film.frame_at(later).is_none());
         assert!(film.decoder.as_ref().unwrap().process().is_some() && !film.is_lost());
         film.rest();
         let first = film.frame_at(0.0).unwrap();
