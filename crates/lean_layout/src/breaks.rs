@@ -2,7 +2,7 @@
 //! kind, gets a table instead of the full algorithm of UAX 14.
 
 use lean_style::LineBreak;
-use unicode_linebreak::BreakOpportunity;
+use unicode_linebreak::{break_property, BreakClass, BreakOpportunity};
 
 use crate::letters::is_lang;
 
@@ -110,6 +110,24 @@ pub fn find(text: &str, add: &mut dyn FnMut(u32, bool), scratch: &mut Vec<u32>) 
         if i < text.len() {
             add(i as u32, kind == BreakOpportunity::Mandatory);
         }
+    }
+}
+
+/// A break after SY between letters can split a word. Keep the opportunity
+/// for narrow lines, but prefer a preceding space when both parts fit.
+pub fn attached(left: &str, right: &str, has_atoms: bool) -> bool {
+    use BreakClass::{Alphabetic, HebrewLetter, Numeric};
+    let class = |c: char| break_property(c as u32);
+    let letter = |c: char| matches!(class(c), Alphabetic | HebrewLetter);
+    if let Some(prefix) = left.strip_suffix('/') {
+        prefix.chars().next_back().is_some_and(letter) && right.chars().next().is_some_and(letter)
+    } else {
+        has_atoms
+            && right.starts_with('\u{fffc}')
+            && left
+                .chars()
+                .next_back()
+                .is_some_and(|c| matches!(class(c), Alphabetic | HebrewLetter | Numeric))
     }
 }
 
