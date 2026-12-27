@@ -15,6 +15,7 @@ use lean_update::package;
 use super::installed::{is_id, joined, owner, Extension, ZONE};
 use super::json::Json;
 use super::manifest::{ContentScript, Manifest, Place};
+use super::pattern::Pattern;
 use crate::pages::escape;
 use crate::settings::FORM;
 
@@ -92,6 +93,8 @@ impl Extensions {
             match Extension::read(of("id").to_owned(), Path::new(of("dir")), languages) {
                 Ok(e) => {
                     let sites = line.get("sites").filter(|s| matches!(s, Json::List(_))).map(|_| line.texts("sites"));
+                    let mut e = e;
+                    e.set_granted(&line.texts("granted"));
                     let mut e = Extension { copied: is("copied"), private: is("private"), sites, allowed: line.texts("allowed"), ..e };
                     // A new version in the folder that wants more has to be allowed again.
                     e.on = is("on") && e.is_as_allowed();
@@ -233,6 +236,7 @@ impl Extensions {
                 ("private".into(), Json::Bool(e.private)),
                 ("sites".into(), e.sites.as_deref().map_or(Json::Null, list)),
                 ("allowed".into(), list(&e.allowed)),
+                ("granted".into(), list(&e.granted)),
             ])
         });
         let lines = lines.chain(inner.broken.iter().map(|b| b.0.clone())).collect();
@@ -321,6 +325,10 @@ impl Extensions {
                 (e.on, e.allowed) = (true, e.wants());
                 format!("{name} is on. Pages that are open get it when they are loaded again")
             }
+            "forget" => {
+                e.set_granted(&[]);
+                format!("{name} has only what it wanted from the start")
+            }
             "off" => {
                 e.on = false;
                 format!("{name} is off")
@@ -345,6 +353,14 @@ impl Extensions {
         Some(says)
     }
 
+    /// An extension has these rights from now on, besides those of its manifest.
+    pub fn set_granted(&self, profile: &Profile, id: &str, all: &[String]) {
+        if let Some(e) = self.lock().all.iter_mut().find(|e| e.id == id) {
+            Arc::make_mut(e).set_granted(all);
+        }
+        self.save(profile);
+    }
+
     /// What an extension has stored: nothing that can be read if there is something else.
     pub fn stored(profile: &Profile, id: &str) -> Option<String> {
         let text = profile.read_own(id, MAX_STORED).and_then(|t| String::from_utf8(t).ok());
@@ -361,7 +377,8 @@ impl Extensions {
         for e in &inner.all {
             let m = &e.manifest;
             out.push_str(&format!("<h3>{} {}</h3><p>{}</p>", escape(&m.name), escape(&m.version), escape(&m.description)));
-            let does: String = means(m).iter().map(|w| format!("<li>{}", escape(w))).collect();
+            let later = says(&e.granted.iter().filter(|g| Pattern::parse(g).is_none()).cloned().collect::<Vec<_>>(), sites_of(&e.granted));
+            let does: String = means(m).iter().chain(&later).map(|w| format!("<li>{}", escape(w))).collect();
             if e.on {
                 out.push_str(&format!("<p>It is on. It may:</p><ul>{does}</ul>{}", button("off", &e.id, "Turn off")));
             } else {
@@ -369,6 +386,9 @@ impl Extensions {
             }
             out.push_str(&button("private", &e.id, if e.private { "Turn off in private windows" } else { "Allow in private windows" }));
             out.push_str(&button("remove", &e.id, "Remove"));
+            if !e.granted.is_empty() {
+                out.push_str(&button("forget", &e.id, "Take back what it has asked for later"));
+            }
             if e.on {
                 for (page, label) in [(&m.popup, "popup"), (&m.options, "options")] {
                     if page.is_some() {
@@ -417,15 +437,37 @@ fn key_of(manifest: &Manifest) -> Option<Vec<u8>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// The sites that patterns among these rights mean; `None` is all.
+fn sites_of(rights: &[String]) -> Option<Vec<String>> {
+    rights.iter().filter_map(|r| Pattern::parse(r)).map(|p| p.site().map(str::to_owned)).collect()
+}
+
+/// What the user allows if an extension gets these rights, in plain words.
+pub fn means_of(rights: &[String]) -> Vec<String> {
+    let names: Vec<String> = rights.iter().filter(|r| Pattern::parse(r).is_none()).cloned().collect();
+    let mut out = says(&names, sites_of(rights));
+    // Nothing is given away without a word.
+    out.extend(names.iter().filter(|n| says(std::slice::from_ref(n), Some(Vec::new())).is_empty()).map(|n| format!("use \u{201c}{n}\u{201d}")));
+    out
+}
+
 /// What the user allows, in plain words.
 fn means(m: &Manifest) -> Vec<String> {
+    let mut out = says(&m.permissions, m.sites());
+    if m.background.is_some() {
+        out.push("run in the background when something happens that it waits for".into());
+    }
+    out
+}
+
+fn says(permissions: &[String], sites: Option<Vec<String>>) -> Vec<String> {
     let mut out = Vec::new();
-    match m.sites() {
+    match sites {
         None => out.push("read and change everything on every site you visit, also what you type there".into()),
         Some(sites) if !sites.is_empty() => out.push(format!("read and change everything on {}, also what you type there", sites.join(", "))),
         Some(_) => {}
     }
-    for p in &m.permissions {
+    for p in permissions {
         out.extend(match p.as_str() {
             "tabs" => Some("see the address and the title of all tabs".into()),
             "activeTab" => Some("read and change the page in front when you choose the extension in the menu".into()),
@@ -433,9 +475,6 @@ fn means(m: &Manifest) -> Vec<String> {
             "storage" => Some("keep data of its own in the profile".into()),
             _ => None,
         });
-    }
-    if m.background.is_some() {
-        out.push("run in the background when something happens that it waits for".into());
     }
     out
 }

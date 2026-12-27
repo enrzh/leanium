@@ -10,6 +10,7 @@ use lean_shell::session::{Command, FrameSaid, Menu, Navigation, Update};
 use lean_shell::TabStorage;
 
 use super::files::Wanted;
+use super::permissions::More;
 use super::{Browser, Kind};
 use crate::ext::host::{frame_of, top, Host, Item, Order, Tab as Seen, Under};
 use crate::ext::installed::{owner, BACKGROUND, ZONE};
@@ -80,10 +81,7 @@ impl Browser {
         }
         let (house, all) = (self.house.clone(), self.shared.extensions.clone());
         let x = &house.extend;
-        let profile = self.home_profile().clone();
-        if x.version.replace(all.version()) != all.version() {
-            x.host.borrow_mut().set_extensions(all.in_use(self.is_private()), now, |id| Extensions::stored(&profile, id));
-        }
+        self.look_at_list(now);
         self.tell_tabs(now);
         self.hear_backgrounds(now);
         x.host.borrow_mut().tick(now);
@@ -107,6 +105,27 @@ impl Browser {
             // They are for another window.
             (self.waker)();
         }
+    }
+
+    /// Tells the host which extensions there are, if that has changed.
+    fn look_at_list(&self, now: Instant) {
+        let (x, all, profile) = (&self.house.extend, &self.shared.extensions, self.home_profile());
+        if x.version.replace(all.version()) != all.version() {
+            x.host.borrow_mut().set_extensions(all.in_use(self.is_private()), now, |id| Extensions::stored(profile, id));
+        }
+    }
+
+    /// The user has said whether an extension may have the rights that it has asked for.
+    pub(super) fn give_rights(&mut self, more: &More, allowed: bool) {
+        let now = Instant::now();
+        let has = self.shared.extensions.in_use(self.is_private()).into_iter().find(|e| e.id == more.extension);
+        if let Some(e) = has.as_ref().filter(|_| allowed && !self.is_private()) {
+            let all: Vec<String> = e.granted.iter().chain(&more.wants).cloned().collect();
+            self.shared.extensions.set_granted(self.home_profile(), &e.id, &all);
+            self.look_at_list(now);
+        }
+        self.house.extend.host.borrow_mut().answered(more.ask, allowed && has.is_some() && !self.is_private());
+        (self.waker)();
     }
 
     /// A private window keeps nothing: what it changes is gone with the last one.
@@ -199,6 +218,15 @@ impl Browser {
 
     fn carry_out(&mut self, order: Order, now: Instant) {
         match order {
+            Order::Ask { page, extension, wants, ask } => {
+                let name = self.shared.extensions.in_use(self.is_private()).into_iter().find(|e| e.id == extension).map(|e| e.manifest.name.clone());
+                let more = More { extension, wants, ask };
+                if !name.is_some_and(|name| self.ask_for_rights(page, name, more, now)) {
+                    self.house.extend.host.borrow_mut().answered(ask, false);
+                }
+            }
+            Order::Give(id, all) if !self.is_private() => self.shared.extensions.set_granted(self.home_profile(), &id, &all),
+            Order::Give(..) => {}
             Order::Scripts(id, all) => self.shared.extensions.set_added(&id, self.is_private(), all),
             Order::Send(document, text) => {
                 let (page, frame) = (top(document), frame_of(document));

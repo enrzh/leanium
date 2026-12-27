@@ -264,3 +264,63 @@ fn files_are_lent_to_the_sites_that_are_named() {
     assert!(policy.starts_with("sandbox") && !policy.contains("same-origin"), "{policy}");
     assert!(e.is_boxed(&e.address("box/a.html?1")) && !e.is_boxed(&e.address("b.js")));
 }
+
+#[test]
+fn more_rights_are_only_what_the_user_gives() {
+    let e = extension("more", r#","permissions":["storage"],"optional_permissions":["tabs","nativeMessaging"],"optional_host_permissions":["https://*.b.test/*"]"#);
+    let mut s = set(&e);
+    let mine = format!("https://{X}.extension.invalid/p.html");
+    let url = mine.clone();
+    let tab = |active| Tab { id: 7, window: 1, pages: [70, 0], url: url.clone(), active, ..Tab::default() };
+    s.h.set_tabs(1, true, vec![tab(true)], s.now);
+    s.back(r#"{"do":"listen","name":"permissions.onAdded"}"#);
+    s.back(r#"{"do":"listen","name":"permissions.onRemoved"}"#);
+    s.sent();
+    let ask = |s: &mut Set, what: &str, info: &str| {
+        s.say(70, &mine, &format!(r#"{{"do":"call","n":1,"name":"permissions.{what}","args":[{info}]}}"#));
+        let (asks, others): (Vec<Order>, Vec<Order>) = s.h.take_orders(|_| true).into_iter().partition(|o| matches!(o, Order::Ask { .. }));
+        (asks, format!("{others:?}").replace('\\', ""))
+    };
+    // Not from the background, not what is not in the manifest, and not for more sites.
+    s.back(r#"{"do":"call","n":1,"name":"permissions.request","args":[{"permissions":["tabs"]}]}"#);
+    assert!(s.sent()[0].1.contains("user gesture"));
+    for info in [r#"{"permissions":["scripting"]}"#, r#"{"origins":["https://c.test/*"]}"#, r#"{"origins":["<all_urls>"]}"#, r#"{"origins":["x"]}"#] {
+        let (asks, said) = ask(&mut s, "request", info);
+        assert!(asks.is_empty() && said.contains("error"), "{said}");
+    }
+    assert!(ask(&mut s, "request", r#"{"permissions":["nativeMessaging"]}"#).1.contains(r#""value":false"#));
+    assert!(ask(&mut s, "request", r#"{"permissions":["storage"]}"#).1.contains(r#""value":true"#));
+    let more = r#"{"permissions":["tabs"],"origins":["https://a.b.test/*"]}"#;
+    assert!(ask(&mut s, "contains", more).1.contains(r#""value":false"#));
+    let (asks, said) = ask(&mut s, "request", more);
+    let [Order::Ask { page: 70, wants, ask: n, .. }] = &asks[..] else { panic!("{asks:?} {said}") };
+    // One question at a time, and nothing is there before the answer.
+    assert!(ask(&mut s, "request", more).1.contains("already"));
+    assert!(!s.h.extensions[0].has("tabs") && !s.h.extensions[0].may_see("https://a.b.test/"));
+    let mut given = (*e).clone();
+    given.set_granted(wants);
+    s.h.set_extensions(vec![Arc::new(given)], s.now, |_| None);
+    s.h.answered(*n, true);
+    let sent = s.sent();
+    assert!(sent.iter().any(|(p, t)| *p == 99 && t.contains("onAdded") && t.contains("a.b.test")), "{sent:?}");
+    assert!(sent.last().is_some_and(|(p, t)| *p == 70 && t.contains(r#""value":true"#)), "{sent:?}");
+    assert!(ask(&mut s, "contains", more).1.contains(r#""value":true"#));
+    assert!(s.h.extensions[0].may_see("https://a.b.test/") && !s.h.extensions[0].may_see("https://c.b.test/"));
+    // It gives back what it was given, and nothing else.
+    assert!(ask(&mut s, "remove", r#"{"permissions":["storage"]}"#).1.contains("required"));
+    let said = ask(&mut s, "remove", r#"{"permissions":["tabs"]}"#).1;
+    assert!(said.contains("onRemoved") && said.contains("Give(") && !s.h.extensions[0].has("tabs"), "{said}");
+}
+
+#[test]
+fn a_private_window_gives_no_rights() {
+    let e = extension("none", r#","optional_permissions":["tabs"]"#);
+    let now = Instant::now();
+    let mut h = Host::new(true);
+    h.set_extensions(vec![e], now, |_| Some("{}".into()));
+    let mine = format!("https://{X}.extension.invalid/p.html");
+    h.set_tabs(1, true, vec![Tab { id: 7, window: 1, pages: [70, 0], url: mine.clone(), active: true, ..Tab::default() }], now);
+    h.hear(70, &mine, &format!(r#"{{"x":"{X}","do":"call","n":1,"name":"permissions.request","args":[{{"permissions":["tabs"]}}]}}"#), now, 0.0);
+    let orders = format!("{:?}", h.take_orders(|_| true));
+    assert!(orders.contains("private") && !orders.contains("Ask"), "{orders}");
+}

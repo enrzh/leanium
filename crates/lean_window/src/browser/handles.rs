@@ -206,7 +206,7 @@ impl Browser {
     }
 
     /// Whether the user has just done something in the page in front. It counts once.
-    fn just_used(&mut self, index: usize, now: Instant) -> bool {
+    pub(super) fn just_used(&mut self, index: usize, now: Instant) -> bool {
         let (front, since) = (index == self.active && self.in_front, self.in_front_since);
         let touched = self.tabs.get_mut(index).and_then(|t| t.shown.as_mut()).filter(|_| front).and_then(|s| s.touched.take());
         touched.is_some_and(|at| at >= since && now.saturating_duration_since(at) < ACTIVATION)
@@ -239,7 +239,7 @@ impl Browser {
             let end = name.chars().rev().take(MAX_SHOWN / 2).collect::<Vec<_>>();
             name = name.chars().take(MAX_SHOWN / 2 - 1).chain(['\u{2026}']).chain(end.into_iter().rev()).collect();
         }
-        let question = Question { page, numbers: vec![number], kind: Kind::Files, origin, until: now + PATIENCE, since: None, about: Some(About { name, is_folder, sees, handle: handle.to_owned() }) };
+        let question = Question { page, numbers: vec![number], kind: Kind::Files, origin, until: now + PATIENCE, since: None, about: Some(About { name, is_folder, sees, handle: handle.to_owned() }), more: None };
         self.tabs.get_mut(index)?.wish = Some(question);
         self.toolbar_dirty = true;
         None

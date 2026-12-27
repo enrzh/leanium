@@ -120,6 +120,8 @@ pub struct Manifest {
     pub missing: Vec<String>,
     /// The sites it wants.
     pub hosts: Vec<Pattern>,
+    /// The interfaces and the sites that it may ask the user for while it runs.
+    pub optional: (Vec<String>, Vec<Pattern>),
     /// Scripts for pages.
     pub scripts: Vec<ContentScript>,
     /// The script in the background, and whether it is a module.
@@ -182,6 +184,8 @@ impl Manifest {
         let wanted = whole.texts("permissions").into_iter().take(MAX_LIST).filter(|p| Pattern::parse(p).is_none());
         let wanted = wanted.map(|p| p.chars().filter(|c| c.is_ascii_graphic()).take(60).collect::<String>());
         let (permissions, mut missing): (Vec<String>, Vec<String>) = wanted.partition(|p| works.contains(&p.as_str()));
+        let optional = whole.texts("optional_permissions").into_iter().take(MAX_LIST).filter(|p| works.contains(&p.as_str()) && !permissions.contains(p)).collect();
+        let optional = (optional, patterns(&whole, "optional_host_permissions"));
         let mut scripts = Vec::new();
         for script in whole.get("content_scripts").map(Json::items).unwrap_or_default().iter().take(MAX_LIST) {
             scripts.push(ContentScript::parse(script, ["exclude_matches", "all_frames", "match_about_blank", "match_origin_as_fallback", "run_at"])?);
@@ -207,6 +211,7 @@ impl Manifest {
             permissions,
             missing,
             hosts: patterns(&whole, "host_permissions"),
+            optional,
             scripts,
             background: one(background.and_then(|b| b.get("service_worker")))?.map(|f| (f, is_module)),
             popup: one(whole.get("action").and_then(|a| a.get("default_popup")))?,

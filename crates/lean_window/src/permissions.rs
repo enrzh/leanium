@@ -31,6 +31,8 @@ pub(crate) enum Kind {
     CameraAndMicrophone,
     /// To change a file or a folder that he has chosen. The answer is not kept.
     Files,
+    /// More rights for an extension, which has a page there. The extension keeps the answer.
+    Extension,
 }
 
 impl Kind {
@@ -46,6 +48,7 @@ impl Kind {
             Kind::Microphone => "microphone",
             Kind::CameraAndMicrophone => "camera and microphone",
             Kind::Files => "files",
+            Kind::Extension => "extension",
         }
     }
 
@@ -63,6 +66,7 @@ impl Kind {
             Kind::Microphone => " wants to use your microphone",
             Kind::CameraAndMicrophone => " wants to use your camera and microphone",
             Kind::Files => " wants to change",
+            Kind::Extension => " wants more rights",
         }
     }
 
@@ -76,6 +80,7 @@ impl Kind {
             Kind::Microphone => ": microphone?",
             Kind::CameraAndMicrophone => ": camera and microphone?",
             Kind::Files => ": change file?",
+            Kind::Extension => ": more rights?",
         }
     }
 }

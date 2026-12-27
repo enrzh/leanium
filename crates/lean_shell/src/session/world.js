@@ -150,8 +150,8 @@
       extension: { getURL: runtime.getURL, inIncognitoContext: config.private === true },
     };
     if (config.own === true) {
-      const has = (name) => (config.manifest.permissions ?? []).includes(name);
-      assignOwn(chrome, runtime, { method, event, has, config, send, makePort, call });
+      const rights = new Set([...config.manifest.permissions ?? [], ...config.granted ?? []]);
+      assignOwn(chrome, runtime, { method, event, rights, config, send, makePort, call });
     }
     // An answer to a message may come later: from a promise, or through the
     // function that the listener has got.
@@ -198,7 +198,7 @@
   };
 
   // What only the pages of the extension itself have.
-  const assignOwn = function (chrome, runtime, { method, event, has, send, makePort, config }) {
+  const assignOwn = function (chrome, runtime, { method, event, rights, send, makePort, config }) {
     const none = () => event('none');
     let ports = 0;
     Object.assign(runtime, {
@@ -244,8 +244,13 @@
     };
     chrome.permissions = {
       contains: method('permissions.contains'), getAll: method('permissions.getAll'),
-      request: async () => false, remove: async () => false, onAdded: none(), onRemoved: none(),
+      request: method('permissions.request'), remove: method('permissions.remove'),
+      onAdded: event('permissions.onAdded'), onRemoved: event('permissions.onRemoved'),
     };
+    // With the first call it gets what it has a right to, and more when the user gives it more.
+    // What it loses stays, but the browser does nothing for it any more.
+    const has = (name) => rights.has(name) && chrome[name] === undefined;
+    const fill = () => {
     if (has('webNavigation')) {
       chrome.webNavigation = { getFrame: method('webNavigation.getFrame'), getAllFrames: method('webNavigation.getAllFrames') };
       for (const name of ['onBeforeNavigate', 'onCommitted', 'onDOMContentLoaded', 'onCompleted']) chrome.webNavigation[name] = event('webNavigation.' + name);
@@ -284,6 +289,14 @@
         onClicked: event('contextMenus.onClicked'),
         ContextType: { ALL: 'all', PAGE: 'page', SELECTION: 'selection', LINK: 'link', EDITABLE: 'editable', IMAGE: 'image' },
       };
+    }
+    };
+    fill();
+    if (config.manifest.optional_permissions?.length > 0) {
+      chrome.permissions.onAdded.addListener(({ permissions = [] }) => {
+        for (const name of permissions) rights.add(name);
+        fill();
+      });
     }
   };
 

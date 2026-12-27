@@ -58,6 +58,11 @@ pub enum Order {
     Reload(u64),
     /// Pages that come get these scripts of an extension, besides those of its manifest.
     Scripts(String, Vec<ContentScript>),
+    /// The user is asked on this page whether an extension may have these rights, too. The number
+    /// is for [`Host::answered`].
+    Ask { page: PageId, extension: String, wants: Vec<String>, ask: u64 },
+    /// An extension has given rights back. It keeps these besides those of its manifest.
+    Give(String, Vec<String>),
 }
 
 /// A tab as extensions see it.
@@ -215,6 +220,8 @@ pub struct Host {
     /// The window that was used last.
     window: u64,
     asked: BTreeMap<u64, Asked>,
+    /// The user is asked for these rights: the number of the question.
+    asking: Option<(u64, Vec<String>)>,
     ports: BTreeMap<String, Port>,
     last: u64,
     orders: VecDeque<Order>,
@@ -243,8 +250,11 @@ impl Host {
             self.ports.retain(|_, p| p.extension != gone.id);
             self.asked.retain(|_, a| a.extension != gone.id);
         }
-        self.extensions = all;
+        let before = std::mem::replace(&mut self.extensions, all);
         for e in self.extensions.clone() {
+            if let Some(old) = before.iter().find(|b| b.id == e.id && b.granted != e.granted) {
+                self.tell_rights(old, &e, now);
+            }
             if self.states.contains_key(&e.id) {
                 continue;
             }
@@ -296,10 +306,10 @@ impl Host {
     pub fn window_of(&self, order: &Order) -> Option<u64> {
         let find = |f: &dyn Fn(&Tab) -> bool| self.tabs.iter().find(|t| f(t)).map(|t| t.window);
         match order {
-            Order::Send(page, _) => find(&|t| t.pages.contains(&top(*page))),
+            Order::Send(page, _) | Order::Ask { page, .. } => find(&|t| t.pages.contains(&top(*page))),
             Order::Go(tab, _) | Order::Front(tab) | Order::Close(tab) | Order::Reload(tab) => find(&|t| t.id == *tab),
             Order::Open { .. } => Some(self.window),
-            Order::Start(..) | Order::End(_) | Order::Scripts(..) => None,
+            Order::Start(..) | Order::End(_) | Order::Scripts(..) | Order::Give(..) => None,
         }
     }
 
@@ -843,15 +853,7 @@ impl Host {
             }
             // Only the user opens it.
             "action.openPopup" => Err("the popup opens with a click only".into()),
-            "permissions.contains" => {
-                let info = arg(0);
-                let yes = info.texts("permissions").iter().all(|p| e.has(p)) && info.texts("origins").iter().all(|o| e.sites.is_none() && e.manifest.whole.texts("host_permissions").iter().any(|h| h == o || h == "<all_urls>"));
-                Ok(Came::Now(Json::Bool(yes)))
-            }
-            "permissions.getAll" => {
-                let list = |all: Vec<String>| Json::List(all.into_iter().map(Json::Text).collect());
-                Ok(Came::Now(object(vec![("permissions", list(e.manifest.permissions.clone())), ("origins", list(e.manifest.whole.texts("host_permissions")))])))
-            }
+            _ if name.starts_with("permissions.") => self.rights(e, from, tab, name, &arg(0), now),
             _ if name.starts_with("scripting.") && e.has("scripting") => self.scripting(e, from, name, &arg(0)),
             _ if name.starts_with("webNavigation.") && e.has("webNavigation") => self.ways(e, name, &arg(0)).map(Came::Now),
             _ if name.starts_with("alarms.") && e.has("alarms") => self.alarm(e, name, &arg(0), &arg(1), now, ms).map(Came::Now),
@@ -1201,6 +1203,7 @@ fn same_site(a: &str, b: &str) -> bool {
     a[..start(a)] == b[..start(b)]
 }
 
+mod rights;
 mod frames;
 pub use frames::{at, frame_of, top};
 use frames::{is_in, Framed};

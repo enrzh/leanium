@@ -8,7 +8,7 @@ use lean_net::OWN_POLICY;
 
 use super::json::Json;
 use super::manifest::{file_name, is_locale, translate, ContentScript, Manifest, Place, MAX_MANIFEST};
-use super::pattern::fits;
+use super::pattern::{fits, Pattern};
 
 /// The permissions that there is something for.
 pub const WORKS: [&str; 8] = ["storage", "unlimitedStorage", "tabs", "activeTab", "scripting", "alarms", "contextMenus", "webNavigation"];
@@ -16,6 +16,8 @@ pub const WORKS: [&str; 8] = ["storage", "unlimitedStorage", "tabs", "activeTab"
 pub const ZONE: &str = ".extension.invalid";
 /// The document around the script in the background.
 pub const BACKGROUND: &str = "_background";
+/// Rights that the user has given one later.
+pub const MAX_GRANTED: usize = 200;
 /// Longest file of an extension.
 const MAX_FILE: u64 = 16 << 20;
 /// Longest text that a page gets of all its extensions; `lean_ipc::still::MAX_WORLD` is as much.
@@ -58,6 +60,10 @@ pub struct Extension {
     pub sites: Option<Vec<String>>,
     /// What it wanted when the user has allowed it.
     pub allowed: Vec<String>,
+    /// What the user has allowed since then, when it has asked, and the sites among that.
+    pub granted: Vec<String>,
+    /// See [`granted`](Self::granted).
+    pub granted_hosts: Vec<Pattern>,
     /// What it says of itself.
     pub manifest: Manifest,
     /// Its texts in the language of the user.
@@ -79,7 +85,7 @@ impl Extension {
         let (messages, locale) = texts(&dir, &manifest, languages);
         manifest.name = translate(&manifest.name, &messages);
         manifest.description = translate(&manifest.description, &messages);
-        Ok(Extension { id, dir, copied: false, on: false, private: false, sites: None, allowed: Vec::new(), manifest, messages, locale })
+        Ok(Extension { id, dir, copied: false, on: false, private: false, sites: None, allowed: Vec::new(), granted: Vec::new(), granted_hosts: Vec::new(), manifest, messages, locale })
     }
 
     /// Everything that it may do if the user lets it.
@@ -102,7 +108,33 @@ impl Extension {
 
     /// Whether it has this interface.
     pub fn has(&self, permission: &str) -> bool {
-        self.manifest.permissions.iter().any(|p| p == permission)
+        self.manifest.permissions.iter().chain(&self.granted).any(|p| p == permission)
+    }
+
+    /// Whether it may ask the user for this, an interface or a pattern for sites.
+    pub fn offers(&self, right: &str) -> bool {
+        let (names, sites) = &self.manifest.optional;
+        match Pattern::parse(right) {
+            Some(p) => sites.iter().any(|s| s.covers(&p)),
+            None => names.iter().any(|n| n == right),
+        }
+    }
+
+    /// Whether it has the right to all sites of a pattern.
+    pub fn covers(&self, sites: &str) -> bool {
+        self.sites.is_none() && Pattern::parse(sites).is_some_and(|p| self.manifest.hosts.iter().chain(&self.granted_hosts).any(|h| h.covers(&p)))
+    }
+
+    /// The user lets it have these besides what is in its manifest. What it does not offer there,
+    /// perhaps not any more, does not count.
+    pub fn set_granted(&mut self, all: &[String]) {
+        self.granted.clear();
+        for one in all.iter().take(MAX_GRANTED) {
+            if self.offers(one) && !self.granted.contains(one) {
+                self.granted.push(one.clone());
+            }
+        }
+        self.granted_hosts = self.granted.iter().filter_map(|p| Pattern::parse(p)).collect();
     }
 
     /// Whether the user lets it be on this site at all.
@@ -114,7 +146,7 @@ impl Extension {
 
     /// Whether it may look into this page without having been asked to by a click.
     pub fn may_see(&self, url: &str) -> bool {
-        self.is_let_to(url) && self.manifest.hosts.iter().any(|p| p.matches(url))
+        self.is_let_to(url) && self.manifest.hosts.iter().chain(&self.granted_hosts).any(|p| p.matches(url))
     }
 
     /// Whether it has anything to do with this page.
@@ -200,6 +232,7 @@ impl Extension {
     pub fn for_own(&self, url: &str, private: bool) -> String {
         let mut config = self.config(private);
         config.push(("own".into(), Json::Bool(true)));
+        config.push(("granted".into(), Json::List(self.granted.iter().cloned().map(Json::Text).collect())));
         config.push(("back".into(), Json::Bool(url == self.address(BACKGROUND))));
         Json::Object(config).write()
     }

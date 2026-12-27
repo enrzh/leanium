@@ -124,7 +124,7 @@ impl Browser {
             if let Some(s) = &mut t.shown {
                 s.touched = None;
             }
-            t.wish = Some(Question { page, numbers: vec![number], kind: kind_of(asks), origin, until: now + PATIENCE, since: None, about: None });
+            t.wish = Some(Question { page, numbers: vec![number], kind: kind_of(asks), origin, until: now + PATIENCE, since: None, about: None, more: None });
             self.toolbar_dirty = true;
         }
     }
