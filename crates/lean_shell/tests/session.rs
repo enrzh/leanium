@@ -1897,8 +1897,8 @@ fn script_sees_the_sizes_that_are_used() {
         <div id=g><p id=e style='margin-left:10%'>z</p></div><p id=h style='display:none;margin-left:calc(10% + 1px);justify-content:flex-start;align-items:flex-end'></p>
         <script>const of=(e,...n)=>n.map(p=>getComputedStyle(e)[p]).join('|')</script>";
     with(html, |p| {
-        assert_eq!(p.eval("of(a,'marginLeft','marginTop','marginRight','marginBottom')"), "5px|40px|20px|auto");
-        assert_eq!(p.eval("of(a,'margin','padding','width')"), "40px 20px auto 5px|6px 0px 0px 20px|200px");
+        assert_eq!(p.eval("of(a,'marginLeft','marginTop','marginRight','marginBottom')"), "5px|40px|20px|0px");
+        assert_eq!(p.eval("of(a,'margin','padding','width')"), "40px 20px 0px 5px|6px 0px 0px 20px|200px");
         assert_eq!(p.eval("of(i,'paddingLeft')"), "30px");
         // Of the box that it is positioned in, with its padding.
         assert_eq!(p.eval("of(c,'left','top','marginLeft')"), "32px|55px|1px");

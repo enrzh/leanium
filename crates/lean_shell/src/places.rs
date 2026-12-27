@@ -9,7 +9,7 @@ use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{ClipArea, ElementLayout, ScrollAlign, ScrollBox, ScrollIntoView};
 use lean_layout::{BoxIndex, LayoutResult};
 use lean_paint::{FontContext, Point, Rect};
-use lean_style::{ComputedStyle, Contain, Display, LengthOrAuto, Overflow, PointerEvents, Position, StyleMap, Visibility};
+use lean_style::{ComputedStyle, Contain, Display, Float, LengthOrAuto, Overflow, PointerEvents, Position, StyleMap, Visibility};
 
 use crate::computed::Used;
 use crate::shadow::around;
@@ -165,7 +165,24 @@ impl Places<'_> {
         let size = self.size(node);
         let own = self.layout.element_box(self.fonts, node, &mut self.index.borrow_mut());
         let around = size.and_then(|_| self.around(node));
-        Used { size, padding: own.map(|b| b.padding), around: around.map(|a| a.0), place: around.and_then(|a| self.place_in(node, a.1)) }
+        Used { size, padding: own.map(|b| b.padding), around: around.map(|a| a.0), place: around.and_then(|a| self.place_in(node, a.1)), flows: self.flows(node) }
+    }
+
+    /// See [`Used::flows`].
+    fn flows(&self, node: NodeId) -> bool {
+        let Some(l) = self.styles.get(node).map(|s| &s.layout) else { return false };
+        if l.float != Float::None || l.display.is_inline_level() || matches!(l.position, Position::Absolute | Position::Fixed) {
+            return false;
+        }
+        let mut next = self.doc.flat_parent_element(node);
+        while let Some(n) = next {
+            match self.styles.get(n).map(|s| s.layout.display) {
+                Some(Display::Contents) => next = self.doc.flat_parent_element(n),
+                Some(Display::Block | Display::InlineBlock | Display::FlowRoot | Display::ListItem | Display::TableCell) => return true,
+                _ => return false,
+            }
+        }
+        true
     }
 
     /// See [`Used::place`]. `by` is what [`around_in`](Self::around_in) says of that.
@@ -192,6 +209,7 @@ impl Places<'_> {
             padding: own.map(|b| b.padding),
             around: own.and_then(|_| self.around_in(style.layout.position, Some(node))).map(|a| a.0),
             place: None,
+            flows: false,
         }
     }
 
