@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lean_window::input::{parse_key, Key};
+use lean_window::script::{parse, Runner, Step};
 use lean_window::{Browser, Options};
 
 const SIZE: (u32, u32) = (600, 400);
@@ -81,6 +82,23 @@ impl Bench {
     /// What was written into the page is still there. It runs no scripts that could say so.
     fn is_kept(&mut self) {
         self.until("what was typed", |t| t.all[0].0.reading().is_some_and(|r| r.find("TextField", "typed").is_some()));
+    }
+}
+
+#[test]
+fn script_changes_the_scheme_of_an_open_page() {
+    let mut t = Bench::new();
+    t.all[0].0.open_tab("about:settings", false, Instant::now());
+    t.settle();
+    assert_eq!(t.color(0, 590, 390), OWN[0]);
+    for (command, at) in [("scheme dark", 1), ("scheme light", 0)] {
+        let mut runner = Runner::new(parse(command).unwrap());
+        let step = runner
+            .step(&mut t.all[0].0, Instant::now(), Duration::from_millis(16))
+            .unwrap();
+        assert_eq!(step, Step::Done);
+        t.until(command, |t| t.color(0, 590, 390) == OWN[at]);
+        assert_eq!(t.strip(0), STRIP[at]);
     }
 }
 
