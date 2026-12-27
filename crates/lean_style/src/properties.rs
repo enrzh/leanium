@@ -246,7 +246,7 @@ longhands! {
         /// Marker position.
         "list-style-position" list_style_position: ListStylePosition = ListStylePosition::Outside, ListStylePosition, p::list_style_position;
         /// Marker image URL.
-        "list-style-image" list_style_image: Option<ThinStr> = None, ListStyleImage, p::list_image;
+        "list-style-image" list_style_image: Option<ListImage> = None, ListStyleImage, p::list_image;
         /// Table border model.
         "border-collapse" border_collapse: BorderCollapse = BorderCollapse::Separate, BorderCollapse, p::border_collapse;
         /// Gaps between table cells in the separate model.
@@ -580,7 +580,7 @@ longhands! {
         /// [`ComputedStyle::transforms`].
         "transform" transform: Transforms = Transforms::EMPTY, Transform, p::transform;
         /// Relative to the border box.
-        "transform-origin" transform_origin: Position2D = CENTER, TransformOrigin, p::transform_origin;
+        "transform-origin" transform_origin: Pivot = Pivot::default(), TransformOrigin, |i: &mut Parser, c: &Cx| p::transform_origin(i, c).map(Pivot::new);
         /// Shadows, front to back.
         "box-shadow" box_shadow: List<Shadow> = List::EMPTY, BoxShadow, p::box_shadow;
         /// Used width in px: 0 when the style is `none`.

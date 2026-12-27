@@ -3295,6 +3295,11 @@ fn transforms_in_space_as_scripts_see_them() {
         "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -0.01, 0, 0, 0, 1)"
     );
     for (css, name, want) in [
+        (
+            "transform-origin: left top 12px",
+            "transform-origin",
+            "0% 0% 12px",
+        ),
         ("rotate: 0 1 0 45deg", "rotate", "y 45deg"),
         ("rotate: 1 1 0 45deg", "rotate", "1 1 0 45deg"),
         ("scale: 1 2 3", "scale", "1 2 3"),
@@ -6075,6 +6080,8 @@ fn dark_system_colors() {
 
 #[test]
 fn image_set_density_type_and_cursor() {
+    let list = inline("list-style-image:image-set(url(marker.png) 2x)");
+    assert_eq!(list.text.list_style_image.as_ref().unwrap().density(), 2.0);
     let html = "<!doctype html><div style='background-image:image-set(url(bad) type(\"image/unknown\") 1x,
         url(big) 3x, url(small) 1x, url(mid) 192dpi type(\"image/png\"));cursor:image-set(url(a) 1x) 1 2,pointer'>";
     for (ratio, want, density) in [(1.0, "small", 1.0), (1.5, "mid", 2.0), (4.0, "big", 3.0)] {

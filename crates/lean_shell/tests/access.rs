@@ -425,6 +425,49 @@ fn a_field_can_be_filled_by_who_reads() {
 }
 
 #[test]
+fn viewport_scrollbar_prefers_body_and_falls_back_to_root() {
+    still(
+        "<style>html::-webkit-scrollbar{width:0}body::-webkit-scrollbar{height:0}</style><body>x",
+        |p| {
+            let bars = p.s.viewport_bars();
+            assert!(bars.hide_horizontal && !bars.hide_vertical);
+        },
+    );
+    still(
+        "<style>html::-webkit-scrollbar{display:none}</style><body>x",
+        |p| {
+            let bars = p.s.viewport_bars();
+            assert!(bars.hide_horizontal && bars.hide_vertical);
+        },
+    );
+}
+
+#[test]
+fn pointer_follows_a_custom_thumb() {
+    with(
+        "<style>*{margin:0}input{appearance:none;width:200px;height:20px;display:block}
+        ::-webkit-slider-thumb{width:40px;background:red}</style><input id=s type=range value=50>",
+        |p| {
+            for (kind, x, value) in [
+                (MouseKind::Down(0), 116.0, "50"),
+                (MouseKind::Move, 132.0, "60"),
+                (MouseKind::Up(0), 132.0, "60"),
+                (MouseKind::Down(0), 20.0, "0"),
+                (MouseKind::Move, 60.0, "25"),
+                (MouseKind::Move, 180.0, "100"),
+            ] {
+                p.send(Command::Mouse {
+                    kind,
+                    point: (x, 10.0),
+                    mods: Mods::default(),
+                });
+                assert_eq!(p.eval("s.value"), value);
+            }
+        },
+    );
+}
+
+#[test]
 fn a_slider_moves_with_the_pointer_the_keys_and_who_reads() {
     let page = "<style>*{margin:0}</style><input id=s type=range min=0 max=10 aria-label=Loud style='display:block;width:216px;height:20px'>
         <input id=n type=number step=0.1 value=0.2 style='display:block;width:216px;height:20px'><input id=d type=range disabled style='display:block;width:216px;height:20px'>

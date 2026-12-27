@@ -325,6 +325,11 @@ pub(crate) fn style_urls(style: &ComputedStyle) -> impl Iterator<Item = &str> {
     layers.chain(items).chain(style.text.list_style_image.as_deref())
 }
 
+// Keep the pseudo-style search off ordinary elements.
+fn can_have_parts(doc: &Document, node: NodeId) -> bool {
+    matches!(doc.tag(node), Some(a::INPUT | a::PROGRESS))
+}
+
 /// Finds the pictures of all displayed elements below `roots`.
 pub(crate) fn find(doc: &Document, styles: &StyleMap, base: &Url, cx: &StyleContext, roots: &[NodeId]) -> Found {
     let mut found = Found::default();
@@ -352,7 +357,16 @@ pub(crate) fn find(doc: &Document, styles: &StyleMap, base: &Url, cx: &StyleCont
         if left.is_empty() {
             return;
         }
-        for style in [style, styles.before(node), styles.after(node)].into_iter().flatten() {
+        let parts = if can_have_parts(doc, node) {
+            styles.control_parts(node)
+        } else {
+            [None; 2]
+        };
+        for style in [style, styles.before(node), styles.after(node)]
+            .into_iter()
+            .chain(parts)
+            .flatten()
+        {
             if left.remove(&Rc::as_ptr(style)) {
                 let urls = style_urls(style).filter_map(|u| resolve_url(Some(base), u));
                 found.styles.extend(urls.map(|u| SubresourceRequest::new(u, Destination::Image)));
@@ -723,10 +737,21 @@ mod tests {
     }
 
     #[test]
+    fn only_controls_need_the_part_lookup() {
+        let doc = lean_dom::parse_html(b"<div><input><p></p><progress></progress></div>", None);
+        let owners: Vec<_> = doc
+            .descendants(doc.root())
+            .filter(|&n| can_have_parts(&doc, n))
+            .filter_map(|n| doc.tag(n))
+            .collect();
+        assert_eq!(owners, [a::INPUT, a::PROGRESS]);
+    }
+
+    #[test]
     fn all_kinds_of_pictures_are_found() {
-        let html = "<!doctype html><style>.m{mask-image:url(m.svg)} li{list-style-image:url(l.png)} .c::before{content:url(c.png)}\
+        let html = "<!doctype html><style>::-webkit-slider-thumb{background:url(knob.png)} ::-webkit-progress-value{background:url(fill.png)} .m{mask-image:url(m.svg)} li{list-style-image:url(l.png)} .c::before{content:url(c.png)}\
              .s{background-image:image-set('s.png' 1x,'s2.png' 2x)} .gone{background-image:url(gone.png)} .no{display:none}</style>\
-             <video poster=v.png></video><input type=image src=i.png><object data=o.svg></object><object data=o.pdf></object>\
+             <div></div><progress></progress><input type=range><video poster=v.png></video><input type=image src=i.png><object data=o.svg></object><object data=o.pdf></object>\
              <embed src=e type=image/png><embed src=f.swf><img src=a.png loading=lazy><img srcset='w.png 2x'>\
              <ul><li class=m></ul><p class=c></p><p class=s></p><div class='gone no'><img src=x.png></div>";
         let doc = lean_dom::parse_html(html.as_bytes(), None);
@@ -741,7 +766,10 @@ mod tests {
         assert_eq!(found.elements[2].request.as_ref().unwrap().destination, Destination::Object);
         let mut styles: Vec<_> = found.styles.iter().map(name).collect();
         styles.sort();
-        assert_eq!(styles, ["c.png", "l.png", "m.svg", "s.png"]);
+        assert_eq!(
+            styles,
+            ["c.png", "fill.png", "knob.png", "l.png", "m.svg", "s.png"]
+        );
     }
 
     #[test]

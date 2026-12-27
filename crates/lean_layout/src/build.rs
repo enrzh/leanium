@@ -2461,12 +2461,7 @@ impl<'a> Builder<'a> {
                     self.text(&std::mem::take(&mut text), style, deco, None);
                 }
                 if let Some(i) = self.images.url_image(url) {
-                    let r = self.along(self.picture(i));
-                    let aux = push(&mut self.tree.replaced, r);
-                    let inline = self.derive(style, INLINE);
-                    let mut rec = BoxRec::new(Kind::Replaced, inline, None);
-                    rec.aux = aux;
-                    self.add(rec, Class::Inline);
+                    self.inline_picture(style, self.picture(i));
                 }
             } else {
                 let t = self.content_text(node, style, item);
@@ -2482,6 +2477,13 @@ impl<'a> Builder<'a> {
         for _ in 0..boxes + u8::from(boxed) {
             self.close_ctx();
         }
+    }
+
+    fn inline_picture(&mut self, style: u32, image: Replaced) {
+        let r = self.along(image);
+        let mut rec = BoxRec::new(Kind::Replaced, self.derive(style, INLINE), None);
+        rec.aux = push(&mut self.tree.replaced, r);
+        self.add(rec, Class::Inline);
     }
 
     /// How much of a text that the style makes is shown, which counts then.
@@ -2784,7 +2786,7 @@ impl<'a> Builder<'a> {
         let image = t
             .list_style_image
             .as_ref()
-            .and_then(|u| self.images.url_image(u));
+            .and_then(|u| self.images.url_image(u).map(|i| (i, u.density())));
         let content = own.map(|st| st.rare.content.clone());
         let ink = match own {
             Some(st) => {
@@ -2820,8 +2822,16 @@ impl<'a> Builder<'a> {
             }
             text = Some(s);
             MarkerKind::Disc
-        } else if let (Some(i), false) = (image, inside) {
-            let (w, h) = (i.size.width, i.size.height);
+        } else if let Some((i, density)) = image {
+            let scale = |v: f32| (v / density).clamp(0.0, 100000.0);
+            let (w, h) = (scale(i.size.width), scale(i.size.height));
+            if inside {
+                let mut picture = self.picture(i);
+                picture.w = Some(w);
+                picture.h = Some(h);
+                self.inline_picture(ink, picture);
+                return;
+            }
             match Turn::of(self.flow()) {
                 Turn::None => MarkerKind::Image(i.id, w, h),
                 _ => MarkerKind::Image(i.id, h, w),

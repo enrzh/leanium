@@ -257,13 +257,17 @@ impl PageSession<'_> {
         };
         let Some(node) = node else {
             let (size, content) = (v.viewport(), layout.content_size());
-            let root = self.engine.doc(|d| d.children(d.root()).filter(|&n| d.is_element(n)).last());
+            let (root, body) = self.engine.doc(|d| {
+                let root = d.document_element();
+                let body = root.and_then(|r| d.children(r).find(|&n| d.tag(n) == Some(a::BODY)));
+                (root, body)
+            });
             return Some(Scrolled {
                 area: Rect::new(0.0, 0.0, size.width, size.height),
                 content: (content.width, content.height),
                 offset: v.scroll,
                 ways: (true, true),
-                style: style(root),
+                style: style(body.filter(|&n| styles.scrollbar(n).is_some()).or(root)),
                 dark: root.and_then(bright).unwrap_or(false),
             });
         };

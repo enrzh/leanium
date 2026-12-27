@@ -152,6 +152,14 @@ fn script_takes_files_back_and_puts_others_there() {
     let made = "var d = new DataTransfer(); d.items.add(u.files[0]); d.items.add(new File(['abc'], '../x', { type: 'a/b' })); d.items.add(new File([u.files[0]], 'copy'));
         v.files = d.files; [v.files === d.files, v.files.length, v.value, d.types, d.items.length, d.items[1].kind, d.items[1].getAsFile().name].join()";
     assert_eq!(run(&mut js, made), "true,3,C:\\fakepath\\a.txt,Files,3,file,../x");
+    js.with_view(|v| {
+        let doc = v.document;
+        let input = doc
+            .descendants(doc.root())
+            .find(|&n| doc.attr_by_name(n, "id") == Some("v"))
+            .unwrap();
+        assert_eq!(doc.typed_value(input), Some("3 files"));
+    });
     let made = |name: &str, mime: &str, bytes: &[u8]| InputFile::Made { name: name.into(), mime: mime.into(), bytes: bytes.into() };
     assert_eq!(host.0.borrow_mut().set.pop().unwrap(), [InputFile::Chosen(7), made("../x", "a/b", b"abc"), made("copy", "", b"mine")]);
     run(&mut js, "var a = u.files[0]; u.value = ''");

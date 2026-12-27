@@ -153,15 +153,35 @@ pub const WHOLE: Ends = Ends {
     after: 0.0,
 };
 
+/// Width of the slider thumb in CSS pixels, shared with pointer input.
+pub fn slider_thumb_width(thumb: Option<&ComputedStyle>, width: f32) -> f32 {
+    thumb
+        .and_then(|s| s.layout.width.resolve(width))
+        .unwrap_or(16.0)
+        .clamp(0.0, 100000.0)
+}
+
+/// Height of the slider thumb in CSS pixels, shared with pointer input.
+pub fn slider_thumb_height(thumb: Option<&ComputedStyle>, height: f32) -> f32 {
+    thumb
+        .and_then(|s| s.layout.height.resolve(height))
+        .unwrap_or(16.0)
+        .clamp(0.0, 100000.0)
+}
+
 impl Painter<'_> {
     /// Shadows, background and border of a box at `r`.
     pub fn decorate(&mut self, id: u32, r: Rect, ends: Ends) {
-        let st = self.st(id);
+        self.decorate_style(id, self.t.b(id).style, r, ends, None);
+    }
+
+    fn decorate_style(&mut self, id: u32, style: u32, r: Rect, ends: Ends, width: Option<f32>) {
+        let st = &self.r.styles[style as usize];
         if st.text.visibility != lean_style::Visibility::Visible {
             return;
         }
         let b = *self.t.b(id);
-        if self.is_blank(b.style) && self.probe.is_none() && !b.has(COLLAPSED) {
+        if self.is_blank(style) && self.probe.is_none() && !b.has(COLLAPSED) {
             return;
         }
         let r = match self.t.tables.get(b.aux as usize) {
@@ -181,12 +201,12 @@ impl Painter<'_> {
         }
         let r = Rect::new(r.x, r.y + top, r.width, (r.height - top).max(0.0));
         let v = &st.visual;
-        let mut e = self.edges(id);
+        let mut e = self.style_edges(id, st, width);
         let mut corners = CornerRadii::ZERO;
-        if self.square != b.style {
+        if self.square != style {
             corners = radii(st, r);
             if corners.is_zero() && r.width > 0.0 && r.height > 0.0 {
-                self.square = b.style;
+                self.square = style;
             }
         }
         if !ends.start {
@@ -299,13 +319,13 @@ impl Painter<'_> {
             ] {
                 if part.width > 0.0 && part.height > 0.0 {
                     self.list.push_clip_rect(part);
-                    self.border(id, r, corners, &e);
+                    self.border(id, style, r, corners, &e);
                     self.list.pop_clip();
                 }
             }
             return;
         }
-        self.border(id, r, corners, &e);
+        self.border(id, style, r, corners, &e);
         if b.kind == Kind::Block && crate::update::has_columns(st) {
             self.columned(id, r, &e);
         }
@@ -364,28 +384,28 @@ impl Painter<'_> {
         }
     }
 
-    fn border(&mut self, id: u32, r: Rect, corners: CornerRadii, e: &Edges) {
+    fn border(&mut self, id: u32, style: u32, r: Rect, corners: CornerRadii, e: &Edges) {
         let b = self.t.b(id);
-        let st = &self.r.styles[b.style as usize];
+        let st = &self.r.styles[style as usize];
         if crate::border_image::has(st) && !b.has(COLLAPSED) && self.border_image(st, r, e) {
             return;
         }
         if e.border == [0.0; 4] {
             return;
         }
-        let mut from = [0u8, 1, 2, 3].map(|i| (b.style, i));
+        let mut from = [0u8, 1, 2, 3].map(|i| (style, i));
         if b.has(COLLAPSED) {
             if let Some(c) = self.t.collapsed_border(id) {
                 from = c.from.map(|(id, side)| (self.t.b(id).style, side));
             }
         }
-        let same = |l: &&LastBorder| l.style == b.style && l.from == from && l.widths == e.border;
+        let same = |l: &&LastBorder| l.style == style && l.from == from && l.widths == e.border;
         let sides = match self.last_border.iter().find(same) {
             Some(last) => last.sides,
             None => {
-                let sides = self.border_sides(b.style, &from, e);
+                let sides = self.border_sides(style, &from, e);
                 self.last_border = Some(LastBorder {
-                    style: b.style,
+                    style,
                     from,
                     widths: e.border,
                     sides,
@@ -632,7 +652,9 @@ impl Painter<'_> {
             ControlKind::Range | ControlKind::Progress | ControlKind::Meter
                 if native || c.kind != ControlKind::Meter =>
             {
-                let [track, thumb] = c.parts.map(|i| self.r.styles.get(i as usize).map(|s| &**s));
+                let layout = self.r;
+                let styles = &layout.styles;
+                let [track, thumb] = c.parts.map(|i| styles.get(i as usize).map(|s| &**s));
                 let range = c.kind == ControlKind::Range;
                 let v = if c.value < 0.0 { 0.3 } else { c.value.min(1.0) };
                 let height = track
@@ -641,39 +663,71 @@ impl Painter<'_> {
                     .clamp(0.0, 100000.0);
                 let bar = Rect::new(r.x, mid - height / 2.0, r.width, height);
                 let round = CornerRadii::uniform(height.min(8.0) / 2.0);
-                let mut part = |style: Option<&ComputedStyle>, area: Rect, corners, fallback| {
-                    let (ink, corners) = match style {
-                        Some(s) if s.layout.display == lean_style::Display::None => return,
-                        Some(s) => (color(s.visual.background_color, s), radii(s, area)),
-                        None => (fallback, corners),
+                // The progress value belongs to the bar. Range parts are siblings.
+                let bar_opacity = if range {
+                    1.0
+                } else {
+                    track.map_or(1.0, |s| s.rare.opacity)
+                };
+                if bar_opacity <= 0.0
+                    || !range
+                        && track.is_some_and(|s| s.layout.display == lean_style::Display::None)
+                {
+                    return;
+                }
+                if bar_opacity < 1.0 {
+                    self.list.push_opacity(bar_opacity);
+                }
+                let part = |painter: &mut Self, slot: usize, area: Rect, corners, fallback| {
+                    let Some(&index) = c.parts.get(slot) else {
+                        return;
                     };
-                    if area.width > 0.0 && area.height > 0.0 && ink.a > 0 {
-                        self.list.fill_rounded_rect(area, corners, ink);
+                    if area.width <= 0.0 || area.height <= 0.0 {
+                        return;
+                    }
+                    let style = styles.get(index as usize);
+                    let opacity = style
+                        .filter(|_| range || slot == 1)
+                        .map_or(1.0, |s| s.rare.opacity);
+                    if opacity <= 0.0
+                        || style.is_some_and(|s| s.layout.display == lean_style::Display::None)
+                    {
+                        return;
+                    }
+                    if opacity < 1.0 {
+                        painter.list.push_opacity(opacity);
+                    }
+                    // A cursor-only rule also computes to the initial appearance (none).
+                    let custom = style.is_some_and(|s| {
+                        if range && slot == 1 {
+                            s.rare.appearance == Appearance::None
+                                && (!native || !crate::inline::plain(s))
+                        } else {
+                            !native
+                        }
+                    });
+                    if custom {
+                        painter.decorate_style(id, index, area, WHOLE, Some(r.width));
+                    } else if native {
+                        painter.list.fill_rounded_rect(area, corners, fallback);
+                    }
+                    if opacity < 1.0 {
+                        painter.list.pop_layer();
                     }
                 };
-                if native
-                    || track.is_some()
-                    || range
-                    || color(st.visual.background_color, st).a == 0
-                {
-                    part(track, bar, round, rail);
-                }
+                part(self, 0, bar, round, rail);
                 if range {
-                    let w = thumb
-                        .and_then(|s| s.layout.width.resolve(r.width))
-                        .unwrap_or(16.0)
-                        .clamp(0.0, 100000.0);
-                    let h = thumb
-                        .and_then(|s| s.layout.height.resolve(r.height))
-                        .unwrap_or(16.0)
-                        .clamp(0.0, 100000.0);
+                    let w = slider_thumb_width(thumb, r.width);
+                    let h = slider_thumb_height(thumb, r.height);
                     let left = r.x + (r.width - w).max(0.0) * v;
-                    if track.is_none() {
+                    if native && track.is_none() {
                         let done = Rect::new(bar.x, bar.y, left + w / 2.0 - bar.x, height);
-                        part(None, done, round, accent);
+                        if done.width > 0.0 && height > 0.0 {
+                            self.list.fill_rounded_rect(done, round, accent);
+                        }
                     }
                     let knob = Rect::new(left, mid - h / 2.0, w, h);
-                    part(thumb, knob, CornerRadii::uniform(8.0), accent);
+                    part(self, 1, knob, CornerRadii::uniform(8.0), accent);
                 } else {
                     let done = Rect::new(bar.x, bar.y, bar.width * v, height);
                     let fill = if c.kind == ControlKind::Meter {
@@ -681,7 +735,10 @@ impl Painter<'_> {
                     } else {
                         accent
                     };
-                    part(thumb, done, round, fill);
+                    part(self, 1, done, round, fill);
+                    if bar_opacity < 1.0 {
+                        self.list.pop_layer();
+                    }
                 }
             }
             ControlKind::Color => {

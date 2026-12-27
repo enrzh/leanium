@@ -1393,6 +1393,18 @@ fn canvas_background() {
 }
 
 #[test]
+fn list_marker_uses_image_set_density() {
+    for position in ["inside", "outside"] {
+        let p = page(&format!(
+            "<ul><li id=item style='list-style:{position} image-set(url(http://x/a-24x16.png) 2x)'>item</li></ul>"
+        ));
+        let dest = p.paint().images()[0].dest;
+        assert_eq!((dest.width, dest.height), (12.0, 8.0));
+        assert_eq!(dest.x >= p.rect("item").x, position == "inside");
+    }
+}
+
+#[test]
 fn image_set_density_is_per_layer() {
     let list = page("<div style='height:80px;background:image-set(url(http://x/a-60x40.png) 2x),url(http://x/a-60x40.png)'></div>").paint();
     let tiles = list.tiled_images();
@@ -1514,7 +1526,55 @@ fn controls_without_appearance_paint_their_parts() {
     assert!(rounded.iter().any(|r| r.rect.width == 25.0));
 
     let plain = page("<input type=range style='appearance:none'><progress value=1 style='appearance:none'></progress>");
-    assert!(plain.paint().rounded_rects().len() >= 5);
+    assert!(plain.paint().rounded_rects().is_empty());
+    let native = page("<style>::-webkit-slider-thumb{cursor:pointer}
+        ::-webkit-progress-value{background:lime}</style><input type=range><progress value=1></progress>");
+    assert_eq!(native.paint().rounded_rects().len(), 5);
+    assert!(native.fills().is_empty());
+}
+
+#[test]
+fn slider_parts_have_their_own_opacity() {
+    let p = page(
+        "<style>input{appearance:none;width:200px;height:20px}
+        ::-webkit-slider-thumb{opacity:0;background:red}
+        ::-webkit-slider-runnable-track{opacity:.5;background:blue}</style><input type=range>",
+    );
+    assert_eq!(p.fills(), [BLUE]);
+    assert!(p
+        .paint()
+        .commands()
+        .iter()
+        .any(|c| matches!(c, Command::PushOpacity(0.5))));
+}
+
+#[test]
+fn hidden_progress_bar_hides_its_value() {
+    for hide in ["display:none", "opacity:0"] {
+        let p = page(&format!(
+            "<style>progress{{appearance:none}}
+            ::-webkit-progress-bar{{{hide}}}
+            ::-webkit-progress-value{{background:red}}</style><progress value=1></progress>"
+        ));
+        assert!(!p.fills().contains(&RED));
+    }
+}
+
+#[test]
+fn custom_parts_use_box_decoration() {
+    let list = page(
+        "<style>input,progress{appearance:none;width:100px;height:20px}
+        ::-webkit-slider-runnable-track{background:linear-gradient(red,blue)}
+        ::-webkit-slider-thumb{width:40px;border:2px solid red;box-shadow:1px 2px blue}
+        ::-webkit-progress-value{background:url(http://x/a-10x10.png)}</style>
+        <input type=range><progress value=0.5></progress>",
+    )
+    .paint();
+    assert!(!list.any_gradients().is_empty());
+    assert_eq!(list.borders()[0].rect.width, 40.0);
+    assert_eq!(list.shadows()[0].rect.width, 40.0);
+    assert_eq!(list.tiled_images()[0].tiling.tile.width, 10.0);
+    assert!(list.rounded_rects().is_empty());
 }
 
 #[test]
@@ -1537,6 +1597,59 @@ fn file_button_has_its_own_box() {
         .unwrap();
     doc.set_typed_value(file, Some("report.txt")).unwrap();
     assert!(lay_out(doc).lines().iter().any(|s| s == "report.txt"));
+}
+
+#[test]
+fn perspective_changes_the_visible_face() {
+    for (z, visible) in [(0, true), (100, false)] {
+        let p = page(&format!("<div style='width:80px;height:80px;background:red;backface-visibility:hidden;transform:perspective(400px) rotateY(80deg) translateZ({z}px)'></div>"));
+        assert_eq!(p.fills().contains(&RED), visible);
+    }
+}
+
+#[test]
+fn parent_perspective_uses_the_offset_and_both_origins() {
+    for (left, pivot, eye, visible) in [
+        (0, "0 0", 0, true),
+        (100, "0 0", 0, false),
+        (100, "0 0", 100, true),
+        (0, "100% 0", 0, false),
+        (0, "100% 0 100px", 0, true),
+    ] {
+        let p = page(&format!("<section style='perspective:400px;perspective-origin:{eye}px 0'>
+            <div id=face style='margin-left:{left}px;width:100px;height:80px;background:red;
+            backface-visibility:hidden;transform-origin:{pivot};transform:rotateY(80deg)'></div></section>"));
+        assert_eq!(p.fills().contains(&RED), visible, "{left} {pivot} {eye}");
+        if left == 100 {
+            let view = Rect::new(0.0, 0.0, 800.0, 600.0);
+            let hit = p
+                .out
+                .hit_test(&p.doc, &fonts(), view, Point::new(105.0, 40.0));
+            assert_eq!(hit.map(|h| h.node) == Some(p.node("face")), visible);
+        }
+    }
+}
+
+#[test]
+fn uncertain_backface_reference_box_stays_visible() {
+    let p = page(
+        "<div style='height:20px;background:red;transform-box:content-box;
+        padding:10px;transform:rotateY(180deg);backface-visibility:hidden'></div>",
+    );
+    assert_eq!(p.fills(), [RED]);
+}
+
+#[test]
+fn grouping_flattens_a_turned_parent() {
+    for group in [
+        "overflow:hidden",
+        "opacity:.5",
+        "filter:blur(1px)",
+        "contain:paint",
+    ] {
+        let p = page(&format!("<section style='transform-style:preserve-3d;transform:rotateY(180deg);{group}'><div style='height:20px;background:red;backface-visibility:hidden'></div></section>"));
+        assert_eq!(p.fills(), [RED], "{group}");
+    }
 }
 
 #[test]
