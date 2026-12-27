@@ -99,8 +99,8 @@
     if (url === null) throw new DOMException(`'${text}' is not a valid URL`, 'SyntaxError');
     navigate(url, kind);
   };
+  // The setters of `window.location` and `document.location` ask here, too.
   place.navigate = go;
-  for (const target of [window, document]) getter(target, 'location', () => location, (v) => go(v));
 
   // ----- forms -----
 

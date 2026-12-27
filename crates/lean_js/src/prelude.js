@@ -1523,7 +1523,7 @@
     defineProperty(location, Symbol.toPrimitive, { __proto__: null, value: undefined });
     return { Location, location };
   });
-  const fixedLocation = { get: () => values.location ?? (the('Location'), values.location), set(v) { navigate(v); }, enumerable: true, configurable: true };
+  const fixedLocation = { get: () => values.location ?? (the('Location'), values.location), set(v) { the('Location'); internals.placeOf(values.location).navigate(v); }, enumerable: true, configurable: true };
   defineProperty(window, 'location', fixedLocation);
   defineProperty(document, 'location', { get: fixedLocation.get, set: fixedLocation.set, enumerable: true });
 
