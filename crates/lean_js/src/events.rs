@@ -1777,6 +1777,7 @@ fn permission(scope: Scope, args: Args, mut rv: Ret) {
             PermissionAsk::Small(Some(film))
         }
         10 => PermissionAsk::Small(None),
+        12 => PermissionAsk::Screen,
         11 => PermissionAsk::Capture { sound: args.get(2).is_true(), pictures: args.get(3).is_true() },
         4 => {
             let Some(text) = to_text(scope, args.get(2)) else { return };

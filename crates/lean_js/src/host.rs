@@ -1849,6 +1849,9 @@ pub enum PermissionAsk {
         /// A camera.
         pictures: bool,
     },
+    /// To see what the user chooses of his screen, one time. Any answer says that he may be asked for that by the
+    /// system.
+    Screen,
     /// To show this one now. Any answer says that it is shown.
     Notify {
         /// Its title.

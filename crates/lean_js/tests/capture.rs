@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use common::{check, run};
 use lean_js::{
-    AudioTap, JsConfig, JsError, JsHost, JsRuntime, LogLevel, MediaId, PermissionAsk, TrackDevice, TrackEar, TrackHost, TrackNews,
+    AudioTap, JsConfig, JsError, JsHost, JsRuntime, LogLevel, MediaId, MouseFields, PermissionAsk, PointerAction, PointerFields, PointerInput, TrackDevice, TrackEar, TrackHost, TrackNews,
     TrackWish,
 };
 
@@ -45,7 +45,7 @@ impl TrackHost for Way {
         done(vec![device(true, "mic"), device(false, "cam")]);
     }
     fn open(&self, id: u32, wish: TrackWish, ear: TrackEar) -> bool {
-        self.0.say(format!("open {id} {} {:?} {} {:?} {}", wish.sound, wish.device, wish.is_exact, wish.shape, wish.clean));
+        self.0.say(format!("open {id} {}{} {:?} {} {:?} {}", wish.sound, if wish.screen { " screen" } else { "" }, wish.device, wish.is_exact, wish.shape, wish.clean));
         self.0.ears.lock().unwrap().insert(id, Arc::new(ear));
         if wish.is_exact {
             self.0.tell(id, TrackNews::Failed("OverconstrainedError"));
@@ -149,6 +149,31 @@ fn a_page_gets_tracks_after_the_yes() {
     room.tell(3, TrackNews::Ended);
     rest(&mut js);
     assert_eq!(run(&mut js, "take() + c.readyState + s.active"), "mute,goneendedfalse");
+}
+
+/// The user clicks.
+fn touch(js: &mut JsRuntime) {
+    let target = js.with_document(|d| d.descendants(d.root()).find(|&n| d.tag_name(n) == Some("p")));
+    for (action, buttons) in [(PointerAction::Down, 1), (PointerAction::Up, 0)] {
+        js.pointer(&PointerInput { action, target, mouse: MouseFields { buttons, ..MouseFields::default() }, pointer: PointerFields::default() });
+    }
+}
+
+#[test]
+fn the_screen_is_shared_after_a_click() {
+    let (mut js, room) = open();
+    let share = "md.getDisplayMedia({ video: { width: 1280, height: { max: 720 } }, audio: true }).then((v) => { s = v; note('yes') }, sorry)";
+    run(&mut js, &format!("var s; {share}; md.getDisplayMedia({{ video: false }}).then(note, sorry); md.getDisplayMedia({{ video: {{ width: {{ exact: 5 }} }} }}).then(note, sorry)"));
+    rest(&mut js);
+    assert_eq!((run(&mut js, "take()"), room.said()), ("TypeError,TypeError,NotAllowedError".into(), String::new()));
+    touch(&mut js);
+    run(&mut js, share);
+    rest(&mut js);
+    assert_eq!(room.said(), "Screen");
+    answer(&mut js, 2, true);
+    assert_eq!(run(&mut js, "take()"), "yes");
+    assert_eq!(room.said(), "open 1 false screen \"\" false (1280, 720, 30.0) true");
+    check(&mut js, &[("var v = s.getVideoTracks()[0]; [s.getTracks().length, v.getSettings().displaySurface, v.getSettings().width].join()", "1,monitor,640")]);
 }
 
 #[test]

@@ -81,17 +81,23 @@
       return [Math.round(width || height * wide), Math.round(height || width / wide), rate];
     };
     const wants = (wish, name) => wish[name]?.exact ?? wish[name]?.ideal ?? true;
-    const openTrack = (sound, wish) => {
+    // What is shared of the screen keeps its shape; the page says how large it may be at most.
+    const screenShape = (wish) => {
+      const side = (name) => Math.round(pick(wish, name) || Math.min(wish[name]?.max ?? 0, 4096));
+      return [side('width'), side('height'), pick(wish, 'frameRate', MOST.frameRate)];
+    };
+    const openTrack = (sound, wish, screen = false) => {
       if (wish.facingMode?.exact !== undefined && wish.facingMode.exact !== 'user') throw new OverconstrainedError('facingMode', 'there is no such camera');
       const { exact, ideal = '' } = wish.deviceId ?? NONE;
-      const { 0: width, 1: height, 2: rate } = sound ? [0, 0, 0] : shapeOf(wish);
+      const { 0: width, 1: height, 2: rate } = sound ? [0, 0, 0] : screen ? screenShape(wish) : shapeOf(wish);
       const clean = wants(wish, 'echoCancellation');
       const { promise, resolve, reject } = Promise.withResolvers();
-      const id = lent.trackOpen(sound, exact ?? ideal, exact !== undefined, width, height, rate, clean);
+      const id = lent.trackOpen(sound, exact ?? ideal, exact !== undefined, width, height, rate, clean, screen);
       if (id === 0) throw new DOMException('too much is on', 'NotReadableError');
       const settings = sound
         ? { echoCancellation: clean, noiseSuppression: clean, autoGainControl: clean, sampleRate: 48000, sampleSize: 16, channelCount: 1, latency: 0.01 }
-        : { width, height, frameRate: rate, aspectRatio: width / height };
+        : screen ? { width: 0, height: 0, frameRate: rate, aspectRatio: 1, displaySurface: 'monitor', logicalSurface: true, cursor: 'always' }
+          : { width, height, frameRate: rate, aspectRatio: width / height };
       live.set(id, { id, name: newId(), sound, label: '', settings, wish, state: 'live', enabled: true, muted: false, hint: '', object: null, resolve, reject });
       return promise;
     };
@@ -156,9 +162,10 @@
         const { deviceId } = wish;
         if (deviceId?.exact !== undefined && deviceId.exact !== t.settings.deviceId) throw new OverconstrainedError('deviceId', 'a track stays with its device');
         if (!t.sound) {
-          const { 0: width, 1: height, 2: rate } = shapeOf(wish);
+          const isScreen = t.settings.displaySurface !== undefined;
+          const { 0: width, 1: height, 2: rate } = isScreen ? [0, 0, pick(wish, 'frameRate', MOST.frameRate)] : shapeOf(wish);
           lent.trackShape(t.id, width, height, rate);
-          assign(t.settings, { width, height, frameRate: rate, aspectRatio: width / height });
+          assign(t.settings, isScreen ? { frameRate: rate } : { width, height, frameRate: rate, aspectRatio: width / height });
         }
         t.wish = wish;
       }
@@ -372,6 +379,15 @@
         const out = {};
         for (const name of each([...each(NUMBERS), ...each(FLAGS), ...each(TEXTS)])) out[name] = true;
         return out;
+      }
+      async getDisplayMedia(options) {
+        const { video = true } = options ?? NONE;
+        if (video === false) throw new TypeError('there is no sharing without pictures');
+        const wish = wishOf(video);
+        for (const name in wish) if (wish[name].exact !== undefined || wish[name].min !== undefined) throw new TypeError('the user chooses, and not the page');
+        // Sound of the system is never among it, as a page has to expect.
+        if (await permissions().ask(12) === null) throw denied('the user or the site does not allow it');
+        return internals.tracks.stream(undefined, [await openTrack(false, wish, true)]);
       }
       async getUserMedia(constraints) {
         const { audio = false, video = false } = constraints ?? NONE;

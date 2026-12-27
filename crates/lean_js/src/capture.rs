@@ -36,6 +36,8 @@ pub struct TrackDevice {
 pub struct TrackWish {
     /// Whether it is a microphone.
     pub sound: bool,
+    /// Whether it is something of the screen, which the user chooses, and not a camera.
+    pub screen: bool,
     /// A [`TrackDevice::id`], or empty.
     pub device: String,
     /// Whether no other one will do.
@@ -182,11 +184,12 @@ fn shape_of(scope: Scope, args: &Args, at: i32) -> (u32, u32, f64) {
     (number(scope, args, at).min(4096), number(scope, args, at + 1).min(4096), rate)
 }
 
-/// `trackOpen(sound, device, isExact, width, height, rate, clean)`: its number, or 0.
+/// `trackOpen(sound, device, isExact, width, height, rate, clean, screen)`: its number, or 0.
 fn open(scope: Scope, args: Args, mut rv: Ret) {
     let device = to_text(scope, args.get(1)).filter(|d| d.len() <= 256).unwrap_or_default();
     let shape = shape_of(scope, &args, 3);
-    let wish = TrackWish { sound: args.get(0).is_true(), device, is_exact: args.get(2).is_true(), shape, clean: args.get(6).is_true() };
+    let (sound, screen) = (args.get(0).is_true(), args.get(7).is_true());
+    let wish = TrackWish { sound, screen, device, is_exact: args.get(2).is_true(), shape, clean: args.get(6).is_true() };
     rv.set_uint32(make(ffi::shared(scope), |host, id, ear| host.open(id, wish, ear)));
 }
 
