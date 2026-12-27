@@ -10,8 +10,14 @@ use crate::Version;
 /// The programs of the app and where they are in its `Contents`, the window first, as
 /// `tools/make-app` lays them out. They belong together: all are there, and all are signed by
 /// the same team.
-pub const PROGRAMS: [&str; 5] =
-    ["MacOS/leanium-window", "MacOS/leanium-watch", "MacOS/leanium-page", "Helpers/leanium-decode", "MacOS/leanium-gpu"];
+pub const PROGRAMS: [&str; 6] = [
+    "MacOS/leanium-window",
+    "MacOS/leanium-watch",
+    "MacOS/leanium-page",
+    "MacOS/leanium-gpu",
+    "Helpers/leanium-decode",
+    "Helpers/leanium-call",
+];
 const IDENTIFIER: &str = "de.aiity.leanium";
 /// All that the system checks of an app may take so long. Whoever waits for a swap waits
 /// longer than that.
