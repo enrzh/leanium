@@ -94,6 +94,7 @@ mod segments;
 mod small;
 mod service;
 pub mod session;
+pub mod settings;
 mod shadow;
 mod stats;
 mod svg;
@@ -136,7 +137,7 @@ pub use scripts::{left_behind, Left, ScriptReport, SettleReport, SettleRequest};
 pub use shadow::ScopeCounts;
 pub use stats::{stats_json, ProcessMemory, StatsInput};
 pub use web_storage::TabStorage;
-pub use lean_gpu::{allow as allow_webgl, available as has_webgl};
+pub use lean_gpu::{allow as allow_webgl, available as has_webgl, SUPPORTED as WEBGL_SUPPORTED};
 pub use urls::{
     parse_input_url, parse_srcset, resolve_url, select_candidate, slot_width, Candidate, Descriptor,
 };

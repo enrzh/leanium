@@ -230,11 +230,15 @@ fn after_some_deaths_there_is_no_other_process() {
 #[test]
 fn it_ends_when_nobody_needs_it() {
     let (office, started) = office(Times { idle: SOON, ..times() }, good);
+    let (mut relay, news) = page(&office);
     assert!(!office.runs());
+    assert_eq!(started.load(Ordering::SeqCst), 0);
     let c = open(&office, "a").unwrap();
+    opened(&mut relay, &news, 1);
+    drop(c);
     std::thread::sleep(SOON * 2);
     assert!(office.runs());
-    drop(c);
+    relay.hear(about(1, 2), Order::Close);
     until("it ends", || !office.runs());
     // That is not a death.
     for _ in 0..MOST_DEATHS + 1 {
@@ -339,6 +343,26 @@ fn about(id: u32, number: u64) -> u64 {
 fn opened(relay: &mut Relay, news: &Receiver<(u32, u64, News, bool)>, id: u32) {
     relay.hear(about(id, 1), Order::Open { size: [2, 2], look: Look::default(), site: 99 });
     assert_eq!(news.recv_timeout(LATE).unwrap(), (id, 1, News::Opened([2, 2]), false));
+}
+
+#[test]
+fn missing_helper_refuses_local_and_relayed_contexts() {
+    let office = Office::new(Box::new(|| Err("missing helper".into())), times());
+    assert!(open(&office, "a").is_none());
+    let (mut relay, news) = page(&office);
+    relay.hear(
+        about(3, 1),
+        Order::Open {
+            size: [2, 2],
+            look: Look::default(),
+            site: 0,
+        },
+    );
+    assert_eq!(
+        news.recv_timeout(LATE).unwrap(),
+        (3, 1, News::Refused, false)
+    );
+    assert!(!office.runs());
 }
 
 #[test]

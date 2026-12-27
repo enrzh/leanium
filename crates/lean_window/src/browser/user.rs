@@ -164,7 +164,7 @@ impl Browser {
                     true
                 }
                 "webgl" if matches!(value, "on" | "off") => {
-                    store.settings.webgl = value == "on";
+                    store.settings.webgl = Some(value == "on");
                     true
                 }
                 _ => false,

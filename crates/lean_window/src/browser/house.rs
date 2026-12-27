@@ -258,7 +258,10 @@ impl House {
         if let Some(on) = store.settings.page_processes.filter(|_| !options.page_processes_given) {
             options.page_processes = on;
         }
-        options.webgl |= store.settings.webgl;
+        if let Some(on) = store.settings.webgl.filter(|_| !options.webgl_given) {
+            options.webgl = on;
+        }
+        options.webgl &= lean_shell::WEBGL_SUPPORTED;
         if options.webgl {
             lean_shell::allow_webgl();
         }

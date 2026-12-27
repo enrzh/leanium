@@ -253,10 +253,10 @@ pub struct Options {
     pub page_processes_given: bool,
     /// The program for them; without it `leanium-page` next to this one.
     pub page_program: Option<PathBuf>,
-    /// Pages can draw with WebGL: an experiment that is off by default, as shaders of pages then reach the graphics
-    /// processor, through a fenced process (`lean_gpu`). The settings can turn it on as well. For the whole program, until it
-    /// ends.
+    /// Allow WebGL through the fenced GPU process for this run.
     pub webgl: bool,
+    /// The command line overrides the profile.
+    pub webgl_given: bool,
     /// Come back after a crash.
     pub recovery: Option<Recovery>,
     /// The tabs to begin with: those from before a crash.
@@ -305,7 +305,8 @@ impl Default for Options {
             local_only: false,
             page_processes: false,
             page_processes_given: false,
-            webgl: false,
+            webgl: lean_shell::WEBGL_SUPPORTED,
+            webgl_given: false,
             page_program: None,
             recovery: None,
             saved: Saved::default(),

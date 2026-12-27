@@ -48,8 +48,8 @@ usage: leanium-window [OPTIONS] [URL]
                       process of its own (leanium-page)
   --one-process       show all pages in the process of the window, as is the
                       default; either goes before the settings
-  --webgl             experiment: pages can draw with WebGL, which is off without
-                      this or the setting; in a fenced process (leanium-gpu)
+  --webgl             allow WebGL (default on Apple silicon), overriding settings
+  --no-webgl          disable WebGL for this run, overriding settings
   --console           print what pages write to the console
   --freeze-after S    freeze pages in background tabs after S seconds (default 30)
   --discard-after S   drop pages of tabs not used for S seconds and load them
@@ -197,7 +197,10 @@ fn parse_args() -> Result<Args, String> {
                     v.parse().ok().filter(|n| (1..=16).contains(n)).ok_or(format!("not a number of threads: {v}"))?;
             }
             "--console" => a.options.console = true,
-            "--webgl" => a.options.webgl = true,
+            "--webgl" | "--no-webgl" => {
+                a.options.webgl = arg == "--webgl";
+                a.options.webgl_given = true;
+            }
             "--no-images" => a.options.load_images = false,
             "--script" => {
                 let file = value()?;

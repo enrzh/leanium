@@ -1,4 +1,4 @@
-//! WebGL is off as long as nobody has turned it on. In a file of its own, as `allow` counts for the whole process.
+//! The embedder can withhold WebGL. In a file of its own, as `allow` counts for the whole process.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -28,7 +28,7 @@ fn serve(html: String) -> String {
 }
 
 #[test]
-fn there_is_no_webgl_by_default() {
+fn no_webgl_without_embedder_permission() {
     let html = "<!doctype html><canvas id=c></canvas><p></p><script>
         const f = document.createElement('iframe'); document.body.append(f);
         document.querySelector('p').textContent = [c.getContext('webgl') === null, c.getContext('experimental-webgl') === null, typeof WebGLRenderingContext,
