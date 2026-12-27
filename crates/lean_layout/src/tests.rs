@@ -1301,6 +1301,41 @@ fn paddings_in_percent_go_by_the_content_around() {
 }
 
 #[test]
+fn local_face_line_height() {
+    let name = if cfg!(target_os = "macos") {
+        "Arial"
+    } else {
+        "DejaVu Sans"
+    };
+    let request = lean_paint::FontRequest::new([lean_paint::FontFamily::Named(name.into())]);
+    let Some(id) = fonts().primary_font(&request, 20.0) else {
+        return;
+    };
+    if fonts().family_name(id).as_deref() != Some(name) {
+        return;
+    }
+    let p = page(&format!(
+        "<style>@font-face{{font-family:Fallback;src:local('{name}');
+        size-adjust:125%;ascent-override:80%;descent-override:20%;line-gap-override:20%}}</style>
+        <div id=x style='font:20px Fallback'>Hello</div>"
+    ));
+    assert_eq!(p.rect("x").height, 30.0);
+}
+
+#[test]
+fn dark_canvas() {
+    let p = page("<style>html{color-scheme:dark}</style>Hello<input type=checkbox>");
+    assert_eq!(p.out.canvas_color(), Color::rgb(18, 18, 18));
+    assert!(p.fills().contains(&(18, 18, 18)));
+    let list = p.paint();
+    assert_eq!(list.text_runs()[0].color, Color::WHITE);
+    assert!(list.commands().iter().any(|c| matches!(c,
+        Command::FillRoundedRect(_, ink) if *ink == Color::rgb(48, 48, 48))));
+    let p = page("<style>html{color-scheme:dark;background:#fff8}</style>");
+    assert_eq!(p.out.canvas_color(), Color::rgb(144, 144, 144));
+}
+
+#[test]
 fn canvas_background() {
     let p = page("<style>body{background:red}</style>");
     assert_eq!(p.fills(), [RED]);

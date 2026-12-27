@@ -156,4 +156,4 @@ pub use canvas::recycle;
 pub use scratch::release_scratch;
 pub use tiny_skia::Pixmap;
 pub use fonts::is_font;
-pub use webfont::{font_width, parse_unicode_range, unpack_font, width_rank, FontError, FontFace, FontFaceStyle};
+pub use webfont::{font_width, parse_unicode_range, unpack_font, width_rank, FaceMetrics, FontError, FontFace, FontFaceStyle};

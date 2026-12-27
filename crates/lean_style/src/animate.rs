@@ -2094,9 +2094,15 @@ impl Styler {
                     differ.push(prop);
                 }
             };
-            if id == P::BackgroundPosition && self.wanted(m, &Prop::Long(id), flow).is_none() {
+            if matches!(id, P::BackgroundPosition | P::MaskPosition)
+                && self.wanted(m, &Prop::Long(id), flow).is_none()
+            {
                 // A transition can also be for one of its parts.
-                let parts = [P::BackgroundPositionX, P::BackgroundPositionY];
+                let parts = if id == P::MaskPosition {
+                    [P::MaskPositionX, P::MaskPositionY]
+                } else {
+                    [P::BackgroundPositionX, P::BackgroundPositionY]
+                };
                 let is = |id: &P| rest.value(*id) != new.value(*id);
                 parts.into_iter().filter(is).for_each(add);
             } else if id == P::VerticalAlign {

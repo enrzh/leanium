@@ -557,6 +557,17 @@ impl Painter<'_> {
             return;
         };
         let native = st.rare.appearance != Appearance::None;
+        let dark = st.fine().color_scheme.used_dark();
+        let field = if dark {
+            Color::rgb(48, 48, 48)
+        } else {
+            Color::WHITE
+        };
+        let rail = if dark {
+            Color::rgb(90, 90, 90)
+        } else {
+            Color::rgb(225, 225, 225)
+        };
         let accent = st.text.accent_color.map_or(ACCENT, |c| color(c, st));
         let ink = color(lean_style::Color::Current, st);
         let mid = r.y + r.height / 2.0;
@@ -585,14 +596,14 @@ impl Painter<'_> {
                     self.list.pop_transform();
                 } else {
                     let round = CornerRadii::uniform(2.5);
-                    self.list.fill_rounded_rect(r, round, Color::WHITE);
+                    self.list.fill_rounded_rect(r, round, field);
                     self.list.border(ring(GRAY, 2.5, 1.0));
                 }
             }
             ControlKind::Radio if native => {
                 let round = r.width.min(r.height) / 2.0;
                 self.list
-                    .fill_rounded_rect(r, CornerRadii::uniform(round), Color::WHITE);
+                    .fill_rounded_rect(r, CornerRadii::uniform(round), field);
                 if c.value > 0.0 {
                     self.list.border(ring(accent, round, r.width / 13.0 * 3.5));
                 } else {
@@ -613,8 +624,7 @@ impl Painter<'_> {
                 let round = CornerRadii::uniform(2.5);
                 let x = r.x + 8.0 + (r.width - 16.0).max(0.0) * v;
                 let track = Rect::new(r.x, mid - 2.5, r.width, 5.0);
-                self.list
-                    .fill_rounded_rect(track, round, Color::rgb(225, 225, 225));
+                self.list.fill_rounded_rect(track, round, rail);
                 let done = Rect::new(r.x, mid - 2.5, (x - r.x).max(0.0), 5.0);
                 self.list.fill_rounded_rect(done, round, accent);
                 let knob = Rect::new(x - 8.0, mid - 8.0, 16.0, 16.0);
@@ -623,8 +633,7 @@ impl Painter<'_> {
             }
             ControlKind::Progress | ControlKind::Meter if native => {
                 let round = CornerRadii::uniform(r.height.min(8.0) / 2.0);
-                self.list
-                    .fill_rounded_rect(r, round, Color::rgb(225, 225, 225));
+                self.list.fill_rounded_rect(r, round, rail);
                 let v = if c.value < 0.0 { 0.3 } else { c.value.min(1.0) };
                 let done = Rect::new(r.x, r.y, r.width * v, r.height);
                 let fill = match c.kind {

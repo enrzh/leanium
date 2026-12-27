@@ -743,6 +743,12 @@ fn open(t: &Tree, styles: &[Rc<ComputedStyle>], id: u32, context: u32) -> Open {
 
 /// Finds the background of the canvas: the root element's, or else the body's.
 pub fn canvas(t: &mut Tree, styles: &[Rc<ComputedStyle>], root: u32, body: u32) -> Canvas {
+    let dark = root != NONE
+        && styles[t.b(root).style as usize]
+            .fine()
+            .color_scheme
+            .used_dark();
+    let base = if dark { 18 } else { 255 };
     for id in [root, body] {
         if id == NONE {
             continue;
@@ -753,7 +759,7 @@ pub fn canvas(t: &mut Tree, styles: &[Rc<ComputedStyle>], root: u32, body: u32) 
         if c.a > 0 || !v.background_image.is_empty() {
             let over = |v: u8| {
                 let a = u32::from(c.a);
-                ((u32::from(v) * a + 255 * (255 - a) + 127) / 255) as u8
+                ((u32::from(v) * a + u32::from(base) * (255 - a) + 127) / 255) as u8
             };
             return Canvas {
                 color: Color::rgb(over(c.r), over(c.g), over(c.b)),
@@ -762,7 +768,7 @@ pub fn canvas(t: &mut Tree, styles: &[Rc<ComputedStyle>], root: u32, body: u32) 
         }
     }
     Canvas {
-        color: Color::WHITE,
-        source: NONE,
+        color: Color::rgb(base, base, base),
+        source: if dark { root } else { NONE },
     }
 }

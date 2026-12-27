@@ -680,7 +680,7 @@ pub(crate) fn color(input: &mut Parser, cx: &Cx) -> Res<Color> {
     let start = input.state();
     let plain = match input.next()? {
         Token::Hash(h) | Token::IDHash(h) => hash_rgba(h).map(Color::Rgba),
-        Token::Ident(name) => named_color(name),
+        Token::Ident(name) => named_color(name, cx),
         _ => None,
     };
     if let Some(c) = plain {
@@ -711,7 +711,7 @@ fn exact(input: &mut Parser, cx: &Cx, depth: u32) -> Res<Option<Exact>> {
     match &token {
         Token::Hash(h) | Token::IDHash(h) => return hash_color(h).map(Some),
         Token::Ident(name) => {
-            if let Some(c) = named_color(name) {
+            if let Some(c) = named_color(name, cx) {
                 return Ok(match c {
                     Color::Current => None,
                     Color::Rgba(c) => Some(Exact::of(c)),
@@ -738,7 +738,7 @@ fn exact(input: &mut Parser, cx: &Cx, depth: u32) -> Res<Option<Exact>> {
 fn known(input: &mut Parser, cx: &Cx, depth: u32) -> Res<Exact> {
     Ok(exact(input, cx, depth)?.unwrap_or_else(|| {
         cx.dependent.set(true);
-        Exact::of(cx.parent.color)
+        Exact::of(cx.current)
     }))
 }
 
@@ -752,7 +752,7 @@ fn hash_color(h: &str) -> Res<Exact> {
     hash_rgba(h).map_or_else(err, |c| Ok(Exact::of(c)))
 }
 
-fn named_color(name: &str) -> Option<Color> {
+fn named_color(name: &str, cx: &Cx) -> Option<Color> {
     let is = |k: &str| name.eq_ignore_ascii_case(k);
     if is("currentcolor") {
         return Some(Color::Current);
@@ -763,27 +763,27 @@ fn named_color(name: &str) -> Option<Color> {
     if let Ok((r, g, b)) = parse_named_color(name) {
         return Some(Color::Rgba(Rgba::rgb(r, g, b)));
     }
-    const SYSTEM: [(&str, u32); 20] = [
-        ("-webkit-focus-ring-color", 0x005fcc),
-        ("canvas", 0xffffff),
-        ("canvastext", 0x000000),
-        ("linktext", 0x0000ee),
-        ("visitedtext", 0x551a8b),
-        ("activetext", 0xff0000),
-        ("buttonface", 0xefefef),
-        ("buttontext", 0x000000),
-        ("buttonborder", 0x000000),
-        ("field", 0xffffff),
-        ("fieldtext", 0x000000),
-        ("highlight", 0xb5d5ff),
-        ("highlighttext", 0x000000),
-        ("selecteditem", 0x0066cc),
-        ("selecteditemtext", 0xffffff),
-        ("accentcolor", 0x0066cc),
-        ("accentcolortext", 0xffffff),
-        ("mark", 0xffff00),
-        ("marktext", 0x000000),
-        ("graytext", 0x808080),
+    const SYSTEM: [(&str, u32, u32); 20] = [
+        ("-webkit-focus-ring-color", 0x005fcc, 0x99c8ff),
+        ("canvas", 0xffffff, 0x121212),
+        ("canvastext", 0x000000, 0xffffff),
+        ("linktext", 0x0000ee, 0x9ecbff),
+        ("visitedtext", 0x551a8b, 0xd0a8ff),
+        ("activetext", 0xff0000, 0xff8080),
+        ("buttonface", 0xefefef, 0x454545),
+        ("buttontext", 0x000000, 0xffffff),
+        ("buttonborder", 0x000000, 0xa0a0a0),
+        ("field", 0xffffff, 0x303030),
+        ("fieldtext", 0x000000, 0xffffff),
+        ("highlight", 0xb5d5ff, 0x285ba0),
+        ("highlighttext", 0x000000, 0xffffff),
+        ("selecteditem", 0x0066cc, 0x285ba0),
+        ("selecteditemtext", 0xffffff, 0xffffff),
+        ("accentcolor", 0x0066cc, 0x0066cc),
+        ("accentcolortext", 0xffffff, 0xffffff),
+        ("mark", 0xffff00, 0xffff00),
+        ("marktext", 0x000000, 0x000000),
+        ("graytext", 0x808080, 0xa0a0a0),
     ];
     /// The names of CSS 2, and which of the others they mean.
     const OLD: [(&str, &[&str]); 6] = [
@@ -825,7 +825,9 @@ fn named_color(name: &str) -> Option<Color> {
     ];
     let old = OLD.iter().find(|o| o.1.iter().any(|k| is(k)));
     let is = |k: &str| old.map_or(is(k), |o| o.0 == k);
-    let v = SYSTEM.iter().find(|(k, _)| is(k))?.1;
+    let &(_, light, dark) = SYSTEM.iter().find(|(k, ..)| is(k))?;
+    cx.dependent.set(true);
+    let v = if cx.dark { dark } else { light };
     Some(Color::Rgba(Rgba::rgb(
         (v >> 16) as u8,
         (v >> 8) as u8,

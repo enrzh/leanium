@@ -111,6 +111,8 @@ pub struct FontFace {
     pub stretch: (f32, f32),
     /// Inclusive code point ranges; empty means everything.
     pub unicode_range: Vec<(u32, u32)>,
+    /// Fractions of an em: size-adjust, ascent, descent and line-gap overrides.
+    pub metrics: [Option<f32>; 4],
     /// `font-display`, lower case; empty if absent.
     pub display: Rc<str>,
 }
@@ -938,6 +940,26 @@ impl<'i> DeclarationParser<'i> for FontFaceParser<'_> {
         } else if is("font-style") {
             face.style = Some(p::font_style(input, &cx)?);
             while input.next().is_ok() {}
+        } else if let Some(index) = [
+            "size-adjust",
+            "ascent-override",
+            "descent-override",
+            "line-gap-override",
+        ]
+        .iter()
+        .position(|key| is(key))
+        {
+            let value = if index != 0 && p::try_word(input, "normal") {
+                None
+            } else {
+                let v = input.expect_percentage()?;
+                if !v.is_finite() || v < 0.0 {
+                    return err();
+                }
+                Some(v)
+            };
+            input.expect_exhausted()?;
+            face.metrics[index] = value;
         } else if is("font-display") {
             face.display = input.expect_ident()?.to_ascii_lowercase().into();
         } else if is("unicode-range") {

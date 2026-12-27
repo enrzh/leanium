@@ -921,9 +921,11 @@ longhands! {
     }
 
     @ parts {
-        "background-position-x" BackgroundPositionX: List<LengthPercentage> = |s: &_| axis(s, |p| &p.x), |s: &mut _, v: &_| set_axis(s, v, |p| &mut p.x), |i: &mut Parser, c: &Cx| p::layers(i, c, p::position_x);
+        "background-position-x" BackgroundPositionX: List<LengthPercentage> = |s: &_| axis(s, false, |p| &p.x), |s: &mut _, v: &_| set_axis(s, false, v, |p| &mut p.x), |i: &mut Parser, c: &Cx| p::layers(i, c, p::position_x);
+        "mask-position-x" MaskPositionX: List<LengthPercentage> = |s: &_| axis(s, true, |p| &p.x), |s: &mut _, v: &_| set_axis(s, true, v, |p| &mut p.x), |i: &mut Parser, c: &Cx| p::layers(i, c, p::position_x);
         "baseline-shift" BaselineShift: VerticalAlign = |s: &ComputedStyle| s.layout.vertical_align.shift(), |s: &mut ComputedStyle, v: &VerticalAlign| set_shift(s, v), p::baseline_shift;
-        "background-position-y" BackgroundPositionY: List<LengthPercentage> = |s: &_| axis(s, |p| &p.y), |s: &mut _, v: &_| set_axis(s, v, |p| &mut p.y), |i: &mut Parser, c: &Cx| p::layers(i, c, p::position_y);
+        "background-position-y" BackgroundPositionY: List<LengthPercentage> = |s: &_| axis(s, false, |p| &p.y), |s: &mut _, v: &_| set_axis(s, false, v, |p| &mut p.y), |i: &mut Parser, c: &Cx| p::layers(i, c, p::position_y);
+        "mask-position-y" MaskPositionY: List<LengthPercentage> = |s: &_| axis(s, true, |p| &p.y), |s: &mut _, v: &_| set_axis(s, true, v, |p| &mut p.y), |i: &mut Parser, c: &Cx| p::layers(i, c, p::position_y);
     }
 }
 
@@ -1013,21 +1015,35 @@ impl FineStyle {
     }
 }
 
-/// One axis of the positions of a background.
-fn axis(s: &ComputedStyle, of: fn(&Position2D) -> &LengthPercentage) -> List<LengthPercentage> {
-    let all = s.visual.background_position.iter();
+/// One axis of the positions of a background or mask.
+fn axis(
+    s: &ComputedStyle,
+    mask: bool,
+    of: fn(&Position2D) -> &LengthPercentage,
+) -> List<LengthPercentage> {
+    let all = if mask {
+        &s.rare.mask_position
+    } else {
+        &s.visual.background_position
+    };
+    let all = all.iter();
     all.map(|p| of(p).clone()).collect::<Vec<_>>().into()
 }
 
 /// Puts other values on one axis. Lists of other lengths are repeated.
 fn set_axis(
     s: &mut ComputedStyle,
+    mask: bool,
     new: &List<LengthPercentage>,
     of: fn(&mut Position2D) -> &mut LengthPercentage,
 ) {
     const START: LengthPercentage = LengthPercentage::Percent(0.0);
     const MAX: usize = 1000;
-    let old = &s.visual.background_position;
+    let old = if mask {
+        &s.rare.mask_position
+    } else {
+        &s.visual.background_position
+    };
     let (a, b) = (old.len().max(1), new.len().max(1));
     let both = (1..=b).map(|n| n * a).find(|n| n % b == 0);
     let both = both.filter(|n| *n <= MAX).unwrap_or(a.max(b));
@@ -1040,7 +1056,12 @@ fn set_axis(
     let all: Vec<Position2D> = (0..both).map(at).collect();
     let is_start = |p: &Position2D| p.x == START && p.y == START;
     if !(old.is_empty() && all.iter().all(is_start)) {
-        s.set(&Value::BackgroundPosition(all.into()));
+        let value = if mask {
+            Value::MaskPosition
+        } else {
+            Value::BackgroundPosition
+        };
+        s.set(&value(all.into()));
     }
 }
 
@@ -1059,6 +1080,7 @@ impl PropertyId {
         use PropertyId as P;
         match self {
             P::BackgroundPositionX | P::BackgroundPositionY => Some(P::BackgroundPosition),
+            P::MaskPositionX | P::MaskPositionY => Some(P::MaskPosition),
             P::BaselineShift => Some(P::VerticalAlign),
             _ => None,
         }

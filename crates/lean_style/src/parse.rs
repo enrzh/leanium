@@ -50,6 +50,8 @@ pub(crate) struct Cx<'a> {
     pub medium: f32,
     pub parent: &'a TextStyle,
     pub dark: bool,
+    pub current: Rgba,
+    pub pixel_ratio: f32,
     /// See `Styler::body_color`.
     pub body_color: Option<Rgba>,
     pub dependent: Cell<bool>,
@@ -133,6 +135,8 @@ impl<'a> Cx<'a> {
             medium: 16.0,
             parent,
             dark: false,
+            current: parent.color,
+            pixel_ratio: 1.0,
             body_color: None,
             vertical: false,
             dependent: Cell::new(false),
@@ -165,6 +169,8 @@ impl<'a> Cx<'a> {
             container: self.container,
             medium: self.medium,
             dark: self.dark,
+            current: self.current,
+            pixel_ratio: self.pixel_ratio,
             body_color: self.body_color,
             vertical: self.vertical,
             siblings: self.siblings,
@@ -397,7 +403,11 @@ pub(crate) fn cursor(input: &mut Parser, cx: &Cx) -> Res<Cursor> {
             return Ok(c);
         }
         // An image with an optional hot spot, then the next choice.
-        input.expect_url()?;
+        if input.try_parse(|i| i.expect_url()).is_err()
+            && matches!(image(input, cx)?, BackgroundImage::None)
+        {
+            return err();
+        }
         if input.try_parse(|i| number(i, cx)).is_ok() {
             number(input, cx)?;
         }
@@ -897,7 +907,7 @@ pub(crate) fn text_color(input: &mut Parser, cx: &Cx) -> Res<Rgba> {
         Color::Rgba(c) => Ok(c),
         Color::Current => {
             cx.dependent.set(true);
-            Ok(cx.parent.color)
+            Ok(cx.current)
         }
     }
 }
@@ -1377,6 +1387,10 @@ pub(crate) fn thickness(input: &mut Parser, cx: &Cx) -> Res<Option<f32>> {
 // ----- images, positions, shadows, transforms -----
 
 pub(crate) fn image(input: &mut Parser, cx: &Cx) -> Res<BackgroundImage> {
+    parse_image(input, cx, true)
+}
+
+fn parse_image(input: &mut Parser, cx: &Cx, allow_set: bool) -> Res<BackgroundImage> {
     if try_word(input, "none") {
         return Ok(BackgroundImage::None);
     }
@@ -1384,15 +1398,30 @@ pub(crate) fn image(input: &mut Parser, cx: &Cx) -> Res<BackgroundImage> {
         return Ok(BackgroundImage::Url(cx.url(&u)));
     }
     let name = input.expect_function()?.clone();
-    let bare = name.trim_start_matches("-webkit-").to_ascii_lowercase();
-    input.parse_nested_block(|i| match &*bare {
+    let name = name.to_ascii_lowercase();
+    let bare = name.strip_prefix("-webkit-").unwrap_or(&name);
+    input.parse_nested_block(|i| match bare {
         "linear-gradient" | "repeating-linear-gradient" => {
             let mut g = linear_gradient(i, cx, name.starts_with('-'))?;
             g.repeating = bare.starts_with('r');
             Ok(BackgroundImage::LinearGradient(Rc::new(g)))
         }
-        "radial-gradient" | "repeating-radial-gradient" if !name.starts_with('-') => {
-            let mut g = radial_gradient(i, cx)?;
+        "radial-gradient" | "repeating-radial-gradient" => {
+            let old = name.starts_with('-');
+            let center = if old {
+                i.try_parse(|i| -> Res<_> {
+                    let position = position_2d(i, cx)?;
+                    i.expect_comma()?;
+                    Ok(position)
+                })
+                .ok()
+            } else {
+                None
+            };
+            let mut g = radial_gradient(i, cx, old)?;
+            if let Some(position) = center {
+                g.position = position;
+            }
             g.repeating = bare.starts_with("rep");
             Ok(BackgroundImage::RadialGradient(Rc::new(g)))
         }
@@ -1401,21 +1430,127 @@ pub(crate) fn image(input: &mut Parser, cx: &Cx) -> Res<BackgroundImage> {
             g.repeating = bare.starts_with('r');
             Ok(BackgroundImage::ConicGradient(Rc::new(g)))
         }
-        "radial-gradient" | "repeating-radial-gradient" => {
-            while i.next().is_ok() {}
-            Ok(BackgroundImage::Unsupported)
-        }
-        // The first candidate; all candidates show the same picture.
-        "image-set" => {
-            let first = match i.try_parse(|i| i.expect_url_or_string()) {
-                Ok(u) => BackgroundImage::Url(cx.url(&u)),
-                Err(_) => image(i, cx)?,
-            };
-            while i.next().is_ok() {}
-            Ok(first)
-        }
+        "gradient" if name == "-webkit-gradient" => old_linear(i, cx),
+        "image-set" if allow_set => image_set(i, cx),
         _ => err(),
     })
+}
+
+// The common edge-to-edge linear form of -webkit-gradient().
+fn old_linear(i: &mut Parser, cx: &Cx) -> Res<BackgroundImage> {
+    i.expect_ident_matching("linear")?;
+    i.expect_comma()?;
+    let a = position_2d(i, cx)?;
+    i.expect_comma()?;
+    let b = position_2d(i, cx)?;
+    let start = LengthPercentage::Percent(0.0);
+    let end = LengthPercentage::Percent(1.0);
+    let angle = match () {
+        _ if a.y == b.y && a.x == start && b.x == end => 90.0,
+        _ if a.y == b.y && a.x == end && b.x == start => 270.0,
+        _ if a.x == b.x && a.y == start && b.y == end => 180.0,
+        _ if a.x == b.x && a.y == end && b.y == start => 0.0,
+        _ => return err(),
+    };
+    let mut stops = Vec::new();
+    while !i.is_exhausted() {
+        if stops.len() >= 4096 {
+            return err();
+        }
+        i.expect_comma()?;
+        let name = i.expect_function()?.to_ascii_lowercase();
+        let stop = i.parse_nested_block(|i| -> Res<_> {
+            let at = match name.as_str() {
+                "from" => 0.0,
+                "to" => 1.0,
+                "color-stop" => {
+                    let v = i
+                        .try_parse(|i| percentage(i, cx))
+                        .or_else(|_| number(i, cx))?;
+                    i.expect_comma()?;
+                    v
+                }
+                _ => return err(),
+            };
+            let position = Some(LengthPercentage::Percent(at));
+            Ok((
+                at,
+                ColorStop {
+                    color: color(i, cx)?,
+                    position,
+                    blend: None,
+                },
+            ))
+        })?;
+        stops.push(stop);
+    }
+    if stops.len() < 2 {
+        return err();
+    }
+    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(BackgroundImage::LinearGradient(Rc::new(LinearGradient {
+        direction: GradientDirection::Angle(angle),
+        stops: stops.into_iter().map(|(_, stop)| stop).collect(),
+        repeating: false,
+    })))
+}
+
+// Prefer the least density at or above the device's, else the largest below.
+fn image_set(i: &mut Parser, cx: &Cx) -> Res<BackgroundImage> {
+    cx.dependent.set(true);
+    let mut best = BackgroundImage::Unsupported;
+    let mut density = -1.0;
+    loop {
+        let candidate = match i.try_parse(|i| i.expect_url_or_string()) {
+            Ok(u) => BackgroundImage::Url(cx.url(&u)),
+            Err(_) => parse_image(i, cx, false)?,
+        };
+        if matches!(candidate, BackgroundImage::None) {
+            return err();
+        }
+        let mut supported = None;
+        let mut resolution = None;
+        loop {
+            if supported.is_none() && i.try_parse(|i| i.expect_function_matching("type")).is_ok() {
+                supported = Some(i.parse_nested_block(|i| -> Res<bool> {
+                    let mime = i.expect_string()?.to_ascii_lowercase();
+                    let kind = mime.split(';').next().unwrap_or("").trim();
+                    Ok(matches!(
+                        kind,
+                        "image/png"
+                            | "image/apng"
+                            | "image/jpeg"
+                            | "image/jpg"
+                            | "image/pjpeg"
+                            | "image/gif"
+                            | "image/webp"
+                            | "image/svg+xml"
+                    ) || kind == "image/avif" && lean_sys::reads_avif())
+                })?);
+            } else if resolution.is_none() {
+                let Ok(r) = i.try_parse(|i| crate::media::resolution(i, cx)) else {
+                    break;
+                };
+                resolution = Some(r);
+            } else {
+                break;
+            }
+        }
+        let r = resolution.unwrap_or(1.0);
+        let better = if density < cx.pixel_ratio {
+            r > density
+        } else {
+            r >= cx.pixel_ratio && r < density
+        };
+        if supported != Some(false) && better {
+            best = candidate;
+            density = r;
+        }
+        if i.is_exhausted() {
+            return Ok(best);
+        }
+        i.expect_comma()?;
+    }
 }
 
 /// `old`: with `-webkit-` before it, where the side is that of the start and
@@ -1483,7 +1618,7 @@ fn color_space(input: &mut Parser, road: &mut Road) -> bool {
     any
 }
 
-fn radial_gradient(input: &mut Parser, cx: &Cx) -> Res<RadialGradient> {
+fn radial_gradient(input: &mut Parser, cx: &Cx, old: bool) -> Res<RadialGradient> {
     let mut shape: Option<bool> = None;
     let mut size = None;
     let mut position = None;
@@ -1505,6 +1640,8 @@ fn radial_gradient(input: &mut Parser, cx: &Cx) -> Res<RadialGradient> {
             }
             if size.is_none() {
                 size = try_ident(i, |s| match () {
+                    _ if old && s.eq_ignore_ascii_case("contain") => Some(RadialSize::ClosestSide),
+                    _ if old && s.eq_ignore_ascii_case("cover") => Some(RadialSize::FarthestCorner),
                     _ if s.eq_ignore_ascii_case("closest-side") => Some(RadialSize::ClosestSide),
                     _ if s.eq_ignore_ascii_case("closest-corner") => {
                         Some(RadialSize::ClosestCorner)

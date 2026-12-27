@@ -333,8 +333,7 @@ fn choose(
 /// The first usable source from `from` on, and its position. `format()` rules
 /// out what cannot be read without fetching it.
 ///
-/// `local()` is passed over: `lean_paint` cannot give a system font another
-/// name. The rest of the `font-family` list usually names the same font.
+/// Local-only aliases are handled by layout and need no download.
 pub(crate) fn source(face: &FontFace, from: usize) -> Option<(usize, SubresourceRequest)> {
     face.sources.iter().enumerate().skip(from).find_map(|(i, source)| {
         let FontSource::Url { url, format } = source else { return None };
@@ -355,6 +354,7 @@ pub(crate) fn source(face: &FontFace, from: usize) -> Option<(usize, Subresource
 /// The descriptors as `lean_paint` takes them.
 pub(crate) fn descriptors(face: &FontFace) -> lean_paint::FontFace {
     lean_paint::FontFace {
+        metrics: lean_paint::FaceMetrics::new(face.metrics),
         family: face.family.trim().to_owned(),
         weight: face.weight,
         width: widths(face),
@@ -531,13 +531,17 @@ mod tests {
 
     #[test]
     fn sources_in_order() {
-        let css = "@font-face{font-family:A;src:local(A),url(a.eot),url(a.x) format('embedded-opentype'),\
+        let css = "@font-face{font-family:A;size-adjust:125%;src:local(A),url(a.eot),url(a.x) format('embedded-opentype'),\
                    url(a.woff2) format('woff2'),url(a.ttf)}";
         let html = format!("<style>{css}</style>");
         let doc = lean_dom::parse_html(html.as_bytes(), None);
         let cx = StyleContext::new(400.0, 300.0).with_base_url("https://a.test/");
         let styles = lean_style::compute_styles(&doc, &cx);
         let face = &styles.font_faces()[0];
+        assert_eq!(
+            descriptors(face).metrics,
+            lean_paint::FaceMetrics::new([Some(1.25), None, None, None])
+        );
         let (i, first) = source(face, 0).unwrap();
         assert_eq!(first.url.as_str(), "https://a.test/a.woff2");
         let (i, second) = source(face, i + 1).unwrap();

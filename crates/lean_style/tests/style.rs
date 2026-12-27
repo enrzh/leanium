@@ -1756,6 +1756,14 @@ fn radial_and_conic_gradients() {
         other => panic!("{v}: {other:?}"),
     };
     let pct = LengthPercentage::Percent;
+    let old = layer(
+        "-webkit-gradient(linear,left top,left bottom,from(red),color-stop(50%,green),to(blue))",
+    );
+    assert!(matches!(old, Some(BackgroundImage::LinearGradient(g))
+        if g.direction == GradientDirection::Angle(180.0) && g.stops[1].position == Some(pct(0.5))));
+    let g = radial("-webkit-radial-gradient(20% 30%, circle contain, red, blue)");
+    assert_eq!((g.circle, g.size), (true, RadialSize::ClosestSide));
+    assert_eq!((g.position.x, g.position.y), (pct(0.2), pct(0.3)));
     let g = radial("radial-gradient(red, blue)");
     assert_eq!((g.circle, g.repeating, g.stops.len()), (false, false, 2));
     assert_eq!(g.size, RadialSize::FarthestCorner);
@@ -2123,7 +2131,7 @@ fn font_faces_and_keyframes() {
         quirks: false,
     };
     let s = Stylesheet::parse(
-        "@font-face { font-family: 'My Font'; font-weight: 100 900; font-style: italic; font-display: Swap;\
+        "@font-face { font-family: 'My Font'; font-weight: 100 900; font-style: italic; font-display: Swap; size-adjust:125%; ascent-override:80%; descent-override:20%; line-gap-override:0%; size-adjust:-1%;\
            unicode-range: U+0-FF, U+4??; src: local(Foo Bar), url(f.woff2) format('woff2'), frob(x), url('f.ttf') }\
          @font-face { font-family: X }\
          @keyframes spin { from { opacity: 0 } 50%, 75% { opacity: .5 } to { opacity: 1 } 200% { opacity: 1 } }",
@@ -2136,6 +2144,7 @@ fn font_faces_and_keyframes() {
         (&*f.family, f.weight, &*f.display),
         ("My Font", (100, 900), "swap")
     );
+    assert_eq!(f.metrics, [Some(1.25), Some(0.8), Some(0.2), Some(0.0)]);
     assert_eq!(f.unicode_range, [(0, 0xff), (0x400, 0x4ff)]);
     assert_eq!(f.sources[0], FontSource::Local("Foo Bar".into()));
     assert_eq!(
@@ -3609,6 +3618,9 @@ fn supports_what_is_known() {
         ("selector(a, b)", false),
         ("selector(:is(.a))", true),
         ("selector(:is(:foo, .a))", false),
+        ("selector(::-webkit-scrollbar-thumb)", true),
+        ("selector(::-webkit-slider-thumb)", true),
+        ("selector(::-webkit-input-placeholder)", true),
         ("selector(::-webkit-unknown-pseudo)", false),
         ("selector(x|a)", false),
         ("color: red", true),
@@ -6002,4 +6014,61 @@ fn highlights_of_many_elements_are_as_asked_one_by_one() {
     let sheets = collect_sheets(&doc, &cx);
     let all: Vec<NodeId> = doc.descendants(doc.root()).filter(|&n| doc.is_element(n)).collect();
     assert!(compute_styles(&doc, &cx).selections(&doc, &cx, &sheets, &all).is_empty());
+}
+
+#[test]
+fn own_currentcolor_in_functions() {
+    let p = Page::new("<body style='color:blue'><b style='background:color-mix(in srgb,currentcolor 50%,transparent);color:red'></b>
+        <i style='color:rgb(from currentcolor b g r);background:rgb(from currentcolor r g b)'></i>");
+    let bg = p.style("b").background_color();
+    assert_eq!((bg.r, bg.g, bg.b), (255, 0, 0));
+    assert_eq!(bg.a, 128);
+    assert_eq!(p.style("i").text.color, RED);
+    assert_eq!(p.style("i").background_color(), RED);
+}
+
+#[test]
+fn dark_system_colors() {
+    let p = Page::new(
+        "<html style='color-scheme:dark'><input><button>OK</button>
+        <i style='color:initial;background:Canvas'></i><input id=x style='color-scheme:light'>",
+    );
+    let white = Rgba::rgb(255, 255, 255);
+    for tag in ["html", "body", "input", "button", "i"] {
+        assert_eq!(p.style(tag).text.color, white, "{tag}");
+    }
+    assert_eq!(p.style("i").background_color(), Rgba::rgb(18, 18, 18));
+    assert_eq!(p.style("input").background_color(), Rgba::rgb(48, 48, 48));
+    assert_eq!(p.style("button").background_color(), Rgba::rgb(69, 69, 69));
+    assert_eq!(p.style("x").background_color(), white);
+    assert_eq!(p.style("x").text.color, Rgba::BLACK);
+}
+
+#[test]
+fn image_set_density_type_and_cursor() {
+    let html = "<!doctype html><div style='background-image:image-set(url(bad) type(\"image/unknown\") 1x,
+        url(big) 3x, url(small) 1x, url(mid) 192dpi type(\"image/png\"));cursor:image-set(url(a) 1x) 1 2,pointer'>";
+    for (ratio, want) in [(1.0, "small"), (1.5, "mid"), (4.0, "big")] {
+        let mut cx = StyleContext::new(500.0, 500.0);
+        cx.device_pixel_ratio = ratio;
+        let s = Page::with(html, &cx).style("div");
+        assert!(
+            matches!(&s.visual.background_image[0], BackgroundImage::Url(u) if u.ends_with(want))
+        );
+        assert_eq!(s.text.cursor, Cursor::Pointer);
+    }
+}
+
+#[test]
+fn mask_axes_and_legacy_flex_aliases() {
+    let s = inline(
+        "mask-position-x:9px;mask-position:1px 2px;-webkit-mask-position-y:4px;
+        -webkit-box-pack:justify;-webkit-box-align:center;-webkit-box-flex:3",
+    );
+    let r = &s.rare;
+    assert_eq!(r.mask_position[0].x, PX(1.0));
+    assert_eq!(r.mask_position[0].y, PX(4.0));
+    assert_eq!(r.justify_content, Align::SpaceBetween);
+    assert_eq!(r.align_items, Align::Center);
+    assert_eq!(r.flex_grow, 3.0);
 }

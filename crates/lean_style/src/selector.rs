@@ -529,6 +529,24 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
 
     fn parse_pseudo_element(&self, name: &str) -> SelRes<PseudoElement> {
         const KNOWN: &[&str] = &[
+            "-webkit-file-upload-button",
+            "-webkit-scrollbar",
+            "-webkit-scrollbar-thumb",
+            "-webkit-scrollbar-track",
+            "-webkit-scrollbar-track-piece",
+            "-webkit-scrollbar-button",
+            "-webkit-scrollbar-corner",
+            "-webkit-resizer",
+            "-webkit-slider-thumb",
+            "-webkit-slider-runnable-track",
+            "-webkit-progress-bar",
+            "-webkit-progress-value",
+            "-webkit-search-cancel-button",
+            "-webkit-inner-spin-button",
+            "-webkit-outer-spin-button",
+            "-webkit-color-swatch",
+            "-webkit-color-swatch-wrapper",
+            "-webkit-calendar-picker-indicator",
             "details-content",
             "cue",
             "view-transition",
@@ -545,7 +563,7 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
         }
         Ok(match () {
             // The name from before there was a standard, in the sheets of many pages.
-            _ if !self.strict && is("-webkit-input-placeholder") => PseudoElement::Placeholder,
+            _ if is("-webkit-input-placeholder") => PseudoElement::Placeholder,
             _ if KNOWN.iter().any(|s| is(s)) => PseudoElement::Other,
             // Unknown `-webkit-` pseudo-elements are valid and match nothing.
             _ if !self.strict

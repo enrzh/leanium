@@ -463,7 +463,10 @@ pub(crate) fn build_boxes(
     LayoutResult {
         images: built.images,
         tree,
-        texts: RefCell::new(text::TextCache::new(built.styles.len())),
+        texts: RefCell::new(text::TextCache::for_page(
+            built.styles.len(),
+            styles.font_faces(),
+        )),
         styles: built.styles,
         viewport,
         content: viewport,

@@ -46,6 +46,8 @@ pub struct ShapedRun {
     pub font_id: FontId,
     /// The font size.
     pub size_px: f32,
+    /// Requested size before the selected face adjusted it.
+    pub css_size: f32,
     /// Glyphs from left to right, also in right-to-left runs.
     pub glyphs: Vec<Glyph>,
     /// The bytes of the text passed to `shape` that this run covers.
@@ -403,6 +405,9 @@ fn shape_item(
     options: &ShapeOptions,
     narrow: Narrow,
 ) -> Option<ShapedRun> {
+    let css_size = size;
+    let adjust = inner.adjustments(font_id);
+    let size = adjust.size(css_size);
     let mut buffer = inner.buffer.take().unwrap_or_default();
     let loaded = inner.load(font_id)?;
     let font = loaded.face.font.clone();
@@ -493,12 +498,12 @@ fn shape_item(
         .point_size((size > 0.0).then_some(size));
     // Without vertical measures, letters are as high as lines are.
     let high = match item.upright && font.tables().vmtx().is_err() {
-        true => Some(inner.line_extent(font_id, size)),
+        true => Some(inner.line_extent(font_id, css_size)),
         false => None,
     };
     // Upright letters are in the middle between ascent and descent.
     let middle = match item.upright {
-        true => middle_of(inner.line_extent(font_id, size)),
+        true => middle_of(inner.line_extent(font_id, css_size)),
         false => 0.0,
     };
     let shaped = harfrust::shape(&ShaperFont::new(&font), &mut buffer, shape_options);
@@ -511,6 +516,7 @@ fn shape_item(
             l.line_gap.max(0.0),
         )
     });
+    let (ascent, descent, line_gap) = adjust.line(size, ascent, descent, line_gap);
     let scale = size / f32::from(font.units_per_em().max(1));
     let mut glyphs = Vec::new();
     if shaped.is_ok() {
@@ -543,6 +549,7 @@ fn shape_item(
     inner.buffer = Some(buffer);
     Some(ShapedRun {
         font_id,
+        css_size,
         size_px: size,
         advance: glyphs.iter().map(|g| g.x_advance).sum(),
         glyphs,
