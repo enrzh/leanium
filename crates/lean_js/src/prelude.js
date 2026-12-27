@@ -64,7 +64,8 @@
   defineProperty(window.Function.prototype, 'toString', { __proto__: null, value: {
     toString() {
       if (typeof this === 'function') {
-        const name = rare(9).preludeName(this);
+        let name = rare(9).preludeName(this);
+        if (name === '') name = computedNames.get(this) ?? native.kinOf?.(0, this)?.internals.computedNames.get(this) ?? '';
         if (name !== undefined) return `function ${name}() { [native code] }`;
       }
       return apply(functionText, this, []);
@@ -333,6 +334,9 @@
     return Own;
   };
   const { 0: Map, 1: Set, 2: WeakMap, 3: WeakSet } = listMap([PageMap, PageSet, window.WeakMap, window.WeakSet], keepOwn);
+  // V8 leaves the internal name empty for functions with computed keys.
+  // Remember the name at creation, before a page can replace it with a getter.
+  const computedNames = new WeakMap();
   // For the files in `bootstrap.list`: a way to the embedder that script cannot
   // see, see `JsHost::told`.
   const { tellHost } = native;
@@ -369,6 +373,8 @@
         defineProperty(window, name, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
       },
     }, name).set;
+    if (d.get) computedNames.set(d.get, 'get ' + name);
+    if (d.set) computedNames.set(d.set, 'set ' + name);
     defineProperty(window, name, setPrototypeOf(d, null));
   };
   const lazy = (names, make, visible = false) => {
@@ -431,6 +437,7 @@
     };
     if (typeof d.value === 'function') {
       const { value } = getOwnPropertyDescriptor({ [key]() { return apply(pick(this, 'value'), this, arguments); } }, key);
+      computedNames.set(value, key);
       defineProperty(value, 'length', { __proto__: null, value: d.value.length });
       return { __proto__: null, value, enumerable: true };
     }
@@ -439,9 +446,12 @@
       get [key]() { return apply(pick(this, 'get'), this, []); },
       set [key](v) { apply(pick(this, 'set'), this, [v]); },
     }, key);
+    if (d.get) computedNames.set(both.get, 'get ' + key);
+    if (d.set) computedNames.set(both.set, 'set ' + key);
     return { __proto__: null, get: d.get && both.get, set: d.set && both.set, enumerable: true };
   };
   const tag = (cls, name = cls.name) => {
+    computedNames.set(cls, name);
     platform.set(cls.prototype, name);
     const kept = originals[name] = create(null);
     // The members of a class are not enumerable by themselves, unlike those
@@ -563,6 +573,7 @@
       internals = {
         // As for `native`: parts of it come later, or never.
         __proto__: null,
+        computedNames,
         // What this document makes of a text that has no trusted type.
         admitted(kind, text, sink) {
           if (!needsTypes()) return text;

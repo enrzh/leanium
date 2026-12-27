@@ -1111,6 +1111,7 @@
       },
     }[name];
     f.prototype = window[interfaceName].prototype;
+    computedNames.set(f, name);
     return f;
   });
   factory('Image', 'img', 'HTMLImageElement', (e, width, height) => {

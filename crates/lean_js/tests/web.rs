@@ -499,6 +499,28 @@ fn builtin_text_preserves_page_source() {
 }
 
 #[test]
+fn builtin_text_keeps_computed_names() {
+    let (mut js, _) = page("");
+    let result = run(
+        &mut js,
+        r#"(() => {
+          const { get, set } = Object.getOwnPropertyDescriptor(window, 'screen');
+          const functions = [Screen, VisualViewport, Image, get, set];
+          for (const f of functions) Object.defineProperty(f, 'name', { get() { throw 1 } });
+          return functions.map(String).join('|');
+        })()"#,
+    );
+    assert_eq!(
+        result,
+        concat!(
+            "function Screen() { [native code] }|function VisualViewport() { [native code] }|",
+            "function Image() { [native code] }|function get screen() { [native code] }|",
+            "function set screen() { [native code] }"
+        )
+    );
+}
+
+#[test]
 fn window_attributes_keep_their_getters_until_replaced() {
     let (mut js, _) = page("");
     let result = run(
