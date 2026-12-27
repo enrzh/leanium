@@ -1769,6 +1769,14 @@ impl JsHost for ShellHost {
         self.ask(view, |p| Some(p.elements_at(x, y)))
     }
 
+    fn element_at(&mut self, view: &DomView, x: f64, y: f64) -> Option<Vec<NodeId>> {
+        self.ask(view, |p| Some(p.element_at(x, y).into_iter().collect()))
+    }
+
+    fn scroll_frame(&mut self, view: &DomView, node: Option<NodeId>) -> Option<ScrollBox> {
+        self.ask(view, |p| p.scroll_frame(node))
+    }
+
     fn clip_area(&mut self, view: &DomView, node: NodeId) -> Option<ClipArea> {
         self.ask(view, |p| p.clip_area(node))
     }

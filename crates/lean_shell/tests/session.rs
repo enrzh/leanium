@@ -1818,6 +1818,25 @@ fn many_elements_at_a_point_are_found_in_time() {
     });
 }
 
+/// Nothing is measured that nobody asked for.
+#[test]
+fn one_element_at_a_point_and_its_offset_are_found_at_once() {
+    let html = "<style>body{margin:0}</style><div id=o></div><div id=h></div><script>
+        o.innerHTML='<p>a<b>b</b></p>'.repeat(5000);o.style.cssText='position:relative;border-top:3px solid';
+        h.style.cssText='position:absolute;left:300px;top:0;width:50px;height:50px;z-index:2';
+        const r=h.attachShadow({mode:'open'});r.innerHTML='<i id=in style=\"display:block;height:20px\"></i>'</script>";
+    with(html, |p| {
+        let before = "const l=o.lastChild,t=l.getBoundingClientRect().top;Math.abs(l.offsetTop+3-t)<=1";
+        assert_eq!(p.eval(before), "true");
+        assert_eq!(p.eval("[o.clientTop,o.scrollTop,o.scrollHeight>5000].join()"), "3,0,true");
+        assert_eq!(p.eval("[document.elementFromPoint(310,10).id,r.elementFromPoint(310,10).id,r.elementsFromPoint(310,10).map(e=>e.id||e.tagName).join()].join(' ')"), "h in in,h,o,BODY,HTML");
+        assert_eq!(p.eval("document.elementFromPoint(310,10)===document.elementsFromPoint(310,10)[0]"), "true");
+        let start = Instant::now();
+        assert_eq!(p.eval("let n=0;for(let i=0;i<2000;i++)n+=(document.elementFromPoint(20,20)!==null)+(l.offsetTop>0);n"), "4000");
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    });
+}
+
 /// Script and the user find a box where it sticks.
 #[test]
 fn script_finds_boxes_where_they_stick() {

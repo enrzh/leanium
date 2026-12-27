@@ -196,6 +196,14 @@ impl JsHost for Relay {
         self.0.borrow_mut().elements_at(view, x, y)
     }
 
+    fn element_at(&mut self, view: &DomView, x: f64, y: f64) -> Option<Vec<NodeId>> {
+        self.0.borrow_mut().element_at(view, x, y)
+    }
+
+    fn scroll_frame(&mut self, view: &DomView, node: Option<NodeId>) -> Option<ScrollBox> {
+        self.0.borrow_mut().scroll_frame(view, node)
+    }
+
     fn clip_area(&mut self, view: &DomView, node: NodeId) -> Option<ClipArea> {
         self.0.borrow_mut().clip_area(view, node)
     }

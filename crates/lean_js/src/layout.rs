@@ -725,13 +725,18 @@ fn ask<R>(scope: &v8::Isolate, f: impl FnOnce(&mut dyn JsHost, &DomView) -> R) -
     f(&mut **host, &view)
 }
 
-/// `scrollBox(element)`: `[x, y, width and height of the content, the client
-/// box]`, or `undefined`.
+/// `scrollBox(element, frame)`: `[x, y, width and height of the content, the client
+/// box]`, or `undefined`. With `frame` the content is not measured.
 fn scroll_box(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = scroller(scope, &args) else {
         return;
     };
-    if let Some(b) = ask(scope, |host, view| host.scroll_box(view, node)) {
+    let frame = args.get(1).is_true();
+    let found = ask(scope, |host, view| match frame {
+        true => host.scroll_frame(view, node),
+        false => host.scroll_box(view, node),
+    });
+    if let Some(b) = found {
         let ([x, y], [w, h], [left, top, cw, ch]) = (b.offset, b.content, b.client);
         let values = [x, y, w, h, left, top, cw, ch].map(|v| v8::Number::new(scope, v).into());
         rv.set(v8::Array::new_with_elements(scope, &values).into());
@@ -825,13 +830,20 @@ fn offset_parent(scope: Scope, args: Args, mut rv: Ret) {
     }
 }
 
-/// `elementsAt(x, y)`: what is there, the element on top first. Those in shadow
-/// trees are given as their hosts.
+/// `elementsAt(x, y, root, one)`: what is there, the element on top first, with
+/// `one` nothing but that. Those in shadow trees other than `root` are given as
+/// their hosts.
 fn elements_at(scope: Scope, args: Args, mut rv: Ret) {
     let [x, y] = [0, 1].map(|i| args.get(i).number_value(scope).unwrap_or(f64::NAN));
+    let asked = node_arg(scope, args.get(2));
+    let one = args.get(3).is_true();
     let mut found = ask(scope, |host, view| {
         let doc = view.document;
-        let mut found = host.elements_at(view, x, y).unwrap_or_else(|| {
+        let known = match one {
+            true => host.element_at(view, x, y),
+            false => host.elements_at(view, x, y),
+        };
+        let mut found = known.unwrap_or_else(|| {
             let Some(body) = body_of(doc) else {
                 return Vec::new();
             };
@@ -851,7 +863,7 @@ fn elements_at(scope: Scope, args: Args, mut rv: Ret) {
             all
         });
         for node in &mut found {
-            while let Some(root) = doc.containing_shadow_root(*node) {
+            while let Some(root) = doc.containing_shadow_root(*node).filter(|r| Some(*r) != asked) {
                 let Some(outer) = doc.shadow_host(root) else { break };
                 *node = outer;
             }
@@ -861,6 +873,9 @@ fn elements_at(scope: Scope, args: Args, mut rv: Ret) {
     });
     let state = &mut *ffi::shared(scope).state.borrow_mut();
     found.retain(|&n| state.doc.is_element(n));
+    if one {
+        found.truncate(1);
+    }
     let nodes: Vec<v8::Local<v8::Value>> = found
         .into_iter()
         .filter_map(|n| Some(crate::bindings::wrap(scope, state, n)?.into()))
@@ -892,7 +907,7 @@ fn offset(scope: Scope, args: Args, mut rv: Ret) {
         let mut next = doc.flat_parent_element(node);
         while let Some(n) = next {
             if body_of(doc) != Some(n) && doc.document_element() != Some(n) {
-                scrolled += host.scroll_box(view, Some(n)).map_or(0.0, |b| b.offset[axis]);
+                scrolled += host.scroll_frame(view, Some(n)).map_or(0.0, |b| b.offset[axis]);
             }
             if n == parent {
                 break;
@@ -906,7 +921,7 @@ fn offset(scope: Scope, args: Args, mut rv: Ret) {
             return Some(own + scrolled + page(host));
         }
         let edge = host.layout_rect(view, parent)?[axis]
-            + host.scroll_box(view, Some(parent)).map_or(0.0, |b| b.client[axis]);
+            + host.scroll_frame(view, Some(parent)).map_or(0.0, |b| b.client[axis]);
         Some(own + scrolled - edge)
     });
     rv.set_int32(value.unwrap_or(0.0).round() as i32);

@@ -1332,7 +1332,7 @@
   // What native code calls the element: null is the viewport.
   const scrolled = (element) => (isViewport(element) ? null : element);
   const clientBox = (element, field) => {
-    const value = native.scrollBox(scrolled(element))?.[field];
+    const value = native.scrollBox(scrolled(element), field > 3)?.[field];
     return value === undefined ? undefined : Math.round(value);
   };
   const behaviors = ['auto', 'instant', 'smooth'];
@@ -1346,7 +1346,7 @@
       if (typeof x !== 'object' && x !== undefined) throw new TypeError('the options are not an object');
       ({ left: x, top: y, behavior } = x ?? {});
     }
-    const now = native.scrollBox(target);
+    const now = native.scrollBox(target, true);
     if (now === undefined) return;
     const place = (v, at) => {
       if (v === undefined) return at;
@@ -1928,9 +1928,9 @@
     get scrollHeight() {
       return clientBox(this, 3) ?? Math.max(Math.round(boxOf(this).height), isViewport(this) ? innerHeight : 0);
     },
-    get scrollTop() { return native.scrollBox(scrolled(this))?.[1] ?? 0; },
+    get scrollTop() { return native.scrollBox(scrolled(this), true)?.[1] ?? 0; },
     set scrollTop(v) { scroll(scrolled(this), false, [undefined, v]); },
-    get scrollLeft() { return native.scrollBox(scrolled(this))?.[0] ?? 0; },
+    get scrollLeft() { return native.scrollBox(scrolled(this), true)?.[0] ?? 0; },
     set scrollLeft(v) { scroll(scrolled(this), false, [v, undefined]); },
     scroll(...args) { scroll(scrolled(this), false, args); },
     scrollTo(...args) { scroll(scrolled(this), false, args); },
@@ -2406,8 +2406,8 @@
     set adoptedStyleSheets(v) { adoptedBy(this).replace(v); },
     get fullscreenElement() { return fullscreenIn(this); },
     get pointerLockElement() { return null; },
-    elementFromPoint(x, y) { return this.elementsFromPoint(x, y)[0] ?? null; },
-    elementsFromPoint(x, y) { return document.elementsFromPoint(x, y); },
+    elementFromPoint(x, y) { return elementsAt(this, x, y, true)[0] ?? null; },
+    elementsFromPoint(x, y) { return elementsAt(this, x, y, false); },
     getSelection: () => getSelection(),
   });
   defineHandlers([ShadowRoot.prototype], ['slotchange']);
@@ -3410,6 +3410,14 @@
   // native code a fragment. Its scripts never run. With it, what is only known
   // here: `implementation` and `sheets`.
   const inert = new WeakMap();
+  // Of a document or a shadow tree; with `one` only what is on top.
+  const elementsAt = (root, x, y, one) => {
+    if (inert.has(root)) return [];
+    x = Number(x);
+    y = Number(y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) throw new TypeError('the place is not a number');
+    return x < 0 || y < 0 || x > innerWidth || y > innerHeight ? [] : rare(8).elementsAt(x, y, root, one);
+  };
   const XHTML = 'http://www.w3.org/1999/xhtml';
   const inertDocument = (markup, type = 'text/html', url = undefined, title = undefined) => {
     const doc = rare(5).parseDocument(markup, type, url, title);
@@ -3798,14 +3806,8 @@
       return byNamespace(this, ns, name);
     },
     getSelection() { return inert.has(this) ? null : getSelection(); },
-    elementFromPoint(x, y) { return this.elementsFromPoint(x, y)[0] ?? null; },
-    elementsFromPoint(x, y) {
-      if (inert.has(this)) return [];
-      x = Number(x);
-      y = Number(y);
-      if (!Number.isFinite(x) || !Number.isFinite(y)) throw new TypeError('the place is not a number');
-      return x < 0 || y < 0 || x > innerWidth || y > innerHeight ? [] : rare(8).elementsAt(x, y);
-    },
+    elementFromPoint(x, y) { return elementsAt(this, x, y, true)[0] ?? null; },
+    elementsFromPoint(x, y) { return elementsAt(this, x, y, false); },
     // The character at a place, as far as the host knows where text is.
     caretPositionFromPoint(x, y) {
       const element = this.elementFromPoint(x, y);
