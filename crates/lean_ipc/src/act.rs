@@ -106,6 +106,8 @@ pub enum Act {
     Block(f32, f32),
     /// What the user wants of what plays.
     Stage(Do),
+    /// JSON for an extension in the page.
+    Extension(String),
 }
 
 /// What a page wants, or says.
@@ -192,6 +194,8 @@ pub enum Tell {
     Playing(Option<Playing>),
     /// The next picture of the film in the small window.
     Film(Film),
+    /// JSON from an extension in the page.
+    Extension(String),
 }
 
 /// A field that a saved login could go into.
@@ -367,6 +371,10 @@ impl Act {
                 to.u8(70);
                 what.write(to);
             }
+            Act::Extension(words) => {
+                to.u8(80);
+                to.text(cut(words, MAX_PASTE));
+            }
         }
     }
 
@@ -417,6 +425,7 @@ impl Act {
                 Act::Block(x, y)
             }
             70 => Act::Stage(Do::read(from)?),
+            80 => Act::Extension(text(from, MAX_PASTE)?),
             _ => return Err(Fault::Value("act")),
         })
     }
@@ -561,6 +570,10 @@ impl Tell {
                 to.u8(45);
                 to.option(area.as_ref(), area_out);
             }
+            Tell::Extension(words) => {
+                to.u8(80);
+                to.text(cut(words, MAX_PASTE));
+            }
         }
     }
 
@@ -624,6 +637,7 @@ impl Tell {
             45 => Tell::Block(from.option(area_in)?),
             70 => Tell::Playing(from.option(Playing::read)?),
             71 => Tell::Film(Film::read(from)?),
+            80 => Tell::Extension(text(from, MAX_PASTE)?),
             _ => return Err(Fault::Value("what a page tells")),
         })
     }

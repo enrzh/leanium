@@ -21,3 +21,4 @@ src/bootstrap_probe.js 1
 ../lean_shell/src/session/bridge.js bridge probe
 ../lean_shell/src/frames.js
 ../lean_shell/src/session/test_input.js
+../lean_shell/src/session/world.js

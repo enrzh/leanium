@@ -38,7 +38,7 @@ use lean_shell::dialogs::{Answer, Dialogs};
 use lean_shell::far;
 use lean_shell::security::{Judge, Permission, Pieces};
 use lean_shell::session::{
-    screen_told, supply, Arrived, Cancel, Command, FullscreenAnswer, Moved, PageSession, SessionOptions, Sheets, Supplied, Supply, Update, Whole,
+    screen_told, supply, Arrived, Cancel, Command, FullscreenAnswer, Moved, PageSession, SessionOptions, Sheets, Supplied, Supply, Update, Whole, World,
 };
 use lean_shell::Viewport;
 use lean_window::brush::Brush;
@@ -467,6 +467,7 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
         _ => Permission::Denied,
     };
     options.load.dialogs = dialogs;
+    options.world = open.world.map(|(own, text)| Arc::new(World { own, text }));
     let client = Arc::new(client());
     let fragment = open.made.as_ref().unwrap_or(&open.url).split_once('#').map(|(_, f)| f.to_owned());
     let whole = Whole { url: open.url, made: open.made, kind: open.kind, charset: open.charset, headers: open.headers, sandbox: open.sandbox, bytes: Vec::new() };
