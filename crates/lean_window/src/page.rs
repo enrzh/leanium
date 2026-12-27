@@ -1479,12 +1479,19 @@ impl Worker<'_, '_> {
         }
         let scale = self.laid.viewport.device_pixel_ratio;
         let mut layers = Vec::new();
+        // Small things that are over them go along, but are not asked for twice.
+        let mut lift = true;
         while !self.laid.apart.is_empty() {
             let laid = &self.laid;
             // One answer for all rows.
             let view = View { viewport: laid.window(), clip: laid.reach(), fixed: false };
             let found = self.session.paint(|result, fonts, images| {
-                let split = result.split(fonts, &view, &laid.apart);
+                let split = match lift {
+                    true => result.split_lifting(fonts, &view, &laid.apart),
+                    false => result.split(fonts, &view, &laid.apart),
+                };
+                let still = split.moving.iter().filter(|m| !laid.apart.iter().any(|a| (a.node, a.part) == (m.node, m.part)));
+                let still: Vec<Apart> = still.map(|m| Apart { node: m.node, part: m.part, sticky: false, reach: m.area }).collect();
                 let band = |mut list: DisplayList| {
                     self.session.nest_frames(&mut list);
                     list.shrink_to_fit();
@@ -1501,9 +1508,12 @@ impl Worker<'_, '_> {
                     clip: m.clip,
                     fixed: m.fixed,
                 };
-                split.moving.into_iter().map(layer).collect::<Vec<_>>()
+                (split.moving.into_iter().map(layer).collect::<Vec<_>>(), still)
             });
-            layers = found.unwrap_or_default();
+            let still;
+            (layers, still) = found.unwrap_or_default();
+            self.laid.apart.extend(still);
+            lift = false;
             // The others have been found to be on the page.
             let ids: Vec<u64> = layers.iter().map(|l| l.id).collect();
             self.laid.apart.retain(|a| ids.contains(&MovingLayer::id_of(a.node, a.part)));

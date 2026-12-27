@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use lean_dom::NodeId;
 use lean_paint::{Affine, Command, DisplayList, Filter, FontContext, Ink, Point, Rect, TextRun};
-use lean_style::{AnimatedPart, ComputedStyle};
+use lean_style::{AnimatedPart, ComputedStyle, Position};
 
 use crate::boxes::*;
 use crate::finish::{is_item, stacks, transform};
@@ -135,8 +135,16 @@ const MOST: usize = 256;
 /// One element that cannot be apart may keep others from it, but it is not
 /// tried more often than this.
 const TRIES: usize = 8;
+/// More boxes that stay where they are do not leave the page for what moves
+/// under them, and none that is larger or has more in it.
+const MOST_LIFTED: usize = 16;
+const LIFTED_SIDE: f32 = 512.0;
+const LIFTED_BOXES: usize = 64;
 /// A place in a list is marked with an empty clip at this height.
 const MARK: f32 = -8_388_608.0;
+/// The heights of those where a layer begins and ends.
+const BEGINS: f32 = 1.0;
+const ENDS: f32 = 2.0;
 /// The reach of a layer that has been moved is not known any more.
 const FAR: f32 = 1e7;
 
@@ -185,6 +193,8 @@ impl Moves {
 pub struct Around {
     /// What the clips leave, in the coordinates of the list.
     room: Option<Rect>,
+    /// Where none of their round corners cuts off anything.
+    inner: Option<Rect>,
     /// What keeps everything in here on the page.
     blocked: Option<Stays>,
     fixed: bool,
@@ -213,24 +223,33 @@ pub struct Parting {
     pub around: Around,
     /// The same outside of every clip that is open.
     outside: Vec<Around>,
+    /// It is marked where layers begin and end.
+    pub marks: bool,
     /// What was recorded, in paint order.
     out: Vec<(u32, Moving)>,
+    /// Where those show that are inside of round corners: if they reach
+    /// further, they have to stay.
+    inner: HashMap<u32, Rect>,
     /// The corners of those boxes on the page.
     corners: HashMap<u32, Point>,
 }
 
 impl Parting {
-    /// All that follows is inside of a clip.
-    pub fn enter(&mut self, area: Rect, straight: bool) {
+    /// All that follows is inside of a clip, with `corners` of that size.
+    /// `None`: it is no rectangle at all.
+    pub fn enter(&mut self, area: Rect, corners: Option<f32>) {
         self.outside.push(self.around);
         let a = &mut self.around;
-        if !straight {
-            a.blocked = a.blocked.or(Some(Stays::Clip));
+        let within = |old: Option<Rect>, new: Rect| match old {
+            None => new,
+            Some(r) => intersect(r, new).unwrap_or(Rect::new(new.x, new.y, 0.0, 0.0)),
+        };
+        match corners {
+            None => a.blocked = a.blocked.or(Some(Stays::Clip)),
+            Some(by) if by > 0.0 => a.inner = Some(within(a.inner, area.inflate(-by))),
+            Some(_) => {}
         }
-        a.room = Some(match a.room {
-            None => area,
-            Some(r) => intersect(r, area).unwrap_or(Rect::new(area.x, area.y, 0.0, 0.0)),
-        });
+        a.room = Some(within(a.room, area));
     }
 
     /// The last clip ends.
@@ -351,17 +370,19 @@ fn covered(list: &DisplayList, command: &Command, ink: &mut Ink) -> Option<Rect>
     })
 }
 
-/// What a list draws: calls `f` with the number of marks before it and the
-/// area, after clips and transforms.
+/// What a list draws: calls `f` with the number of marks before it, the
+/// innermost layer around it if those are marked, and the area, after clips
+/// and transforms.
 fn each_drawn(
     list: &DisplayList,
     ink: &mut Ink,
     near: impl Fn(usize, &Rect) -> bool,
-    mut f: impl FnMut(usize, Rect),
+    mut f: impl FnMut(usize, Option<u32>, Rect),
 ) {
     // Looking at the commands leaves a copy of them in the list.
     let list = list.clone();
     let mut marks = 0;
+    let mut layers: Vec<u32> = Vec::new();
     let mut ts = Affine::IDENTITY;
     let mut transforms = Vec::new();
     let mut clip = EVERYWHERE;
@@ -379,7 +400,13 @@ fn each_drawn(
         };
         match *command {
             Command::PushClipRect(r) if r.y == MARK && r.width == 0.0 => {
-                marks = (r.x.max(0.0) as usize).saturating_add(1);
+                if r.height == BEGINS {
+                    layers.push(r.x.max(0.0) as u32);
+                } else if r.height == ENDS {
+                    layers.pop();
+                } else {
+                    marks = (r.x.max(0.0) as usize).saturating_add(1);
+                }
                 enter(r);
             }
             Command::PushClipRect(r) => enter(r),
@@ -439,7 +466,7 @@ fn each_drawn(
                     None => Some(r),
                 };
                 if let Some(r) = r {
-                    f(marks, r);
+                    f(marks, layers.last().copied(), r);
                 }
             }
         }
@@ -475,13 +502,23 @@ impl Painter<'_> {
             _ if cut => Some(Stays::Clip),
             _ if !st.rare.backdrop_filter.is_empty() => Some(Stays::Backdrop),
             _ if st.rare.mix_blend_mode != lean_style::BlendMode::Normal => Some(Stays::Blend),
-            _ if !stacks(st, is_item(self.t, id)) => Some(Stays::NoBox),
+            _ if !stacks(st, is_item(self.t, id)) && !is_whole(self.t, id) => Some(Stays::NoBox),
             _ => None,
         };
         if let (Some(a), Some(why)) = (&mut self.apart, why) {
             a.stay.insert(id, why);
         }
         why.is_none()
+    }
+
+    /// Marks where a layer begins, or where it ends.
+    #[inline]
+    pub fn mark_layer(&mut self, id: u32, begins: bool) {
+        if self.apart.as_ref().is_some_and(|a| a.marks) {
+            let which = if begins { BEGINS } else { ENDS };
+            self.list.push_clip_rect(Rect::new(id as f32, MARK, 0.0, which));
+            self.list.pop_clip();
+        }
     }
 
     /// Records a layer in a list of its own. It is at `now`, and without
@@ -524,6 +561,9 @@ impl Painter<'_> {
         self.list.push_clip_rect(mark);
         self.list.pop_clip();
         a.corners.insert(id, Point::new(x, y));
+        if let Some(inner) = a.around.inner {
+            a.inner.insert(id, page(inner));
+        }
         if let Some(why) = off {
             a.stay.insert(id, why);
         }
@@ -585,11 +625,23 @@ impl LayoutResult {
     /// elements stay on the page. The answer holds for `view.clip`: a part of
     /// the page that is larger may have more that covers them.
     pub fn split(&self, fonts: &FontContext, view: &View, apart: &[Apart]) -> Split {
+        self.split_with(fonts, view, apart, false)
+    }
+
+    /// The same, but small positioned boxes that would keep an element on the
+    /// page because they are painted over it are recorded apart as well. They
+    /// are in `moving` without having been asked for.
+    pub fn split_lifting(&self, fonts: &FontContext, view: &View, apart: &[Apart]) -> Split {
+        self.split_with(fonts, view, apart, true)
+    }
+
+    fn split_with(&self, fonts: &FontContext, view: &View, apart: &[Apart], lift: bool) -> Split {
+        let mut lifted: HashSet<u32> = HashSet::new();
         let mut stay = HashMap::new();
         let mut wanted = self.wanted(fonts, view, apart, &mut stay);
         let mut ink = Ink::new(fonts);
         for _ in 0..TRIES {
-            if wanted.is_empty() {
+            if wanted.keys().all(|id| lifted.contains(id)) {
                 break;
             }
             let mut held = HashSet::new();
@@ -603,6 +655,7 @@ impl LayoutResult {
             p.apart = Some(Box::new(Parting {
                 wanted: std::mem::take(&mut wanted),
                 held,
+                marks: lift,
                 ..Default::default()
             }));
             p.draw();
@@ -618,15 +671,33 @@ impl LayoutResult {
                     &m.list,
                     &mut ink,
                     |_, _| true,
-                    |_, r| {
+                    |_, _, r| {
                         area = Some(area.map_or(r, |a| join(a, r)));
                     },
                 );
                 m.area = area.unwrap_or(m.area);
             }
-            let off = off_the_page(&page, &done, origin, visible, &mut ink);
-            if off.iter().any(|o| o.is_some()) {
+            let mut more: HashMap<u32, Wanted> = HashMap::new();
+            let off = off_the_page(&page, &done, origin, visible, &mut ink, |id| {
+                if !lift || lifted.contains(&id) || done.held.contains(&id) {
+                    return false;
+                }
+                if more.contains_key(&id) {
+                    return true;
+                }
+                let Some(w) = self.liftable(id) else {
+                    return false;
+                };
+                let fits = lifted.len() + more.len() < MOST_LIFTED;
+                if fits {
+                    more.insert(id, w);
+                }
+                fits
+            });
+            if off.iter().any(|o| o.is_some()) || !more.is_empty() {
                 wanted = done.wanted;
+                lifted.extend(more.keys());
+                wanted.extend(more);
                 for ((id, _), why) in done.out.iter().zip(off) {
                     if let Some(why) = why {
                         wanted.remove(id);
@@ -673,6 +744,25 @@ impl LayoutResult {
                 Some(stay.get(&id).copied().unwrap_or(Stays::TooMany))
             }),
         }
+    }
+
+    /// A box that can leave the page though it does not move.
+    fn liftable(&self, id: u32) -> Option<Wanted> {
+        let b = self.tree.boxes.get(id as usize)?;
+        let st = self.styles.get(b.style as usize)?;
+        let (node, part) = part_of(&self.tree, id)?;
+        let can = id != 0
+            && b.w <= LIFTED_SIDE
+            && b.h <= LIFTED_SIDE
+            && st.layout.position != Position::Sticky
+            && is_whole(&self.tree, id)
+            && self.place(node, part).is_some_and(|p| p.id == id);
+        can.then_some(Wanted {
+            node,
+            part,
+            reach: NOWHERE,
+            stick: None,
+        })
     }
 
     /// Records a part of the page like [`display_view`](Self::display_view),
@@ -948,6 +1038,27 @@ pub fn part_of(t: &Tree, id: u32) -> Option<(NodeId, AnimatedPart)> {
     node.and_then(NodeId::from_index).map(|n| (n, part))
 }
 
+/// Whether a layer has no others inside, which may be painted elsewhere, and
+/// not much of anything.
+fn is_whole(t: &Tree, id: u32) -> bool {
+    let mut open = vec![t.b(id).first];
+    let mut count = 0;
+    while let Some(at) = open.pop() {
+        if at == NONE {
+            continue;
+        }
+        let b = t.b(at);
+        count += 1;
+        if b.has(LAYER) || count > LIFTED_BOXES {
+            return false;
+        }
+        // That of a text is something else.
+        let first = if b.kind == Kind::Text { NONE } else { b.first };
+        open.extend([b.next, first]);
+    }
+    true
+}
+
 /// All that something touches while it sticks here and there.
 fn swept(r: Rect, stick: &Option<[StickAxis; 2]>) -> Rect {
     let (Some([x, y]), true) = (stick, r.width > 0.0 && r.height > 0.0) else {
@@ -968,6 +1079,7 @@ fn off_the_page(
     origin: Point,
     visible: Rect,
     ink: &mut Ink,
+    mut lift: impl FnMut(u32) -> bool,
 ) -> Vec<Option<Stays>> {
     let out = &done.out;
     let shown = Rect::new(
@@ -978,6 +1090,7 @@ fn off_the_page(
     );
     // What each may touch, and what it would touch on the page: where a sticky
     // one is there changes with every scroll position.
+    let mut round = Vec::with_capacity(out.len());
     let areas: Vec<(Rect, Rect)> = out
         .iter()
         .map(|(id, m)| {
@@ -999,13 +1112,21 @@ fn off_the_page(
                 false => NOWHERE,
             };
             let reach = done.wanted.get(id).map_or(NOWHERE, |w| w.reach);
+            if let Some(inner) = done.inner.get(id) {
+                let all = join_or(swept(reach, &m.stick), swept(m.matrix.map_rect(&m.area), &m.stick));
+                let fits = all.x >= inner.x && all.y >= inner.y && all.right() <= inner.right() && all.bottom() <= inner.bottom();
+                round.push(!fits);
+            } else {
+                round.push(false);
+            }
             (join_or(cut(swept(reach, &m.stick)), now), now)
         })
         .collect();
     let mut off: Vec<Option<Stays>> = out
         .iter()
-        .map(|(id, m)| match m.list.backdrops().is_empty() {
-            true => done.stay.get(id).copied(),
+        .zip(round)
+        .map(|((id, m), round)| match m.list.backdrops().is_empty() {
+            true => done.stay.get(id).copied().or(round.then_some(Stays::Clip)),
             false => Some(Stays::Backdrop),
         })
         .collect();
@@ -1023,10 +1144,10 @@ fn off_the_page(
                 .get(before - 1)
                 .is_some_and(|t| overlap(t, &on_page(r)))
     };
-    each_drawn(page, ink, near, |before, r| {
+    each_drawn(page, ink, near, |before, layer, r| {
         let r = on_page(&r);
         for i in 0..before {
-            if off[i].is_none() && overlap(&areas[i].0, &r) {
+            if off[i].is_none() && overlap(&areas[i].0, &r) && !layer.is_some_and(&mut lift) {
                 off[i] = Some(Stays::Covered);
             }
         }

@@ -223,6 +223,38 @@ fn what_can_be_apart() {
     assert_eq!(apart(html, &["a", "b", "c"]), [false, false, true]);
 }
 
+/// What is small and over something that moves leaves the page as well.
+#[test]
+fn small_things_make_way() {
+    let lifted = |html: &str| {
+        let live = Live::new(&format!("<!DOCTYPE html><style>body{{margin:0}} div{{height:50px}} .m{{will-change:transform;background:red;position:relative}} .m::after,.o{{position:absolute}} .m::after{{content:'';left:9px;top:9px;width:12px;height:12px;background:blue}} .o{{margin:0;left:20px;top:10px;width:30px;height:30px;background:lime}}</style>{html}"));
+        let all = [element(&live, "a")];
+        let v = view(0.0, 0.0);
+        let split = live.page.split_lifting(&fonts(), &v, &all);
+        let whole = pixels(&live.page.display_view(&fonts(), &v));
+        let count = split.moving.len();
+        assert_eq!(differ(&whole, &rows(&live, &v, &split.moving, 40)), 0, "{html}");
+        assert_eq!(differ(&whole, &pixels(&together(split.page, split.moving, &v))), 0, "{html}");
+        count
+    };
+    let m = "<div class=m id=a>x</div>";
+    assert_eq!(lifted(m), 1);
+    assert_eq!(lifted(&format!("{m}<p class=o>over</p>")), 2);
+    // What is over that goes along, in its order.
+    assert_eq!(lifted(&format!("{m}<p class=o>over</p><p class=o style='left:40px;background:#00f8'>it</p>")), 3);
+    // Not so what is large, has layers of its own or is a part of the text.
+    assert_eq!(lifted(&format!("{m}<p class=o style='width:600px'>over</p>")), 0);
+    assert_eq!(lifted(&format!("{m}<p class=o>over<b style='position:absolute;z-index:3'>b</b></p>")), 0);
+    assert_eq!(lifted(&format!("{m}<p class=o style='mix-blend-mode:multiply'>over</p>")), 0);
+    assert_eq!(lifted(&format!("{m}<div style='opacity:.5'><p class=o>over</p></div>")), 0);
+    let clipped = "<div style='overflow:hidden;position:absolute;top:0;left:0;width:35px;height:20px'><p class=o>over</p></div>";
+    assert_eq!(lifted(&format!("{m}{clipped}")), 2);
+    // Round corners do not matter if it is far enough from them.
+    let button = |how: &str| format!("{m}<div style='position:absolute;top:0;left:10px;width:50px;height:44px;overflow:hidden;border-radius:4px'><p class=o style='{how}'>o</p></div>");
+    assert_eq!(lifted(&button("left:8px;top:8px")), 2);
+    assert_eq!(lifted(&button("left:1px;top:8px")), 0);
+}
+
 #[test]
 fn where_moving_elements_are() {
     let live = Live::new(
@@ -371,7 +403,13 @@ fn part_some(html: &str, seed: u64) -> Result<(usize, usize), String> {
             ),
         })
         .collect();
-    let (page, moving) = live.page.display_apart(&fonts(), &v, &all);
+    let (page, moving) = match seed % 2 {
+        0 => live.page.display_apart(&fonts(), &v, &all),
+        _ => {
+            let split = live.page.split_lifting(&fonts(), &v, &all);
+            (split.page, split.moving)
+        }
+    };
     let parts: Vec<_> = moving.iter().map(|m| (m.node, m.part)).collect();
     if !parts.is_empty() {
         // Drawn in the same way as the parts, which is not quite the same for

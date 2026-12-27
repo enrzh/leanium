@@ -150,6 +150,7 @@ impl Pads {
         let sticks = |a: &Apart| self.sticky.iter().any(|b| b.part == Some((a.node, a.part)));
         let animated: Vec<Apart> = session.may_be_apart().into_iter().filter(|a| !sticks(a)).collect();
         self.apart.extend(animated);
+        let mut lift = true;
         while !self.apart.is_empty() {
             let split = session.paint(|result, fonts, _| {
                 // One answer for all rows.
@@ -158,9 +159,20 @@ impl Pads {
                 let reach = self.sticky.iter().map(swept).chain(animated).fold((f32::INFINITY, f32::NEG_INFINITY), |(t, b), r| (t.min(r.y), b.max(r.bottom())));
                 let (top, bottom) = (reach.0.max(0.0), reach.1.min(size.height.max(window.height)));
                 let clip = Rect::new(0.0, top, size.width.max(window.width), (bottom - top).max(0.0));
-                result.split(fonts, &View { viewport: window, clip, fixed: false }, &self.apart).moving
+                let view = View { viewport: window, clip, fixed: false };
+                match lift {
+                    true => result.split_lifting(fonts, &view, &self.apart).moving,
+                    false => result.split(fonts, &view, &self.apart).moving,
+                }
             });
+            lift = false;
             let moving = split.unwrap_or_default();
+            // Small things that are over them go along.
+            for m in &moving {
+                if !self.apart.iter().any(|a| (a.node, a.part) == (m.node, m.part)) {
+                    self.apart.push(Apart { node: m.node, part: m.part, sticky: false, reach: m.area });
+                }
+            }
             self.apart.retain(|a| moving.iter().any(|m| (m.node, m.part) == (a.node, a.part)));
             let mut keep = self.can_move(&moving, scale);
             if has_far {

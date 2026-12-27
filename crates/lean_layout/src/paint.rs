@@ -389,7 +389,8 @@ impl<'a> Painter<'a> {
             return p.enter_round(area, &round);
         }
         if let Some(a) = &mut self.apart {
-            a.enter(area, round.is_zero());
+            let all = [round.top_left, round.top_right, round.bottom_right, round.bottom_left];
+            a.enter(area, Some(all.iter().fold(0.0, |m: f32, c| m.max(c.0).max(c.1))));
         }
         self.list.push_clip_rounded_rect(area, round);
     }
@@ -400,7 +401,7 @@ impl<'a> Painter<'a> {
             return p.enter(area);
         }
         if let Some(a) = &mut self.apart {
-            a.enter(area, true);
+            a.enter(area, Some(0.0));
         }
         self.list.push_clip_rect(area);
     }
@@ -514,7 +515,7 @@ impl<'a> Painter<'a> {
             None => self.list.push_clip_rect(area),
         }
         if let Some(a) = &mut self.apart {
-            a.enter(area, true);
+            a.enter(area, Some(0.0));
         }
     }
 
@@ -688,6 +689,7 @@ impl<'a> Painter<'a> {
                     self.list.pop_transform();
                 }
             }
+            self.mark_layer(id, true);
             let mut groups = 0;
             let mode = blend_mode(st.rare.mix_blend_mode);
             if mode != BlendMode::Normal || self.t.blends && context && self.blends_inside(id) {
@@ -719,6 +721,7 @@ impl<'a> Painter<'a> {
             for _ in 0..groups {
                 self.list.pop_layer();
             }
+            self.mark_layer(id, false);
         }
         if cut {
             self.unclip();
@@ -1236,7 +1239,7 @@ impl<'a> Painter<'a> {
             let r = self.rect(id, x, y);
             let shaped = self.clip_path(id, r);
             if let (true, Some(a)) = (shaped, &mut self.apart) {
-                a.enter(r, false);
+                a.enter(r, None);
             }
             self.decorate(id, r, WHOLE);
             let clip = b.has(CLIP);
