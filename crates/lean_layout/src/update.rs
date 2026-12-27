@@ -1798,7 +1798,14 @@ impl<'a> Update<'a> {
                 old == NONE || items || (r.tree.b(*new).flags ^ r.tree.b(old).flags) & ROLE == 0
             };
             match built.filter(fits) {
-                Some(id) => new = id,
+                Some(id) => {
+                    new = id;
+                    // It still stands between the pieces of an inline box.
+                    if old != NONE && r.tree.b(old).node != 0 && r.tree.b(new).node != 0 {
+                        let between = r.tree.b(old).flags & NO_START;
+                        r.tree.m(new).flags |= between;
+                    }
+                }
                 None => {
                     self.go_back(&mark);
                     return climb("not one box");
