@@ -19,7 +19,8 @@ static inline I sub(I a, I b) { return as_type<I>(as_type<U>(a) - as_type<U>(b))
 static inline I mul(I a, I b) { return as_type<I>(as_type<U>(a) * as_type<U>(b)); } \
 static inline I quot(I a, I b) { return select(a / select(b, I(1), (b == I(0)) || ((b == I(-1)) && (a == I(-2147483647 - 1)))), I(0), b == I(0)); }
 INTS(int, uint) INTS(int2, uint2) INTS(int3, uint3) INTS(int4, uint4)
-#define WHOLE(F, I, U) static inline I whole(F v) { U b = as_type<U>(v); \
+#define WHOLE(F, I, U) \
+static inline I whole(F v) { U b = as_type<U>(v); \
   return I(clamp(as_type<F>(select(b, U(0u), (b & U(0x7fffffffu)) > U(0x7f800000u))), F(-2147483648.0f), F(2147483520.0f))); }
 WHOLE(float, int, uint) WHOLE(float2, int2, uint2) WHOLE(float3, int3, uint3) WHOLE(float4, int4, uint4)
 template <typename T, typename... A> static inline vec<T, 4> look(FlatOf<T> s, float2 p, A... a) { return s.t.sample(s.s, p, a...); }

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use super::blocks::{block_slot, Block, Member};
 use super::glsl::{name_of, vec, Base, Port, Sampler, Shader, Type, FLOAT, LIMITS, TURNS};
-use super::{builtins, builtins3};
+use super::prelude;
 
 /// A uniform of a program.
 #[derive(Clone, Debug, PartialEq)]
@@ -217,8 +217,11 @@ fn shade(shader: &Shader, own: &str) -> String {
 }
 
 /// Arguments of the entry for textures and blocks, and what puts them into the shader.
-fn textures(shader: &Shader) -> (String, String) {
+fn textures(shader: &Shader) -> (String, String, String) {
     let (mut args, mut code) = (String::new(), String::new());
+    // They are there from the start: Metal makes a sampler of its own for one that is filled in later, and counts it.
+    let mut start = String::from(".u = u");
+    let mut open: Option<&str> = None;
     for i in 0..shader.blocks.len() as u32 {
         let _ = write!(args, ", constant float4* b{i} [[buffer({})]]", block_slot(shader.stage, i));
         let _ = writeln!(code, "  z.b{i} = b{i};");
@@ -228,9 +231,21 @@ fn textures(shader: &Shader) -> (String, String) {
     }
     for (i, (sampler, member)) in shader.samplers.iter().enumerate() {
         let _ = write!(args, ", {} t{i} [[texture({i})]], sampler s{i} [[sampler({i})]]", sampler.texture());
-        let _ = write!(code, "  z.{member}.t = t{i}; z.{member}.s = s{i};\n");
+        let (name, is_list) = member.split_once('[').map_or((member.as_str(), false), |(name, _)| (name, true));
+        if open == Some(name) {
+            let _ = write!(start, ", {{t{i}, s{i}}}");
+            continue;
+        }
+        if open.is_some() {
+            start.push_str("}}");
+        }
+        open = is_list.then_some(name);
+        let _ = write!(start, ", .{name} = {}{{t{i}, s{i}}}", if is_list { "{{" } else { "" });
     }
-    (args, code)
+    if open.is_some() {
+        start.push_str("}}");
+    }
+    (args, code, start)
 }
 
 /// The blocks of both shaders. One that both have must be the same.
@@ -375,10 +390,7 @@ pub fn link(vertex: &Shader, fragment: &Shader, wanted: &dyn Fn(&str) -> Option<
             n += 1;
         }
     }
-    let mut source = String::from(builtins::PRELUDE);
-    if is_new || [vertex, fragment].iter().any(|s| s.wants_more) {
-        source.push_str(builtins3::PRELUDE);
-    }
+    let mut source = String::new();
     let own = if is_new { "  float4 gl_Position;\n  float gl_PointSize;\n  int gl_VertexID;\n  int gl_InstanceID;\n" } else { "  float4 gl_Position;\n  float gl_PointSize;\n" };
     let _ = write!(source, "namespace vx {{\n{}}}\n", shade(vertex, own));
     let mut own = String::from("  float4 gl_FragCoord;\n  bool gl_FrontFacing;\n  float2 gl_PointCoord;\n  float gl_FragDepth;\n");
@@ -406,9 +418,9 @@ pub fn link(vertex: &Shader, fragment: &Shader, wanted: &dyn Fn(&str) -> Option<
     if !inputs.is_empty() {
         let _ = write!(source, "struct In {{\n{inputs}}};\n");
     }
-    let (args, code) = textures(vertex);
+    let (args, code, start) = textures(vertex);
     let start = format!(
-        "constant float4* u [[buffer(0)]]{args}) {{\n  vx::Shade z = {{}};\n  z.u = u;\n{code}{id}  z.gl_PointSize = 1.0f;\n{fill}  z.init();\n  z.{}();\n",
+        "constant float4* u [[buffer(0)]]{args}) {{\n  vx::Shade z = {{ {start} }};\n{code}{id}  z.gl_PointSize = 1.0f;\n{fill}  z.init();\n  z.{}();\n",
         vertex.main
     );
     let _ = write!(
@@ -429,7 +441,7 @@ pub fn link(vertex: &Shader, fragment: &Shader, wanted: &dyn Fn(&str) -> Option<
              \x20 if (words == 0u || all + ulong(words) > ulong(what.w)) return;\n  uint at = uint(all);\n{write}}}\n"
         );
     }
-    let (args, code) = textures(fragment);
+    let (args, code, start) = textures(fragment);
     let (deep, depth) = if fragment.depth {
         ("  float depth [[depth(any)]];\n", "  out.depth = saturate(z.gl_FragDepth);\n")
     } else {
@@ -445,11 +457,13 @@ pub fn link(vertex: &Shader, fragment: &Shader, wanted: &dyn Fn(&str) -> Option<
     let _ = write!(
         source,
         "fragment {result} fs(Seen in [[stage_in]], bool front [[front_facing]], float2 point [[point_coord]], constant float4* u [[buffer(0)]]{args}) {{\n\
-         \x20 fx::Shade z = {{}};\n  z.u = u;\n{code}  z.gl_FragCoord = in.position;\n  z.gl_FrontFacing = front;\n\
+         \x20 fx::Shade z = {{ {start} }};\n{code}  z.gl_FragCoord = in.position;\n  z.gl_FrontFacing = front;\n\
          \x20 z.gl_PointCoord = float2(point.x, 1.0f - point.y);\n{take}  z.init();\n  z.{}();\n{end}}}\n",
         fragment.main
     );
     let samplers = |s: &Shader| s.samplers.iter().map(|s| s.0).collect();
+    let has_more = is_new || [vertex, fragment].iter().any(|s| s.wants_more);
+    let source = prelude::needed(&source, has_more) + &source;
     Ok(Linked {
         source,
         attributes,

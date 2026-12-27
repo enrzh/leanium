@@ -255,6 +255,20 @@ fn textures_have_layers_sides_and_levels() {
     assert_eq!(say(&mut c, Call::checkFramebufferStatus, &[FRAMEBUFFER]), Answer::Number(FRAMEBUFFER_INCOMPLETE_ATTACHMENT.into()));
 }
 
+/// As many as the limits say, for both shaders.
+#[test]
+fn all_units_can_be_used() {
+    let Some(mut c) = context() else { return };
+    let list = |n: std::ops::Range<u32>| n.map(|i| format!(" + texture(t[{i}], vec2(0.5)).r")).collect::<String>();
+    let vertex = format!("uniform sampler2D t[15]; uniform highp sampler3D v; out float s; void main() {{ s = texture(v, vec3(0.5)).r{}; gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0); }}", list(0..15));
+    let fragment = format!("uniform sampler2D u; uniform sampler2D t[15]; in float s; out vec4 c; void main() {{ c = vec4(s + texture(u, vec2(0.5)).r{}, 0.0, 0.0, 1.0); }}", list(0..15));
+    new_program(&mut c, 1, &vertex, &fragment);
+    set(&mut c, 1, "v", 1);
+    say(&mut c, Call::drawArrays, &[TRIANGLES, 0, 3]);
+    fine(&mut c);
+    assert_eq!(pixel(&mut c, 0, 0), [0, 0, 0, 255]);
+}
+
 #[test]
 fn depths_are_read_and_compared_with_samplers() {
     let Some(mut c) = context() else { return };

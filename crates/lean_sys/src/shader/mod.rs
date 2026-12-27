@@ -11,6 +11,7 @@ mod builtins3;
 mod glsl;
 mod lex;
 mod link;
+mod prelude;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
