@@ -294,7 +294,7 @@ impl<'a> Painter<'a> {
     }
 
     fn draw_over(&mut self, embedder_dark: Option<bool>) {
-        if self.probe.is_none() {
+        if self.probe.is_none() && self.pins != Pins::Over {
             self.canvas(self.visible, embedder_dark);
         }
         self.atomic(0, -self.origin.x, -self.origin.y);
@@ -766,6 +766,13 @@ impl<'a> Painter<'a> {
             }
             self.pinned_at(id, l.owner, x, y)
         } else {
+            // Outside a viewport pin, only its enclosing contexts matter.
+            if self.pins == Pins::Over
+                && (self.layers(id).is_empty()
+                    || st.holds_fixed() && b.kind != Kind::Inline && !is_inner(st))
+            {
+                return;
+            }
             let (dx, dy) = self.t.offset_to(id, l.owner);
             (x + dx, y + dy)
         };
@@ -798,7 +805,9 @@ impl<'a> Painter<'a> {
             && self.hidden(id, r.inflate(blurred))
             && !st.is_transformed()
             && (b.first == NONE
-                || b.has(CLIP) && looks::shown(st).is_none()
+                || b.has(CLIP)
+                    && looks::shown(st).is_none()
+                    && !self.layers(id).iter().any(|l| self.pinned(l.id))
                 || !context
                 || self.layers(id).is_empty())
         {
@@ -835,7 +844,7 @@ impl<'a> Painter<'a> {
             self.record_apart(id, (x, y), fixed);
         } else if opacity > 0.0 {
             let turn = st.is_transformed().then(|| transform(st, r));
-            if !st.rare.backdrop_filter.is_empty() {
+            if self.pins != Pins::Over && !st.rare.backdrop_filter.is_empty() {
                 if let Some(t) = turn {
                     self.list.push_transform(t);
                 }
@@ -1397,7 +1406,12 @@ impl<'a> Painter<'a> {
             if let (true, Some(a)) = (shaped, &mut self.apart) {
                 a.enter(r, None);
             }
-            self.decorate(id, r, WHOLE);
+            // Keep the clips and effects of ancestors in the fixed pass.
+            // Entering a pin switches to All for its entire subtree.
+            let paint_box = self.pins != Pins::Over;
+            if paint_box {
+                self.decorate(id, r, WHOLE);
+            }
             let clip = b.has(CLIP);
             let layers = self.layers(id);
             if clip && layers.is_empty() && !self.shows_inside(id, r) {
@@ -1414,18 +1428,32 @@ impl<'a> Painter<'a> {
                 false => Point::new(0.0, 0.0),
             };
             let (x, y) = (x - s.x, y - s.y);
+            // A viewport-fixed child shares the stacking context's effects,
+            // but its containing block is outside this overflow clip.
+            let layer = |p: &mut Self, l: &Layer| {
+                let escapes = clip && p.pinned(l.id);
+                if escapes {
+                    p.unclip();
+                }
+                p.layer(l, x, y);
+                if escapes {
+                    p.clip(id, r);
+                }
+            };
             let below = layers.partition_point(|l| l.z < 0);
             for l in &layers[..below] {
-                self.layer(l, x, y);
+                layer(self, l);
             }
-            self.inside(id, x, y);
+            if paint_box {
+                self.inside(id, x, y);
+            }
             for l in &layers[below..] {
-                self.layer(l, x, y);
+                layer(self, l);
             }
             if clip {
                 self.unclip();
             }
-            if self.st(id).rare.outline_width > 0.0 {
+            if paint_box && self.st(id).rare.outline_width > 0.0 {
                 self.outline(id, r);
             }
             if shaped {

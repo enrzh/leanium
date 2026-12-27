@@ -359,6 +359,34 @@ fn high_dpi() {
 }
 
 #[test]
+fn smooth_scroll_with_new_layouts_keeps_the_headers_and_script_in_step() {
+    let body = "<style>html{scroll-behavior:smooth}</style>\
+        <div style='position:sticky;top:0;height:30px;background:red;backdrop-filter:blur(2px)'></div>\
+        <div style='isolation:isolate'><div style='position:fixed;top:30px;left:50%;width:100%;\
+        transform:translateX(-50%);height:30px;background:lime'></div></div>\
+        <div id=space style='height:3000px'></div>\
+        <script>window.ended = -1; document.addEventListener('scrollend', () => ended = scrollY);\
+        onscroll = () => document.getElementById('space').style.width = (100 + scrollY / 10) + 'px'</script>";
+    let site = Site::new("smooth-headers", &[("one.html", body)]);
+    let mut t = Bench::new(1.0);
+    t.open(&site.url("one.html"));
+    assert_eq!(t.eval("scrollTo(0,700); scrollY"), "0");
+    t.settle();
+    assert_eq!(t.y(), 700.0);
+    assert_eq!(t.eval("[scrollY, ended].join(',')"), "700,700");
+    assert_eq!(t.color(10.0, 15.0, 1.0), 0xff0000);
+    assert_eq!(t.color(10.0, 45.0, 1.0), 0x00ff00);
+
+    // On the way back there is no layout change to refresh the sticky rows.
+    t.eval("onscroll = null; scrollTo(0,0)");
+    t.until("first visible step back", |b| b.scroll().0 .1 < 650.0);
+    assert_eq!(t.color(10.0, 15.0, 1.0), 0xff0000);
+    assert_eq!(t.color(10.0, 45.0, 1.0), 0x00ff00);
+    t.settle();
+    assert_eq!(t.eval("[scrollY, ended].join(',')"), "0,0");
+}
+
+#[test]
 fn fixed_boxes_stay_while_scrolling() {
     let body = format!("<div style='position:fixed;top:0;left:0;width:100%;height:30px;background:#ff0000'></div>{LONG}");
     let site = Site::new("fixed", &[("one.html", &body)]);

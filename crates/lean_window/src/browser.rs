@@ -2908,13 +2908,17 @@ impl Browser {
                 }
                 (_, Some(s)) => {
                     s.target = None;
-                    if s.next.is_some() {
+                    let at = if let Some(next) = &s.next {
+                        // The page already uses the new layout. Echoing the old
+                        // tiles' offset would undo even the last step of a glide.
                         s.next_scroll = Some((x, y));
+                        s.scroll_after(next)
                     } else {
                         s.scroll.jump(x, y);
-                    }
+                        s.scroll.offset()
+                    };
                     if active {
-                        self.after_move(now);
+                        self.moved_to(now, at);
                     }
                 }
                 _ => {}
@@ -3323,12 +3327,19 @@ impl Browser {
 
     /// The page was scrolled.
     fn after_move(&mut self, now: Instant) {
+        let Some(s) = self.shown_mut() else { return };
+        // Input takes precedence over a scroll waiting for the next layout.
+        s.next_scroll = None;
+        let at = s.scroll.offset();
+        self.moved_to(now, at);
+    }
+
+    fn moved_to(&mut self, now: Instant, (x, y): (f32, f32)) {
         self.dirty = true;
         self.prefetch = true;
         self.tidy_at = Some(now + TIDY_DELAY);
         self.refresh_tiles();
         if let Some(s) = self.shown() {
-            let (x, y) = s.scroll.offset();
             s.page.send(Command::Scroll(x, y));
         }
         if self.in_page() {
