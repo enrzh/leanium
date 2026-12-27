@@ -106,8 +106,6 @@ const KEY_COMES: Duration = Duration::from_millis(500);
 const REMEMBERED: usize = 32;
 /// Sizes that follow each other within this time are one movement.
 const RESIZING: Duration = Duration::from_millis(50);
-/// Time for pressing the keys that delete browsing data once more.
-const CLEAR_AGAIN: Duration = Duration::from_secs(4);
 /// Time between frames of the loading indicator.
 const LOADING_FRAME: Duration = Duration::from_millis(50);
 /// After scrolling, the page learns what is under the pointer once it has
@@ -1018,8 +1016,6 @@ pub struct Browser {
     prefetch: bool,
     resize_at: Option<Instant>,
     tidy_at: Option<Instant>,
-    /// The keys that delete browsing data were pressed once.
-    clear_until: Option<Instant>,
     /// The bar tells the size of the page; see `zoom.rs`.
     zoom_until: Option<Instant>,
     default_zoom: Option<u16>,
@@ -1227,7 +1223,6 @@ impl Browser {
             prefetch: true,
             resize_at: None,
             tidy_at: None,
-            clear_until: None,
             zoom_until: None,
             default_zoom: None,
             refused: None,
@@ -1424,7 +1419,6 @@ impl Browser {
             self.moving().then(|| self.ticked.map_or(now, |t| t + UNSEEN)),
             self.resize_at,
             self.tidy_at,
-            self.clear_until,
             self.zoom_until,
             self.loading_at,
             self.hover_at,
@@ -1634,9 +1628,6 @@ impl Browser {
 
     /// The window title.
     pub fn window_title(&self) -> String {
-        if self.clear_until.is_some() {
-            return "Press again to delete cookies and all cached data".into();
-        }
         if let Some((notice, _)) = self.user.notice() {
             return notice.clone();
         }
@@ -2564,9 +2555,6 @@ impl Browser {
             self.raster.hurry(false);
             self.refresh_tiles();
             lean_sys::release_free_memory();
-        }
-        if self.clear_until.is_some_and(|t| now >= t) {
-            self.clear_until = None;
         }
         if self.zoom_until.take_if(|t| now >= *t).is_some() {
             self.toolbar_dirty = true;
@@ -3723,6 +3711,7 @@ impl Browser {
             self.dirty = true;
         }
         match zone {
+            Some(Zone::Site) => self.open_site(None),
             Some(Zone::Downloads) => self.toggle_list(),
             Some(Zone::Star) => self.press_star(),
             Some(Zone::Extension(i)) => self.press_button(i, now),
@@ -4211,14 +4200,7 @@ impl Browser {
         match key {
             Key::F(5) => self.reload(mods.shift || mods.ctrl, now),
             Key::F(12) => self.switch_panel(mods.shift, now),
-            // It cannot be undone, so it takes two.
-            Key::Backspace if mods.primary() && mods.shift => match self.clear_until.take() {
-                Some(_) => {
-                    self.clear_data();
-                    self.follow_zoom(now);
-                }
-                None => self.clear_until = Some(now + CLEAR_AGAIN),
-            },
+            Key::Backspace if mods.primary() && mods.shift => self.open_clear(now),
             Key::Tab if mods.ctrl => {
                 let step = if mods.shift { count - 1 } else { 1 };
                 self.select_tab((self.active + step) % count, now);
@@ -4628,7 +4610,10 @@ impl Browser {
         above.extend(self.drag_picture());
         above.extend(self.tab_picture());
         if let Some((x, y)) = self.list_at().filter(|_| self.listing) {
-            let (pixels, size) = self.toolbar.downloads(&self.downloads.rows(), self.scale);
+            let german = self.home_store().german;
+            let (pixels, size) = self
+                .toolbar
+                .downloads(&self.downloads.rows(), german, self.scale);
             above.push(Above::new((px(x), px(y)), pixels, size.0));
         }
         let is_old = |p: &Panel| now.saturating_duration_since(p.drawn) > Duration::from_millis(250);

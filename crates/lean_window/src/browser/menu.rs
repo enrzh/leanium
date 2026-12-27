@@ -21,8 +21,10 @@ use crate::ui;
 use crate::urlbar::search_for;
 
 mod cards;
+mod clear;
 mod files;
 mod marks;
+mod site;
 mod tab;
 
 /// A page that takes longer to say what is there gets no menu any more.
@@ -61,6 +63,8 @@ enum Deed {
     Mark(marks::MarkDeed),
     /// Something with a file on the list of downloads, by its number.
     File(u64, Act),
+    Site(site::Site),
+    Clear(clear::Clear),
     /// Shows the folder for them.
     Folder,
     /// Something with a notification of an extension, by its number.
@@ -416,6 +420,8 @@ impl Browser {
             }
             Deed::Mark(deed) => self.do_to_mark(deed, now),
             Deed::File(number, act) => self.downloads.act_on(number, act),
+            Deed::Clear(choice) => self.clear_choice(choice, now),
+            Deed::Site(choice) => self.open_site(Some(choice)),
             Deed::Folder => self.downloads.open_folder(),
             Deed::Card(number, part) => self.act_on_card(number, part, now),
             Deed::Extension(item, under) => self.choose_extension(&item, &under, now),

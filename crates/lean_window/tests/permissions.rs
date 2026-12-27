@@ -754,3 +754,42 @@ fn the_screen_is_shared_after_a_click_with_a_sign() {
         t.titled("4 NotAllowedError");
     }
 }
+
+#[test]
+fn site_menu_revokes_live_microphone_and_blocks_reload() {
+    lean_sys::capture::make_up();
+    let at = serve();
+    let mut t = Bench::new(false, None);
+    t.open(&format!("{at}/see"));
+    t.asked(&format!("{at} wants to use your camera and microphone"));
+    t.answer(true);
+    t.titled("1 sees Made-up camera");
+    t.until("both devices", |t| t.b.sounds() == [Sound::Both]);
+    let site = place_of(
+        Zone::Site,
+        SIZE.0 as f32,
+        Ends::default(),
+        TabRow {
+            tabs: 1,
+            ..TabRow::default()
+        },
+        false,
+    );
+    let set = |t: &mut Bench, answer: &str| {
+        t.press(site.x + 10.0, site.y + 10.0);
+        assert!(t.b.menu().unwrap().iter().any(|(label, _)| label == &at));
+        assert!(t.b.choose_menu("Microphone", Instant::now()));
+        assert!(t.b.choose_menu(answer, Instant::now()));
+    };
+    set(&mut t, "Block");
+    t.until("no recording", |t| t.b.sounds() == [Sound::None]);
+    t.open(&format!("{at}/see"));
+    t.titled("1 NotAllowedError");
+    assert_eq!(t.b.permission_question(), None);
+    set(&mut t, "Ask");
+    t.open(&format!("{at}/see"));
+    t.asked(&format!("{at} wants to use your microphone"));
+    set(&mut t, "Allow");
+    t.open(&format!("{at}/see"));
+    t.titled("1 sees Made-up camera");
+}

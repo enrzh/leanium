@@ -116,6 +116,7 @@ impl Locator {
 
 /// A page that waits for its place.
 pub(super) struct Search {
+    origin: String,
     page: PageId,
     numbers: Vec<u32>,
     answer: Receiver<Option<Place>>,
@@ -226,7 +227,7 @@ impl Browser {
                 let page = self.tabs.get(index).and_then(|t| t.shown.as_ref()).filter(|_| !from_loading && index == self.active).map(|s| s.page.id);
                 let may = self.store().permissions.of(&origin, Kind::Place);
                 if let (Some(page), Permission::Granted) = (page, may) {
-                    return self.locate(index, page, number, now);
+                    return self.locate(index, page, number, &origin, now);
                 }
                 Kind::Place
             }
@@ -304,8 +305,13 @@ impl Browser {
     }
 
     /// Finds out where the user is, for a page that may know.
-    fn locate(&mut self, index: usize, page: PageId, number: u32, now: Instant) {
-        if let Some(search) = self.notices.3.iter_mut().find(|s| s.page == page) {
+    fn locate(&mut self, index: usize, page: PageId, number: u32, origin: &str, now: Instant) {
+        if let Some(search) = self
+            .notices
+            .3
+            .iter_mut()
+            .find(|s| s.page == page && s.origin == origin)
+        {
             if search.numbers.len() < SEARCHES {
                 search.numbers.push(number);
                 return;
@@ -315,7 +321,13 @@ impl Browser {
         let Some(locator) = self.options.locator.clone() else { return self.answer_wish(index, false, number, None) };
         let (tell, answer) = channel();
         (locator.0)(tell);
-        self.notices.3.push(Search { page, numbers: vec![number], answer, until: now + SEARCH });
+        self.notices.3.push(Search {
+            origin: origin.to_owned(),
+            page,
+            numbers: vec![number],
+            answer,
+            until: now + SEARCH,
+        });
     }
 
     /// That this page waits for its place, for another window.
@@ -330,8 +342,20 @@ impl Browser {
 
     /// Tells pages where the user is, once that is known.
     fn tend_searches(&mut self, now: Instant) {
+        if self.notices.3.is_empty() {
+            return;
+        }
         let mut done = Vec::new();
+        let store = self
+            .shared
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.notices.3.retain_mut(|s| {
+            if store.permissions.of(&s.origin, Kind::Place) != Permission::Granted {
+                done.push((s.page, std::mem::take(&mut s.numbers), None));
+                return false;
+            }
             let place = match s.answer.try_recv() {
                 Ok(place) => place,
                 Err(TryRecvError::Empty) if now < s.until => return true,
@@ -340,6 +364,7 @@ impl Browser {
             done.push((s.page, std::mem::take(&mut s.numbers), place));
             false
         });
+        drop(store);
         for (page, numbers, place) in done {
             let of = |t: &super::Tab| t.shown.as_ref().is_some_and(|s| s.page.id == page);
             let Some(index) = self.tabs.iter().position(of) else { continue };
@@ -534,7 +559,9 @@ impl Browser {
             store.permissions.keep(self.shared.client.profile());
         }
         if q.kind == Kind::Place && allowed {
-            q.numbers.iter().for_each(|number| self.locate(self.active, q.page, *number, Instant::now()));
+            q.numbers.iter().for_each(|number| {
+                self.locate(self.active, q.page, *number, &q.origin, Instant::now())
+            });
             return true;
         }
         let answer = self.decided(q.kind, allowed);
@@ -566,6 +593,23 @@ impl Browser {
                 q.numbers.iter().for_each(|number| self.answer_wish(index, false, *number, undecided(q.kind)));
             }
         }
+    }
+
+    /// A pending question must not overwrite a newer choice in the menu.
+    pub(super) fn recheck_permission(&mut self, origin: &str, kind: Kind) {
+        let now = Instant::now();
+        for q in self.tabs.iter_mut().filter_map(|t| t.wish.as_mut()) {
+            let device = |k| {
+                matches!(
+                    k,
+                    Kind::Camera | Kind::Microphone | Kind::CameraAndMicrophone
+                )
+            };
+            if q.origin == origin && (q.kind == kind || device(kind) && device(q.kind)) {
+                q.until = now;
+            }
+        }
+        self.tend_wishes(now);
     }
 
     /// The button of `about:settings` that takes an answer back. False if this is not it.

@@ -138,6 +138,20 @@ fn edited(url: &str) -> Option<String> {
 /// The page with the saved logins.
 pub(crate) const PASSWORDS: &str = "about:passwords";
 
+/// Seconds since the epoch for browsing data. Zero means an undated legacy row.
+pub(crate) fn timestamp() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.as_secs())
+}
+
+/// Older profiles have no timestamp before the first field.
+pub(crate) fn dated(row: &str) -> (u64, &str) {
+    row.split_once('\t')
+        .and_then(|(time, rest)| Some((time.parse().ok()?, rest)))
+        .unwrap_or((0, row))
+}
+
 impl Store {
     pub fn load(profile: &Profile) -> Store {
         let settings = profile.read_own("settings", MAX_FILE).map(|b| Settings::parse(&b));
@@ -187,9 +201,8 @@ impl Store {
             Some(self.bookmarks.page(self.settings.bookmark_bar))
         } else if let Some(url) = edited(&to.url) {
             Some(self.bookmarks.edit_page(&url).unwrap_or_else(|| self.bookmarks.page(self.settings.bookmark_bar)))
-        } else if to.url.eq_ignore_ascii_case("about:history") {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-            Some(self.visits.page(now.map_or(0, |t| t.as_secs())))
+        } else if crate::visits::is_history(&to.url) {
+            Some(self.visits.page(timestamp(), &to.url, self.german))
         } else if to.url.eq_ignore_ascii_case("about:settings") {
             Some(self.settings_page())
         } else if to.url.eq_ignore_ascii_case(PASSWORDS) {

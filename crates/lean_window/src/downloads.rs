@@ -17,7 +17,7 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use lean_net::{CancelHandle, Client, DownloadProgress, ProfileMode};
@@ -58,17 +58,42 @@ impl std::fmt::Debug for FileOpener {
 impl FileOpener {
     /// The one of the system.
     pub fn of_system() -> FileOpener {
-        FileOpener(Arc::new(|path| open(path.to_owned())))
+        FileOpener(Arc::new(|path| open(path.to_owned(), false)))
     }
 }
 
+fn open_command(path: &Path, reveal: bool) -> std::process::Command {
+    let tool = if cfg!(target_os = "macos") {
+        "/usr/bin/open"
+    } else {
+        "xdg-open"
+    };
+    let mut command = std::process::Command::new(tool);
+    if reveal {
+        command.arg("-R");
+    }
+    command.arg(path);
+    command
+}
+
 /// Has the system open a file or a folder.
-fn open(path: PathBuf) {
-    let tool = if cfg!(target_os = "macos") { "/usr/bin/open" } else { "xdg-open" };
+fn open(path: PathBuf, reveal: bool) {
     // Somebody has to wait for it, or it stays as a zombie.
     let _ = std::thread::Builder::new().name("open".into()).spawn(move || {
-        let _ = std::process::Command::new(tool).arg(path).status();
+        let _ = open_command(&path, reveal).status();
     });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn finder_selects_the_file_without_launching_it() {
+    let path = Path::new("/Downloads/a (1).bin");
+    let command = open_command(path, true);
+    assert_eq!(command.get_program(), "/usr/bin/open");
+    assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        [std::ffi::OsStr::new("-R"), path.as_os_str()]
+    );
 }
 
 /// What a thread works on.
@@ -95,7 +120,9 @@ struct State {
     name: String,
     /// When it was put on the list or became whole.
     since: Instant,
+    started: u64,
     stage: Stage,
+    paused: bool,
     cancel: CancelHandle,
     /// How it could go on if the program died while it runs.
     noted: Option<Kept>,
@@ -103,11 +130,30 @@ struct State {
 
 /// One entry.
 #[derive(Clone)]
-struct Item(Arc<Mutex<State>>);
+struct Item(Arc<Mutex<State>>, Arc<Condvar>);
 
 impl Item {
+    fn new(number: u64, name: String, since: Instant, started: u64, stage: Stage) -> Self {
+        let state = State {
+            number,
+            name,
+            since,
+            started,
+            stage,
+            paused: false,
+            cancel: CancelHandle::new(),
+            noted: None,
+        };
+        Item(Arc::new(Mutex::new(state)), Arc::default())
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn cancel(&self) {
+        self.lock().cancel.cancel();
+        self.1.notify_all();
     }
 
     fn is_running(&self) -> bool {
@@ -120,6 +166,10 @@ impl Item {
 pub enum Act {
     /// Open the file with the program for it.
     Open,
+    /// Select the completed file in Finder.
+    Reveal,
+    /// Suspend writing at the next chunk.
+    Pause,
     /// Save it after all.
     Save,
     /// End the transfer.
@@ -131,10 +181,27 @@ pub enum Act {
 }
 
 impl Act {
+    pub(crate) fn localized(self, german: bool) -> &'static str {
+        if !german {
+            return self.label();
+        }
+        match self {
+            Act::Open => "Öffnen",
+            Act::Pause => "Pause",
+            Act::Reveal => "Im Finder zeigen",
+            Act::Save => "Speichern",
+            Act::Cancel => "Abbrechen",
+            Act::Resume => "Fortsetzen",
+            Act::Remove => "Entfernen",
+        }
+    }
+
     /// What is on the button.
     pub fn label(self) -> &'static str {
         match self {
             Act::Open => "Open",
+            Act::Pause => "Pause",
+            Act::Reveal => "Show in Finder",
             Act::Save => "Save",
             Act::Cancel => "Cancel",
             Act::Resume => "Resume",
@@ -154,6 +221,17 @@ pub struct Row {
     pub part: Option<f32>,
     /// What can be done.
     pub acts: Vec<Act>,
+}
+
+impl Row {
+    pub(crate) fn status(&self, german: bool) -> &str {
+        match (german, self.state.as_str()) {
+            (true, "Paused") => "Pausiert",
+            (true, "Saved") => "Gespeichert",
+            (true, "Cancelled") => "Abgebrochen",
+            _ => &self.state,
+        }
+    }
 }
 
 /// All downloads of a profile. A clone is the same list, for another window.
@@ -185,7 +263,7 @@ struct List {
 
 impl List {
     /// What there is to be written down.
-    fn lines(&self) -> Vec<Line> {
+    fn lines(&self) -> Vec<(u64, Line)> {
         let line = |i: &Item| {
             let s = i.lock();
             match &s.stage {
@@ -195,6 +273,7 @@ impl List {
                 Stage::Running(_) => Some(Line::Running(s.name.clone(), s.noted.clone())),
                 Stage::Waiting(_) => None,
             }
+            .map(|line| (s.started, line))
         };
         self.items.iter().filter_map(line).collect()
     }
@@ -218,7 +297,7 @@ impl List {
 impl Drop for List {
     fn drop(&mut self) {
         let running: Vec<Item> = self.items.iter().filter(|i| i.is_running()).cloned().collect();
-        running.iter().for_each(|i| i.lock().cancel.cancel());
+        running.iter().for_each(Item::cancel);
         // They let go of their files.
         let end = Instant::now() + Duration::from_millis(200);
         while running.iter().any(Item::is_running) && Instant::now() < end {
@@ -266,13 +345,13 @@ impl Downloads {
         let mine = profile.mode() == ProfileMode::ReadWrite;
         let written = profile.read_own(kept::NAME, kept::MAX_FILE).filter(|_| mine).unwrap_or_default();
         let now = Instant::now();
-        let item = |(at, line): (usize, Line)| {
+        let item = |(at, (started, line)): (usize, (u64, Line))| {
             let (name, stage) = match line {
                 Line::Done(name, path) => (name, Stage::Done(path)),
                 Line::Stopped(name, why, kept) => (name, Stage::Stopped(why, kept.map(Partial::again))),
                 Line::Running(name, kept) => (name, Stage::Stopped(INTERRUPTED.into(), kept.map(|k| Partial::again(k.after_a_crash())))),
             };
-            Item(Arc::new(Mutex::new(State { number: at as u64 + 1, name, since: now, stage, cancel: CancelHandle::new(), noted: None })))
+            Item::new(at as u64 + 1, name, now, started, stage)
         };
         let items: Vec<Item> = kept::parse(&written, MAX_LISTED).into_iter().enumerate().map(item).collect();
         let list = List { last_number: items.len() as u64, items, moved: now, client: client.clone(), written, used: Vec::new() };
@@ -281,8 +360,15 @@ impl Downloads {
 
     /// Takes everything off the list that is over. Files that are there stay.
     pub fn forget(&mut self) {
+        self.forget_since(0);
+    }
+
+    pub(crate) fn forget_since(&mut self, since: u64) {
         let mut list = self.list.borrow_mut();
-        list.items.retain(Item::is_running);
+        list.items.retain(|i| {
+            let item = i.lock();
+            item.started < since || matches!(item.stage, Stage::Running(_))
+        });
         list.moved = Instant::now();
         list.keep();
         self.news.fetch_add(1, Ordering::AcqRel);
@@ -292,7 +378,13 @@ impl Downloads {
         let mut list = self.list.borrow_mut();
         list.last_number += 1;
         list.moved = Instant::now();
-        let item = Item(Arc::new(Mutex::new(State { number: list.last_number, name, since: list.moved, stage, cancel: CancelHandle::new(), noted: None })));
+        let item = Item::new(
+            list.last_number,
+            name,
+            list.moved,
+            crate::settings::timestamp(),
+            stage,
+        );
         list.items.push(item.clone());
         item
     }
@@ -439,6 +531,10 @@ impl Downloads {
                 let mut state = theirs.lock();
                 let first = matches!(&state.stage, Stage::Running(old) if old.total != p.total);
                 state.stage = Stage::Running(*p);
+                // Keep the stream and file, even for POSTs and servers without ranges.
+                while state.paused && !state.cancel.is_cancelled() {
+                    state = theirs.1.wait(state).unwrap_or_else(PoisonError::into_inner);
+                }
                 let go = !state.cancel.is_cancelled();
                 drop(state);
                 if first || told.elapsed() >= REPORT {
@@ -471,6 +567,7 @@ impl Downloads {
                 },
             };
             let mut state = theirs.lock();
+            state.paused = false;
             state.stage = match done {
                 Ok(path) => {
                     if let Some(name) = path.file_name() {
@@ -496,16 +593,28 @@ impl Downloads {
     pub fn act(&mut self, row: usize, act: Act) {
         let found = {
             let items = &self.list.borrow().items;
-            items.len().checked_sub(row + 1).and_then(|at| Some((at, items.get(at)?.clone())))
+            items
+                .len()
+                .checked_sub(row.saturating_add(1))
+                .and_then(|at| Some((at, items.get(at)?.clone())))
         };
         let Some((at, item)) = found else { return };
         match act {
-            Act::Open => self.open(&item),
-            // The user has said so.
-            Act::Save | Act::Resume => self.start(&item),
-            Act::Cancel => item.lock().cancel.cancel(),
+            Act::Open | Act::Reveal => self.open(&item, act == Act::Reveal),
+            Act::Pause | Act::Resume => {
+                let mut state = item.lock();
+                if matches!(state.stage, Stage::Running(_)) {
+                    state.paused = act == Act::Pause;
+                    item.1.notify_all();
+                } else if act == Act::Resume && matches!(state.stage, Stage::Stopped(_, Some(_))) {
+                    drop(state);
+                    self.start(&item);
+                }
+            }
+            Act::Save => self.start(&item),
+            Act::Cancel => item.cancel(),
             Act::Remove => {
-                item.lock().cancel.cancel();
+                item.cancel();
                 let mut list = self.list.borrow_mut();
                 list.moved = Instant::now();
                 drop(list.items.remove(at));
@@ -527,7 +636,7 @@ impl Downloads {
         self.list.borrow().items.iter().rev().map(|i| i.lock().number).collect()
     }
 
-    fn open(&self, item: &Item) {
+    fn open(&self, item: &Item, reveal: bool) {
         let mut state = item.lock();
         let (Stage::Done(path), Some(opener)) = (&state.stage, &self.opener) else { return };
         if state.since.max(self.list.borrow().moved).elapsed() < CALM {
@@ -535,7 +644,13 @@ impl Downloads {
         }
         // A link in its place could lead to what has no mark.
         if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
-            (opener.0)(path);
+            if reveal {
+                if cfg!(target_os = "macos") && path.is_absolute() {
+                    open(path.clone(), true);
+                }
+            } else {
+                (opener.0)(path);
+            }
         } else {
             state.stage = Stage::Stopped("The file is not there any more".into(), None);
         }
@@ -549,7 +664,7 @@ impl Downloads {
     /// Shows the folder in the file manager of the system.
     pub fn open_folder(&self) {
         let Some(dir) = self.dir.as_ref().and_then(|d| d.canonicalize().ok()).filter(|d| d.is_dir()) else { return };
-        open(dir);
+        open(dir, false);
     }
 }
 
@@ -560,22 +675,49 @@ fn name_of(to: &Navigation) -> String {
 }
 
 fn row(state: &State, opens: bool) -> Row {
+    let running = || {
+        vec![
+            if state.paused {
+                Act::Resume
+            } else {
+                Act::Pause
+            },
+            Act::Cancel,
+        ]
+    };
     let (text, part, acts) = match &state.stage {
         Stage::Waiting(_) => ("A page wants to save this".to_owned(), None, vec![Act::Save, Act::Remove]),
         Stage::Running(DownloadProgress { received, total: Some(total) }) => {
             let part = *received as f32 / (*total).max(1) as f32;
-            (format!("{} of {}", size(*received), size(*total)), Some(part.min(1.0)), vec![Act::Cancel])
+            (
+                format!("{} of {}", size(*received), size(*total)),
+                Some(part.min(1.0)),
+                running(),
+            )
         }
-        Stage::Running(p) => (size(p.received), None, vec![Act::Cancel]),
+        Stage::Running(p) => (size(p.received), None, running()),
         Stage::Stopped(why, partial) => {
             let again = partial.as_ref().is_some_and(Partial::can_go_on);
             (why.clone(), None, if again { vec![Act::Resume, Act::Remove] } else { vec![Act::Remove] })
         }
         Stage::Failed(why) => (why.clone(), None, vec![Act::Remove]),
-        Stage::Done(_) if opens => ("Saved".to_owned(), None, vec![Act::Open, Act::Remove]),
+        Stage::Done(_) if opens => (
+            "Saved".to_owned(),
+            None,
+            if cfg!(target_os = "macos") {
+                vec![Act::Open, Act::Reveal, Act::Remove]
+            } else {
+                vec![Act::Open, Act::Remove]
+            },
+        ),
         Stage::Done(_) => ("Saved".to_owned(), None, vec![Act::Remove]),
     };
-    Row { name: state.name.clone(), state: text, part, acts }
+    Row {
+        name: state.name.clone(),
+        state: if state.paused { "Paused".into() } else { text },
+        part,
+        acts,
+    }
 }
 
 fn size(bytes: u64) -> String {

@@ -2,7 +2,7 @@
 //! settings, as far as the browser acts on them.
 
 use std::sync::{MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use lean_net::{Profile, ProfileMode};
 use lean_shell::session::Navigation;
@@ -222,6 +222,23 @@ impl Browser {
         if from_loading || to.touched.is_none() || !to.url.starts_with(FORM) {
             return false;
         }
+        let history = self.tabs.get(index).is_some_and(|t| {
+            t.shown
+                .as_ref()
+                .is_some_and(|s| crate::visits::is_history(&s.info.url))
+                && t.history.current().is_some_and(|e| e.initiator.is_none())
+        });
+        if history && to.initiator.as_ref().is_some_and(|i| i.form.is_some()) {
+            if let Ok(form) = Url::parse(&to.url) {
+                let (url, changed) = self.home_store().visits.submit(&form);
+                if changed {
+                    self.user.forget();
+                    self.home_store().visits.keep(self.home_profile());
+                }
+                self.load(index, Navigation::to(url), Kind::Replace, now);
+            }
+            return true;
+        }
         let ours = self.tabs.get(index).is_some_and(|t| {
             t.shown.as_ref().is_some_and(|s| s.info.url == "about:settings") && t.history.current().is_some_and(|e| e.initiator.is_none())
         });
@@ -314,7 +331,7 @@ impl Browser {
         // No web page can have this address.
         let ours = shown.is_some_and(|s| match s.info.url.as_str() {
             "about:bookmarks" => self.home_store().bookmarks.contains(&to.url),
-            "about:history" => self.home_store().visits.contains(&to.url),
+            url if crate::visits::is_history(url) => self.home_store().visits.contains(&to.url),
             _ => false,
         });
         if ours {
@@ -443,7 +460,9 @@ impl Browser {
 
     /// The page of this tab is another one than before.
     pub(super) fn visited(&mut self, index: usize) {
-        self.note_page(index, |v, url, title| v.add(url, title, seconds()));
+        self.note_page(index, |v, url, title| {
+            v.add(url, title, crate::settings::timestamp())
+        });
     }
 
     /// It has another title.
@@ -501,10 +520,6 @@ impl Browser {
     pub(super) fn open_file(&mut self) {
         self.choose_file(Wanted::Page);
     }
-}
-
-fn seconds() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs()
 }
 
 #[cfg(all(test, target_os = "macos"))]

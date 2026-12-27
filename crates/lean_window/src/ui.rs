@@ -43,7 +43,7 @@ const PINNED: f32 = 36.0;
 const SIGNED: f32 = 84.0;
 /// Width of a button of the toolbar.
 pub(crate) const BUTTON: f32 = 32.0;
-pub(crate) const URL_X: f32 = 8.0 + 3.0 * BUTTON + 8.0;
+pub(crate) const URL_X: f32 = 8.0 + 4.0 * BUTTON + 8.0;
 
 /// Says so in words, at the end of the address.
 const PRIVATELY: &str = "Private";
@@ -67,6 +67,8 @@ pub enum Zone {
     Forward,
     /// Reload, or stop while loading.
     Reload,
+    /// Permissions of the current origin.
+    Site,
     /// The address field.
     UrlBar,
     /// Opens the list of downloads.
@@ -432,6 +434,7 @@ pub fn zone_at(width: f32, ends: Ends, row: impl Into<TabRow>, x: f32, y: f32) -
         b if b < 1.0 => Some(Zone::Back),
         b if b < 2.0 => Some(Zone::Forward),
         b if b < 3.0 => Some(Zone::Reload),
+        b if b < 4.0 => Some(Zone::Site),
         _ => (x >= URL_X && x < width - 8.0).then_some(Zone::UrlBar),
     }
 }
@@ -453,6 +456,7 @@ pub fn place_of(zone: Zone, width: f32, ends: Ends, row: impl Into<TabRow>, down
         Zone::Back => button(0.0),
         Zone::Forward => button(1.0),
         Zone::Reload => button(2.0),
+        Zone::Site => button(3.0),
         Zone::UrlBar => {
             let end = width - 8.0 - if downloads { BUTTON } else { 0.0 };
             Rect::new(URL_X, TABS + 5.0, (end - URL_X).max(0.0), 30.0)
@@ -483,7 +487,7 @@ pub(crate) fn on_downloads(width: f32, x: f32, y: f32) -> bool {
 pub(crate) const LISTED: usize = 8;
 const LIST_WIDTH: f32 = 380.0;
 pub(crate) const LIST_ROW: f32 = 46.0;
-const LIST_BUTTON: f32 = 62.0;
+const LIST_BUTTON: f32 = 76.0;
 
 /// Something in the list of downloads that can be clicked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -497,8 +501,21 @@ pub(crate) fn list_size(rows: usize) -> (f32, f32) {
     (LIST_WIDTH, rows.min(LISTED) as f32 * LIST_ROW + 32.0)
 }
 
-pub(crate) fn act_rect(row: usize, act: usize, acts: usize) -> Rect {
-    Rect::new(LIST_WIDTH - 8.0 - (acts - act) as f32 * LIST_BUTTON, row as f32 * LIST_ROW + 10.0, LIST_BUTTON - 4.0, 26.0)
+pub(crate) fn act_rect(row: usize, act: usize, acts: &[Act]) -> Rect {
+    let width = |a: &Act| {
+        if *a == Act::Reveal {
+            112.0
+        } else {
+            LIST_BUTTON
+        }
+    };
+    let left = LIST_WIDTH - 8.0 - acts.iter().skip(act).map(width).sum::<f32>();
+    Rect::new(
+        left,
+        row as f32 * LIST_ROW + 10.0,
+        acts.get(act).map_or(0.0, width) - 4.0,
+        26.0,
+    )
 }
 
 /// What is at a point of the list.
@@ -508,7 +525,7 @@ pub(crate) fn list_part(rows: &[Row], x: f32, y: f32) -> Option<ListPart> {
         return (x < 120.0).then_some(ListPart::Folder);
     };
     let hit = |i: &usize| {
-        let b = act_rect(row, *i, r.acts.len());
+        let b = act_rect(row, *i, &r.acts);
         (b.x..b.right()).contains(&x) && (b.y..b.bottom()).contains(&y)
     };
     let i = (0..r.acts.len()).find(hit)?;
@@ -739,6 +756,7 @@ impl Toolbar {
             ("←", s.back, Zone::Back),
             ("→", s.forward, Zone::Forward),
             (if s.loading { "×" } else { "↻" }, true, Zone::Reload),
+            ("ⓘ", true, Zone::Site),
         ];
         for (i, (icon, on, zone)) in buttons.into_iter().enumerate() {
             let r = Rect::new(8.0 + i as f32 * BUTTON + 1.0, TABS + 5.0, 30.0, 30.0);
@@ -1100,7 +1118,12 @@ impl Toolbar {
     }
 
     /// Draws the list of downloads. Returns the pixels and their size.
-    pub(crate) fn downloads(&self, rows: &[Row], scale: f32) -> (PageVec<u32>, (u32, u32)) {
+    pub(crate) fn downloads(
+        &self,
+        rows: &[Row],
+        german: bool,
+        scale: f32,
+    ) -> (PageVec<u32>, (u32, u32)) {
         let c = self.colors;
         let (width, height) = list_size(rows.len());
         let mut l = DisplayList::new();
@@ -1108,22 +1131,22 @@ impl Toolbar {
         l.fill_rounded_rect(Rect::new(1.0, 1.0, width - 2.0, height - 2.0), CornerRadii::uniform(7.0), c.surface);
         for (i, r) in rows.iter().take(LISTED).enumerate() {
             let y = i as f32 * LIST_ROW;
-            let room = width - 24.0 - r.acts.len() as f32 * LIST_BUTTON;
+            let room = act_rect(i, 0, &r.acts).x - 16.0;
             l.push_clip_rect(Rect::new(12.0, y, room, LIST_ROW));
             self.text(&mut l, &r.name, TEXT, 12.0, y + 15.0, c.ink);
-            self.text(&mut l, &r.state, 11.0, 12.0, y + 31.0, c.faint);
+            self.text(&mut l, r.status(german), 11.0, 12.0, y + 31.0, c.faint);
             l.pop_clip();
             if let Some(part) = r.part {
                 l.fill_rect(Rect::new(12.0, y + 40.0, room, 3.0), c.field);
                 l.fill_rect(Rect::new(12.0, y + 40.0, room * part, 3.0), c.accent);
             }
             for (k, act) in r.acts.iter().enumerate() {
-                let b = act_rect(i, k, r.acts.len());
+                let b = act_rect(i, k, &r.acts);
                 l.fill_rounded_rect(b, CornerRadii::uniform(13.0), c.field);
-                self.centered(&mut l, act.label(), 12.0, b, c.ink);
+                self.centered(&mut l, act.localized(german), 12.0, b, c.ink);
             }
         }
-        self.text(&mut l, "Open folder", TEXT, 12.0, height - 16.0, c.link);
+        self.text(&mut l, if german { "Ordner öffnen" } else { "Open folder" }, TEXT, 12.0, height - 16.0, c.link);
         let (w, h) = ((width * scale).ceil() as u32, (height * scale).ceil() as u32);
         match render(&l, &self.images, &self.fonts, w, h, scale, Color::TRANSPARENT) {
             Ok(p) => (to_argb(p.data()), (w, h)),
@@ -1192,6 +1215,7 @@ mod tests {
         assert_eq!(at(20.0, 50.0), Some(Zone::Back));
         assert_eq!(at(60.0, 50.0), Some(Zone::Forward));
         assert_eq!(at(90.0, 50.0), Some(Zone::Reload));
+        assert_eq!(at(120.0, 50.0), Some(Zone::Site));
         assert_eq!(at(500.0, 50.0), Some(Zone::UrlBar));
         assert_eq!(at(500.0, HEIGHT), None);
         // Many tabs shrink and lose their cross.

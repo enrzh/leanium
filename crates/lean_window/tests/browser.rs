@@ -1541,7 +1541,7 @@ fn many_sizes_in_a_row_end_with_the_last() {
 }
 
 #[test]
-fn browsing_data_goes_with_two_presses() {
+fn browsing_data_needs_selection_and_confirmation() {
     let (url, log) = keeping_server();
     let took = || std::mem::take(&mut *log.lock().unwrap());
     let mut w = Bench::new(1.0);
@@ -1549,10 +1549,21 @@ fn browsing_data_goes_with_two_presses() {
     took();
     let keys = if cfg!(target_os = "macos") { "cmd+shift+Backspace" } else { "ctrl+shift+Backspace" };
     w.key(keys);
-    assert!(w.b.window_title().contains("again"), "{}", w.b.window_title());
+    assert!(w.b.menu().is_some());
+    w.key(keys);
+    assert!(w.b.choose_menu("Cancel", Instant::now()));
     w.open(&url);
     assert_eq!(took(), [], "nothing is gone yet");
     w.key(keys);
+    for label in [
+        "Last hour",
+        "All time",
+        "Cookies and site data",
+        "Cached images",
+        "Delete data",
+    ] {
+        assert!(w.b.choose_menu(label, Instant::now()), "{label}");
+    }
     assert_eq!(w.b.window_title(), "kept");
     // It is deleted on another thread.
     std::thread::sleep(Duration::from_millis(300));

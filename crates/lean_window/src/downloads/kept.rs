@@ -25,9 +25,9 @@ pub(super) enum Line {
 /// What is said of a file that did not come whole because the program ended.
 pub(super) const INTERRUPTED: &str = "Interrupted";
 
-pub(super) fn to_bytes(lines: &[Line]) -> Vec<u8> {
+pub(super) fn to_bytes(lines: &[(u64, Line)]) -> Vec<u8> {
     let mut out = HEAD.to_owned();
-    for line in lines {
+    for (time, line) in lines {
         let number = |n: Option<u64>| n.map_or_else(String::new, |n| n.to_string());
         let stopped;
         let (kind, line) = match line {
@@ -70,7 +70,7 @@ pub(super) fn to_bytes(lines: &[Line]) -> Vec<u8> {
         if parts.iter().any(|p| p.contains(['\t', '\n', '\r'])) {
             continue;
         }
-        let line = parts.join("\t");
+        let line = format!("{time}\t{}", parts.join("\t"));
         if out.len() + line.len() < MAX_FILE {
             out.push('\n');
             out.push_str(&line);
@@ -79,13 +79,17 @@ pub(super) fn to_bytes(lines: &[Line]) -> Vec<u8> {
     out.into_bytes()
 }
 
-pub(super) fn parse(bytes: &[u8], most: usize) -> Vec<Line> {
+pub(super) fn parse(bytes: &[u8], most: usize) -> Vec<(u64, Line)> {
     let Ok(text) = std::str::from_utf8(bytes) else { return Vec::new() };
     let mut lines = text.split('\n');
     if lines.next() != Some(HEAD) {
         return Vec::new();
     }
-    lines.filter_map(line).take(most).collect()
+    lines
+        .map(crate::settings::dated)
+        .filter_map(|(time, row)| Some((time, line(row)?)))
+        .take(most)
+        .collect()
 }
 
 fn line(line: &str) -> Option<Line> {
@@ -133,15 +137,23 @@ mod tests {
             Line::Stopped("b.bin".into(), String::new(), Some(bare)),
             Line::Stopped("c".into(), "HTTP 404".into(), None),
         ];
+        assert_eq!(
+            parse(b"leanium-downloads 1\nd\ta.txt\t/a/a.txt", 1),
+            [(0, lines[0].clone())]
+        );
+        let lines = lines.map(|line| (42, line));
         let bytes = to_bytes(&lines);
         assert_eq!(parse(&bytes, 50), lines);
         assert_eq!(parse(&bytes, 1), lines[..1]);
         // One that nobody could ask for again is only named.
-        let bare = to_bytes(&[Line::Running("c".into(), None)]);
-        assert_eq!(parse(&bare, 50), [Line::Stopped("c".into(), INTERRUPTED.into(), None)]);
+        let bare = to_bytes(&[(1, Line::Running("c".into(), None))]);
+        assert_eq!(
+            parse(&bare, 50),
+            [(1, Line::Stopped("c".into(), INTERRUPTED.into(), None))]
+        );
         // Nothing gets a line of its own by its name.
         let odd = [Line::Stopped("a\nd\tx\t/etc/x".into(), String::new(), None)];
-        assert!(parse(&to_bytes(&odd), 50).is_empty());
+        assert!(parse(&to_bytes(&odd.map(|line| (1, line))), 50).is_empty());
         for bad in [&b""[..], b"\xff", b"other\nd\ta\t/b", b"leanium-downloads 1\nd\ta\tb/c\nd\ta\ns\t\t\t\t\t\t\t\t\t\t\t\t"] {
             assert!(parse(bad, 50).is_empty(), "{bad:?}");
         }

@@ -1,7 +1,7 @@
 //! The camera, the microphone and the screen: which page may turn them on, and how the user sees and ends that.
 //!
 //! A page asks in front, at first without a click, as pages of calls do. The answer is kept for its
-//! site, but not in a private window, which asks each time. `lean_sys::capture` turns on nothing for a page
+//! site. Private windows keep only explicit site settings. `lean_sys::capture` turns on nothing for a page
 //! that is not allowed here, and everything off once that is over: when the page goes, when the user takes his
 //! answer back, or when he clicks the sign. The sign is on the tab, and on top of the page where
 //! that fills the screen; it comes from the devices, not from the page.
@@ -78,9 +78,8 @@ pub(super) fn sign(tab: &Tab) -> Option<Sound> {
 impl Browser {
     /// What the user has said for a site.
     fn said(&self, origin: &str) -> [Permission; 2] {
-        if self.is_private() {
-            return [Permission::Ask; 2];
-        }
+        // Private windows have their own ephemeral store. Only an explicit
+        // change in the site menu is kept there, never a prompt answer.
         let store = self.store();
         [Kind::Camera, Kind::Microphone].map(|kind| store.permissions.of(origin, kind))
     }
@@ -186,8 +185,16 @@ impl Browser {
         self.captures.asked.retain(|p| there.contains(p));
         let mut all = std::mem::take(&mut self.captures.allowed);
         all.retain(|a| {
-            let [camera, microphone] = if a.kept.any() { self.said(&a.origin).map(|said| said == Permission::Granted) } else { [true; 2] };
-            let stays = there.contains(&a.page) && (camera || !a.kept.camera) && (microphone || !a.kept.microphone);
+            let [camera, microphone] = self.said(&a.origin);
+            // A private prompt allows just this page. Blocking in the site
+            // menu also revokes such a one-time grant.
+            let allowed = |state: Permission, kept: bool| {
+                state == Permission::Granted || (!kept && state == Permission::Ask)
+            };
+            let live = capture::allowed(a.page);
+            let stays = there.contains(&a.page)
+                && (!live.camera || allowed(camera, a.kept.camera))
+                && (!live.microphone || allowed(microphone, a.kept.microphone));
             if !stays {
                 capture::end(a.page);
             }
