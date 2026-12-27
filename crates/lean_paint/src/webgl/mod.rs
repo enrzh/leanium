@@ -1,6 +1,6 @@
-//! WebGL 1: the state machine that script talks to, and a translator for its shaders.
+//! WebGL 1 and 2: the state machine that script talks to, and a translator for its shaders.
 //!
-//! Shaders come in GLSL ES 1.00, and [`lean_sys::shader`] makes text for Metal of them in
+//! Shaders come in GLSL ES 1.00 or 3.00, and [`lean_sys::shader`] makes text for Metal of them in
 //! which every index is held within its array. [`Context`] keeps the state of one context, checks every
 //! call, and draws with `lean_sys::metal`. Only `leanium-gpu` does so, a process of its own, see `lean_gpu`; the browser and
 //! pages have the types and no context. Nothing of that is there before [`allow`]. It exists on macOS on Apple silicon; elsewhere
@@ -14,19 +14,29 @@ mod calls;
 mod context;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod draw;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod formats;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod frames;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod more;
 pub mod names;
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 mod none;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod objects;
-#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod pixels;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_two;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod texts;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod textures;
 
-pub use calls::{Call, CALLS};
+pub use calls::{Call, Extension, CALLS, EXTENSIONS};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use context::Context;
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
@@ -59,6 +69,10 @@ pub struct Attributes {
     pub stencil: bool,
     pub premultiplied: bool,
     pub preserve: bool,
+    /// Whether lines and edges are to be smooth.
+    pub smooth: bool,
+    /// WebGL 2.
+    pub is_two: bool,
 }
 
 /// What a call brings besides numbers.

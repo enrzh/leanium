@@ -302,6 +302,13 @@ pub struct Port {
     pub centroid: bool,
 }
 
+impl Shader {
+    /// The colors that it writes, by name, with their places.
+    pub fn colors(&self) -> Vec<(Arc<str>, u32)> {
+        self.outputs.iter().map(|o| (o.name.clone(), o.location.unwrap_or(0))).collect()
+    }
+}
+
 /// A shader that was translated. Only this module can make one, so its texts are what the head of `glsl.rs` says.
 #[derive(Clone, Debug)]
 pub struct Shader {

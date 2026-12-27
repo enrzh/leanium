@@ -713,7 +713,7 @@ impl<'a> Target<'a> {
     }
 
     /// Width, height and samples, if that is something to draw on.
-    fn size(&self) -> Option<(u32, u32, u32)> {
+    pub fn size(&self) -> Option<(u32, u32, u32)> {
         let mut all: Option<(u32, u32, u32)> = None;
         let mut bytes = 0;
         for (i, (t, at)) in self.colors.iter().flatten().chain(&self.depth).enumerate() {

@@ -4,7 +4,7 @@
 use super::names::*;
 use super::*;
 
-const ALL: Attributes = Attributes { alpha: true, depth: true, stencil: true, premultiplied: true, preserve: false };
+const ALL: Attributes = Attributes { alpha: true, depth: true, stencil: true, premultiplied: true, preserve: false, smooth: false, is_two: false };
 
 /// `None` where there is no graphics processor, as on some machines that only build.
 fn context() -> Option<Context> {
@@ -16,19 +16,19 @@ fn context() -> Option<Context> {
     made
 }
 
-fn say(c: &mut Context, call: Call, numbers: &[u32]) -> Answer {
+pub fn say(c: &mut Context, call: Call, numbers: &[u32]) -> Answer {
     let numbers: Vec<f64> = numbers.iter().map(|n| f64::from(*n)).collect();
     c.call(call, &numbers, Data::None)
 }
 
-fn error(c: &mut Context) -> u32 {
+pub fn error(c: &mut Context) -> u32 {
     match c.call(Call::getError, &[], Data::None) {
         Answer::Number(n) => n as u32,
         other => panic!("{other:?}"),
     }
 }
 
-fn shader(c: &mut Context, id: u32, kind: u32, source: &str) {
+pub fn shader(c: &mut Context, id: u32, kind: u32, source: &str) {
     say(c, Call::create, &[4, id, kind]);
     c.call(Call::shaderSource, &[f64::from(id)], Data::Text(source.into()));
     say(c, Call::compileShader, &[id]);
@@ -36,7 +36,7 @@ fn shader(c: &mut Context, id: u32, kind: u32, source: &str) {
 }
 
 /// Makes a program with the number `id` and uses it.
-fn program(c: &mut Context, id: u32, vertex: &str, fragment: &str) {
+pub fn program(c: &mut Context, id: u32, vertex: &str, fragment: &str) {
     shader(c, id + 1, VERTEX_SHADER, vertex);
     shader(c, id + 2, FRAGMENT_SHADER, fragment);
     say(c, Call::create, &[5, id]);
@@ -48,12 +48,12 @@ fn program(c: &mut Context, id: u32, vertex: &str, fragment: &str) {
     assert_eq!(error(c), NO_ERROR);
 }
 
-fn floats(v: &[f32]) -> Data {
+pub fn floats(v: &[f32]) -> Data {
     Data::Bytes(v.iter().flat_map(|v| v.to_le_bytes()).collect())
 }
 
 /// Fills the bound `ARRAY_BUFFER` with points and has attribute 0 read them.
-fn points(c: &mut Context, id: u32, v: &[f32]) {
+pub fn points(c: &mut Context, id: u32, v: &[f32]) {
     say(c, Call::create, &[0, id]);
     say(c, Call::bindBuffer, &[ARRAY_BUFFER, id]);
     c.call(Call::bufferData, &[ARRAY_BUFFER.into(), STATIC_DRAW.into(), 0.0], floats(v));
@@ -62,7 +62,7 @@ fn points(c: &mut Context, id: u32, v: &[f32]) {
     assert_eq!(error(c), NO_ERROR);
 }
 
-fn pixel(c: &mut Context, x: u32, y: u32) -> [u8; 4] {
+pub fn pixel(c: &mut Context, x: u32, y: u32) -> [u8; 4] {
     let numbers = [x, y, 1, 1, RGBA, UNSIGNED_BYTE].map(f64::from);
     match c.call(Call::readPixels, &numbers, Data::Bytes(vec![7; 4])) {
         Answer::Bytes(b) => [b[0], b[1], b[2], b[3]],
