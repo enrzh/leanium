@@ -122,6 +122,7 @@ fn this_machine_is_as_good_as_https() {
         ("http://127.0.0.1.example.com/", "false"),
         ("http://example.com/", "false"),
         ("https://example.com/", "true"),
+        ("https://abc.extension.invalid/", "true"),
     ] {
         let doc = lean_dom::parse_html(b"<!doctype html>", None);
         let mut js = JsRuntime::new(JsConfig::default(), Box::new(TestHost::default()), doc, url).unwrap();

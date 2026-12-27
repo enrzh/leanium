@@ -107,6 +107,35 @@ fn a_script_in_a_frame_is_heard_and_told() {
     assert!(extension(&told).is_empty(), "nothing in the page itself");
 }
 
+#[test]
+fn frame_injection_and_replies_keep_the_load_url_after_push_state() {
+    let worlds = OwnWorlds(Arc::new(|_, _| {
+        Some((false, r#"{"worlds":[{"id":"abc","key":"k1","base":"https://abc.extension.invalid/","manifest":{"name":"T"},"messages":{},"locale":"en","private":false,"css":[],"scripts":[{"when":"document_end","files":[{"name":"a.js","code":"chrome.runtime.sendMessage('ready')"}]}]}]}"#.into()))
+    }));
+    let client = Arc::new(Client::new(ClientConfig { own_worlds: Some(worlds), ..ClientConfig::default() }));
+    let url = serve("<body><script>if (top === window) document.write('<iframe src=/in></iframe>'); else history.pushState({}, '', '/later')</script>");
+    let loaded = format!("{url}in");
+    let mut arrived = Arrived::fetch(&client, &Navigation::to(url), SessionOptions::default()).unwrap();
+    let mut s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end {
+        s.run(Instant::now());
+        s.refresh();
+        for update in s.take_updates() {
+            let Update::ExtensionIn(said) = update else { continue };
+            if said.gone { continue; }
+            assert_eq!(said.url, loaded);
+            if said.text.contains("ready") {
+                let text = World::for_frame(&loaded, 7, "abc", r#"{"do":"inject","x":"abc","n":7,"main":true,"files":[{"name":"b.js","code":"location.pathname"}]}"#);
+                s.command(Command::ExtensionIn { frame: said.frame, text }, Instant::now());
+            }
+            if said.text.contains("/later") { return; }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    panic!("no injection result from the frame");
+}
+
 fn extension(told: &[Update]) -> Vec<&str> {
     told.iter().filter_map(|u| if let Update::Extension(text) = u { Some(&**text) } else { None }).collect()
 }

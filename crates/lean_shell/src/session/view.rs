@@ -203,7 +203,7 @@ pub(crate) struct View {
     /// Where the page begins: at the right for `vertical-rl`.
     pub start: Point,
     /// Finds boxes in the layout.
-    pub index: RefCell<BoxIndex>,
+    pub index: crate::places::Index,
     /// How long the next layout for another size may take; the rest is for the
     /// one after that.
     pub until: Option<Instant>,
@@ -287,7 +287,7 @@ impl View {
         let mut new = layout_near(doc, styles, fonts, &Resolver(&self.images, styles, fonts), size, near, &relevant);
         settle(&mut new, styles, fonts, (doc, sheets), &self.cx, &self.states, &self.images);
         self.images.drawings.borrow_mut().end(&self.images.store);
-        self.index.get_mut().clear();
+        self.index.clear();
         // A new layout does not know this.
         new.scroll_page(Point::new(self.scroll.0, self.scroll.1));
         let old = self.layout.replace(new);
@@ -348,7 +348,7 @@ impl View {
         if settle(layout, styles, fonts, (doc, sheets), &self.cx, &self.states, &self.images) {
             self.heard.add(None);
         }
-        self.index.get_mut().clear();
+        self.index.clear();
         let by = anchor.and_then(|(node, y)| Some(layout.node_rect(node)?.y - y)).unwrap_or(0.0);
         if by.abs() >= 0.5 {
             let most = (layout.content_size().height - size.height).max(0.0);
@@ -395,7 +395,7 @@ impl View {
     pub fn follow_scroll(&mut self) {
         let at = Point::new(self.scroll.0, self.scroll.1);
         if self.layout.as_mut().is_some_and(|l| l.scroll_page(at)) {
-            self.index.get_mut().clear();
+            self.index.clear();
             self.moved();
         }
     }
@@ -409,7 +409,7 @@ impl View {
         };
         self.heard.add(Some(changes));
         self.arrived.clear();
-        self.index.get_mut().clear();
+        self.index.clear();
         let fonts = self.fonts.get_or_insert_with(FontContext::new);
         self.images.drawings.borrow_mut().changed();
         let resolver = Resolver(&self.images, styles, fonts);

@@ -614,6 +614,7 @@ impl Driver {
                 // Which the caller has compared.
                 origin: FrameOrigin::Parent,
                 sandbox: security.sandbox(),
+                safe_ancestors: security.framing().map(|f| f.is_safe()),
                 name: Some(seat.name.clone()),
                 viewport: Some(config.viewport),
                 base_url,
@@ -636,6 +637,7 @@ impl Driver {
                     false => FrameOrigin::Url,
                 },
                 sandbox: security.sandbox(),
+                safe_ancestors: security.framing().map(|f| f.is_safe()),
                 name: Some(seat.name.clone()),
                 viewport: Some(config.viewport),
                 base_url,

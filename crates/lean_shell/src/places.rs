@@ -15,6 +15,27 @@ use crate::computed::Used;
 use crate::shadow::around;
 use crate::svg_parts;
 
+/// Query data lives only as long as the layout it describes.
+#[derive(Default)]
+pub(crate) struct Index {
+    boxes: RefCell<BoxIndex>,
+    pub(crate) foreign: crate::svg::foreign::Blocks,
+}
+
+impl Index {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn borrow_mut(&self) -> std::cell::RefMut<'_, BoxIndex> {
+        self.boxes.borrow_mut()
+    }
+
+    pub fn get_mut(&mut self) -> &mut BoxIndex {
+        self.boxes.get_mut()
+    }
+}
+
 /// A page with its layout at some scroll position.
 pub(crate) struct Places<'a> {
     pub doc: &'a Document,
@@ -22,7 +43,7 @@ pub(crate) struct Places<'a> {
     pub layout: &'a LayoutResult,
     pub fonts: &'a FontContext,
     pub images: &'a dyn lean_layout::ImageResolver,
-    pub index: &'a RefCell<BoxIndex>,
+    pub index: &'a Index,
     /// How far the page is scrolled, and its elements.
     pub scroll: (f32, f32),
     /// Where the page begins, which is 0 for script.
@@ -136,6 +157,7 @@ impl Places<'_> {
     pub fn bounds(&self, node: NodeId) -> Option<[f64; 4]> {
         let part = || {
             svg_parts::seen(
+                &self.index.foreign,
                 self.images,
                 Some(self.fonts),
                 self.doc,
@@ -155,7 +177,7 @@ impl Places<'_> {
             return Vec::new();
         }
         let Some(place) = self.drawing(node) else { return Vec::new() };
-        svg_parts::hits(self.doc, self.styles, self.images, self.fonts, node, place, point, all)
+        svg_parts::hits(&self.index.foreign, self.doc, self.styles, self.images, self.fonts, node, place, point, all)
     }
 
     /// See [`svg_parts::query`].

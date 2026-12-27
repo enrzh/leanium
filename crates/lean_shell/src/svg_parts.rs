@@ -126,6 +126,7 @@ struct Parts<'a> {
     /// Without them, texts have no box.
     fonts: Option<&'a FontContext>,
     images: &'a dyn ImageResolver,
+    blocks: Option<&'a crate::svg::foreign::Blocks>,
     blocks_left: usize,
     /// What the instances around the element show.
     refs: Vec<NodeId>,
@@ -276,6 +277,7 @@ fn in_view<'a>(doc: &'a Document, styles: &'a StyleMap, around: (f32, f32)) -> P
         fonts: None,
         images: &NoImages,
         blocks_left: 64,
+        blocks: None,
         refs: Vec::new(),
         ids: None,
     }
@@ -295,6 +297,7 @@ pub(crate) fn foreign_box(
 /// where the content box of the `<svg>` begins, how much larger it is shown than
 /// it is, and its size.
 pub(crate) fn seen(
+    blocks: &crate::svg::foreign::Blocks,
     images: &dyn ImageResolver,
     fonts: Option<&FontContext>,
     doc: &Document,
@@ -332,8 +335,9 @@ pub(crate) fn seen(
     let mut own = p.own(node, 0)?;
     if target != node {
         let fonts = fonts?;
-        let block = crate::svg::foreign::block(doc, styles, fonts, images, node, own, &mut p.left)?;
-        let mut index = lean_layout::BoxIndex::default();
+        let measured = blocks.get(node, own, || crate::svg::foreign::block(doc, styles, fonts, images, node, own, &mut p.left))?;
+        let mut index = measured.index.borrow_mut();
+        let block = &measured.block;
         let r = block
             .layout
             .element_rect(doc, styles, fonts, target, &mut index)?;
@@ -529,13 +533,13 @@ mod tests {
                 ("e", [65.0, 25.0, 0.0, 0.0]),
                 ("pc", [65.0, 25.0, 50.0, 10.0]),
             ] {
-                let r = seen(&NoImages, None, doc, styles, find(id), place).unwrap();
+                let r = seen(&Default::default(), &NoImages, None, doc, styles, find(id), place).unwrap();
                 let got = [r.x, r.y, r.width, r.height];
                 assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.02), "{id}: {got:?}");
             }
             for id in ["dr", "t", "s"] {
                 assert!(
-                    seen(&NoImages, None, doc, styles, find(id), place).is_none(),
+                    seen(&Default::default(), &NoImages, None, doc, styles, find(id), place).is_none(),
                     "{id}"
                 );
             }
@@ -549,7 +553,7 @@ mod tests {
     fn views_are_cut_or_fit() {
         let html = "<svg id=s viewBox='5 5 20 10' preserveAspectRatio='xMinYMax slice'><rect id=q x=5 y=5 width=10 height=10 /></svg>";
         with(html, |doc, styles, find| {
-            let r = seen(&NoImages, None, doc, styles, find("q"), |_| {
+            let r = seen(&Default::default(), &NoImages, None, doc, styles, find("q"), |_| {
                 Some(([300.0, 20.0, 1.0, 1.0], (50.0, 50.0)))
             })
             .unwrap();
@@ -567,6 +571,7 @@ mod tests {
             };
             let at = |x: f32, y: f32| {
                 let all = hits(
+                    &Default::default(),
                     doc,
                     styles,
                     &NoImages,
@@ -577,6 +582,7 @@ mod tests {
                     true,
                 );
                 let top = hits(
+                    &Default::default(),
                     doc,
                     styles,
                     &NoImages,
@@ -602,7 +608,7 @@ mod tests {
             let html = format!("<svg id=s>{}<rect id=b width=9 height=9 /><g transform='translate(50 0)'>{}</g></svg>", many(below), many(above));
             with(&html, |doc, styles, find| {
                 let place = ([0.0, 0.0, 1.0, 1.0], (200.0, 100.0));
-                let top = hits(doc, styles, &NoImages, &FontContext::new(), find("s"), place, (5.0, 5.0), false);
+                let top = hits(&Default::default(), doc, styles, &NoImages, &FontContext::new(), find("s"), place, (5.0, 5.0), false);
                 let top: Vec<_> = top.into_iter().filter_map(|n| doc.attr_by_name(n, "id")).collect();
                 assert_eq!(top, want);
             });

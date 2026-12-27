@@ -153,6 +153,39 @@ fn nobody_waits_for_a_font_that_is_none() {
 }
 
 #[test]
+fn removing_a_loading_rule_rejects_both_promises() {
+    struct Sheet(Rc<Cell<bool>>);
+    impl JsHost for Sheet {
+        no_trusted_types!();
+        fn log(&mut self, _: LogLevel, _: &str) {}
+        fn sheet_fonts(&mut self, _: &DomView, _: Option<usize>) -> Vec<lean_js::SheetFont> {
+            if !self.0.get() { return Vec::new(); }
+            vec![lean_js::SheetFont {
+                rule: 0, key: "a".into(), family: "Icons".into(), style: "normal",
+                weight: "400".into(), range: "U+41".into(), status: "loading",
+            }]
+        }
+        fn fonts_for(&mut self, _: &DomView, _: &CanvasFont, _: &str, load: Option<u32>) -> Option<Vec<FoundFont>> {
+            load.is_none().then(|| vec![FoundFont {
+                rule: 0, number: 0, here: false, family: "Icons".into(), style: "normal", weight: (400, 400),
+            }])
+        }
+    }
+    let present = Rc::new(Cell::new(true));
+    let mut js = JsRuntime::new(JsConfig::default(), Box::new(Sheet(present.clone())),
+        lean_dom::parse_html(b"<p>", None), "https://example.test/").unwrap();
+    js.fire_load();
+    eval(&mut js, "var out = [], [face] = document.fonts;
+        face.loaded.catch(e => out.push(e.name));
+        document.fonts.load('16px Icons', 'A').catch(e => out.push(e.name));
+        document.fonts.ready.then(() => out.push('ready'))");
+    present.set(false);
+    js.update_fonts(false, true);
+    js.run_until_idle(Duration::from_millis(50));
+    check(&mut js, &[("[face.status, out.sort()].join()", "error,NetworkError,NetworkError,ready")]);
+}
+
+#[test]
 fn css_loads_have_individual_promises_and_one_ready_cycle() {
     struct Sheets(Rc<Cell<[&'static str; 2]>>);
     impl JsHost for Sheets {

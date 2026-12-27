@@ -2023,6 +2023,18 @@ fn frames_of_secure_pages_are_secure() {
     assert!(secure.urls().contains(&"GET https://a.test/in".to_owned()));
 }
 
+#[test]
+fn an_opaque_https_parent_still_has_a_secure_transport() {
+    let (client, _secure, _plain) = secure_world(|r| match r.url.rsplit('/').next() {
+        Some("box") => html("", "<iframe src=/child></iframe>"),
+        Some("child") => html("", &tells("tell([isSecureContext, typeof Credential, ...location.ancestorOrigins].join())")),
+        _ => html("", &format!("{HEAR}<iframe sandbox=allow-scripts src=/box></iframe>")),
+    });
+    visit(&client, &Navigation::to("https://a.test/"), |p| {
+        p.until("heard.join()", "null true,function,null,https://a.test");
+    });
+}
+
 // ----- Early Hints -----
 
 #[test]

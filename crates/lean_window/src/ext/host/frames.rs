@@ -85,6 +85,19 @@ impl Host {
             }
             return;
         }
+        // A refusal may come from the replacement document. It can only
+        // fail a pending request addressed to this frame.
+        if let Some((n, extension)) = said.text.strip_prefix('@').and_then(|s| s.split_once(':')) {
+            let Ok(n) = n.parse::<u64>() else { return };
+            let Some(a) = self.asked.get(&n).filter(|a| a.extension == extension && a.left.contains(&document)) else { return };
+            let why = "the frame document changed".to_owned();
+            if a.is_script {
+                self.script_ends(n, document, Err(why));
+            } else if let Some(Asked { from: Some(from), .. }) = self.asked.remove(&n) {
+                self.reply(extension, from, Err(why));
+            }
+            return;
+        }
         if self.frames.get(&document).is_some_and(|f| f.url == said.url) {
             self.hear(document, &said.url, &said.text, now, ms);
         }
@@ -235,7 +248,8 @@ impl Host {
         words.push(("main", Json::Bool(main)));
         words.push(("off", Json::Bool(name == "scripting.removeCSS")));
         let words = object(words).write();
-        let too_long = targets.iter().filter_map(|d| self.frames.get(d)).any(|f| f.url.len().saturating_add(2) > MAX_TEXT.saturating_sub(words.len()));
+        let overhead = 4 + n.to_string().len() + e.id.len();
+        let too_long = targets.iter().filter_map(|d| self.frames.get(d)).any(|f| f.url.len().saturating_add(overhead) > MAX_TEXT.saturating_sub(words.len()));
         if words.len() > MAX_TEXT || too_long {
             self.asked.remove(&n);
             return Err("the script is too long to be put into a page later".into());
@@ -243,7 +257,7 @@ impl Host {
         for document in targets {
             if frame_of(document) != 0 {
                 if let Some(frame) = self.frames.get(&document) {
-                    self.send(document, lean_shell::session::World::for_frame(&frame.url, &words));
+                    self.send(document, lean_shell::session::World::for_frame(&frame.url, n, &e.id, &words));
                 }
                 continue;
             }

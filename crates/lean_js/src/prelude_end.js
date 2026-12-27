@@ -137,6 +137,10 @@
   }), true);
   // Nobody else can answer for these.
   const isLoopback = /^(?:(?:.+\.)?localhost\.?|127(?:\.\d+){3}|\[::1\])$/;
+  const regexpExec = RegExp.prototype.exec;
+  const localHost = (host) => apply(regexpExec, isLoopback, [host]) !== null;
+  const trustedOrigin = (origin) => begins(origin, 'https:') ||
+    (begins(origin, 'http:') && localHost(native.url(origin)?.[5] ?? ''));
   let secureContext = false;
   // Read the bindings updated by configure and by the shell on resize.
   const replaceable = {
@@ -169,16 +173,18 @@
   const finish = () => {
     settle();
     if (workerPort !== undefined) {
-      secureContext = parts.protocol !== 'http:' || isLoopback.test(parts.hostname);
+      secureContext = parts.protocol !== 'http:' || localHost(parts.hostname);
       return work().enterWorker(workerPort, workerName);
     }
     settleServices();
-    const trustedOrigin = (origin) => {
-      if (begins(origin, 'https:')) return true;
-      return begins(origin, 'http:') && isLoopback.test(native.url(origin)?.[5] ?? '');
-    };
-    secureContext = credentialsEnabled = (parts.protocol === 'file:' || trustedOrigin(ownOrigin)) &&
-      listEvery(ancestorOrigins(), trustedOrigin);
+    // A sandbox hides the origin, not the transport. The embedder also
+    // knows about ancestors beyond the local frame tree.
+    const safe = ownFrame === 0 ? undefined : native.frameParent(ownFrame, false);
+    const trusted = parts.protocol === 'https:' || parts.protocol === 'file:' ||
+      (parts.protocol === 'http:' && localHost(parts.hostname)) ||
+      (parts.protocol === 'about:' && (safe === true || trustedOrigin(ownOrigin))) ||
+      (parts.protocol === 'blob:' && trustedOrigin(parts.origin));
+    secureContext = credentialsEnabled = trusted && (safe ?? listEvery(ancestorOrigins(), trustedOrigin));
     if (!credentialsEnabled) {
       delete window.Credential;
       delete window.CredentialsContainer;
