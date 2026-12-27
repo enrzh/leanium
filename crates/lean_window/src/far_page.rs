@@ -464,13 +464,14 @@ fn obey(page: &mut FarPage, word: Word) {
 fn said(update: Update) -> Vec<Up> {
     match favors::outgoing(update) {
         Outgoing::Favor(Favor::List(list)) => vec![Up::Far(Word::List(list))],
-        Outgoing::Favor(favor @ (Favor::Files { .. } | Favor::Save { .. } | Favor::Found { .. })) => vec![Up::Favor(favor)],
+        Outgoing::Favor(favor @ (Favor::Files { .. } | Favor::Save { .. } | Favor::Found { .. } | Favor::Post(_))) => vec![Up::Favor(favor)],
         Outgoing::Lost { name, by, large } => vec![Up::Saved(Saved::Lost { name, by, large })],
         Outgoing::File(File { name, mime, bytes, by }) => {
             let head = Saved::Head { name, mime, length: bytes.len() as u64, by };
             let pieces = bytes.chunks(MAX_SAVED).map(|piece| Saved::Piece(piece.to_vec()));
             std::iter::once(head).chain(pieces).map(Up::Saved).collect()
         }
+        Outgoing::Form(post) => favors::form_told(post).map(Up::Saved).collect(),
         // What a far frame has made does not get to a tab yet.
         Outgoing::Favor(_) | Outgoing::Page(_) | Outgoing::Nothing => Vec::new(),
         Outgoing::Other(update) => hand::tell(update).map(|tell| Up::Far(Word::Tell(tell))).into_iter().collect(),

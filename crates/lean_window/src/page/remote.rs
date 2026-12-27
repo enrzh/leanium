@@ -39,7 +39,6 @@
 //! * show what the page has painted behind it: where its document paints nothing, there
 //!   is the color of the page. The page would have to paint and send a third picture of
 //!   each row, without the frame;
-//! * send a form with files to another page;
 //! * be printed with its own style sheets for paper: it looks as on the screen, see
 //!   `remote/far/print.rs`;
 //! * lead other frames of the page than itself elsewhere;

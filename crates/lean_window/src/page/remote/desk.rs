@@ -79,9 +79,18 @@ struct Made {
     touched: Option<Instant>,
     /// It is to be shown.
     page: Option<Page>,
+    /// It is the body of this form, and no file.
+    form: Option<Post>,
     bytes: Vec<u8>,
     /// So many of the links that wait came before it.
     behind: usize,
+}
+
+impl Made {
+    /// It leads the tab of the page elsewhere.
+    fn leaves(&self) -> bool {
+        self.page.as_ref().is_some_and(|p| !p.new_tab) || self.form.as_ref().is_some_and(|f| !f.new_tab)
+    }
 }
 
 /// Where a page is to be shown that script has made.
@@ -135,16 +144,25 @@ impl Desk {
                 let kept = !self.is_strict && self.has_room(length);
                 // The page that the last one leads to counts, as with other addresses.
                 if kept && !new_tab {
-                    self.made.retain(|m| m.page.as_ref().is_none_or(|p| p.new_tab));
+                    self.made.retain(|m| !m.leaves());
                 }
-                Made { name: String::new(), mime, by, left: length, kept, large: false, touched: None, page, bytes: Vec::new(), behind: 0 }
+                Made { name: String::new(), mime, by, left: length, kept, large: false, touched: None, page, form: None, bytes: Vec::new(), behind: 0 }
+            }
+            // From a far frame only with a press, as all that it has to say to the tab.
+            (Saved::Form { post, length }, None) => {
+                let touched = self.press.take();
+                let kept = (touched.is_some() || !self.is_strict) && self.has_room(length.into());
+                if kept && !post.new_tab {
+                    self.made.retain(|m| !m.leaves());
+                }
+                Made { name: String::new(), mime: String::new(), by: post.by, left: length.into(), kept, large: false, touched, page: None, form: Some(post), bytes: Vec::new(), behind: 0 }
             }
             (Saved::Head { name, mime, length, by }, None) => {
                 let touched = self.press.take();
                 let may = touched.is_some() || !self.is_strict;
                 let kept = may && self.has_room(length);
                 let large = length > MAX_FILE as u64;
-                Made { name, mime, by, left: length, kept, large, touched, page: None, bytes: Vec::new(), behind: 0 }
+                Made { name, mime, by, left: length, kept, large, touched, page: None, form: None, bytes: Vec::new(), behind: 0 }
             }
             (Saved::Piece(bytes), Some(mut made)) => {
                 made.left = made.left.checked_sub(bytes.len() as u64).ok_or("a file is longer than it said")?;
@@ -168,7 +186,7 @@ impl Desk {
             made.bytes.shrink_to_fit();
             made.behind = self.links;
             self.made.push(made);
-        } else if made.page.is_none() && (made.touched.is_some() || !self.is_strict) {
+        } else if made.page.is_none() && made.form.is_none() && (made.touched.is_some() || !self.is_strict) {
             self.lose(made.name, made.by, if made.large { LARGE } else { CROWDED });
         }
         Ok(())
@@ -210,7 +228,7 @@ impl Desk {
         let Some(bytes) = file else { return self.printing = None };
         if self.has_room(bytes.len() as u64) {
             let mime = "application/pdf".to_owned();
-            self.made.push(Made { name, mime, by: FIRST, left: 0, kept: true, large: false, touched: None, page: None, bytes, behind: 0 });
+            self.made.push(Made { name, mime, by: FIRST, left: 0, kept: true, large: false, touched: None, page: None, form: None, bytes, behind: 0 });
         } else {
             self.lose(name, FIRST, CROWDED);
         }
@@ -311,6 +329,20 @@ impl Process {
     pub(super) fn hand(&mut self, ask: u64, paths: &[std::path::PathBuf]) -> Option<(u64, Deed)> {
         let asked = self.desk.asked.take_if(|a| a.number == ask)?;
         Some((asked.about, Deed::Files { ask: asked.theirs, files: self.desk.take(paths, asked.multiple, asked.folder) }))
+    }
+
+    /// The long forms of far frames that have arrived meanwhile, each for a press.
+    pub(super) fn forms_there(&mut self) -> Vec<(Post, Option<Instant>)> {
+        let forms = self.desk.made.extract_if(.., |m| m.form.is_some());
+        forms.filter_map(|m| Some((Post { body: m.bytes, ..m.form? }, m.touched))).collect()
+    }
+
+    /// Where a form leads, with the files that the user has chosen for this process.
+    pub(super) fn posted(&self, post: Post) -> Option<Navigation> {
+        let files = self.desk.placed(&post.files)?;
+        let mut to = self.documents.navigation(post.by, &post.url, Some((post.kind, post.body)), true, post.new_tab)?;
+        to.post.as_mut()?.files = files;
+        Some(to)
     }
 
     /// The files of far frames that have arrived meanwhile, each for a press.
@@ -431,6 +463,10 @@ impl Remote<'_> {
                 out.extend(self.lead_to(page, made.by, &made.mime, made.bytes));
                 continue;
             }
+            if let Some(form) = made.form {
+                out.extend(self.post(Post { body: made.bytes, ..form }));
+                continue;
+            }
             // The user has asked for this one, not the page.
             let printed = self.process.desk.printing.take_if(|_| made.by == FIRST && made.mime == "application/pdf").filter(|at| at.elapsed() < PRINTING);
             if printed.is_none() && !self.process.documents.get(made.by).is_some_and(|who| who.may_save()) {
@@ -462,11 +498,10 @@ impl Remote<'_> {
     }
 
     fn post(&mut self, post: Post) -> Option<Update> {
-        let files = self.process.desk.placed(&post.files)?;
-        let mut to = self.process.documents.navigation(post.by, &post.url, Some((post.kind, post.body)), true, post.new_tab)?;
-        to.post.as_mut()?.files = files;
+        let (new_tab, replace) = (post.new_tab, post.replace);
+        let mut to = self.process.posted(post)?;
         to.touched = self.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
-        Some(Update::Navigate { to, new_tab: post.new_tab, replace: post.replace })
+        Some(Update::Navigate { to, new_tab, replace })
     }
 
     /// What the page process is told of a command, if it goes this way.
@@ -488,6 +523,8 @@ impl Remote<'_> {
 
 #[cfg(test)]
 mod tests {
+    use lean_ipc::favor::MAX_SAVED;
+
     use super::*;
 
     #[test]
@@ -614,6 +651,37 @@ mod tests {
         far.save(page("a", true)).unwrap();
         far.save(Saved::Piece(vec![1])).unwrap();
         assert!(far.made.is_empty() && far.lost.is_empty() && far.press.is_none());
+    }
+
+    #[test]
+    fn a_long_form_waits_for_its_body() {
+        let form = |new_tab, length| {
+            let post = Post { url: "http://127.0.0.1/".into(), kind: "text/plain".into(), body: Vec::new(), files: Vec::new(), new_tab, replace: false, by: FIRST };
+            Saved::Form { post, length }
+        };
+        let mut desk = Desk::default();
+        desk.save(form(false, 3)).unwrap();
+        desk.save(Saved::Piece(vec![1, 2])).unwrap();
+        assert!(desk.made.is_empty() && desk.save(form(false, 1)).is_err(), "one after the other");
+        // Of those that lead the tab elsewhere the last one counts.
+        let mut desk = Desk::default();
+        for (new_tab, byte) in [(false, 1), (true, 2), (false, 3)] {
+            desk.save(form(new_tab, 1)).unwrap();
+            desk.save(Saved::Piece(vec![byte])).unwrap();
+        }
+        assert_eq!(desk.made.iter().map(|m| m.bytes[0]).collect::<Vec<_>>(), [2, 3]);
+        // One that is too long is read and not kept, and is no file that was lost.
+        desk.save(form(false, MAX_FILE as u32 + 1)).unwrap();
+        (0..MAX_FILE / MAX_SAVED).for_each(|_| desk.save(Saved::Piece(vec![0; MAX_SAVED])).unwrap());
+        desk.save(Saved::Piece(vec![0])).unwrap();
+        assert!(desk.made.len() == 2 && desk.lost.is_empty() && desk.coming.is_none());
+        // A far frame needs a press for each.
+        let mut far = Desk { is_strict: true, press: Some(Instant::now()), ..Desk::default() };
+        for _ in 0..2 {
+            far.save(form(true, 1)).unwrap();
+            far.save(Saved::Piece(vec![1])).unwrap();
+        }
+        assert!(far.made.len() == 1 && far.made[0].touched.is_some());
     }
 
     #[test]

@@ -296,6 +296,12 @@ fn favors_and_deeds_arrive_as_sent() {
         new_tab: true,
         replace: false,
     }));
+    let form = |body: Vec<u8>, at, length| {
+        Up::Saved(Saved::Form { post: Post { url: "http://127.0.0.1/".into(), kind: "k".into(), body, files: vec![(0, 1), (at, 2)], new_tab: false, replace: true, by: 2 }, length })
+    };
+    there_and_back(form(Vec::new(), 3 << 20, 3 << 20));
+    assert!(hostile(&form(Vec::new(), 8, 7), |_| {}).is_err(), "a file behind the end");
+    assert!(hostile(&form(vec![1], 0, 7), |_| {}).is_err(), "the body comes by itself");
     there_and_back(Up::Saved(Saved::Piece(vec![1])));
     there_and_back(Up::Saved(Saved::Lost { name: "a".into(), by: 3, large: true }));
     assert!(hostile(&Up::Saved(Saved::Piece(Vec::new())), |_| {}).is_err());

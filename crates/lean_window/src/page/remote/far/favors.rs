@@ -12,7 +12,7 @@
 //! it is in one of another site in turn. The page process and that of the frame keep to
 //! that as well, but one that was taken over may not.
 
-use lean_ipc::favor::{Ask, Deed, Favor, Reply, Saved};
+use lean_ipc::favor::{Ask, Deed, Favor, Post, Reply, Saved};
 use lean_shell::bars::Bar;
 use lean_shell::controls::PlayerControls;
 use lean_shell::download::Save;
@@ -39,10 +39,19 @@ impl Far {
                 process.consent(question, &self.home.first())
             }
             Up::Saved(saved) => {
-                if let Saved::Head { by, .. } | Saved::Lost { by, .. } = &saved {
+                if let Saved::Head { by, .. } | Saved::Lost { by, .. } | Saved::Form { post: Post { by, .. }, .. } = &saved {
                     process.desk.press = self.pressed_in(site, &process.documents, *by).and_then(|f| f.pressed.take());
                 }
-                process.desk.save(saved)
+                process.desk.save(saved)?;
+                for (post, touched) in process.forms_there() {
+                    self.leads(process, post, touched);
+                }
+                Ok(())
+            }
+            Up::Favor(Favor::Post(post)) => {
+                let touched = self.pressed_in(site, &process.documents, post.by).and_then(|f| f.pressed.take());
+                self.leads(process, post, touched);
+                Ok(())
             }
             Up::Favor(Favor::Save { url, name, by }) => {
                 let Some(mut to) = process.documents.get(by).and_then(|who| who.download(&url, name)) else { return Ok(()) };
@@ -81,6 +90,19 @@ impl Far {
                 Ok(())
             }
             _ => Err("it speaks like a page".into()),
+        }
+    }
+
+    /// A form with files, or a long one, leads the tab of the page or a new one elsewhere, if
+    /// the user has pressed something there and no sandbox forbids it.
+    fn leads(&mut self, process: &Process, post: Post, touched: Option<Instant>) {
+        let (new_tab, replace) = (post.new_tab, post.replace);
+        let may = |judge: std::sync::Arc<Judge>| if new_tab { judge.may_open_tabs() } else { judge.may_leave_page(true) };
+        if touched.is_some() && process.documents.get(post.by).is_some_and(may) {
+            if let Some(mut to) = process.posted(post) {
+                to.touched = touched;
+                self.out.push(Update::Navigate { to, new_tab, replace });
+            }
         }
     }
 

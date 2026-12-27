@@ -771,6 +771,11 @@ impl Page<'_, '_> {
                         send(self.port, self.command, Up::Saved(part))?;
                     }
                 }
+                Outgoing::Form(post) => {
+                    for part in favors::form_told(post) {
+                        send(self.port, self.command, Up::Saved(part))?;
+                    }
+                }
                 Outgoing::File(File { name, mime, bytes, by }) => {
                     let length = bytes.len() as u64;
                     send(self.port, self.command, Up::Saved(Saved::Head { name, mime, length, by }))?;

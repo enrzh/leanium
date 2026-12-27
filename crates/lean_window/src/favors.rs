@@ -31,6 +31,8 @@ pub enum Outgoing {
     File(File),
     /// A page that a script has made, to which the tab or a new one is led.
     Page(Page),
+    /// A form whose body is too long for one message.
+    Form(Post),
     /// One that cannot be sent, of which the user is told.
     Lost {
         /// What the page would call it.
@@ -79,14 +81,26 @@ impl Page {
     pub fn told(self) -> impl Iterator<Item = Saved> {
         let Page { url, mime, bytes, by, new_tab, replace } = self;
         let head = Saved::Page { url, mime, length: bytes.len() as u64, by, new_tab, replace };
-        let mut from = 0;
-        let pieces = std::iter::from_fn(move || {
-            let piece = bytes.get(from..bytes.len().min(from + MAX_SAVED)).filter(|p| !p.is_empty())?.to_vec();
-            from += piece.len();
-            Some(Saved::Piece(piece))
-        });
-        std::iter::once(head).chain(pieces)
+        std::iter::once(head).chain(pieces(bytes))
     }
+}
+
+/// All of these bytes, one message after the other.
+fn pieces(bytes: Vec<u8>) -> impl Iterator<Item = Saved> {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let piece = bytes.get(from..bytes.len().min(from + MAX_SAVED)).filter(|p| !p.is_empty())?.to_vec();
+        from += piece.len();
+        Some(Saved::Piece(piece))
+    })
+}
+
+/// How the browser hears of a long form: the head, and its body after that.
+pub fn form_told(mut post: Post) -> impl Iterator<Item = Saved> {
+    let body = std::mem::take(&mut post.body);
+    // No longer than `MAX_FILE`, see `outgoing`.
+    let head = Saved::Form { post, length: u32::try_from(body.len()).unwrap_or(u32::MAX) };
+    std::iter::once(head).chain(pieces(body))
 }
 
 fn area(r: &Rect) -> [f32; 4] {
@@ -125,16 +139,20 @@ pub fn outgoing(update: Update) -> Outgoing {
             Some(Favor::Found { count: small(f.count), more: f.more, at: f.at.filter(|&at| at < f.count).map(small) })
         }
         Update::Files { ask, multiple, folder } => Some(Favor::Files { ask, multiple, folder }),
-        Update::Navigate { to, new_tab, replace } if to.post.as_ref().is_some_and(|b| !b.files.is_empty()) => {
+        Update::Navigate { to, new_tab, replace } if to.post.as_ref().is_some_and(|b| !b.files.is_empty() || b.bytes.len() > MAX_PASTE) => {
             let by = led_by(&to);
-            to.post.and_then(|body| {
+            let post = to.post.and_then(|body| {
                 // One that the browser does not know has no number: script has
                 // made it, and it was too large. Then nothing is sent.
                 let file = |(at, file): &(usize, PickedFile)| Some((u32::try_from(*at).ok()?, file.number()?));
                 let files = body.files.iter().map(file).collect::<Option<Vec<_>>>()?;
-                let post = Post { url: to.url, kind: body.kind, body: body.bytes, files, new_tab, replace, by };
-                post.fits().then_some(Favor::Post(post))
-            })
+                Some(Post { url: to.url, kind: body.kind, body: body.bytes, files, new_tab, replace, by })
+            });
+            return match post {
+                Some(post) if post.fits() => Outgoing::Favor(Favor::Post(post)),
+                Some(post) if post.fits_without_body() && post.body.len() <= MAX_FILE => Outgoing::Form(post),
+                _ => Outgoing::Nothing,
+            };
         }
         Update::Navigate { to, new_tab, replace } if to.initiator.as_ref().is_some_and(|by| by.made.is_some()) => {
             let by = led_by(&to);
@@ -348,6 +366,35 @@ mod tests {
         let path = PickedFile::new("/nowhere".into());
         assert!(matches!(outgoing(form(vec![(2, path)])), Outgoing::Nothing));
         assert!(matches!(outgoing(form(Vec::new())), Outgoing::Other(_)));
+    }
+
+    #[test]
+    fn a_long_form_goes_in_pieces() {
+        let long = |length: usize, files| {
+            let body: Vec<u8> = (0..length).map(|i| (i % 251) as u8).collect();
+            let post = Some(FormBody { kind: "text/plain".into(), bytes: body, files });
+            outgoing(Update::Navigate { to: Navigation { post, ..Navigation::to("https://a.test/") }, new_tab: true, replace: false })
+        };
+        assert!(matches!(long(MAX_PASTE, Vec::new()), Outgoing::Other(_)));
+        for files in [Vec::new(), vec![(MAX_PASTE + 1, PickedFile::handed(7, "a".into(), 1, None))]] {
+            let places: Vec<_> = files.iter().map(|(at, _)| (*at as u32, 7)).collect();
+            let Outgoing::Form(post) = long(MAX_PASTE + 1, files) else { panic!("not sent") };
+            let mut told = form_told(post);
+            match told.next() {
+                Some(Saved::Form { post, length }) => {
+                    assert!(post.body.is_empty() && post.new_tab && post.files == places && length as usize == MAX_PASTE + 1);
+                }
+                _ => panic!("no head"),
+            }
+            let mut body = Vec::new();
+            for piece in told {
+                let Saved::Piece(bytes) = piece else { panic!("no piece") };
+                assert!(!bytes.is_empty() && bytes.len() <= MAX_SAVED);
+                body.extend(bytes);
+            }
+            assert!(body.len() == MAX_PASTE + 1 && body.iter().enumerate().all(|(i, b)| usize::from(*b) == i % 251));
+        }
+        assert!(matches!(long(MAX_FILE + 1, Vec::new()), Outgoing::Nothing));
     }
 
     #[test]
