@@ -42,7 +42,7 @@ pub enum Decodes {
 /// | `/dev/urandom`                       | V8, for its random numbers                       |
 /// | the folders of fonts                 | text. Those that the system fetches later are in a folder with a number |
 /// | `/System/Library/Video`              | `lean_sys::video::decodes`: whether there is hardware for AV1 and VP9 |
-/// | `SystemVersion.plist`                | `lean_sys::aac::decodes_vorbis`                  |
+/// | `SystemVersion.plist`                | `lean_sys::aac::decodes_vorbis`, `lean_sys::reads_avif` |
 ///
 /// The libraries of the system come from the shared cache, for which no file is opened. The
 /// font service is asked by the browser, see `lean_paint::ask_through`, and the time zone is in
