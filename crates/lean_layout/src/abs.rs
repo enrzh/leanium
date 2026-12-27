@@ -558,7 +558,7 @@ impl Engine<'_> {
                 known = fixed.or(self.heights(id, Some(area.h), &e).0);
             }
         }
-        let by_ratio = known.and_then(|h| self.ratio_width(id, h, area.w, area.w, &e));
+        let by_ratio = known.and_then(|h| self.ratio_width(id, h, Some(area.w), area.w, &e));
 
         let w = match (l, r) {
             _ if by_ratio.is_some() => by_ratio.unwrap_or(0.0),

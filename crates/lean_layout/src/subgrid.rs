@@ -1376,7 +1376,7 @@ impl Engine<'_> {
                 min: min + more,
                 max: max + more,
                 height: 0.0,
-                shrinks: self.t.b(c).has(CLIP),
+                shrinks: crate::finish::scrolls(self.st(c)),
             };
             to.push((ghost, slot.columns));
         }
@@ -1452,7 +1452,7 @@ impl Engine<'_> {
             }
             let m = self.margins(c, cw);
             let height = self.t.b(c).h + m[0] + m[2] + beside.0 + beside.1;
-            let shrinks = self.t.b(c).has(CLIP);
+            let shrinks = crate::finish::scrolls(self.st(c));
             to.push((
                 Ghost {
                     min: 0.0,

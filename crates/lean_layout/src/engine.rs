@@ -790,7 +790,7 @@ impl<'a> Engine<'a> {
                 let st = self.st(id);
                 let by_ratio = st.rare.aspect_ratio.ratio.is_some()
                     && crate::sized::is_auto(&l.width)
-                    && !self.t.b(id).has(CLIP)
+                    && !crate::finish::scrolls(st)
                     && self.known_heights(id, e).0.is_some();
                 let own = if by_ratio {
                     self.content_sizes(id).0
@@ -1545,10 +1545,10 @@ impl<'a> Engine<'a> {
 
     /// A width that comes from the height by a ratio is at least that of the
     /// content (CSS Sizing 4 section 5.1.2), unless `min-width` says something
-    /// else or what does not fit is cut.
+    /// else or the box is a scroll container.
     fn least_by_content(&mut self, id: u32, w: f32, e: &Edges) -> f32 {
         let open = self.st(id).layout.min_width == Dim::Auto;
-        if !open || self.t.b(id).has(CLIP) || self.crosses(id) {
+        if !open || crate::finish::scrolls(self.st(id)) || self.crosses(id) {
             return w;
         }
         w.max(self.content_sizes_in(id, e).0)
@@ -1575,7 +1575,7 @@ impl<'a> Engine<'a> {
         &mut self,
         id: u32,
         h: f32,
-        basis: f32,
+        basis: Option<f32>,
         avail: f32,
         e: &Edges,
     ) -> Option<f32> {
@@ -1590,8 +1590,8 @@ impl<'a> Engine<'a> {
         }
         let w = Self::width_by_ratio(st, h, q, e);
         let w = self.least_by_content(id, w, e);
-        let w = self.sized(id, &st.layout.width, w, Some(basis), e, 0);
-        Some(self.clamp_width(id, w, Some(basis), avail, e))
+        let w = self.sized(id, &st.layout.width, w, basis, e, 0);
+        Some(self.clamp_width(id, w, basis, avail, e))
     }
 
     /// [`fit_width`](Self::fit_width) for a box in a containing block: the
@@ -1602,7 +1602,7 @@ impl<'a> Engine<'a> {
         }
         if self.st(id).rare.aspect_ratio.ratio.is_some() {
             if let Some(h) = self.heights(id, cb.h, e).0 {
-                if let Some(w) = self.ratio_width(id, h, cb.w, avail, e) {
+                if let Some(w) = self.ratio_width(id, h, Some(cb.w), avail, e) {
                     return w;
                 }
             }
@@ -1653,7 +1653,10 @@ impl<'a> Engine<'a> {
             if let Some(h) = Self::ratio_height(self.st(id), w, &e) {
                 let size = &self.st(id).layout.height;
                 let h = self.sized(id, size, h, cb.h, &e, 1).min(max).max(min);
-                if b.has(CLIP | PCT_H) || crate::sized::has_height(self.st(id)) {
+                if b.has(PCT_H)
+                    || crate::finish::scrolls(self.st(id))
+                    || crate::sized::has_height(self.st(id))
+                {
                     own = Some(h);
                 } else {
                     min = h;
