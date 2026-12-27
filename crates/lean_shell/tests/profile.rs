@@ -262,7 +262,7 @@ fn scripts_are_compiled_once() {
 
     let files = caches(&dir);
     assert_eq!(files.len(), 2);
-    assert_eq!(open(&dir).blob_usage(Some("code")).blobs, 2);
+    assert_eq!(open(&dir).blob_usage(Some("code-own")).blobs, 2);
     for path in files.iter().chain([&dir.0.join("blobs")]) {
         let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, if path.is_file() { 0o600 } else { 0o700 }, "{path:?}");
