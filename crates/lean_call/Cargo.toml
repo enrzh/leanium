@@ -1,0 +1,21 @@
+[package]
+name = "lean_call"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The network of video calls (RTCPeerConnection), in a fenced process of its own"
+
+[[bin]]
+name = "leanium-call"
+path = "src/bin/leanium-call.rs"
+
+[dependencies]
+lean_ipc = { path = "../lean_ipc" }
+lean_sys = { path = "../lean_sys" }
+# ICE, DTLS, SRTP, SCTP, RTP and session descriptions without sockets or threads of its own (MIT OR Apache-2.0).
+# Its cryptography is that of RustCrypto: the one of Apple needs a service that the fence keeps away.
+# Only the fenced process calls it.
+str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
+# HMAC-SHA1 for TURN (Apache-2.0 AND ISC; already in the tree).
+ring = "0.17"

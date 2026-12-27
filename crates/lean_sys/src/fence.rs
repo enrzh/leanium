@@ -172,6 +172,7 @@ pub fn confine_gpu() -> io::Result<()> {
 (allow sysctl-read (sysctl-name \"hw.pagesize\") (sysctl-name \"hw.pagesize_compat\") (sysctl-name \"hw.ncpu\"))
 (allow mach-lookup (global-name \"com.apple.MTLCompilerService\"))
 ",
+        false,
     )
 }
 
@@ -181,16 +182,46 @@ pub fn confine_gpu() -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// Fences in the process that has the network of video calls. It may send to and receive from any address by
+/// UDP, and nothing else: no file, not even of the system, no TCP, so no web site and no server of this machine
+/// but those that speak UDP, no other program, no service of the system, so no names of hosts either.
+///
+/// Tried on macOS 27.2 with a small Swift program, not with ours: with this profile binding, connecting and
+/// random numbers work; a TCP connection is refused, and so are the keys of Security.framework.
+///
+/// `Ok` and errors as with [`confine_page`].
+#[cfg(target_os = "macos")]
+pub fn confine_call() -> io::Result<()> {
+    #[cfg(target_arch = "aarch64")]
+    crate::metal::forbid();
+    put_up(
+        c"(version 1)
+(deny default)
+(allow sysctl-read (sysctl-name \"hw.pagesize\") (sysctl-name \"hw.pagesize_compat\") (sysctl-name \"hw.ncpu\"))
+(allow network-bind (local udp))
+(allow network-inbound (local udp))
+(allow network-outbound (remote udp))
+",
+        true,
+    )
+}
+
+/// There is no fence here yet.
+#[cfg(not(target_os = "macos"))]
+pub fn confine_call() -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 #[cfg(target_os = "macos")]
 fn confine(profile: &std::ffi::CStr) -> io::Result<()> {
     // The fence has no way to the graphics processor, so nobody shall try.
     #[cfg(target_arch = "aarch64")]
     crate::metal::forbid();
-    put_up(profile)
+    put_up(profile, false)
 }
 
 #[cfg(target_os = "macos")]
-fn put_up(profile: &std::ffi::CStr) -> io::Result<()> {
+fn put_up(profile: &std::ffi::CStr, network: bool) -> io::Result<()> {
     use std::ffi::{c_char, c_int, CStr};
 
     extern "C" {
@@ -215,7 +246,7 @@ fn put_up(profile: &std::ffi::CStr) -> io::Result<()> {
         return Err(io::Error::other(text));
     }
     // Both work for every program that is not fenced in.
-    if std::fs::File::open("/private/etc/hosts").is_ok() || std::net::UdpSocket::bind("127.0.0.1:0").is_ok() {
+    if std::fs::File::open("/private/etc/hosts").is_ok() || !network && std::net::UdpSocket::bind("127.0.0.1:0").is_ok() {
         return Err(io::Error::other("the fence does not hold"));
     }
     Ok(())
