@@ -1613,7 +1613,14 @@ impl<'a> Builder<'a> {
                     }
                     Some(v) => self.control(node, style, class, c, v, false),
                     None => {
-                        let p = attr(a::PLACEHOLDER).unwrap_or("");
+                        // How to write it, where the page cannot say so.
+                        let p = match kind.as_str() {
+                            "date" => "YYYY-MM-DD",
+                            "month" => "YYYY-MM",
+                            "time" => "hh:mm",
+                            "datetime-local" => "YYYY-MM-DD hh:mm",
+                            _ => attr(a::PLACEHOLDER).unwrap_or(""),
+                        };
                         self.control(node, style, class, c, p, true);
                     }
                 }

@@ -508,6 +508,58 @@ fn lists() {
     );
 }
 
+#[test]
+fn dates_are_typed_as_people_write_them() {
+    let html = format!(
+        "{LOG}<form id=f action='https://f.test/s'><input type=date name=d id=d><input type=time name=t id=t required><button id=b>go</button></form>
+        <script>d.onchange=()=>note('d',d.value);t.onchange=()=>note('t',t.value)</script>"
+    );
+    with(&html, |p| {
+        p.click_on("#d");
+        p.type_text("24.12.2026");
+        p.click_on("#t");
+        assert_eq!(p.eval("log.join()"), "d:2026-12-24");
+        p.type_text("930");
+        p.click_on("#b");
+        assert!(p.navigations().is_empty(), "930 is no time");
+        p.click_on("#t");
+        p.eval("t.value = ''");
+        p.type_text("9.30");
+        p.key(Key::Enter);
+        assert_eq!(p.navigations(), [("https://f.test/s?d=2026-12-24&t=09%3A30".into(), false)]);
+    });
+}
+
+#[test]
+fn a_field_suggests_its_datalist() {
+    let html = format!(
+        "{LOG}<input id=i list=l><datalist id=l><option value=Berlin><option value=Bern>Schweiz</option><option value=Rom><option value=Ber disabled></datalist><input id=n>
+        <script>i.oninput=()=>note('input',i.value);i.onchange=()=>note('change',i.value)</script>"
+    );
+    with(&html, |p| {
+        let seen = |p: &mut Page| {
+            let last = p.updates.iter().rev().find_map(|u| match u {
+                Update::Popup(x) => Some(x.clone()),
+                _ => None,
+            });
+            p.updates.clear();
+            last.flatten().map(|x| x.options.into_iter().map(|o| o.0).collect::<Vec<_>>())
+        };
+        p.click_on("#i");
+        p.type_text("ber");
+        p.updates.clear();
+        p.key(Key::Down);
+        assert_eq!(seen(p).unwrap(), ["Berlin", "Bern  Schweiz"]);
+        p.send(Command::Choose(Some(1)));
+        assert_eq!(p.eval("i.value+' '+log.slice(-2).join()"), "Bern input:Bern,change:Bern");
+        // Without any it is an arrow like others.
+        p.click_on("#n");
+        p.updates.clear();
+        p.key(Key::Down);
+        assert_eq!(seen(p), None);
+    });
+}
+
 /// Neither a control of that name nor a method of the page is in the way.
 #[test]
 fn a_list_can_show_nothing() {

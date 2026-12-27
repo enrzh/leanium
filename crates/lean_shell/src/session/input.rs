@@ -36,6 +36,7 @@ mod caret;
 mod drag;
 pub(super) use drag::Drags;
 mod editable;
+mod entries;
 mod held;
 mod pull;
 mod sight;
@@ -1232,6 +1233,9 @@ impl PageSession<'_> {
     fn open_popup(&mut self, select: NodeId) {
         let Some((rect, fixed)) = self.rect_of(select) else { return };
         let (options, selected) = self.engine.doc(|d| {
+            if d.tag(select) == Some(a::INPUT) {
+                return (entries::suggestions(d, select).into_iter().map(|s| (s.0, true)).collect(), None);
+            }
             let all = forms::options(d, select);
             let chosen = forms::chosen(d, select);
             let selected = all.iter().position(|o| Some(*o) == chosen);
@@ -1248,8 +1252,10 @@ impl PageSession<'_> {
         }
         let Some(select) = self.input.popup.take() else { return };
         self.updates.push(Update::Popup(None));
-        if let Some(i) = option {
-            self.choose_option(select, i);
+        match option {
+            Some(i) if self.engine.doc(|d| d.tag(select) == Some(a::INPUT)) => self.take_suggestion(select, i),
+            Some(i) => self.choose_option(select, i),
+            None => {}
         }
     }
 
@@ -1658,6 +1664,7 @@ impl PageSession<'_> {
 
     /// Fires `change` for the edited field if its value is new.
     fn report_change(&mut self) {
+        self.settle_entry();
         let Some(e) = &mut self.input.edit else { return };
         let (node, value) = (e.node, e.text.text().to_owned());
         if e.reported != value {
@@ -1961,6 +1968,7 @@ impl PageSession<'_> {
             Key::Right => right,
             Key::Up if area && !line => Motion::Up,
             Key::Down if area && !line => Motion::Down,
+            Key::Down if !area && !mods.shift && self.suggest() => return true,
             Key::PageUp | Key::PageDown if area => {
                 self.page_in_area(*key == Key::PageDown, mods.shift);
                 return true;

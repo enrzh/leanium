@@ -204,7 +204,7 @@ pub(crate) fn option_label(doc: &Document, option: NodeId) -> String {
     text.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn option_value(doc: &Document, option: NodeId) -> String {
+pub(super) fn option_value(doc: &Document, option: NodeId) -> String {
     match doc.attr(option, a::VALUE) {
         Some(v) => v.to_owned(),
         None => doc.text_content(option).split_ascii_whitespace().collect::<Vec<_>>().join(" "),
