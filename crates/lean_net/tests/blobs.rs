@@ -371,3 +371,19 @@ fn many_blobs_from_threads() {
     assert!(u.allocated_bytes <= 8 * 4096, "{u:?}");
     assert_eq!(blob_files(&t.0).len(), u.blobs, "files and index agree");
 }
+
+#[test]
+fn retired_blobs_are_removed_once_on_the_writer() {
+    let dir = Tmp::new("retired");
+    let p = reopen(&dir.0, None);
+    p.blob_put("old", "a", "one", b"one").unwrap();
+    p.blob_put("new", "a", "two", b"two").unwrap();
+    p.retire_blob_namespace("old");
+    p.flush();
+    assert_eq!(p.blob_usage(Some("old")).blobs, 0);
+    assert_eq!(p.blob_usage(Some("new")).blobs, 1);
+    p.blob_put("old", "b", "later", b"later").unwrap();
+    p.retire_blob_namespace("old");
+    p.flush();
+    assert_eq!(p.blob_usage(Some("old")).blobs, 1);
+}

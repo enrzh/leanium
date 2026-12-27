@@ -101,6 +101,7 @@ impl SiteCode {
         if profile.mode() == ProfileMode::Ephemeral || origin.is_opaque() {
             return None;
         }
+        profile.retire_blob_namespace(MIXED);
         profile.blob_set_limits(spaces[0], LIMITS);
         profile.blob_set_limits(spaces[1], SEEN_LIMITS);
         let writes = profile.mode() == ProfileMode::ReadWrite;
@@ -160,7 +161,6 @@ impl SiteCode {
         let _ = self.profile.blob_put(list, &self.site, LIST, &all);
         self.seen = Some(all);
         // Where earlier versions of this module kept the caches.
-        self.profile.blob_remove_partition(MIXED, &self.site);
         if let Some(old) = self.profile.path().map(|p| p.join("code")).filter(|p| p.is_dir()) {
             let _ = fs::remove_dir_all(old);
         }

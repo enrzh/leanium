@@ -15,7 +15,7 @@
     const OFFER = 4, REMOTE = 5, ANSWER = 6, GATHER = 7, CANDIDATE = 8, CHANNEL = 9, SHUT = 11, STATS = 15, CLOSE = 16;
     const MAX_MESSAGE = 262_144, MAX_BUFFERED = 16 << 20, MAX_SERVERS = 16;
     const dictionary = (v, what) => {
-      if (v === undefined || v === null) return {};
+      if (v === undefined || v === null) return create(null);
       if (typeof v !== 'object' && typeof v !== 'function') throw new TypeError(`${what} has to be an object`);
       return v;
     };
@@ -27,7 +27,7 @@
     const bytesIn = (text) => {
       let count = 0;
       for (let i = 0; i < text.length; i++) {
-        const code = text.charCodeAt(i);
+        const code = apply(unitAt, text, [i]);
         count += code < 0x80 ? 1 : code < 0x800 ? 2 : code >= 0xd800 && code < 0xe000 ? 2 : 3;
       }
       return count;
@@ -61,20 +61,20 @@
       constructor(init) {
         init = dictionary(init, 'a candidate');
         const { candidate = '', sdpMid, sdpMLineIndex, usernameFragment } = init;
-        const known = {
+        const known = { __proto__: null,
           candidate: `${candidate}`, mid: textOrNull(sdpMid),
           index: sdpMLineIndex === undefined || sdpMLineIndex === null ? null : short(sdpMLineIndex, 'the index'),
           fragment: textOrNull(usernameFragment),
         };
         if (known.mid === null && known.index === null) throw new TypeError('a candidate needs sdpMid or sdpMLineIndex');
-        const words = listFilter(known.candidate.split(' '), (w) => w !== '');
+        const words = listFilter(apply(split, known.candidate, [' ', 256]), (w) => w !== '');
         const after = (key) => {
           for (let i = 6; i + 1 < words.length; i++) if (words[i] === key) return words[i + 1];
           return null;
         };
         if (words.length >= 8 && begins(words[0], 'candidate:')) {
-          known.parts = {
-            foundation: words[0].slice(10), component: words[1] === '1' ? 'rtp' : 'rtcp', protocol: words[2].toLowerCase(), priority: +words[3] >>> 0,
+          known.parts = { __proto__: null,
+            foundation: apply(cut, words[0], [10]), component: words[1] === '1' ? 'rtp' : 'rtcp', protocol: apply(toLowerCase, words[2], []), priority: +words[3] >>> 0,
             address: words[4], port: +words[5] >>> 0, type: after('typ'), tcpType: after('tcptype'), relatedAddress: after('raddr'),
             relatedPort: after('rport') === null ? null : +after('rport') >>> 0,
           };
@@ -107,10 +107,10 @@
 
     // The first line of a description that starts like this, without that.
     const lineOf = (text, start) => {
-      const at = text.indexOf(`\n${start}`);
+      const at = apply(indexOf, text, [`\n${start}`]);
       if (at < 0) return null;
-      const from = at + 1 + start.length, end = text.indexOf('\n', from);
-      return text.slice(from, end < 0 ? text.length : end).trim();
+      const from = at + 1 + start.length, end = apply(indexOf, text, ['\n', from]);
+      return apply(trimText, apply(cut, text, [from, end < 0 ? text.length : end]), []);
     };
     // What this side has said, with the ways that are known by now.
     const shown = (p, d) => {
@@ -124,8 +124,8 @@
         for (const way of each(p.ways)) added += `a=${way}\r\n`;
         if (d.whole) added += 'a=end-of-candidates\r\n';
         // All media go the way of the first one.
-        const first = sdp.indexOf('\nm='), second = first < 0 ? -1 : sdp.indexOf('\nm=', first + 1);
-        sdp = second < 0 ? sdp + added : sdp.slice(0, second + 1) + added + sdp.slice(second + 1);
+        const first = apply(indexOf, sdp, ['\nm=']), second = first < 0 ? -1 : apply(indexOf, sdp, ['\nm=', first + 1]);
+        sdp = second < 0 ? sdp + added : apply(cut, sdp, [0, second + 1]) + added + apply(cut, sdp, [second + 1]);
       }
       return d.made = new RTCSessionDescription({ type: d.type, sdp });
     };
@@ -139,15 +139,15 @@
       get(id) { return need(reports, this).get(`${id}`); }
       has(id) { return need(reports, this).has(`${id}`); }
       forEach(f, self) { for (const { 0: id, 1: value } of each(need(reports, this))) apply(f, self, [value, id, this]); }
-      keys() { return need(reports, this).keys(); }
-      values() { return need(reports, this).values(); }
-      entries() { return need(reports, this).entries(); }
+      keys() { return apply(pageMapKeys, need(reports, this), []); }
+      values() { return apply(pageMapValues, need(reports, this), []); }
+      entries() { return apply(pageMapEntries, need(reports, this), []); }
     }
     defineProperty(RTCStatsReport.prototype, iterator, { value: RTCStatsReport.prototype.entries, writable: true, configurable: true });
     tag(RTCStatsReport);
     const reportOf = (p, seen) => {
-      const all = new PageMap(), timestamp = timeOrigin + native.now();
-      const add = (id, type, more) => { all.set(id, assign({ id, timestamp, type }, more)); };
+      const all = new Map(), timestamp = timeOrigin + native.now();
+      const add = (id, type, more) => { all.set(id, { id, timestamp, type, ...more }); };
       const { bytesSent = 0, bytesReceived = 0, currentRoundTripTime, availableOutgoingBitrate } = seen;
       const isUp = p.ice === 'connected' || p.ice === 'completed';
       add('P', 'peer-connection', { dataChannelsOpened: p.opened, dataChannelsClosed: p.ended });
@@ -206,8 +206,8 @@
         const c = need(channels, this);
         if (arguments.length === 0) throw new TypeError('nothing to send');
         if (internals.isBlob(data)) data = internals.blobBytes(data);
-        else if (data instanceof ArrayBuffer) data = new Uint8Array(data);
-        else if (!ArrayBuffer.isView(data)) data = `${data}`;
+        else if (data instanceof CallBuffer) data = new CallBytes(data);
+        else if (!bufferView(data)) data = `${data}`;
         if (c.state !== 'open') fail('InvalidStateError', 'the channel is not open');
         const size = typeof data === 'string' ? data.length : data.byteLength;
         if (size <= MAX_MESSAGE && c.buffered + size > MAX_BUFFERED) fail('OperationError', 'too much waits to be sent');
@@ -289,7 +289,7 @@
       const list = [];
       for (const one of each(pageSequence(given))) {
         const { active = true, maxBitrate, scaleResolutionDownBy, maxFramerate, rid } = dictionary(one, 'an encoding');
-        const limit = { active: !!active };
+        const limit = { __proto__: null, active: !!active };
         const number = (name, v, least) => {
           if (v === undefined) return;
           v = +v;
@@ -310,7 +310,7 @@
     const wordIs = (text) => {
       if (text.length === 0 || text.length > 16) return false;
       for (let i = 0; i < text.length; i++) {
-        const c = text.charCodeAt(i) | 32;
+        const c = apply(unitAt, text, [i]) | 32;
         if (!(c >= 97 && c <= 122 || c >= 48 && c <= 57)) return false;
       }
       return true;
@@ -336,7 +336,7 @@
       }
       getParameters() {
         const l = need(senders, this);
-        l.transaction = the('crypto').randomUUID();
+        l.transaction = newUuid();
         return {
           transactionId: l.transaction, encodings: listMap(l.limits, (e) => ({ ...e })), codecs: capabilitiesOf(l.kind).codecs, headerExtensions: [],
           rtcp: { cname: '', reducedSize: true }, degradationPreference: 'balanced',
@@ -423,9 +423,9 @@
       const given = media().make(id, kind === 'audio', '');
       // Until something comes.
       given.muted = true;
-      const l = {
+      const l = { __proto__: null,
         peer: p, number, kind, mid: null, direction, current: null, stopped: false, track, streams, limits, byTrack, sent: false, said: null, saidStreams: null,
-        given, from: [], fired: false, name: track?.name ?? the('crypto').randomUUID(), transaction: null,
+        given, from: [], fired: false, name: track?.name ?? newUuid(), transaction: null,
         object: new RTCRtpTransceiver(only), sender: new RTCRtpSender(only), receiver: new RTCRtpReceiver(only),
       };
       transceivers.set(l.object, l);
@@ -467,9 +467,9 @@
     };
     // What the other side says of a medium. Returns the event for the page, if there is one.
     const heed = (l, medium) => {
-      const p = l.peer, names = medium.sends ? listFilter(medium.streams.split(' '), (s) => s !== '') : [];
+      const p = l.peer, names = medium.sends ? listFilter(apply(split, medium.streams, [' ']), (s) => s !== '') : [];
       for (const name of each(l.from)) {
-        if (!names.includes(name) && p.streams.has(name)) media().take(p.streams.get(name), l.given);
+        if (listIndexOf(names, name) < 0 && p.streams.has(name)) media().take(p.streams.get(name), l.given);
       }
       const streams = [];
       for (const name of each(names)) {
@@ -504,7 +504,7 @@
               break;
             }
           }
-          l ??= newLine(p, medium.kind, 'recvonly', null, [], [{ active: true }], false);
+          l ??= newLine(p, medium.kind, 'recvonly', null, [], [{ __proto__: null, active: true }], false);
           l.mid = medium.mid;
         }
         if (l === undefined || l.stopped) continue;
@@ -521,7 +521,7 @@
     const addLine = (numbers, texts, l, mid, out, back) => {
       const layers = l.kind === 'video' && l.limits.length > 1 ? l.limits : [];
       listAdd(numbers, l.kind === 'video' ? 1 : 0, out, back, layers.length);
-      listAdd(texts, mid, l.streams[0] ?? '', l.name);
+      listAdd(texts, mid, firstStream(l) ?? '', l.name);
       for (const e of each(layers)) listPush(texts, e.rid);
     };
     const forget = (p) => {
@@ -547,13 +547,13 @@
           else for (const item of each(pageSequence(urls))) listPush(list, `${item}`);
           if (list.length === 0) fail('SyntaxError', 'a server needs urls');
           for (const text of each(list)) {
-            const scheme = text.slice(0, text.indexOf(':')).toLowerCase();
+            const scheme = apply(toLowerCase, apply(cut, text, [0, apply(indexOf, text, [':'])]), []);
             if (scheme !== 'stun' && scheme !== 'stuns' && scheme !== 'turn' && scheme !== 'turns') fail('SyntaxError', `'${text}' is no server`);
             const passesOn = begins(scheme, 'turn');
             if (passesOn && (username === undefined || credential === undefined)) fail('InvalidAccessError', 'a TURN server needs username and credential');
             if (servers.length < MAX_SERVERS) listPush(servers, [text, passesOn ? `${username}` : '', passesOn ? `${credential}` : '']);
           }
-          const entry = { urls: list };
+          const entry = { __proto__: null, urls: list };
           if (username !== undefined) entry.username = `${username}`;
           if (credential !== undefined) entry.credential = `${credential}`;
           listPush(shownServers, entry);
@@ -616,11 +616,12 @@
     };
     const begin = (p) => { p.chain[0](); };
     const wrongState = (p) => fail('InvalidStateError', `not in the state '${p.signaling}'`);
+    const firstStream = (l) => l.streams.length ? l.streams[0] : undefined;
     // Whether the other side has to hear something new.
     const isNeeded = (p) => {
       if (p.restarts || p.wantsData && !p.hasData) return true;
       for (const l of each(p.lines)) {
-        if (l.stopped ? l.said !== null && l.said !== 'stopped' : l.said !== l.direction || l.saidStreams !== l.streams[0]) return true;
+        if (l.stopped ? l.said !== null && l.said !== 'stopped' : l.said !== l.direction || l.saidStreams !== firstStream(l)) return true;
       }
       return false;
     };
@@ -636,7 +637,7 @@
       const lines = listFilter(p.lines, (l) => l.mid !== null || !l.stopped), numbers = [restart || p.restarts, p.wantsData || p.hasData, lines.length], texts = [];
       for (const l of each(lines)) addLine(numbers, texts, l, p.fresh.has(l) ? '' : l.mid ?? '', sends(l.direction), receives(l.direction));
       ask(p, OFFER, numbers, texts, (made) => {
-        p.offer = { type: 'offer', sdp: made[0], lines: listMap(lines, (l, i) => ({ l, mid: made[i + 1], direction: l.direction, stream: l.streams[0] })) };
+        p.offer = { type: 'offer', sdp: made[0], lines: listMap(lines, (l, i) => ({ l, mid: made[i + 1], direction: l.direction, stream: firstStream(l) })) };
         done({ type: 'offer', sdp: made[0] });
       }, failed);
     };
@@ -700,7 +701,7 @@
       if (isOffer ? p.signaling !== 'stable' && p.signaling !== 'have-local-offer' : p.signaling !== 'have-remote-offer') wrongState(p);
       const set = () => {
         // A text that script has changed is what it sees, but nothing else follows from that.
-        const d = { type, sdp: sdp === '' ? (isOffer ? p.offer : p.answer).sdp : sdp };
+        const d = { __proto__: null, type, sdp: sdp === '' ? (isOffer ? p.offer : p.answer).sdp : sdp };
         if (isOffer) {
           p.pendingLocal = d;
           for (const { l, mid, direction, stream } of each(p.offer.lines)) {
@@ -717,7 +718,7 @@
             const l = isOpen(medium) ? byMid(p, medium.mid) : undefined;
             if (l === undefined || l.stopped) continue;
             l.said = l.direction;
-            l.saidStreams = l.streams[0];
+            l.saidStreams = firstStream(l);
             l.current = directionOf(sends(l.direction) && medium.receives, receives(l.direction) && medium.sends);
             wire(l);
           }
@@ -734,13 +735,13 @@
     // Whether a description takes several qualities of a medium.
     const takesLayers = (sdp, mid) => {
       let isIt = false, takes = false;
-      for (const line of each(sdp.split('\n'))) {
-        const text = line.trim();
-        if (text.startsWith('m=')) {
+      for (const line of each(apply(split, sdp, ['\n', 65536]))) {
+        const text = apply(trimText, line, []);
+        if (begins(text, 'm=')) {
           if (isIt) return takes;
           takes = false;
         } else if (text === `a=mid:${mid}`) isIt = true;
-        else if (text.startsWith('a=simulcast:') && text.includes('recv')) takes = true;
+        else if (begins(text, 'a=simulcast:') && apply(includes, text, ['recv'])) takes = true;
       }
       return isIt && takes;
     };
@@ -756,7 +757,7 @@
             mid: texts[4 * i], kind: texts[4 * i + 1], streams: texts[4 * i + 2],
           });
         }
-        const d = { type, sdp };
+        const d = { __proto__: null, type, sdp };
         if (isOffer) {
           // An offer of this side gives way.
           forget(p);
@@ -769,7 +770,7 @@
             let best = l.limits[0];
             for (const e of each(l.limits)) if ((e.scaleResolutionDownBy ?? 1) < (best.scaleResolutionDownBy ?? 1)) best = e;
             const { rid, ...one } = best;
-            l.limits = [one];
+            l.limits = [setPrototypeOf(one, null)];
           }
           agree(p, p.pendingLocal, d);
         }
@@ -795,7 +796,7 @@
     class RTCPeerConnection extends EventTarget {
       constructor(configuration) {
         super();
-        peers.set(this, {
+        peers.set(this, { __proto__: null,
           object: this, id: 0, lost: false, settings: settingsOf(configuration), signaling: 'stable', ice: 'new', state: 'new', gathering: 'new',
           local: null, remote: null, pendingLocal: null, pendingRemote: null, offer: null, answer: null, told: [], ways: [], fragment: null, mid: null,
           chain: [], asked: null, looking: false, restarts: false, wantsData: false, hasData: false, channels: new Map(), number: 0, opened: 0, ended: 0,
@@ -822,7 +823,7 @@
             if (p.signaling !== 'stable' && p.signaling !== 'have-local-offer') wrongState(p);
             // As older pages ask for it.
             const ask = (kind) => {
-              if (listFilter(p.lines, (l) => l.kind === kind && !l.stopped).length === 0) newLine(p, kind, 'recvonly', null, [], [{ active: true }], false);
+              if (listFilter(p.lines, (l) => l.kind === kind && !l.stopped).length === 0) newLine(p, kind, 'recvonly', null, [], [{ __proto__: null, active: true }], false);
             };
             if (offerToReceiveAudio) ask('audio');
             if (offerToReceiveVideo) ask('video');
@@ -892,7 +893,7 @@
         if (arguments.length === 0) throw new TypeError('a channel needs a label');
         label = `${label}`;
         const { ordered = true, maxPacketLifeTime, maxRetransmits, protocol = '', negotiated = false, id } = dictionary(options, 'the options');
-        const about = {
+        const about = { __proto__: null,
           label, protocol: `${protocol}`, ordered: !!ordered, negotiated: !!negotiated,
           lifetime: maxPacketLifeTime === undefined ? null : short(maxPacketLifeTime, 'maxPacketLifeTime'),
           again: maxRetransmits === undefined ? null : short(maxRetransmits, 'maxRetransmits'),
@@ -925,7 +926,7 @@
           if (one.track === t && !one.stopped) fail('InvalidAccessError', 'the track is there already');
           if (l === undefined && one.track === null && one.kind === kind && !one.stopped && !one.sent) l = one;
         }
-        if (l === undefined) l = newLine(p, kind, 'sendrecv', t, names, [{ active: true }], true);
+        if (l === undefined) l = newLine(p, kind, 'sendrecv', t, names, [{ __proto__: null, active: true }], true);
         else {
           l.track = t;
           l.name = t.name;
@@ -953,7 +954,7 @@
         const { direction = 'sendrecv', streams, sendEncodings } = dictionary(init, 'the settings');
         const names = streams === undefined ? [] : namesOf(pageSequence(streams)), way = wayFor(direction);
         let limits = sendEncodings === undefined ? [] : limitsOf(sendEncodings);
-        if (limits.length === 0 || kind === 'audio') limits = [limits[0] ?? { active: true }];
+        if (limits.length === 0 || kind === 'audio') limits = [limits.length ? limits[0] : { __proto__: null, active: true }];
         if (limits.length > 1) for (const e of each(limits)) if (e.rid === undefined) throw new TypeError('each encoding needs a rid');
         // The best are the last ones.
         if (limits.length > 3) limits.length = 3;
@@ -981,7 +982,7 @@
     const statsOf = (p) => {
       const { promise, resolve } = Promise.withResolvers();
       if (p.counts.length < 100 && p.id !== 0 && lent.callSay(p.id, STATS)) listPush(p.counts, resolve);
-      else resolve(reportOf(p, {}));
+      else resolve(reportOf(p, create(null)));
       return promise;
     };
     // Gives the line back. Whoever waits for numbers gets the last ones.
@@ -991,7 +992,7 @@
         lent.callEnd(p.id);
         open.delete(p.id);
       }
-      for (const resolve of each(p.counts)) resolve(reportOf(p, {}));
+      for (const resolve of each(p.counts)) resolve(reportOf(p, create(null)));
       p.counts = [];
     };
     const become = (p, ice, state) => {
@@ -1076,7 +1077,7 @@
         case 10: return shut(p, numbers[0]);
         case 14: {
           const resolve = listShift(p.counts);
-          resolve?.(reportOf(p, JSON.parse(texts[0])));
+          resolve?.(reportOf(p, setPrototypeOf(JSON.parse(texts[0]), null)));
           return;
         }
         case 16: {

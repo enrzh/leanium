@@ -668,3 +668,16 @@ fn damaged_media_end_a_media_source() {
     assert_eq!(log(&mut js), "updatestart,error,updateend,sourceended,sourceclose,error");
     check(&mut js, &[("[v.error.code, ms.readyState, tried(() => b.appendBuffer(new Uint8Array([7])))].join()", "4,closed,InvalidStateError")]);
 }
+
+#[test]
+fn encoding_does_not_infer_support_from_playback() {
+    let (mut js, _) = player("<audio></audio>");
+    log(&mut js);
+    run(&mut js, r#"
+        const caps = navigator.mediaCapabilities;
+        caps.encodingInfo({ type: 'record', audio: { contentType: 'audio/mp4' } })
+          .then(i => log.push([i.supported, i.smooth, i.powerEfficient].join('/')))
+          .then(() => caps.encodingInfo({ type: 'record' })).catch(e => log.push(e.name));
+    "#);
+    assert!(log(&mut js).ends_with("false/false/false,TypeError"));
+}

@@ -691,3 +691,22 @@ fn page_sequences_use_their_own_iterators() {
         ],
     );
 }
+
+#[test]
+fn synchronous_xhr_settings_and_failure() {
+    let (mut js, _) = page("");
+    let got = run(&mut js, r#"
+        const x = new XMLHttpRequest(), errors = [];
+        const attempt = f => { try { f() } catch (e) { errors.push(e.name) } };
+        x.timeout = 1;
+        attempt(() => x.open('GET', '/', false));
+        x.timeout = 0;
+        x.open('GET', '/', false);
+        attempt(() => x.timeout = 1);
+        attempt(() => x.responseType = 'json');
+        x.onerror = () => errors.push('event');
+        attempt(() => x.send());
+        errors.join() + '/' + x.readyState + '/' + x.status
+    "#);
+    assert_eq!(got, "InvalidAccessError,InvalidAccessError,InvalidAccessError,NetworkError/4/0");
+}

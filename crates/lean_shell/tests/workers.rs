@@ -526,3 +526,51 @@ fn channels_reach_the_pages_of_a_profile() {
         });
     });
 }
+
+#[test]
+fn synchronous_xhr_obeys_cors_and_connect_src() {
+    let html = r#"<script>
+        const get = url => {
+            const x = new XMLHttpRequest(), log = [];
+            x.onreadystatechange = () => log.push(x.readyState);
+            x.onload = () => log.push('load');
+            x.onloadend = () => log.push('end');
+            x.open('GET', url, false);
+            try { x.send() } catch (e) { return e.name }
+            return log.join() + '/' + x.status + '/' + x.responseText + '/' + x.getResponseHeader('x-hidden');
+        };
+        document.title = [get('/ok'), get('http://b.test/ok'), get('http://b.test/no')].join('|');
+    </script>"#;
+    let replies = |url: &str| match url {
+        "a.test/ok" => Some((200, "x-hidden: here".into(), "local".into())),
+        "b.test/ok" => Some((200, "access-control-allow-origin: *\nx-hidden: there".into(), "other".into())),
+        _ => Some((200, String::new(), "secret".into())),
+    };
+    assert_eq!(title(&world("", html, replies).load()), "1,4,load,end/200/local/here|1,4,load,end/200/other/null|NetworkError");
+    let denied = world("content-security-policy: connect-src 'none'", html, replies);
+    assert_eq!(title(&denied.load()), "NetworkError|NetworkError|NetworkError");
+    assert!(!denied.requests().iter().any(|r| r.contains("/ok")));
+}
+
+#[test]
+fn synchronous_xhr_in_a_worker() {
+    let w = world("", &shows("'/w.js'", "{}"), |url| match url {
+        "a.test/w.js" => js(r#"
+            const x = new XMLHttpRequest();
+            x.open('GET', '/data', false);
+            x.responseType = 'json';
+            x.send();
+            const value = x.response.answer;
+            x.open('GET', '/slow', false);
+            x.timeout = 10;
+            try { x.send() } catch (e) { postMessage(value + '/' + e.name) }
+        "#),
+        "a.test/data" => Some((200, String::new(), r#"{"answer":42}"#.into())),
+        "a.test/slow" => {
+            std::thread::sleep(Duration::from_millis(150));
+            js("")
+        }
+        _ => None,
+    });
+    assert_eq!(title(&w.load()), "42/TimeoutError");
+}

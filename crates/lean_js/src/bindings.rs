@@ -3453,7 +3453,8 @@ fn report_error(scope: Scope, args: Args, _rv: Ret) {
     crate::event_loop::report(scope, thrown);
 }
 
-/// `fetch(url, method, headers, body, options)`: returns the request id, or a
+/// With a sixth argument (XHR timeout in milliseconds), returns a filtered
+/// response or an error name directly. Otherwise returns the request id, or a
 /// string saying why the request was not made. `headers` is a flat array of
 /// strings, `body` a byte array or null, `options` an array of mode,
 /// credentials, redirect and cache as numbers, then integrity, referrer
@@ -3553,6 +3554,28 @@ fn start_fetch(scope: Scope, args: Args, mut rv: Ret) {
         body,
         worker: None,
     };
+    if args.get(5).is_uint32() {
+        shared.queues.borrow_mut().fetches.remove(&id);
+        let ms = args.get(5).uint32_value(scope).unwrap_or(0);
+        let timeout = std::time::Duration::from_millis(if ms == 0 { 5000 } else { ms.min(5000).into() });
+        let result = shared.host.borrow_mut().fetch_sync(request, options, timeout);
+        let response = match result {
+            Ok(r) => r,
+            Err(name) => return rv.set(js_name(scope, name).into()),
+        };
+        let flat: Vec<v8::Local<v8::Value>> = response.headers.iter()
+            .flat_map(|(k, v)| [k, v]).map(|s| js_str(scope, s).into()).collect();
+        let Some(bytes) = crate::web::byte_array(scope, response.body) else {
+            return rv.set(js_name(scope, "NetworkError").into());
+        };
+        let values = [
+            v8::Integer::new(scope, response.status.into()).into(),
+            js_str(scope, &response.url).into(),
+            v8::Array::new_with_elements(scope, &flat).into(),
+            bytes.into(),
+        ];
+        return rv.set(v8::Array::new_with_elements(scope, &values).into());
+    }
     let result = shared.host.borrow_mut().fetch_with(request, options);
     match result {
         Ok(()) => rv.set_uint32(id),

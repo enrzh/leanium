@@ -1055,6 +1055,45 @@ struct WorkerHost {
 }
 
 impl WorkerHost {
+    // Only take mail for this request. Dropping each ticket lets the page
+    // send the next piece without running unrelated script on this stack.
+    fn read_xhr(&self, id: u32, end: Instant) -> Result<FetchResponse, &'static str> {
+        const LIMIT: usize = 32 << 20;
+        let mut response = FetchResponse::default();
+        loop {
+            if Instant::now() >= end {
+                return Err("TimeoutError");
+            }
+            let part = self.mail.wait_until(Some(end), |mail| match mail {
+                Mail::Order(Order::Fetched(answer)) if answer.0 == id => {
+                    let (_, result, info, more) = &mut **answer;
+                    if info.is_some_and(|i| matches!(i.kind, ResponseKind::Opaque | ResponseKind::OpaqueRedirect)) {
+                        return Some(Err("NetworkError"));
+                    }
+                    let Ok(head) = result else { return Some(Err("NetworkError")) };
+                    if head.body.len() > LIMIT {
+                        return Some(Err("NetworkError"));
+                    }
+                    response = std::mem::take(head);
+                    Some(Ok(if *more { Piece::Data(Vec::new()) } else { Piece::End(Ok(())) }))
+                }
+                Mail::Order(Order::Piece(own, piece, _)) if *own == id => {
+                    Some(Ok(std::mem::replace(piece, Piece::End(Ok(())))))
+                }
+                _ => None,
+            }).ok_or("TimeoutError")??;
+            match part {
+                Piece::End(result) => return result.map(|()| response).map_err(|_| "NetworkError"),
+                Piece::Data(bytes) => {
+                    if response.body.len().saturating_add(bytes.len()) > LIMIT {
+                        return Err("NetworkError");
+                    }
+                    response.body.extend_from_slice(&bytes);
+                }
+            }
+        }
+    }
+
     fn worker(&self) -> FetchWorker {
         who(self.inside.handle.id(), &self.url)
     }
@@ -1071,6 +1110,17 @@ fn who(id: u32, url: &str) -> FetchWorker {
 }
 
 impl JsHost for WorkerHost {
+    fn fetch_sync(&mut self, request: FetchRequest, options: FetchOptions, timeout: Duration) -> Result<FetchResponse, &'static str> {
+        let id = request.id;
+        self.fetch_with(request, options).map_err(|_| "NetworkError")?;
+        // A loop of synchronous requests is still one turn for the watchdog.
+        let result = self.read_xhr(id, Instant::now() + timeout);
+        if result.is_err() {
+            self.abort_fetch(id);
+        }
+        result
+    }
+
     fn fetch_with(
         &mut self,
         mut request: FetchRequest,

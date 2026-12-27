@@ -9,7 +9,7 @@
     // Tracks that are not over, by number, and those who wait for a list of devices.
     const live = new Map(), asked = new Map();
     const fire = (object, type) => { dispatch(object, new Event(type), true); };
-    const newId = () => the('crypto').randomUUID();
+    const newId = newUuid;
     const denied = (why) => new DOMException(why, 'NotAllowedError');
     // The most that a camera is asked for.
     const MOST = { width: 1920, height: 1080, frameRate: 30 };
@@ -37,7 +37,7 @@
       if (typeof given !== 'object' && typeof given !== 'function' || given === null) throw new TypeError('the constraints have to be true or an object');
       const part = (v, read) => {
         if (v === undefined || v === null) return undefined;
-        if (typeof v !== 'object' || isArray(v)) return { ideal: read(v) };
+        if (typeof v !== 'object' || isArray(v)) return { __proto__: null, ideal: read(v) };
         const { exact, ideal, min, max } = v, out = create(null);
         if (exact !== undefined) out.exact = read(exact);
         if (ideal !== undefined) out.ideal = read(ideal);
@@ -98,7 +98,7 @@
         ? { echoCancellation: clean, noiseSuppression: clean, autoGainControl: clean, sampleRate: 48000, sampleSize: 16, channelCount: 1, latency: 0.01 }
         : screen ? { width: 0, height: 0, frameRate: rate, aspectRatio: 1, displaySurface: 'monitor', logicalSurface: true, cursor: 'always' }
           : { width, height, frameRate: rate, aspectRatio: width / height };
-      live.set(id, { __proto__: null, id, name: newId(), sound, label: '', settings, wish, state: 'live', enabled: true, muted: false, hint: '', object: null, resolve, reject });
+      live.set(id, { __proto__: null, id, name: newId(), sound, label: '', settings: setPrototypeOf(settings, null), wish, state: 'live', enabled: true, muted: false, hint: '', object: null, resolve, reject });
       return ownPromise(promise);
     };
 
@@ -124,12 +124,12 @@
       set contentHint(v) {
         const t = need(tracks, this);
         v = `${v}`;
-        if (v === '' || (t.sound ? ['speech', 'speech-recognition', 'music'] : ['motion', 'detail', 'text']).includes(v)) t.hint = v;
+        if (v === '' || listIndexOf(t.sound ? ['speech', 'speech-recognition', 'music'] : ['motion', 'detail', 'text'], v) >= 0) t.hint = v;
       }
       clone() {
         const t = need(tracks, this);
         const id = t.state === 'live' ? lent.trackCopy(t.id) : 0;
-        const copy = made({ ...t, id, name: newId(), settings: { ...t.settings }, state: id === 0 ? 'ended' : 'live', object: null });
+        const copy = made({ __proto__: null, ...t, over: undefined, id, name: newId(), settings: { __proto__: null, ...t.settings }, state: id === 0 ? 'ended' : 'live', object: null });
         if (id !== 0 && !t.enabled) lent.trackEnable(id, false);
         return copy.object;
       }
@@ -170,6 +170,7 @@
         t.wish = wish;
       }
     }
+    const cloneTrack = MediaStreamTrack.prototype.clone;
     tag(MediaStreamTrack);
     defineHandlers([MediaStreamTrack.prototype], ['ended', 'mute', 'unmute']);
     const made = (t) => {
@@ -223,7 +224,7 @@
     class MediaStream extends EventTarget {
       constructor(from) {
         super();
-        const s = { object: this, name: newId(), tracks: new Set(), watchers: new Set(), active: false, ended: undefined };
+        const s = { __proto__: null, object: this, name: newId(), tracks: new Set(), watchers: new Set(), active: false, ended: undefined };
         streams.set(this, s);
         if (from === undefined || from === only) return;
         const known = streams.get(from);
@@ -244,7 +245,7 @@
       clone() {
         const copy = new MediaStream();
         const s = need(streams, copy);
-        for (const t of each(need(streams, this).tracks)) put(s, tracks.get(t.object.clone()));
+        for (const t of each(need(streams, this).tracks)) put(s, tracks.get(apply(cloneTrack, t.object, [])));
         return copy;
       }
     }
@@ -289,7 +290,7 @@
       isStream: (object) => streams.has(object),
       nameOf: (object) => streams.get(object)?.name,
       make: (id, sound, label) => made({
-        __proto__: null, id, name: newId(), sound, label, settings: {}, wish: create(null), state: 'live', enabled: true, muted: false, hint: '', object: null,
+        __proto__: null, id, name: newId(), sound, label, settings: create(null), wish: create(null), state: 'live', enabled: true, muted: false, hint: '', object: null,
       }),
       stream(name, list) {
         const stream = new MediaStream();
