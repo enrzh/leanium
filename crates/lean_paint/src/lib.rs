@@ -145,7 +145,7 @@ pub use images::{
 pub use ink::Ink;
 pub use nested::NestedList;
 pub use opened::find_fonts;
-pub use raster::{encode_png, render, render_region, RenderError};
+pub use raster::{encode_png, encode_rgb, render, render_region, RenderError};
 pub use reclaim::{FontReclaim, ImageReclaim};
 pub use scrollbar::Scrollbar;
 pub use shape::{is_letter_end, visual_order, BaseDirection, Glyph, Orientation, ShapeOptions, ShapedRun};

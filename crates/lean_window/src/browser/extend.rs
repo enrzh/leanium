@@ -35,13 +35,15 @@ pub(super) struct State {
     inbox: Inbox,
     /// Requests of pages are looked at for an extension.
     watches: std::cell::Cell<bool>,
+    /// Pictures of pages that extensions wait for.
+    snaps: super::snaps::Snaps,
 }
 
 impl State {
     pub(super) fn new(private: bool) -> State {
         let mut host = Host::new(private);
         host.sense = Some(lean_sys::user_idle);
-        State { host: RefCell::new(host), version: Default::default(), pages: RefCell::default(), inbox: Inbox::default(), watches: Default::default() }
+        State { host: RefCell::new(host), version: Default::default(), pages: RefCell::default(), inbox: Inbox::default(), watches: Default::default(), snaps: Default::default() }
     }
 
     /// The last window goes.
@@ -103,6 +105,10 @@ impl Browser {
         self.tell_tabs(now);
         self.hear_backgrounds(now);
         self.look_at_requests(now);
+        let snaps = std::mem::take(&mut *x.snaps.lock().unwrap_or_else(|e| e.into_inner()));
+        for (ask, picture) in snaps {
+            x.host.borrow_mut().captured(ask, picture);
+        }
         x.host.borrow_mut().tick(now);
         let kept = x.host.borrow_mut().unwritten(now, false);
         self.keep_stored(kept);
@@ -410,6 +416,10 @@ impl Browser {
             Order::Popup { extension, url, tab } => self.open_popup(&extension, &url, tab, now),
             Order::Panel { extension, url, window, tab } if window == self.window => self.open_beside(&extension, &url, tab, now),
             Order::Panel { .. } => {}
+            Order::Capture(snap) => {
+                let to = self.house.extend.snaps.clone();
+                self.capture_page(snap, &to, now);
+            }
             Order::Dismiss(page) => self.dismiss_page(page),
             Order::Go(tab, url) => {
                 if let Some(at) = self.place(tab) {

@@ -104,6 +104,8 @@ pub(super) struct State {
     buttons: Vec<Shown>,
     /// What the host was told.
     told: Vec<Told>,
+    /// They are not drawn for now, see `snaps`.
+    hidden: bool,
 }
 
 impl State {
@@ -142,6 +144,14 @@ impl State {
     #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(super) fn is_plain(&self) -> bool {
         self.is_empty()
+    }
+
+    pub(super) fn hide(&mut self, on: bool) {
+        self.hidden = on;
+    }
+
+    pub(super) fn is_hidden(&self) -> bool {
+        self.hidden
     }
 
     pub(super) fn needs_frame(&self) -> bool {

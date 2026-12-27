@@ -189,6 +189,12 @@
       }
     };
     const hear = (m) => {
+      if (m.do === 'part') {
+        // The beginning of a long text; the rest is the result.
+        const w = waiting.get(m.n);
+        if (w) (w.parts ??= []).push(m.value);
+        return;
+      }
       if (m.do === 'result') {
         const w = waiting.get(m.n);
         waiting.delete(m.n);
@@ -228,6 +234,7 @@
     chrome.tabs = {
       query: method('tabs.query'), get: method('tabs.get'), create: method('tabs.create'), update: method('tabs.update'),
       remove: method('tabs.remove'), reload: method('tabs.reload'), getCurrent: method('tabs.getCurrent'),
+      captureVisibleTab: method('tabs.captureVisibleTab'), MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND: 2,
       sendMessage(tab, message, ...rest) {
         const back = rest.find((r) => typeof r === 'function');
         const options = rest.find((r) => typeof r === 'object' && r !== null) ?? {};

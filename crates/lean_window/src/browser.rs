@@ -86,6 +86,7 @@ mod luggage;
 mod permissions;
 mod pinch;
 mod print;
+mod snaps;
 mod sound;
 mod spelling;
 mod stage;
@@ -4514,6 +4515,10 @@ impl Browser {
                 self.bars_at = draw_bars(&mut self.bars, s, now, window, scroll, scale, |r, c| f.blend_rect(r, at, c));
             }
             _ => f.fill(at, bounds, blank),
+        }
+        if self.panes.is_hidden() {
+            // Only the page is wanted.
+            return gaps;
         }
         self.draw_beside(f);
         self.paint_panes(f);

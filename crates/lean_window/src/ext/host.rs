@@ -67,6 +67,8 @@ pub enum Order {
     Panel { extension: String, url: String, window: u64, tab: Option<u64> },
     /// Such a page closes.
     Dismiss(PageId),
+    /// A picture of the page in front, for [`Host::captured`].
+    Capture(Snap),
     /// It is loaded anew.
     Reload(u64),
     /// Pages that come get these scripts of an extension, besides those of its manifest.
@@ -186,6 +188,8 @@ struct State {
     /// Seconds after which the user is away, and what was last said of that.
     away: Option<f64>,
     presence: &'static str,
+    /// When it has had a picture of a page last.
+    snapped: Option<Instant>,
 }
 
 struct Asked {
@@ -354,6 +358,7 @@ impl Host {
             Order::Dismiss(page) => self.pane(*page).map(|p| p.window),
             Order::Popup { tab, .. } => find(&|t| t.id == *tab),
             Order::Panel { window, .. } => Some(*window),
+            Order::Capture(snap) => Some(snap.window),
             Order::Go(tab, _) | Order::Front(tab) | Order::Close(tab) | Order::Reload(tab) => find(&|t| t.id == *tab),
             Order::Open { .. } => Some(self.window),
             Order::Start(..) | Order::End(_) | Order::Scripts(..) | Order::Give(..) | Order::StartBeside(..) | Order::Notice { .. } | Order::Rules { .. } => None,
@@ -899,6 +904,7 @@ impl Host {
                 self.orders.push_back(Order::Reload(t.id));
                 done
             }
+            "tabs.captureVisibleTab" => self.capture(e, from, tab, args, now),
             "tabs.sendMessage" => {
                 let t = meant(self, args.first())?;
                 let sender = self.sender(e, from.0, url, tab);
@@ -1321,6 +1327,7 @@ fn same_site(a: &str, b: &str) -> bool {
 }
 
 mod panes;
+mod snaps;
 mod requests;
 mod rights;
 mod services;
@@ -1329,6 +1336,7 @@ use requests::Rules;
 use services::Beside;
 mod frames;
 pub use panes::{Button, Pane};
+pub use snaps::Snap;
 use panes::Panels;
 pub use frames::{at, frame_of, top};
 use frames::{is_in, Framed};

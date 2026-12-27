@@ -267,6 +267,22 @@ pub fn encode_png(pixmap: &Pixmap) -> Vec<u8> {
     out
 }
 
+/// Encodes opaque pixels of three bytes: as JPEG with this quality from 1 to 100, or as PNG.
+/// `None` if the size does not fit.
+pub fn encode_rgb(pixels: &[u8], width: u32, height: u32, quality: Option<u8>) -> Option<Vec<u8>> {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    if width == 0 || height == 0 || pixels.len() as u64 != u64::from(width) * u64::from(height) * 3 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let done = match quality {
+        Some(q) => JpegEncoder::new_with_quality(&mut out, q.clamp(1, 100)).write_image(pixels, width, height, ExtendedColorType::Rgb8),
+        None => PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive).write_image(pixels, width, height, ExtendedColorType::Rgb8),
+    };
+    done.ok().map(|()| out)
+}
+
 /// State to return to when an opacity group ends.
 enum Layer {
     /// The group was painted straight onto the parent with this outer alpha.

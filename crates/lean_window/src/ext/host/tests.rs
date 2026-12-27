@@ -156,6 +156,41 @@ fn a_button_has_a_page_below_it_or_beside_the_tabs() {
 }
 
 #[test]
+fn a_picture_of_a_page_needs_a_click_or_the_right_for_it() {
+    let mut s = set(&extension("snap", ALL));
+    // The site of a script is no right for a picture, and neither is "tabs".
+    assert!(s.call("tabs.captureVisibleTab", "").1.contains("permission is required"));
+    let click = Item { extension: X.into(), id: None, label: String::new() };
+    s.h.choose(&click, 5, &Under::default(), s.now);
+    s.h.take_orders(|_| true);
+    let (orders, said) = s.call("tabs.captureVisibleTab", r#"1,{"format":"png"}"#);
+    let [Order::Capture(snap)] = &orders[..] else { panic!("{orders:?}") };
+    assert_eq!((snap.window, snap.tab, snap.url.as_str(), snap.quality, said.as_str()), (1, 5, "https://a.test/x", None, ""));
+    let ask = snap.ask;
+    assert!(s.call("tabs.captureVisibleTab", "").1.contains("quota"));
+    // It comes in parts.
+    s.h.captured(ask, Some("a".repeat(1_200_000)));
+    let sent = s.sent();
+    assert!(sent.len() == 3 && sent.iter().all(|(p, t)| *p == 99 && t.len() < MAX_TEXT) && sent[2].1.contains("result"));
+    s.h.captured(ask, Some("again".into()));
+    assert!(s.sent().is_empty());
+    s.now += Duration::from_secs(1);
+    assert!(s.call("tabs.captureVisibleTab", "7").1.contains("No window"));
+    let ask = match &s.call("tabs.captureVisibleTab", "null").0[..] { [Order::Capture(snap)] => (snap.quality, snap.ask), all => panic!("{all:?}") };
+    assert_eq!(ask.0, Some(92));
+    s.h.captured(ask.1, None);
+    assert!(s.sent()[0].1.contains("Failed to capture"));
+
+    // Another tab in front is not lent; the right for a host is only for that.
+    let tab = |id, page, url: &str, active| Tab { id, window: 1, pages: [page, 0], url: url.into(), active, ..Tab::default() };
+    let mut s = set(&extension("snap-host", r#","host_permissions":["https://b.test/*"]"#));
+    assert!(s.call("tabs.captureVisibleTab", "").1.contains("permission is required"));
+    s.h.set_tabs(1, true, vec![tab(5, 50, "https://a.test/x", false), tab(6, 60, "https://b.test/", true)], s.now);
+    s.h.take_orders(|_| true);
+    assert!(matches!(&s.call("tabs.captureVisibleTab", "").0[..], [Order::Capture(snap)] if snap.tab == 6));
+}
+
+#[test]
 fn a_picture_is_a_file_of_the_extension() {
     let of = |text: &str| panes::picture_of(&Json::parse(text).unwrap());
     assert_eq!(of(r#"{"16":"a.png","128":"c.png","48":"b.png"}"#).as_deref(), Some("b.png"));
