@@ -7,9 +7,11 @@ use std::time::{Duration, Instant};
 use crate::place::version_of;
 use crate::Version;
 
-/// The programs of the app, the window first. They belong together: all are there, and all are
-/// signed by the same team.
-pub const PROGRAMS: [&str; 5] = ["leanium-window", "leanium-watch", "leanium-page", "leanium-decode", "leanium-gpu"];
+/// The programs of the app and where they are in its `Contents`, the window first, as
+/// `tools/make-app` lays them out. They belong together: all are there, and all are signed by
+/// the same team.
+pub const PROGRAMS: [&str; 5] =
+    ["MacOS/leanium-window", "MacOS/leanium-watch", "MacOS/leanium-page", "Helpers/leanium-decode", "MacOS/leanium-gpu"];
 const IDENTIFIER: &str = "de.aiity.leanium";
 /// All that the system checks of an app may take so long. Whoever waits for a swap waits
 /// longer than that.
@@ -54,7 +56,7 @@ pub fn check(app: &Path, version: Version, team: &str) -> Result<(), String> {
     // The team gets into the text of the requirement.
     let good = crate::is_team(team)
         && is_signed(app, &requirement(team, Some(IDENTIFIER)), until)
-        && PROGRAMS.iter().all(|p| is_signed(&app.join("Contents/MacOS").join(p), &requirement(team, None), until));
+        && PROGRAMS.iter().all(|p| is_signed(&app.join("Contents").join(p), &requirement(team, None), until));
     good.then_some(()).ok_or_else(|| "The new version is not signed by the makers of Leanium".into())
 }
 
@@ -64,7 +66,7 @@ pub fn check(app: &Path, version: Version, team: &str) -> Result<(), String> {
 ///
 /// What is wrong with it.
 pub fn is_whole(app: &Path, version: Version) -> Result<(), String> {
-    let has = |p: &&str| std::fs::symlink_metadata(app.join("Contents/MacOS").join(p)).is_ok_and(|m| m.is_file());
+    let has = |p: &&str| std::fs::symlink_metadata(app.join("Contents").join(p)).is_ok_and(|m| m.is_file());
     if !PROGRAMS.iter().all(|p| has(&p)) {
         return Err("The new version is not complete".into());
     }
@@ -101,6 +103,12 @@ mod tests {
         assert!(check(&app, version, "ABCDE12345").is_err());
         assert!(check(&app, version, "\" or true").is_err());
         assert!(is_whole(&app, Version([0, 0, 3])).is_err());
+        // The decoder is not where the others are.
+        let (right, wrong) = (app.join("Contents/Helpers/leanium-decode"), app.join("Contents/MacOS/leanium-decode"));
+        std::fs::rename(&right, &wrong).unwrap();
+        assert!(is_whole(&app, version).is_err());
+        std::fs::rename(&wrong, &right).unwrap();
+        assert_eq!(is_whole(&app, version), Ok(()));
         // One program too few, or a link in its place.
         let page = app.join("Contents/MacOS/leanium-page");
         std::fs::remove_file(&page).unwrap();

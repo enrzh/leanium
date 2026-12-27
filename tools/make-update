@@ -15,6 +15,8 @@ See UPDATES.md.
 import argparse
 import gzip
 import hashlib
+import importlib.machinery
+import importlib.util
 import io
 import os
 import plistlib
@@ -28,7 +30,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 IDENTIFIER = "de.aiity.leanium"
-PROGRAMS = ["leanium-window", "leanium-watch", "leanium-page", "leanium-decode", "leanium-gpu"]
+
+
+def places():
+    """Each program of the app and its path in it, as make-app lays them out."""
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("make_app", str(ROOT / "tools/make-app"))
+    make_app = importlib.util.module_from_spec(importlib.util.spec_from_loader("make_app", loader))
+    loader.exec_module(make_app)
+    return {name: Path("Contents") / make_app.APART.get(name, "MacOS") / name for name in make_app.PROGRAMS}
+
+
+PROGRAMS = places()
 SYSTEMS = {"arm64": "macos-arm64", "x86_64": "macos-x86_64"}
 LIST = "updates.list"
 MOST = 1 << 30
@@ -63,8 +76,8 @@ def look_at(app, unsigned):
     if info.get("CFBundleIdentifier") != IDENTIFIER:
         stop(f"{app} is not Leanium")
     systems = None
-    for name in PROGRAMS:
-        code, archs = output("lipo", "-archs", app / "Contents/MacOS" / name)
+    for name, place in PROGRAMS.items():
+        code, archs = output("lipo", "-archs", app / place)
         archs = set(archs.split())
         if code or not archs <= set(SYSTEMS):
             stop(f"{name} of {app} is missing or no program")
@@ -89,7 +102,7 @@ def check(app):
     if code:
         stop(f"{app} is not signed with a Developer ID:\n{says}")
     teams = set()
-    for path in [app] + [app / "Contents/MacOS" / name for name in PROGRAMS]:
+    for path in [app] + [app / place for place in PROGRAMS.values()]:
         _, says = output("codesign", "--display", "--verbose=4", path)
         if not re.search(r"flags=0x[0-9a-f]+\([^)]*\bruntime\b", says):
             stop(f"{path} is not hardened (codesign --options runtime)")

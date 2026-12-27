@@ -70,8 +70,8 @@ mod real {
     }
 
     fn make(at: &Path, version: Version) {
-        let programs = at.join("Contents/MacOS");
-        std::fs::create_dir_all(&programs).unwrap();
+        let programs = at.join("Contents");
+        ["MacOS", "Helpers"].iter().for_each(|f| std::fs::create_dir_all(programs.join(f)).unwrap());
         let info = format!("<plist><dict><key>CFBundleShortVersionString</key><string>{version}</string></dict></plist>");
         std::fs::write(at.join("Contents/Info.plist"), info).unwrap();
         for p in PROGRAMS {
@@ -106,10 +106,31 @@ mod real {
         }
     }
 
+    /// What the tools of a release make is what the updater takes.
+    fn release(dir: &Path) {
+        let (bin, out) = (dir.join("bin"), dir.join("out"));
+        std::fs::create_dir_all(&bin).unwrap();
+        for p in PROGRAMS {
+            std::fs::copy(std::env::current_exe().unwrap(), bin.join(Path::new(p).file_name().unwrap())).unwrap();
+        }
+        let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools");
+        let made = Command::new(tools.join("make-app")).arg(&out).arg("--bin").arg(&bin).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let app = out.join("Leanium.app");
+        assert_eq!(is_whole(&app, version_of(&app).unwrap()), Ok(()));
+        let mut update = Command::new(tools.join("make-update"));
+        update.arg(&app).args(["--address", "https://updates.invalid/", "--dry-run", "--unsigned"]);
+        let made = update.output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        assert!(String::from_utf8_lossy(&made.stdout).contains("\napp "));
+    }
+
     pub fn test() {
         let dir: PathBuf = std::env::temp_dir().join(format!("lean_update-programs-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let dir = dir.canonicalize().unwrap();
+
+        release(&dir.join("release"));
 
         // The process that was started is the new version in the end, with what it was given.
         let (app, room) = installed(&dir.join("good"));

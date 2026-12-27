@@ -121,16 +121,16 @@ fn plist(version: Version) -> String {
 
 /// The archive of an app whose programs say which version they are of.
 pub fn app_archive(version: Version) -> Vec<u8> {
-    let start = Tar::default().folder(ROOT).folder("Leanium.app/Contents").folder("Leanium.app/Contents/MacOS");
+    let start = Tar::default().folder(ROOT).folder("Leanium.app/Contents").folder("Leanium.app/Contents/MacOS").folder("Leanium.app/Contents/Helpers");
     let tar = start.file("Leanium.app/Contents/Info.plist", 0o644, plist(version).as_bytes());
-    let all = PROGRAMS.iter().fold(tar, |t, p| t.file(&format!("Leanium.app/Contents/MacOS/{p}"), 0o755, version.to_string().as_bytes()));
+    let all = PROGRAMS.iter().fold(tar, |t, p| t.file(&format!("Leanium.app/Contents/{p}"), 0o755, version.to_string().as_bytes()));
     pack(&all.end())
 }
 
 /// The same on the disk. Returns where the window is.
 pub fn make_app(at: &Path, version: Version) -> PathBuf {
-    let programs = at.join("Contents/MacOS");
-    std::fs::create_dir_all(&programs).unwrap();
+    let programs = at.join("Contents");
+    ["MacOS", "Helpers"].iter().for_each(|f| std::fs::create_dir_all(programs.join(f)).unwrap());
     std::fs::write(at.join("Contents/Info.plist"), plist(version)).unwrap();
     PROGRAMS.iter().for_each(|p| std::fs::write(programs.join(p), version.to_string()).unwrap());
     programs.join(PROGRAMS[0])
@@ -138,7 +138,7 @@ pub fn make_app(at: &Path, version: Version) -> PathBuf {
 
 /// The version that all programs of an app say they are of.
 pub fn version_of(app: &Path) -> Version {
-    let all: Vec<String> = PROGRAMS.iter().map(|p| std::fs::read_to_string(app.join("Contents/MacOS").join(p)).unwrap()).collect();
+    let all: Vec<String> = PROGRAMS.iter().map(|p| std::fs::read_to_string(app.join("Contents").join(p)).unwrap()).collect();
     assert!(all.iter().all(|v| *v == all[0]), "{all:?}");
     Version::parse(&all[0]).unwrap()
 }
