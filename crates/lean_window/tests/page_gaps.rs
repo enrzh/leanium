@@ -341,3 +341,19 @@ fn a_process_without_a_page_ends() {
     // One that was given up before it ran has not signed, so there may be fewer than three.
     t.until("the end of all of them", |_| !started().iter().any(|id| runs(id)));
 }
+
+/// The fence of the process closes what the system would say of both.
+#[test]
+fn a_page_knows_the_time_zone_and_which_films_are_played() {
+    use lean_sys::video::{decodes, Codec};
+    let mut t = Bench::html(
+        r#"<title>x</title><script>
+const plays = type => document.createElement('video').canPlayType(type) !== '';
+document.title = ['is', Intl.DateTimeFormat().resolvedOptions().timeZone, plays('video/webm; codecs="vp9"'), plays('video/mp4; codecs="av01.0.05M.08"')].join(' ');
+</script>"#,
+    );
+    let zone = lean_sys::time_zone().unwrap_or("UTC".into());
+    let wanted = format!("is {zone} {} {}", decodes(Codec::Vp9), decodes(Codec::Av1));
+    t.go("/");
+    t.until(&wanted, |t| t.b.title() == wanted);
+}

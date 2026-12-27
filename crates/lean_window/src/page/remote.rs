@@ -238,7 +238,10 @@ pub(super) fn start_program(program: &PageProgram, instance: u32, wanted: impl F
     let (said, errors) = std::io::pipe().map_err(told)?;
     let flag = program.webgl.then_some("--webgl");
     let args: Vec<&str> = flag.into_iter().chain(program.languages.iter().map(String::as_str)).collect();
-    let (helper, socket) = Helper::start(&path, &args, Some(errors.as_fd())).map_err(told)?;
+    // Behind its fence it cannot look itself. Script may know it in any case.
+    let zone = lean_sys::time_zone();
+    let zone: Vec<_> = zone.iter().map(|name| ("TZ", name.as_str())).collect();
+    let (helper, socket) = Helper::start_with(&path, &args, &zone, Some(errors.as_fd())).map_err(told)?;
     // Else the pipe would not end with the process.
     drop(errors);
     let thread = std::thread::Builder::new().name("page errors".into()).stack_size(64 << 10);

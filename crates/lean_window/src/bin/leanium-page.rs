@@ -403,6 +403,8 @@ fn client() -> Client {
 /// Runs a service worker until the browser ends this process. The worker asks for nothing
 /// here: its requests are reports.
 fn work(first: Piece, port: &Port, messages: &Messages) -> Result<(), String> {
+    // It shows no text, and behind the fence the system does not answer.
+    lean_paint::ask_through(|_, _| None);
     let line = port.clone();
     far::connect(move |about, message| send(&line, about, message).is_ok());
     let says = port.clone();

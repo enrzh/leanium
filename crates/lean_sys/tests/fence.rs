@@ -12,6 +12,23 @@ fn says(name: &CStr) -> bool {
     done == 0 && length > 0
 }
 
+unsafe extern "C" {
+    static bootstrap_port: u32;
+    fn bootstrap_look_up(port: u32, name: *const std::ffi::c_char, service: *mut u32) -> i32;
+}
+
+/// Whether this process may talk to a service of the system.
+fn finds(service: &CStr) -> bool {
+    let mut port = 0;
+    // SAFETY: the port is that of every process, the name ends with 0, and the other port is
+    // written. It is given back when the process ends.
+    unsafe { bootstrap_look_up(bootstrap_port, service.as_ptr(), &mut port) == 0 }
+}
+
+fn opens(path: &str) -> bool {
+    std::fs::File::open(path).is_ok()
+}
+
 #[test]
 fn a_page_does_not_know_which_machine_it_is_on() {
     const SECRET: [&CStr; 5] = [c"kern.hostname", c"kern.boottime", c"kern.uuid", c"kern.osversion", c"hw.model"];
@@ -25,7 +42,25 @@ fn a_page_does_not_know_which_machine_it_is_on() {
         done == 0 && length > 0
     };
     assert!(others());
+    // What a page needs no more, one by one.
+    const CLOSED: [&str; 7] = ["/", "/dev/null", "/dev/random", "/usr/lib/dyld", "/usr/share/locale", "/System/Library/LaunchDaemons", "/System/Library/Frameworks"];
+    const OPEN: [&str; 5] = ["/dev/urandom", "/System/Library/Fonts/Helvetica.ttc", "/Library/Fonts", "/System/Library/Video", "/System/Library/CoreServices/SystemVersion.plist"];
+    assert!(CLOSED.iter().chain(&OPEN).all(|path| opens(path)));
+    assert!(finds(c"com.apple.fonts") && std::fs::read_link("/etc/localtime").is_ok());
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let there = server.local_addr().unwrap();
+    assert!(std::net::TcpStream::connect(there).is_ok());
     lean_sys::confine_page().unwrap();
+    for path in CLOSED {
+        assert!(!opens(path), "{path}");
+    }
+    for path in OPEN {
+        assert!(opens(path), "{path}");
+    }
+    assert!(!finds(c"com.apple.fonts") && std::fs::read_link("/etc/localtime").is_err());
+    assert!(std::net::TcpStream::connect(there).is_err());
+    assert!(std::process::Command::new("/usr/bin/true").status().is_err());
+    assert!(lean_sys::memory().footprint_bytes.is_some());
     for name in SECRET {
         assert!(!says(name), "{name:?}");
     }

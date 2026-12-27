@@ -34,9 +34,20 @@ pub enum Decodes {
     Papers,
 }
 
-/// Fences in the process of a page: it may read the fonts and libraries of the
-/// system, talk to the font service and make machine code. No other file, no
-/// network, no other program.
+/// Fences in the process of a page: it may read what the table says and make machine code. No
+/// other file, no service of the system, no network, no other program.
+///
+/// | file                                 | for                                              |
+/// |--------------------------------------|--------------------------------------------------|
+/// | `/dev/urandom`                       | V8, for its random numbers                       |
+/// | the folders of fonts                 | text. Those that the system fetches later are in a folder with a number |
+/// | `/System/Library/Video`              | `lean_sys::video::decodes`: whether there is hardware for AV1 and VP9 |
+/// | `SystemVersion.plist`                | `lean_sys::aac::decodes_vorbis`                  |
+///
+/// The libraries of the system come from the shared cache, for which no file is opened. The
+/// font service is asked by the browser, see `lean_paint::ask_through`, and the time zone is in
+/// `TZ`, see [`time_zone`](crate::time_zone). Tried on macOS 27.2 with a build whose page
+/// program had only this text exchanged.
 ///
 /// `Ok` only if the fence is up, which is tried by doing what it forbids. After
 /// an error the process must end.
@@ -66,22 +77,20 @@ pub enum Decodes {
 /// `sysctl -aN`, and so on. `lean_js/examples/fence.rs` has the same list.
 #[cfg(target_os = "macos")]
 pub fn confine_page() -> io::Result<()> {
-    // As the probe has it, without the fonts of the user: a helper has no HOME.
+    // As the probe has it. No fonts of the user: a helper has no HOME.
     confine(
         c"(version 1)
 (deny default)
-(allow process-info* (target self))
 (allow signal (target self))
 (allow sysctl-read
   (sysctl-name \"hw.pagesize\") (sysctl-name \"hw.pagesize_compat\") (sysctl-name \"hw.ncpu\") (sysctl-name \"hw.memsize\")
   (sysctl-name-prefix \"hw.optional.arm.\"))
-(allow file-read*
-  (literal \"/\") (literal \"/dev/null\") (literal \"/dev/random\") (literal \"/dev/urandom\")
-  (subpath \"/System/Library\") (subpath \"/usr/lib\") (subpath \"/usr/share\")
-  (subpath \"/private/var/db/timezone\")
-  (subpath \"/Library/Fonts\"))
-(allow file-map-executable (subpath \"/System/Library\") (subpath \"/usr/lib\"))
-(allow mach-lookup (global-name \"com.apple.fonts\") (global-name \"com.apple.FontObjectsServer\"))
+(allow file-read-data file-read-metadata
+  (literal \"/dev/urandom\") (literal \"/System/Library/CoreServices/SystemVersion.plist\")
+  (subpath \"/System/Library/Video\")
+  (subpath \"/System/Library/Fonts\") (subpath \"/Library/Fonts\")
+  (literal \"/System/Library/AssetsV2\")
+  (regex #\"^/System/Library/AssetsV2/com_apple_MobileAsset_Font[0-9]+(/|$)\"))
 (allow dynamic-code-generation)
 ",
     )
