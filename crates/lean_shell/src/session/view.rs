@@ -1035,6 +1035,11 @@ impl JsHost for LiveHost {
         self.ask(dom, |p| p.bounds(node))
     }
 
+    fn flat_rect(&mut self, dom: &DomView, node: NodeId) -> Option<[f64; 4]> {
+        self.reveal(dom, node);
+        self.ask(dom, |p| p.flat(node))
+    }
+
     fn focus_changed(&mut self, dom: &DomView, element: Option<NodeId>) {
         let v = &mut *self.view.borrow_mut();
         v.focus(dom.document, element);

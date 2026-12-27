@@ -594,6 +594,19 @@ fn sizes_are_told_without_zoom() {
 }
 
 #[test]
+fn offsets_know_nothing_of_transforms() {
+    let html = "<body style='margin:0'><div id=w style='position:relative;display:flex;width:100px;transform:translateX(7px) scale(2)'>\
+        <div id=a style='width:100px;height:10px;flex-shrink:0;position:relative'></div>\
+        <div id=b style='width:100px;height:10px;flex-shrink:0;position:relative;transform:translate3d(-100px,5px,0) scale(.5)'><span id=c>x</span></div></div>\
+        <div style='overflow:auto;height:50px;position:relative;transform:rotate(90deg)' id=s><p style='margin:20px 0 300px'><i id=i>y</i></div><script>0</script>";
+    with(html, |p| {
+        assert_eq!(p.eval("[a.offsetLeft, b.offsetLeft, b.offsetTop, b.offsetWidth, c.offsetLeft, w.offsetLeft].join()"), "0,100,0,100,0,0");
+        assert_eq!(p.eval("[b.getBoundingClientRect().width, c.offsetWidth * 1 === Math.round(c.getBoundingClientRect().width)].join()"), "100,true");
+        assert_eq!(p.eval("const t = i.offsetTop; s.scrollTop = 15; [t === i.offsetTop, t >= 20 && t < 24].join()"), "true,true");
+    });
+}
+
+#[test]
 fn drawings_follow_variables_in_attributes() {
     let html = "<style>:root{--c:#f00}</style><p>x</p><svg id=s width=20 height=20><rect width=20 height=20 fill='var(--c)'/></svg><script>0</script>";
     with(html, |p| {

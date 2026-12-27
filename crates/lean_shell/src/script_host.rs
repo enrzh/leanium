@@ -1823,6 +1823,10 @@ impl JsHost for ShellHost {
         self.ask(view, |p| p.bounds(node))
     }
 
+    fn flat_rect(&mut self, view: &DomView, node: NodeId) -> Option<[f64; 4]> {
+        self.ask(view, |p| p.flat(node))
+    }
+
     fn range_rects(&mut self, view: &DomView, range: &lean_dom::StaticRange) -> Option<Vec<[f64; 4]>> {
         self.ask(view, |p| Some(p.range_rects(range)))
     }

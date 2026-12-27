@@ -176,6 +176,10 @@ impl JsHost for Relay {
         self.0.borrow_mut().layout_rect(view, node)
     }
 
+    fn flat_rect(&mut self, view: &DomView, node: NodeId) -> Option<[f64; 4]> {
+        self.0.borrow_mut().flat_rect(view, node)
+    }
+
     fn is_skipped(&mut self, view: &DomView, node: NodeId) -> bool {
         self.0.borrow_mut().is_skipped(view, node)
     }

@@ -892,7 +892,7 @@ fn offset(scope: Scope, args: Args, mut rv: Ret) {
     let value = ask(scope, |host, view| {
         let doc = view.document;
         let own = host
-            .layout_rect(view, node)
+            .flat_rect(view, node)
             .filter(|_| body_of(doc) != Some(node))?[axis];
         let page = |host: &mut dyn JsHost| host.scroll_box(view, None).map_or(0.0, |b| b.offset[axis]);
         let parent = offset_parent_of(host, view, node);
@@ -920,7 +920,7 @@ fn offset(scope: Scope, args: Args, mut rv: Ret) {
         {
             return Some(own + scrolled + page(host));
         }
-        let edge = host.layout_rect(view, parent)?[axis]
+        let edge = host.flat_rect(view, parent)?[axis]
             + host.scroll_frame(view, Some(parent)).map_or(0.0, |b| b.client[axis]);
         Some(own + scrolled - edge)
     });
@@ -941,7 +941,7 @@ fn offset_size(scope: Scope, args: Args, mut rv: Ret) {
     let size = ask(scope, |host, view| match host.element_layout(view, node).filter(boxed) {
         Some(b) if content => b.content[2 + axis],
         Some(b) => b.border_size[if b.vertical { 1 - axis } else { axis }],
-        None => host.layout_rect(view, node).map_or(0.0, |r| r[2 + axis]),
+        None => host.flat_rect(view, node).map_or(0.0, |r| r[2 + axis]),
     });
     let zoom = ask(scope, |host, view| host.zoom(view, node));
     rv.set_int32((size / zoom).round() as i32);

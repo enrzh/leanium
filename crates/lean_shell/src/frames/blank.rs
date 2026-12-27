@@ -213,6 +213,10 @@ impl JsHost for Blank {
         self.shell()?.layout_rect(view, node)
     }
 
+    fn flat_rect(&mut self, view: &DomView, node: NodeId) -> Option<[f64; 4]> {
+        self.shell()?.flat_rect(view, node)
+    }
+
     fn is_skipped(&mut self, view: &DomView, node: NodeId) -> bool {
         self.shell().is_some_and(|s| s.is_skipped(view, node))
     }

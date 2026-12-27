@@ -100,12 +100,26 @@ fn into_view(how: ScrollAlign, (from, to): (f32, f32), size: f32, offset: f32) -
 impl Places<'_> {
     /// The border box in the window, with transforms.
     fn rect(&self, node: NodeId) -> Option<Rect> {
+        self.rect_with(node, true)
+    }
+
+    /// See [`JsHost::flat_rect`](lean_js::JsHost::flat_rect).
+    pub fn flat(&self, node: NodeId) -> Option<[f64; 4]> {
+        let r = self.rect_with(node, false)?;
+        Some([r.x, r.y, r.width, r.height].map(f64::from))
+    }
+
+    fn rect_with(&self, node: NodeId, turned: bool) -> Option<Rect> {
         let index = &mut *self.index.borrow_mut();
         let r = self.layout.element_rect(self.doc, self.styles, self.fonts, node, index)?;
-        let r = self.layout.transformed(node, r, index);
+        let r = if turned { self.layout.transformed(node, r, index) } else { r };
         let (mut dx, mut dy) = (0.0, 0.0);
         let fixed = carriers(self.doc, self.styles, node, |n, _| {
             if let Some(p) = self.scrolls.get(&n) {
+                if !turned {
+                    (dx, dy) = (dx + p.x, dy + p.y);
+                    return true;
+                }
                 // What is scrolled in a box is moved the way that the box is turned.
                 let mut at = |x, y| self.layout.transformed(n, Rect::new(x, y, 0.0, 0.0), index);
                 let (from, to) = (at(p.x, p.y), at(0.0, 0.0));

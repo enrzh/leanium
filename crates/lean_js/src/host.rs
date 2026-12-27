@@ -877,6 +877,12 @@ pub trait JsHost {
         None
     }
 
+    /// Like [`layout_rect`](JsHost::layout_rect), but where layout has put the
+    /// element: `offsetLeft` and its like know nothing of transforms.
+    fn flat_rect(&mut self, view: &DomView, node: NodeId) -> Option<[f64; 4]> {
+        self.layout_rect(view, node)
+    }
+
     /// Whether what the node is in is left out as it is far away
     /// (`content-visibility: auto`), for `checkVisibility`. Asking does not lay
     /// it out. The default leaves nothing out.
