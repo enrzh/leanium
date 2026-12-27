@@ -161,6 +161,8 @@ pub(crate) struct Ask<'a> {
     pub ahead: Ahead,
     /// Service workers may answer.
     pub served: bool,
+    /// The number that the browser knows the page by that it is to be, or zero.
+    pub page: u64,
 }
 
 /// The body of a document whose head is here. Dropping it ends the request.
@@ -189,7 +191,7 @@ impl Incoming {
         let (frame, cancel, ahead) = (ask.frame.cloned(), ask.cancel, ask.ahead);
         let framed = frame.is_some();
         let (theirs_to_end, saves, flow) = (cancel.clone(), ask.saves, Arc::<Flow>::default());
-        let served = ask.served;
+        let (served, page) = (ask.served, ask.page);
         let (max_bytes, mut until, their_flow) = (ask.max_bytes, Instant::now() + ask.timeout, flow.clone());
         let thread = threads::start("document", move || {
             let send = |m| {
@@ -218,7 +220,7 @@ impl Incoming {
                     }
                 }
             };
-            let mut end = fetch_document(&client, &url, initiator.as_ref(), frame.as_ref(), post.as_ref(), limits, saves, &theirs_to_end, &ahead, served, &mut sink);
+            let mut end = fetch_document(&client, &url, initiator.as_ref(), frame.as_ref(), post.as_ref(), limits, saves, &theirs_to_end, &ahead, served, page, &mut sink);
             if let Some(why) = refused {
                 end = Err(why);
             }

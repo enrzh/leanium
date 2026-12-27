@@ -574,3 +574,54 @@ fn rules_go_to_the_blocker_and_are_kept() {
     later.set_extensions(vec![e], s.now, |_| Some(kept.clone()));
     assert!(later.take_orders(|_| true).iter().any(|o| matches!(o, Order::Rules { files, rules, .. } if files == &["two.json"] && rules.len() == 1)), "{kept}");
 }
+
+#[test]
+fn a_server_is_told_a_name_by_who_may() {
+    use lean_net::{Challenge, LoginFor};
+    let hosts = r#""host_permissions":["https://a.test/*","https://c.test/*"]"#;
+    let ask = |s: &mut Set, by: &str, url: &str, refused| {
+        let (reply, came) = std::sync::mpsc::channel();
+        let request = LoginFor { number: 4, page: 50, by: by.into(), kind: "image" };
+        s.h.asks_login(LoginAsk { challenge: Challenge { request, url: url.into(), method: "GET".into(), realm: "r".into(), refused }, reply }, s.now, 0.0);
+        (s.sent(), came)
+    };
+    // The right to look is not enough.
+    let mut s = set(&extension("looks", &format!(r#","permissions":["webRequest"],{hosts}"#)));
+    s.back(r#"{"do":"listen","name":"webRequest.onAuthRequired"}"#);
+    let (sent, came) = ask(&mut s, "https://a.test/x", "https://c.test/p", 0);
+    assert!(sent.is_empty() && came.recv().is_err());
+
+    let mut s = set(&extension("knows", &format!(r#","permissions":["webRequest","webRequestAuthProvider"],{hosts}"#)));
+    s.back(r#"{"do":"listen","name":"webRequest.onAuthRequired"}"#);
+    // Neither for a site that it may not see, nor on one.
+    for (by, url) in [("https://a.test/x", "https://b.test/"), ("https://b.test/", "https://a.test/")] {
+        let (sent, came) = ask(&mut s, by, url, 0);
+        assert!(sent.is_empty() && came.recv().is_err());
+    }
+    let (sent, came) = ask(&mut s, "https://a.test/x", "https://c.test:8443/p", 0);
+    let m = Json::parse(&sent[0].1).unwrap();
+    let n = m.get("n").and_then(Json::number).unwrap();
+    let details = m.get("value").unwrap().write();
+    for part in [r#""requestId":"4""#, r#""realm":"r""#, r#""isProxy":false"#, r#""challenger":{"host":"c.test","port":8443}"#, r#""tabId":5"#] {
+        assert!(details.contains(part), "{details}");
+    }
+    // The page cannot answer, only the extension.
+    let answer = format!(r#"{{"do":"login","n":{n},"value":{{"authCredentials":{{"username":"u","password":"p"}}}}}}"#);
+    s.page(&answer);
+    assert!(came.try_recv().is_err());
+    s.back(&answer);
+    assert_eq!(came.recv().unwrap(), ("u".to_owned(), "p".to_owned()));
+    // It is not asked again, unless that was wrong.
+    let (sent, came) = ask(&mut s, "", "https://c.test:8443/q", 0);
+    assert!(sent.is_empty() && came.recv().is_ok());
+    let (sent, came) = ask(&mut s, "", "https://c.test:8443/q", 1);
+    let n = Json::parse(&sent[0].1).unwrap().get("n").and_then(Json::number).unwrap();
+    s.back(&format!(r#"{{"do":"login","n":{n},"value":{{"cancel":true}}}}"#));
+    assert!(came.recv().is_err());
+    // Nobody waits for ever.
+    let (sent, came) = ask(&mut s, "", "https://c.test/", 0);
+    assert_eq!(sent.len(), 1);
+    s.now += Duration::from_secs(21);
+    s.h.tick(s.now);
+    assert!(came.recv().is_err());
+}

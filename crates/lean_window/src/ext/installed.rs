@@ -11,8 +11,8 @@ use super::manifest::{file_name, is_locale, translate, ContentScript, Manifest, 
 use super::pattern::{fits, Pattern};
 
 /// The permissions that there is something for.
-pub const WORKS: [&str; 16] = [
-    "webRequest", "declarativeNetRequest",
+pub const WORKS: [&str; 17] = [
+    "webRequest", "webRequestAuthProvider", "declarativeNetRequest",
     "storage", "unlimitedStorage", "tabs", "activeTab", "scripting", "alarms", "contextMenus", "webNavigation",
     "idle", "notifications", "offscreen", "sidePanel", "clipboardRead", "clipboardWrite",
 ];
@@ -113,6 +113,18 @@ impl Extension {
     /// Whether it has this interface.
     pub fn has(&self, permission: &str) -> bool {
         self.manifest.permissions.iter().chain(&self.granted).any(|p| p == permission)
+    }
+
+    /// Whether it may know of a request to `url` that the document at `by` makes: only with the
+    /// right to both. `by` is empty for the document of a tab.
+    pub fn sees_request(&self, url: &str, by: &str) -> bool {
+        let sees = |url: &str| self.may_see(url) || owner(url) == Some(&self.id);
+        self.has("webRequest") && sees(url) && (by.is_empty() || sees(by))
+    }
+
+    /// Whether it may say a name and a password for one.
+    pub fn answers_logins(&self, url: &str, by: &str) -> bool {
+        self.has("webRequestAuthProvider") && self.sees_request(url, by)
     }
 
     /// Whether it may ask the user for this, an interface or a pattern for sites.

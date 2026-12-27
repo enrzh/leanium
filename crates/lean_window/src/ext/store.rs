@@ -6,13 +6,15 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
-use lean_net::{OwnAnswer, Profile};
+use lean_net::{Challenge, OwnAnswer, Profile};
 use lean_shell::blocker::Sight;
 use lean_shell::session::World;
 use lean_update::package;
 
+use super::host::LoginAsk;
 use super::installed::{is_id, joined, owner, Extension, ZONE};
 use super::json::Json;
 use super::manifest::{ContentScript, Manifest, Place};
@@ -27,6 +29,8 @@ const MAX_LIST: usize = 1 << 20;
 const MAX_STORED: usize = 160 << 20;
 /// Requests that wait to be told. The first ones go.
 const MAX_SEEN: usize = 2000;
+/// Requests that wait for a name and a password.
+const MAX_LOGINS: usize = 100;
 /// Most extensions.
 const MOST: usize = 50;
 /// The folder in the profile for the copies.
@@ -53,6 +57,8 @@ pub struct Extensions {
     on: AtomicU64,
     /// Requests that nobody has been told of yet, in ordinary windows and in private ones.
     seen: Mutex<[VecDeque<Sight>; 2]>,
+    /// The same for servers that want a name and a password.
+    logins: Mutex<[Vec<LoginAsk>; 2]>,
     languages: Vec<String>,
 }
 
@@ -235,6 +241,38 @@ impl Extensions {
     /// What was seen since the last time.
     pub fn take_seen(&self, private: bool) -> VecDeque<Sight> {
         std::mem::take(&mut self.seen.lock().unwrap_or_else(PoisonError::into_inner)[usize::from(private)])
+    }
+
+    /// The name and the password that an extension knows for a server. The thread of the request
+    /// waits here; `wake` has the one of the windows look for the question.
+    pub fn login(&self, asked: &Challenge, private: bool, wait: Duration, over: &dyn Fn() -> bool, wake: &dyn Fn()) -> Option<(String, String)> {
+        if !self.in_use(private).iter().any(|e| e.answers_logins(&asked.url, &asked.request.by)) {
+            return None;
+        }
+        let (reply, came) = mpsc::channel();
+        {
+            let mut all = self.logins.lock().unwrap_or_else(PoisonError::into_inner);
+            let all = &mut all[usize::from(private)];
+            if all.len() >= MAX_LOGINS {
+                return None;
+            }
+            all.push(LoginAsk { challenge: asked.clone(), reply });
+        }
+        wake();
+        let until = Instant::now() + wait;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match came.recv_timeout(left.min(Duration::from_millis(100))) {
+                Ok(answer) => return Some(answer),
+                Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() && !over() => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// Those that have been asked since the last time.
+    pub fn take_logins(&self, private: bool) -> Vec<LoginAsk> {
+        std::mem::take(&mut self.logins.lock().unwrap_or_else(PoisonError::into_inner)[usize::from(private)])
     }
 
     /// Where that page is, as the browser has loaded it.
@@ -497,6 +535,7 @@ fn says(permissions: &[String], sites: Option<Vec<String>>) -> Vec<String> {
             "clipboardRead" => Some("read what you have copied, at any time".into()),
             "clipboardWrite" => Some("change what you have copied, at any time".into()),
             "webRequest" => Some("see what the pages of its sites load".into()),
+            "webRequestAuthProvider" => Some("sign in to its sites when they ask for a name and a password".into()),
             "declarativeNetRequest" => Some("keep pages from loading what it does not want".into()),
             "idle" => Some("know whether you are using the computer".into()),
             "storage" => Some("keep data of its own in the profile".into()),

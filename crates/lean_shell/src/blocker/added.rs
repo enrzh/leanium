@@ -6,7 +6,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
-use lean_net::Profile;
+use lean_net::{LoginFor, Profile};
 use lean_style::Url;
 
 use super::{rule, Asked, Blocker, Kind, Table, Tally};
@@ -121,15 +121,6 @@ impl Blocker {
         }
         self.watch.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
-
-    /// Tells of a document that a tab was led to; that is only known when it is there. `status` is
-    /// `None` if it did not come.
-    pub fn tell_of_page(&self, page: u64, url: &str, method: &str, status: Option<u16>) {
-        let Some(watch) = self.watch().filter(|_| url.starts_with("http")) else { return };
-        let sight = Sight { number: next(), page, by: String::new(), url: url.to_owned(), kind: "document", method: method.to_owned(), step: Step::Begins };
-        watch(sight.clone());
-        watch(Sight { step: status.map_or(Step::Fails, Step::Ends), ..sight });
-    }
 }
 
 fn next() -> u64 {
@@ -142,10 +133,14 @@ fn next() -> u64 {
 pub(crate) struct Seen(Option<(Watch, Sight)>);
 
 impl Seen {
+    /// The document of the page with this number is asked for. Without one nobody is told.
+    pub(crate) fn begin_page(profile: &Profile, page: u64, url: &Url, method: &str) -> Seen {
+        let sight = |url: &Url| Sight { number: next(), page, by: String::new(), url: url.to_string(), kind: "document", method: method.to_owned(), step: Step::Begins };
+        if page == 0 { Seen(None) } else { Seen::tell(profile, url, sight) }
+    }
+
     pub(crate) fn begin(profile: &Profile, page: &Tally, by: &Url, url: &Url, kind: Kind, method: &str) -> Seen {
-        let watch = profile.known_companion::<Blocker>().and_then(|b| b.watch());
-        let Some(watch) = watch.filter(|_| matches!(url.scheme(), "http" | "https")) else { return Seen(None) };
-        let sight = Sight {
+        Seen::tell(profile, url, |url| Sight {
             number: next(),
             page: page.page.load(Ordering::Relaxed),
             by: by.to_string(),
@@ -153,9 +148,20 @@ impl Seen {
             kind: name_of(kind),
             method: method.to_ascii_uppercase(),
             step: Step::Begins,
-        };
+        })
+    }
+
+    fn tell(profile: &Profile, url: &Url, sight: impl FnOnce(&Url) -> Sight) -> Seen {
+        let watch = profile.known_companion::<Blocker>().and_then(|b| b.watch());
+        let Some(watch) = watch.filter(|_| matches!(url.scheme(), "http" | "https")) else { return Seen(None) };
+        let sight = sight(url);
         watch(sight.clone());
         Seen(Some((watch, sight)))
+    }
+
+    /// For a server that wants a name and a password: only who looks at the request may know them.
+    pub(crate) fn login(&self) -> Option<LoginFor> {
+        self.0.as_ref().map(|(_, s)| LoginFor { number: s.number, page: s.page, by: s.by.clone(), kind: s.kind })
     }
 
     pub(crate) fn leads(&mut self, to: &Url, status: u16) {
@@ -233,5 +239,23 @@ mod tests {
         let steps: Vec<_> = all.iter().map(|s| s.step.clone()).collect();
         assert_eq!(steps, [Step::Begins, Step::Leads("https://b.test/y".into(), 302), Step::Ends(200), Step::Begins, Step::Fails]);
         assert!(all.iter().all(|s| s.page == 7 && s.method == "POST" && s.kind == "xmlhttprequest") && all[2].url.ends_with("/y") && all[0].number == all[2].number);
+    }
+
+    #[test]
+    fn the_document_of_a_tab_is_seen_with_its_page() {
+        let profile = Profile::ephemeral();
+        let all = Arc::new(Mutex::new(Vec::new()));
+        let own = all.clone();
+        Blocker::of(&profile).set_watch(Some(Arc::new(move |s: Sight| own.lock().unwrap().push(s))));
+        // It is of no tab, or not from the web.
+        assert!(Seen::begin_page(&profile, 0, &url("https://a.test/"), "GET").0.is_none());
+        assert!(Seen::begin_page(&profile, 7, &url("about:blank"), "GET").0.is_none());
+        let mut seen = Seen::begin_page(&profile, 7, &url("https://a.test/"), "GET");
+        let login = seen.login().unwrap();
+        seen.ends(404);
+        assert!(seen.login().is_none());
+        let all = std::mem::take(&mut *all.lock().unwrap());
+        assert!(all.len() == 2 && all[1].step == Step::Ends(404) && all.iter().all(|s| s.page == 7 && s.kind == "document" && s.by.is_empty()));
+        assert_eq!((login.number, login.page, login.kind), (all[0].number, 7, "document"));
     }
 }

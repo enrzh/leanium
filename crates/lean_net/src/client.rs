@@ -22,6 +22,7 @@ use crate::decode::{read_chunks, read_pages, wrap_decoders, Between, SNIFF};
 use crate::mime::{parse_content_type, sniff_mime};
 use crate::conn::literal_space;
 use crate::doh::{Doh, DohConfig};
+use crate::login::{self, Challenge, LoginFor, OwnLogins};
 use crate::proxy::ProxyConfig;
 use crate::upload::UploadBody;
 use crate::timing::{Marks, Recorder, ResourceTiming, Timer};
@@ -267,6 +268,8 @@ pub struct ClientConfig {
     pub own_lends: Option<OwnLends>,
     /// What they add to the documents of frames, see [`OwnWorlds`].
     pub own_worlds: Option<OwnWorlds>,
+    /// Who is asked for the name and the password that a server wants, see [`OwnLogins`].
+    pub own_logins: Option<OwnLogins>,
 }
 
 /// The type and the bytes of what is at an address of an own host, and its policies if they are
@@ -335,6 +338,7 @@ impl Default for ClientConfig {
             own_reach: None,
             own_lends: None,
             own_worlds: None,
+            own_logins: None,
         }
     }
 }
@@ -390,6 +394,8 @@ pub struct Request {
     pub cancel: Option<CancelHandle>,
     /// Told about `103 Early Hints` while the final response is still being prepared. See [`EarlyHints`].
     pub early_hints: Option<EarlyHints>,
+    /// The server may be told a name and a password, if [`ClientConfig::own_logins`] knows them.
+    pub login: Option<LoginFor>,
     /// What the request is for; sent as an RFC 9218 `priority` header on HTTP/2. Default: nothing sent.
     pub priority: Priority,
 }
@@ -476,6 +482,7 @@ impl Request {
             idle_timeout: IdleTimeout::Default,
             cancel: None,
             early_hints: None,
+            login: None,
             priority: Priority::Default,
         }
     }
@@ -1585,6 +1592,27 @@ impl Client {
         cookie_view(req).get(&self.config.cookie_jar, url)
     }
 
+    /// What `Authorization` has to say for a server that has refused a request without it, if
+    /// somebody here knows that. Waits for the answer, but not until it is too late to use it.
+    #[allow(clippy::too_many_arguments)]
+    fn login_for(&self, req: &Request, url: &Url, method: &str, body: HopBody<'_>, head: &Response, refused: u32, deadline: Option<Instant>) -> Option<String> {
+        let (request, asked) = (req.login.as_ref()?, self.config.own_logins.as_ref()?);
+        // Not what a proxy wants (407), and nothing for a request that has its own, or that is to
+        // go without all that says who the user is. What was streamed cannot be sent again.
+        let own = refused == 0 && req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+        if head.status != 401 || own || refused >= login::MAX_TRIES || req.cookies == RequestCookies::Omit || matches!(body, HopBody::Stream(_)) {
+            return None;
+        }
+        let realm = login::basic_realm(head)?;
+        let left = deadline.map_or(login::MAX_WAIT, |d| d.saturating_duration_since(Instant::now()).saturating_sub(Duration::from_secs(1)));
+        let mut at = url.clone();
+        at.set_fragment(None);
+        let (_, _) = (at.set_username(""), at.set_password(None));
+        let challenge = Challenge { request: request.clone(), url: at.into(), method: method.to_owned(), realm, refused };
+        let came = (asked.0)(&challenge, left.min(login::MAX_WAIT), &crate::ctl::cancelled)?;
+        login::authorization(&came)
+    }
+
     fn fetch_http(&self, req: &Request, start: Url, limit: usize, sink: &mut Sink<'_>, timer: &mut Timer) -> Result<Fetched, NetError> {
         // HSTS: a known host is never contacted over plain http (also the cache key is the https one).
         let upgraded = self.profile.hsts_upgrade(&start);
@@ -1688,6 +1716,8 @@ impl Client {
         let mut visited: HashMap<String, u8> = HashMap::new();
         let mut wire_bytes = 0u64;
         let mut protocol;
+        // How often a name and a password were sent.
+        let mut logins = 0;
 
         loop {
             let hop_timeout = match deadline {
@@ -1799,9 +1829,17 @@ impl Client {
                     continue;
                 }
             }
+            if let Some(value) = self.login_for(req, &url, &method, body, &hop.head, logins, deadline) {
+                logins += 1;
+                // It goes no further than to this origin, see above.
+                headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+                headers.push(("Authorization".into(), value));
+                stale = None;
+                continue;
+            }
             // Final response. What the caches may take is decided by its head.
             let allow_sc = self.config.cache_set_cookie_responses;
-            let policy = if cacheable_req && mode.stores() && status == 200 { policy_with(&hop.head.headers, SystemTime::now(), allow_sc) } else { None };
+            let policy = if cacheable_req && logins == 0 && mode.stores() && status == 200 { policy_with(&hop.head.headers, SystemTime::now(), allow_sc) } else { None };
             let room = policy.map_or(0, |_| (if req.disk_cache { self.profile.disk_limit(hop.space) } else { 0 }).max(self.config.cache_budget_bytes / 2));
             // The body is kept for the cache (what fits `room`) and for the caller when it wants the
             // pages (`sink.keep`). It is sized from `Content-Length` (only for a body that is not

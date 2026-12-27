@@ -123,6 +123,7 @@ impl PageLoader {
             cache_mode: opts.cache_mode,
             ahead: ahead.clone(),
             served: false,
+            page: 0,
         };
         let (head, mut incoming) = Incoming::open(&self.client, ask).map_err(failed)?;
         if head.is_file {

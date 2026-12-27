@@ -264,6 +264,8 @@ pub struct Host {
     looked: Option<Instant>,
     last: u64,
     orders: VecDeque<Order>,
+    /// Servers that want a name and a password.
+    logins: Logins,
     private: bool,
 }
 
@@ -629,6 +631,11 @@ impl Host {
                 }
             }
             "ready" => self.beside_ready_if(&e.id, page),
+            "login" if own => {
+                if let Some(n) = n.filter(|n| *n >= 0.0) {
+                    self.login_said(&e.id, n as u64, m.get("value"), now);
+                }
+            }
             "listen" if name.len() <= 100 => {
                 let known = if is_back {
                     self.states.get_mut(&e.id).map(|s| &mut s.heeds)
@@ -1266,6 +1273,7 @@ impl Host {
     /// Rings the alarms that are due, and lets pages in the background sleep.
     pub fn tick(&mut self, now: Instant) {
         self.look_for_user(now);
+        self.logins.tick(now);
         let late: Vec<String> = self.states.iter().filter(|(_, s)| s.beside.until().is_some_and(|at| at <= now)).map(|(id, _)| id.clone()).collect();
         late.iter().for_each(|id| self.end_beside(id, "the document did not come"));
         for e in self.extensions.clone() {
@@ -1286,7 +1294,7 @@ impl Host {
                 Back::Starting(page, since) if now.saturating_duration_since(since) >= BEGINS => Some(page),
                 _ => None,
             };
-            let busy = |p: PageId| self.ports.values().any(|o| o.from == p || o.to.contains(&p)) || self.asked.values().any(|a| a.left.contains(&p));
+            let busy = |p: PageId| self.ports.values().any(|o| o.from == p || o.to.contains(&p)) || self.asked.values().any(|a| a.left.contains(&p)) || self.logins.waits_for(&e.id);
             match end {
                 Some(page) if matches!(s.back, Back::Awake(..)) && busy(page) => s.back = Back::Awake(page, now),
                 Some(page) => {
@@ -1326,6 +1334,7 @@ fn same_site(a: &str, b: &str) -> bool {
     a[..start(a)] == b[..start(b)]
 }
 
+mod logins;
 mod panes;
 mod snaps;
 mod requests;
@@ -1336,6 +1345,8 @@ use requests::Rules;
 use services::Beside;
 mod frames;
 pub use panes::{Button, Pane};
+pub use logins::LoginAsk;
+use logins::Logins;
 pub use snaps::Snap;
 use panes::Panels;
 pub use frames::{at, frame_of, top};

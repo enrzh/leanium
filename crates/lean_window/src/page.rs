@@ -37,7 +37,7 @@ use lean_paint::{DeviceRect, DisplayList, RasterAssets, Rect};
 use lean_shell::session::{
     Arrived, Cancel, Command, FormValue, Hold, MouseKind, Navigation, Overlay, PageSession, Reply, SessionMemory, SessionOptions, Update,
 };
-use lean_shell::blocker::{Blocker, Tally};
+use lean_shell::blocker::Tally;
 use lean_shell::dialogs::{Answer, Dialogs, Question};
 use lean_shell::download::Offer;
 use lean_shell::security::{Permission, PermissionAsk};
@@ -570,6 +570,8 @@ fn fetch(shared: &Shared, to: &Navigation, storage: TabStorage, viewport: Viewpo
     options.painted_is_told = true;
     options.load.tab = storage;
     options.load.dialogs = dialogs.clone();
+    // Extensions that look at requests hear of this one, too.
+    options.load.page = post.id;
     let own = shared.home().store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).page(to);
     let special = own.or_else(|| pages::builtin(&to.url)).map(Navigation::to);
     match Arrived::ask(&shared.client, special.as_ref().unwrap_or(to), options.clone(), CancelHandle::new()) {
@@ -619,10 +621,6 @@ fn run(
         return;
     }
     arrived.judge().tally().set_page(post.id);
-    if !failed && shared.extensions.is_used() {
-        let method = if to.post.is_some() { "POST" } else { "GET" };
-        Blocker::of(shared.client.profile()).tell_of_page(post.id, arrived.url(), method, Some(200));
-    }
     let asks_as = arrived.judge().asks_as(&PermissionAsk::Notifications);
     arrived.set_notifications(asks_as.map_or(Permission::Denied, |origin| shared.notifications(&origin)));
     let world = Some(arrived.url().to_owned()).filter(|_| !failed).and_then(|url| shared.extensions.world(post.id, &url, shared.home.is_some()));

@@ -45,6 +45,11 @@ fn files_of(e: &Extension) -> Vec<(String, bool, String)> {
     all.iter().take(100).filter_map(read).collect()
 }
 
+/// The beginning of an address, up to its path.
+pub(super) fn origin_of(url: &str) -> &str {
+    url.match_indices('/').nth(2).map_or(url, |(at, _)| &url[..at])
+}
+
 impl Host {
     // ----- rules -----
 
@@ -134,8 +139,8 @@ impl Host {
         self.states.iter().any(|(id, s)| s.heeds.iter().any(is_one) && has(id)) || self.heeds.iter().any(|((_, id), names)| names.iter().any(is_one) && has(id))
     }
 
-    /// A page has asked for something. Only extensions that may see both sides hear of it.
-    pub fn saw(&mut self, sight: &Sight, now: Instant, ms: f64) {
+    /// What extensions are told of a request in any case.
+    pub(super) fn told_of(&self, sight: &Sight, ms: f64) -> Vec<(&'static str, Json)> {
         let tab = self.tabs.iter().find(|t| sight.page != 0 && t.pages.contains(&sight.page)).cloned();
         let frame = self.frames_of(sight.page).into_iter().find(|f| !sight.by.is_empty() && self.frames.get(f).is_some_and(|f| f.url == sight.by));
         let is_page = tab.as_ref().is_some_and(|t| t.url == sight.by) || frame.is_none();
@@ -156,9 +161,14 @@ impl Host {
             ("timeStamp", Json::Number(ms)),
         ];
         if !sight.by.is_empty() {
-            let origin = sight.by.match_indices('/').nth(2).map_or(sight.by.as_str(), |(at, _)| &sight.by[..at]);
-            told.push(("initiator", text(origin)));
+            told.push(("initiator", text(origin_of(&sight.by))));
         }
+        told
+    }
+
+    /// A page has asked for something. Only extensions that may see both sides hear of it.
+    pub fn saw(&mut self, sight: &Sight, now: Instant, ms: f64) {
+        let mut told = self.told_of(sight, ms);
         let names: &[&str] = match &sight.step {
             Step::Begins => &EVENTS[..1],
             Step::Leads(to, status) => {
@@ -176,8 +186,7 @@ impl Host {
         };
         let told = object(told);
         for e in self.extensions.clone() {
-            let sees = |url: &str| e.may_see(url) || owner(url) == Some(&e.id);
-            if !e.has("webRequest") || !sees(&sight.url) || !sight.by.is_empty() && !sees(&sight.by) {
+            if !e.sees_request(&sight.url, &sight.by) {
                 continue;
             }
             for name in names {

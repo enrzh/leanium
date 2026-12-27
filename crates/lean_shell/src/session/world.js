@@ -162,10 +162,22 @@
       i18n: { getMessage: message, getUILanguage: () => locale.replace(/_/g, '-'), getAcceptLanguages: (back) => { const all = [locale.replace(/_/g, '-')]; if (typeof back === 'function') back(all); return Promise.resolve(all); } },
       extension: { getURL: runtime.getURL, inIncognitoContext: config.private === true },
     };
+    const logins = new Map();
     if (config.own === true) {
       const rights = new Set([...config.manifest.permissions ?? [], ...config.granted ?? []]);
-      assignOwn(chrome, runtime, { method, event, rights, config, send, makePort, call });
+      assignOwn(chrome, runtime, { method, event, rights, config, send, makePort, call, logins });
     }
+    // The first who knows a name and a password counts, or who says that there is none.
+    const login = (n, details) => {
+      const asked = [...logins.values()].map(async (f) => {
+        const { authCredentials: a, cancel } = (await f(details)) ?? {};
+        if (cancel === true) return { cancel };
+        if (a === undefined || a === null) throw undefined;
+        return { authCredentials: { username: String(a.username), password: String(a.password) } };
+      });
+      for (const one of asked) one.catch((e) => { if (e !== undefined) log(String(e?.stack ?? e)); });
+      Promise.any(asked).then((value) => send({ do: 'login', n, value }), () => send({ do: 'login', n }));
+    };
     // An answer to a message may come later: from a promise, or through the
     // function that the listener has got.
     const answer = (n, args) => {
@@ -211,13 +223,15 @@
         if (p !== undefined) fire(p.own.said, [m.value, p.port]);
       } else if (m.do === 'close') {
         ports.get(m.port)?.end();
+      } else if (m.do === 'login') {
+        login(m.n, m.value);
       }
     };
     return { chrome, hear };
   };
 
   // What only the pages of the extension itself have.
-  const assignOwn = function (chrome, runtime, { method, event, rights, send, makePort, config }) {
+  const assignOwn = function (chrome, runtime, { method, event, rights, send, makePort, config, logins }) {
     const none = () => event('none');
     let ports = 0;
     Object.assign(runtime, {
@@ -313,16 +327,18 @@
         const place = host === '*' ? '[^/]+' : host.startsWith('*.') ? '([^/]+\\.)?' + plain(host.slice(2)) : plain(host);
         return new RegExp('^' + (scheme === '*' ? '(https?|wss?)' : scheme) + '://' + place + (host.includes(':') ? '' : '(:\\d+)?') + plain(path).replace(/\*/g, '.*') + '$');
       };
+      const chosen = ({ urls = ['<all_urls>'], types, tabId } = {}) => {
+        const patterns = urls.map(pattern);
+        return (d) => (types === undefined || types.includes(d.type)) && (tabId === undefined || tabId === -1 || tabId === d.tabId) && patterns.some((p) => p.test(d.url));
+      };
       const requests = (name) => {
         const all = event('webRequest.' + name);
         const own = new Map();
         return {
-          addListener(f, { urls = ['<all_urls>'], types, tabId } = {}, extra = []) {
+          addListener(f, filter, extra = []) {
             if (extra.includes('blocking')) throw new Error('You do not have permission to use blocking webRequest listeners.');
-            const patterns = urls.map(pattern);
-            const heard = (d) => {
-              if ((types === undefined || types.includes(d.type)) && (tabId === undefined || tabId === -1 || tabId === d.tabId) && patterns.some((p) => p.test(d.url))) f(d);
-            };
+            const fits = chosen(filter);
+            const heard = (d) => { if (fits(d)) f(d); };
             all.removeListener(own.get(f));
             own.set(f, heard);
             all.addListener(heard);
@@ -333,7 +349,26 @@
       };
       chrome.webRequest = { MAX_HANDLER_BEHAVIOR_CHANGED_CALLS_PER_10_MINUTES: 20, handlerBehaviorChanged: quiet };
       for (const name of ['onBeforeRequest', 'onBeforeRedirect', 'onResponseStarted', 'onCompleted', 'onErrorOccurred']) chrome.webRequest[name] = requests(name);
-      for (const name of ['onBeforeSendHeaders', 'onSendHeaders', 'onHeadersReceived', 'onAuthRequired']) chrome.webRequest[name] = none();
+      for (const name of ['onBeforeSendHeaders', 'onSendHeaders', 'onHeadersReceived']) chrome.webRequest[name] = none();
+      // A server wants a name and a password. The browser waits for all who listen, but not for ever.
+      const all = event('webRequest.onAuthRequired');
+      chrome.webRequest.onAuthRequired = {
+        addListener(f, filter, extra = []) {
+          const later = extra.includes('asyncBlocking');
+          const says = later || extra.includes('blocking');
+          if (says && !has('webRequestAuthProvider')) throw new Error('You do not have permission to use blocking webRequest listeners. The permission webRequestAuthProvider is needed.');
+          const fits = chosen(filter);
+          all.addListener(f);
+          logins.set(f, (d) => {
+            if (!fits(d)) return undefined;
+            if (later) return new Promise((done) => { f(d, done); });
+            const said = f(d);
+            return says ? said : undefined;
+          });
+        },
+        removeListener(f) { all.removeListener(f); logins.delete(f); },
+        hasListener: (f) => logins.has(f), hasListeners: () => logins.size > 0,
+      };
     }
     if (has('declarativeNetRequest')) {
       chrome.declarativeNetRequest = {

@@ -830,6 +830,7 @@ impl Arrived {
             cache_mode: load.cache_mode,
             ahead: ahead.clone(),
             served: load.scripts.enabled,
+            page: load.page,
         };
         let (head, mut incoming) = Incoming::open(client, ask).map_err(failed)?;
         if head.is_file {

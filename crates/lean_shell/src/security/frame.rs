@@ -17,7 +17,7 @@ use lean_net::{AddressPolicy, AddressSpace, Client, CookieContext, CookiePartiti
 use lean_style::Url;
 
 use super::csp::{CspSubject, CspUse, Policy};
-use crate::blocker::Kind;
+use crate::blocker::{Kind, Seen};
 use super::fullscreen::Grants;
 use super::navigate::Confinement;
 use super::origin::{is_trustworthy, Origin};
@@ -283,6 +283,11 @@ impl Embedding {
             ref all => !all.iter().any(|o| matches!(*o, "deny" | "sameorigin" | "allowall")),
         };
         if ok { Ok(()) } else { refused("it does not want to be shown there (X-Frame-Options)".into()) }
+    }
+
+    /// Tells an extension that looks at requests of this one.
+    pub(super) fn begin_request(&self, profile: &Profile, url: &Url, method: &str) -> Seen {
+        self.by.begin_request(profile, url, Kind::Frame, method)
     }
 
     /// Fills in what the request may contact, and cookies and cache if the

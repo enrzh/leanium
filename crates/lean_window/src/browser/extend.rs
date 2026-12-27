@@ -158,6 +158,9 @@ impl Browser {
         for sight in self.shared.extensions.take_seen(private) {
             x.host.borrow_mut().saw(&sight, now, millis());
         }
+        for ask in self.shared.extensions.take_logins(private) {
+            x.host.borrow_mut().asks_login(ask, now, millis());
+        }
     }
 
     /// Has the blocker take the rules of an extension. There may be many, so another thread reads them.

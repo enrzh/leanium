@@ -650,6 +650,7 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
         req.body.clone_from(&body);
         req.body_stream = upload.as_ref().map(Upload::body);
         req.redirects = RedirectMode::Manual;
+        req.login = seen.login();
         req.cookies = match (include, cross_site) {
             (false, _) => RequestCookies::Omit,
             (true, false) => RequestCookies::Send(CookieContext::SameSite),
