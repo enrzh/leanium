@@ -140,7 +140,6 @@ impl Host {
 
     /// `runtime.getContexts`: the documents of an extension.
     pub(super) fn contexts(&self, e: &Extension, info: &Json) -> Json {
-        let name_of = |url: &str| file_name(url.strip_prefix(&e.address("")).unwrap_or_default());
         let mut all: Vec<(&str, String, Option<&Tab>, u32)> = Vec::new();
         if let Some(s) = self.states.get(&e.id) {
             if matches!(s.back, Back::Starting(..) | Back::Awake(..)) {
@@ -149,18 +148,10 @@ impl Host {
             all.extend(s.beside.address().map(|url| ("OFFSCREEN_DOCUMENT", url.to_owned(), None, 0)));
         }
         for t in self.tabs.iter().filter(|t| owner(&t.url) == Some(&e.id)) {
-            let name = name_of(&t.url);
-            let is = |page: &Option<String>| page.is_some() && *page == name;
-            let kind = if self.popups.contains(&t.id) {
-                "TAB"
-            } else if is(&self.panel_of(e)) {
-                "SIDE_PANEL"
-            } else if is(&self.popup_of(e)) {
-                "POPUP"
-            } else {
-                "TAB"
-            };
-            all.push((kind, t.url.clone(), Some(t), 0));
+            all.push(("TAB", t.url.clone(), Some(t), 0));
+        }
+        for p in self.panes.iter().filter(|p| p.extension == e.id) {
+            all.push((if p.is_beside { "SIDE_PANEL" } else { "POPUP" }, p.url.clone(), None, 0));
         }
         for (document, f) in self.frames.iter().filter(|(_, f)| owner(&f.url) == Some(&e.id)) {
             all.push(("TAB", f.url.clone(), self.tabs.iter().find(|t| t.pages.contains(&top(*document))), frame_of(*document)));
@@ -190,41 +181,5 @@ impl Host {
     /// The page of the button, as it is now.
     pub(super) fn popup_of(&self, e: &Extension) -> Option<String> {
         self.states.get(&e.id).and_then(|s| s.popup.clone()).or_else(|| e.manifest.popup.clone()).filter(|p| !p.is_empty())
-    }
-
-    fn panel_of(&self, e: &Extension) -> Option<String> {
-        self.states.get(&e.id).and_then(|s| s.panel.clone()).or_else(|| e.manifest.panel.clone())
-    }
-
-    /// `sidePanel`: there is no place beside the page yet, so it opens as a tab.
-    pub(super) fn panel(&mut self, e: &Extension, name: &str, info: &Json) -> Called {
-        match name {
-            "sidePanel.setOptions" => {
-                if let Some(path) = info.get("path").and_then(Json::text) {
-                    let path = file_name(path).ok_or("this is no file of the extension")?;
-                    if let Some(s) = self.states.get_mut(&e.id) {
-                        s.panel = Some(path);
-                    }
-                }
-                Ok(Came::Now(Json::Null))
-            }
-            "sidePanel.getOptions" => {
-                let path = self.panel_of(e);
-                let mut all = vec![("enabled", Json::Bool(path.is_some()))];
-                all.extend(path.map(|p| ("path", Json::Text(p))));
-                Ok(Came::Now(object(all)))
-            }
-            "sidePanel.open" => {
-                let url = e.address(&self.panel_of(e).ok_or("there is no page for the side panel")?);
-                let same = |t: &&Tab| t.url.split(['?', '#']).next() == Some(url.as_str()) && !self.popups.contains(&t.id);
-                let order = match self.tabs.iter().find(same) {
-                    Some(t) => Order::Front(t.id),
-                    None => Order::Open { url, front: true, ask: 0 },
-                };
-                self.orders.push_back(order);
-                Ok(Came::Now(Json::Null))
-            }
-            _ => Err(format!("{name} is not there")),
-        }
     }
 }

@@ -262,7 +262,9 @@
     const quiet = async () => {};
     chrome.action = {
       setBadgeText: method('action.setBadgeText'), setTitle: method('action.setTitle'), setPopup: method('action.setPopup'),
-      setIcon: quiet, setBadgeBackgroundColor: quiet, setBadgeTextColor: quiet, enable: quiet, disable: quiet,
+      // Only a file of the extension: what it has drawn itself stays unseen.
+      setIcon: (info, back) => (info?.path === undefined ? quiet(back) : method('action.setIcon')({ path: info.path }, back)),
+      setBadgeBackgroundColor: quiet, setBadgeTextColor: quiet, enable: quiet, disable: quiet,
       getBadgeText: async () => '', getTitle: async () => '', isEnabled: async () => true, openPopup: method('action.openPopup'),
       onClicked: event('action.onClicked'),
     };
@@ -357,7 +359,7 @@
     if (has('sidePanel')) {
       chrome.sidePanel = {
         open: method('sidePanel.open'), setOptions: method('sidePanel.setOptions'), getOptions: method('sidePanel.getOptions'),
-        setPanelBehavior: quiet, getPanelBehavior: async () => ({ openPanelOnActionClick: false }),
+        setPanelBehavior: method('sidePanel.setPanelBehavior'), getPanelBehavior: method('sidePanel.getPanelBehavior'),
       };
     }
     if (has('alarms')) {
@@ -402,7 +404,32 @@
     window.addEventListener('load', () => { say(JSON.stringify({ do: 'ready', x: config.id })); });
     // `makeApi` finds it by its name.
     const { chrome, hear } = makeApi(say, log, config);
-    internals.worlds = { __proto__: null, hear: (m) => { if (m.x === config.id) hear(m); } };
+    // A page below a button is as large as what is in it. It says so each time that this changes.
+    let said = '';
+    const measure = () => {
+      const root = document.documentElement;
+      if (root === null) return;
+      const { style } = root;
+      const had = root.hasAttribute('style');
+      const [width, priority] = [style.getPropertyValue('width'), style.getPropertyPriority('width')];
+      style.setProperty('width', 'max-content', 'important');
+      const w = Math.min(Math.max(Math.ceil(root.getBoundingClientRect().width), 25), 800);
+      style.setProperty('width', w + 'px', 'important');
+      const h = Math.min(Math.max(Math.ceil(root.getBoundingClientRect().height), 25), 600);
+      if (width === '') style.removeProperty('width');
+      else style.setProperty('width', width, priority);
+      if (!had) root.removeAttribute('style');
+      const line = JSON.stringify({ do: 'size', x: config.id, w, h });
+      if (line !== said) say(said = line);
+    };
+    let watch;
+    const beginMeasuring = () => {
+      if (watch !== undefined) return;
+      watch = new ResizeObserver(measure);
+      for (const part of [document.documentElement, document.body]) if (part !== null) watch.observe(part);
+      measure();
+    };
+    internals.worlds = { __proto__: null, hear: (m) => { if (m.x !== config.id) return; if (m.do === 'measure') beginMeasuring(); else hear(m); } };
     for (const name of ['chrome', 'browser']) {
       Object.defineProperty(window, name, { __proto__: null, value: chrome, writable: true, configurable: true, enumerable: true });
     }

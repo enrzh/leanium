@@ -74,6 +74,19 @@ pub enum Zone {
     Mark(usize),
     /// The rest of them, for which there is no room.
     MoreMarks,
+    /// The button of an extension, right of the address.
+    Extension(usize),
+}
+
+/// The button of an extension.
+#[derive(Clone)]
+pub struct ExtensionButton {
+    /// Its picture; without one there is a letter.
+    pub icon: Option<Icon>,
+    /// What it is called.
+    pub title: String,
+    /// A few letters on it.
+    pub badge: String,
 }
 
 /// Whether a tab is heard.
@@ -185,6 +198,8 @@ pub struct State<'a> {
     pub star: Option<bool>,
     /// The bookmark bar, if there is one.
     pub marks: Option<&'a [Marked]>,
+    /// The buttons of extensions for which there is room.
+    pub extensions: &'a [ExtensionButton],
 }
 
 /// A question to the user.
@@ -445,7 +460,15 @@ pub fn place_of(zone: Zone, width: f32, ends: Ends, row: impl Into<TabRow>, down
             Rect::new(end - 8.0 - STAR.0, TABS + 5.0, star_room(end), 30.0)
         }
         Zone::Mark(_) | Zone::MoreMarks => Rect::new(0.0, HEIGHT, width, MARKS),
+        // See `extension_place`, which knows how many there are.
+        Zone::Extension(_) => Rect::new(width - 8.0, TABS + 5.0, 0.0, 30.0),
     }
+}
+
+/// Where the button of an extension is. `right` is the room of all buttons right of the address,
+/// with that for downloads.
+pub(crate) fn extension_place(width: f32, right: f32, index: usize) -> Rect {
+    Rect::new(width - 8.0 - right + index as f32 * BUTTON + 5.0, TABS + 5.0, 30.0, 30.0)
 }
 
 /// Whether the button for the downloads is at a point.
@@ -631,7 +654,8 @@ impl Toolbar {
     /// Draws everything for a window `width` device pixels wide.
     pub fn draw(&mut self, s: &State, width: u32, scale: f32) {
         let c = self.colors;
-        self.keep_icons(s.icons);
+        let used: Vec<Option<Icon>> = s.icons.iter().cloned().chain(s.extensions.iter().map(|e| e.icon.clone())).collect();
+        self.keep_icons(&used);
         let w = width as f32 / scale;
         let mut l = DisplayList::new();
         let high = HEIGHT + if s.marks.is_some() { MARKS } else { 0.0 };
@@ -729,6 +753,30 @@ impl Toolbar {
                 l.fill_rounded_rect(r, CornerRadii::uniform(15.0), c.hover);
             }
             self.centered(&mut l, "↓", 18.0, r, c.ink);
+        }
+        let right = w - 8.0 - end + s.extensions.len() as f32 * BUTTON;
+        end = w - 8.0 - right;
+        for (i, e) in s.extensions.iter().enumerate() {
+            let r = extension_place(w, right, i);
+            if s.hover == Some(Zone::Extension(i)) {
+                l.fill_rounded_rect(r, CornerRadii::uniform(15.0), c.hover);
+            }
+            let drawn = e.icon.as_ref().and_then(|icon| self.icons.iter().find(|(i, _)| i.is(icon)));
+            if let Some((_, id)) = drawn {
+                l.image(*id, Rect::new(r.x + 6.0, r.y + 6.0, 18.0, 18.0), None, Sampling::default());
+            } else {
+                let first: String = e.title.trim_start().chars().take(1).flat_map(char::to_uppercase).collect();
+                self.centered(&mut l, &first, 14.0, r, c.ink);
+            }
+            let badge: String = e.badge.chars().take(4).collect();
+            if !badge.is_empty() {
+                let wide = (badge.chars().count() as f32 * 5.5 + 6.0).min(30.0);
+                let at = Rect::new(r.right() - wide, r.bottom() - 12.0, wide, 12.0);
+                l.fill_rounded_rect(at, CornerRadii::uniform(4.0), c.accent);
+                l.push_clip_rect(at);
+                self.centered(&mut l, &badge, 9.0, at, c.on_accent);
+                l.pop_clip();
+            }
         }
         let field = Rect::new(URL_X, TABS + 5.0, (end - URL_X).max(0.0), 30.0);
         if let Some(asks) = s.asks {
@@ -1285,6 +1333,7 @@ mod tests {
             marks: None,
             pinned: 0,
             sounds: &[],
+            extensions: &[],
         };
         t.draw(&state, 1600, 2.0);
         let (pixels, size) = (t.pixels().pixels, t.size());

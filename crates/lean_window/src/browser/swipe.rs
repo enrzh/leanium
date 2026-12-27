@@ -149,6 +149,9 @@ impl Browser {
     /// Trackpad movement in CSS px of the window, with what is known of the fingers;
     /// positive is further down the page.
     pub fn scroll_phase(&mut self, dx: f32, dy: f32, phase: Phase, now: Instant) {
+        if let Some(b) = self.pane_over() {
+            return b.scroll_phase(dx, dy, phase, now);
+        }
         let (dx, dy) = (if dx.is_finite() { dx } else { 0.0 }, if dy.is_finite() { dy } else { 0.0 });
         let moves = (dx, dy) != (0.0, 0.0);
         let size = self.page_size();

@@ -97,6 +97,9 @@ impl Browser {
 
     /// Two fingers have spread by a part of their distance; less than 0 if they close.
     pub fn pinch(&mut self, by: f32, phase: Phase, now: Instant) {
+        if let Some(b) = self.pane_over() {
+            return b.pinch(by, phase, now);
+        }
         self.input_at.get_or_insert(now);
         if phase == Phase::Began {
             self.pinch.whose = Whose::Nobody;
@@ -252,6 +255,9 @@ impl Browser {
     /// Two fingers have tapped twice: the block under them gets as wide as the window, or
     /// the page is as large as before.
     pub fn smart_zoom(&mut self, now: Instant) {
+        if let Some(b) = self.pane_over() {
+            return b.smart_zoom(now);
+        }
         if !self.can_pinch() {
             return;
         }

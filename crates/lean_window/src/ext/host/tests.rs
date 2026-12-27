@@ -123,10 +123,44 @@ fn a_click_lends_the_page() {
     let items = s.h.menu("https://b.test/", &Under::default());
     assert_eq!((items.len(), items[0].label.as_str()), (1, "l"));
     s.h.choose(&items[0], 6, &Under::default(), s.now);
-    assert!(matches!(&s.h.take_orders(|_| true)[..], [Order::Open { url, front: true, ask: 0 }] if url.ends_with("/p.html")));
+    assert!(matches!(&s.h.take_orders(|_| true)[..], [Order::Popup { url, tab: 6, .. }] if url.ends_with("/p.html")));
     s.back(inject);
     let sent = s.sent();
     assert!(sent.len() == 2 && sent[0].1.starts_with("{\"worlds\"") && sent[1].1.contains("inject"), "{sent:?}");
+}
+
+#[test]
+fn a_button_has_a_page_below_it_or_beside_the_tabs() {
+    let mut s = set(&extension("panes", r#","side_panel":{"default_path":"side.html"},"icons":{"16":"a.png","48":"b.png"},"permissions":["sidePanel"]"#));
+    let button = s.h.buttons().remove(0);
+    assert_eq!((button.title.as_str(), button.icon.as_deref(), button.opens), ("panes", Some("b.png"), true));
+    let own = |page: PageId, file: &str, is_beside| Pane { window: 1, page, extension: X.into(), url: format!("https://{X}.extension.invalid/{file}"), is_beside };
+    s.h.set_panes(1, vec![own(70, "p.html", false), own(71, "side.html", true)]);
+    let contexts = s.call("runtime.getContexts", "{}").1;
+    assert!(contexts.contains("POPUP") && contexts.contains("SIDE_PANEL"), "{contexts}");
+    // The popup closes itself, the page beside goes when it is turned off.
+    s.say(70, &format!("https://{X}.extension.invalid/p.html"), r#"{"do":"call","n":1,"name":"tabs.remove","args":[-1]}"#);
+    assert!(s.h.take_orders(|_| true).contains(&Order::Dismiss(70)));
+    assert!(s.call("sidePanel.setOptions", r#"{"enabled":false}"#).0.contains(&Order::Dismiss(71)));
+    assert!(s.call("sidePanel.open", r#"{"windowId":1}"#).1.contains("no page"));
+    s.call("sidePanel.setOptions", r#"{"enabled":true}"#);
+    // The button opens it if the extension wants that and has no popup, and closes it again.
+    s.call("sidePanel.setPanelBehavior", r#"{"openPanelOnActionClick":true}"#);
+    s.call("action.setPopup", r#"{"popup":""}"#);
+    let click = Item { extension: X.into(), id: None, label: String::new() };
+    s.h.choose(&click, 5, &Under::default(), s.now);
+    assert!(s.h.take_orders(|_| true).contains(&Order::Dismiss(71)));
+    s.h.set_panes(1, Vec::new());
+    s.h.choose(&click, 5, &Under::default(), s.now);
+    assert!(matches!(&s.h.take_orders(|_| true)[..], [Order::Panel { url, tab: None, .. }] if url.ends_with("/side.html")));
+}
+
+#[test]
+fn a_picture_is_a_file_of_the_extension() {
+    let of = |text: &str| panes::picture_of(&Json::parse(text).unwrap());
+    assert_eq!(of(r#"{"16":"a.png","128":"c.png","48":"b.png"}"#).as_deref(), Some("b.png"));
+    assert_eq!(of(r#"{"16":"a.png","19":"/d.png"}"#).as_deref(), Some("d.png"));
+    assert_eq!(of("7"), None);
 }
 
 fn said(frame: u32, url: &str, words: &str) -> lean_shell::session::FrameSaid {
@@ -397,11 +431,11 @@ fn keys_notices_and_the_user() {
     assert!(s.h.is_lent(&s.h.extensions[0], &s.h.tabs[0]));
     let (id, name) = s.h.command(&keys(false, "y")).unwrap();
     s.h.run_command(&id, &name, 5, s.now);
-    assert!(matches!(&s.h.take_orders(|_| true)[..], [Order::Open { url, .. }] if url.ends_with("/p.html")));
+    assert!(matches!(&s.h.take_orders(|_| true)[..], [Order::Popup { url, tab: 5, .. }] if url.ends_with("/p.html")));
 
     let (orders, said) = s.call("notifications.create", r#""a",{"type":"basic","title":"T","message":"M","iconUrl":"i"}"#);
     assert!(orders == [Order::Notice { name: "keys".into(), title: "T".into(), body: "M".into() }] && said.contains(r#""value":"a""#));
-    assert!(matches!(&s.call("sidePanel.open", "{}").0[..], [Order::Open { url, .. }] if url.ends_with("/side.html")));
+    assert!(matches!(&s.call("sidePanel.open", "{}").0[..], [Order::Panel { url, window: 1, tab: None, .. }] if url.ends_with("/side.html")));
 
     s.h.sense = Some(|| (100.0, false));
     assert!(s.call("idle.queryState", "60").1.contains("idle") && s.call("idle.queryState", "120").1.contains("active"));

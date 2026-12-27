@@ -73,6 +73,9 @@ impl Browser {
     }
 
     fn tell_tabs(&self, now: Instant) {
+        if self.is_pane() {
+            return;
+        }
         let tabs = self.tabs.iter().enumerate().map(|(i, t)| Seen {
             id: t.number.number(),
             window: self.window,
@@ -88,8 +91,11 @@ impl Browser {
 
     /// Does what is due for extensions. Costs a look at a number if there is none.
     pub(super) fn tend_extensions(&mut self, now: Instant) {
-        if !self.uses_extensions() {
+        if self.is_pane() {
             return;
+        }
+        if !self.uses_extensions() {
+            return self.tend_buttons(Vec::new());
         }
         let (house, all) = (self.house.clone(), self.shared.extensions.clone());
         let x = &house.extend;
@@ -114,6 +120,8 @@ impl Browser {
             }
             self.tell_tabs(now);
         }
+        let buttons = x.host.borrow().buttons();
+        self.tend_buttons(buttons);
         if x.host.borrow().has_orders() {
             // They are for another window.
             (self.waker)();
@@ -192,6 +200,11 @@ impl Browser {
         (self.waker)();
     }
 
+    /// The pages of extensions that are in this window but in no tab.
+    pub(super) fn tell_host_of_panes(&self, all: Vec<crate::ext::host::Pane>) {
+        self.house.extend.host.borrow_mut().set_panes(self.window, all);
+    }
+
     /// A private window keeps nothing: what it changes is gone with the last one.
     fn keep_stored(&self, all: Vec<(String, String)>) {
         if self.is_private() {
@@ -211,6 +224,7 @@ impl Browser {
         let x = &self.house.extend;
         let kept = x.host.borrow_mut().unwritten(Instant::now(), true);
         self.keep_stored(kept);
+        x.host.borrow_mut().set_panes(self.window, Vec::new());
         x.host.borrow_mut().set_tabs(self.window, false, Vec::new(), Instant::now());
         if last {
             x.end();
@@ -259,7 +273,7 @@ impl Browser {
 
     /// A page of an extension that is out of sight wants to copy or to read what was copied. It has
     /// no clicks, but the user may have allowed that to the extension. It gets nothing else.
-    fn clipboard_for(&self, page: PageId, ask: PermissionAsk) -> Option<String> {
+    pub(super) fn clipboard_for(&self, page: PageId, ask: PermissionAsk) -> Option<String> {
         let url = self.shared.extensions.address_of(page)?;
         let e = self.shared.extensions.in_use(self.is_private()).into_iter().find(|e| owner(&url) == Some(&e.id))?;
         let board = self.options.pasteboard.as_ref()?;
@@ -276,7 +290,7 @@ impl Browser {
 
     /// Keys that the browser does not use itself may be those of an extension. True if they are.
     pub(super) fn extension_key(&mut self, key: &Key, mods: Mods, now: Instant) -> bool {
-        if !(mods.ctrl || mods.alt || mods.meta) || !self.uses_extensions() || self.in_field() {
+        if self.is_pane() || !(mods.ctrl || mods.alt || mods.meta) || !self.uses_extensions() || self.in_field() {
             return false;
         }
         let name = match key {
@@ -304,6 +318,9 @@ impl Browser {
 
     /// A page of a tab has something of an extension.
     pub(super) fn hear_extension(&mut self, index: usize, from_loading: bool, text: &str, now: Instant) {
+        if self.hear_size(text) {
+            return;
+        }
         let Some(t) = self.tabs.get(index) else { return };
         let page = match (&t.loading, &t.shown) {
             (Some(l), _) if from_loading => l.page.id,
@@ -353,6 +370,8 @@ impl Browser {
                 let loading = self.tabs.iter().filter_map(|t| t.loading.as_ref().map(|l| &l.page));
                 if let Some(p) = shown.chain(loading).find(|p| p.id == page) {
                     p.send(command);
+                } else if let Some(p) = self.panes.page(page) {
+                    p.send(command);
                 } else if let Some(p) = self.house.extend.pages.borrow().iter().find(|p| p.id == page) {
                     p.send(command);
                 }
@@ -388,6 +407,10 @@ impl Browser {
                 self.tell_tabs(now);
                 self.house.extend.host.borrow_mut().opened(ask, tab, now);
             }
+            Order::Popup { extension, url, tab } => self.open_popup(&extension, &url, tab, now),
+            Order::Panel { extension, url, window, tab } if window == self.window => self.open_beside(&extension, &url, tab, now),
+            Order::Panel { .. } => {}
+            Order::Dismiss(page) => self.dismiss_page(page),
             Order::Go(tab, url) => {
                 if let Some(at) = self.place(tab) {
                     self.load(at, Navigation::to(url), Kind::New, now);
@@ -436,7 +459,7 @@ impl Browser {
     // ----- the menu -----
 
     pub(super) fn extension_entries(&self, under: &Under) -> Vec<Item> {
-        let Some(url) = self.shown().map(|s| s.info.url.clone()).filter(|_| self.shared.extensions.is_used()) else { return Vec::new() };
+        let Some(url) = self.shown().map(|s| s.info.url.clone()).filter(|_| self.shared.extensions.is_used() && !self.is_pane()) else { return Vec::new() };
         self.house.extend.host.borrow().menu(&url, under)
     }
 
@@ -457,11 +480,14 @@ impl Browser {
             "" => return false,
             "folder" => self.choose_file(Wanted::ExtensionFolder),
             "file" => self.choose_file(Wanted::Extension),
-            "popup" | "options" => {
+            "popup" => {
+                let item = Item { extension: id.to_owned(), id: None, label: String::new() };
+                self.choose_extension(&item, &Under::default(), now);
+            }
+            "options" => {
                 let all = self.shared.extensions.in_use(self.is_private());
                 let page = all.iter().find(|e| e.id == id).and_then(|e| {
-                    let page = if what == "popup" { &e.manifest.popup } else { &e.manifest.options };
-                    page.as_ref().map(|p| e.address(p))
+                    e.manifest.options.as_ref().map(|p| e.address(p))
                 });
                 match page {
                     Some(url) => self.open_tab(&url, false, now),

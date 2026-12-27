@@ -110,6 +110,9 @@ pub(super) fn name_of(b: &Bookmark) -> String {
 impl Browser {
     /// Where the page begins, below the bars (CSS px).
     pub fn top(&self) -> f32 {
+        if self.is_pane() {
+            return 0.0;
+        }
         ui::HEIGHT + if self.marks.on { ui::MARKS } else { 0.0 }
     }
 
@@ -282,7 +285,7 @@ impl Browser {
 
     /// How much of the address field the star takes.
     pub(super) fn star_room(&self) -> f32 {
-        let width = self.size.0 as f32 / self.scale - if self.downloads.is_empty() { 0.0 } else { ui::BUTTON };
+        let width = self.size.0 as f32 / self.scale - self.right_room();
         if self.starred().is_some() { ui::star_room(width) } else { 0.0 }
     }
 

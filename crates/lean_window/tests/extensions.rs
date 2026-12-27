@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use lean_ipc::access::Touch;
 use lean_net::{Profile, ProfileOptions};
+use lean_shell::session::Key;
 use lean_window::{Browser, FolderChooser, Options};
 
 const SIZE: (u32, u32) = (900, 600);
@@ -135,6 +136,60 @@ fn an_extension_shows_its_page_in_another() {
 #[test]
 fn an_extension_shows_its_page_in_another_in_processes() {
     a_bar_in_a_page(true);
+}
+
+/// The page of a button opens below it with the size of its contents, has the keyboard, is read
+/// out, and goes with Escape and with a click elsewhere. The page beside the tabs stays.
+fn pages_in_no_tab(page_processes: bool) {
+    let manifest = r#"{ "manifest_version": 3, "name": "Panes", "version": "1.0", "permissions": ["sidePanel"],
+        "action": { "default_popup": "pop.html", "default_title": "Open Panes" }, "side_panel": { "default_path": "side.html" } }"#;
+    let pop = "<!doctype html><title>pop</title><style>body { margin: 0; width: 300px } input, button { display: block; height: 60px }</style><input aria-label=Word autofocus><button id=o>Beside</button><script src=pop.js></script>";
+    let script = "document.querySelector('input').addEventListener('input', (e) => { document.title = 'has ' + e.target.value; });
+        document.querySelector('#o').addEventListener('click', () => chrome.windows.getCurrent().then((w) => chrome.sidePanel.open({ windowId: w.id })));";
+    let all = [("manifest.json", manifest), ("pop.html", pop), ("pop.js", script), ("side.html", "<!doctype html><title>side</title><p>beside the page</p>")];
+    let (mut t, dir) = bench("panes", page_processes, &all);
+    let url = serve();
+    t.go("about:settings", "Settings");
+    t.press("Choose a folder");
+    t.press("Allow, and turn on");
+    t.until("that it is on", |b| b.reading().is_some_and(|r| r.find("Button", "Turn off").is_some()));
+    t.go(&url, "paper");
+    let tabs = t.b.tab_count().0;
+    t.press("Open Panes");
+    t.until("the popup", |b| b.panes().first().is_some_and(|p| p.1.width == 300.0 && p.1.height == 120.0));
+    assert!(t.b.panes()[0].0.ends_with("/pop.html") && t.b.tab_count().0 == tabs);
+    t.until("its name", |b| b.reading().is_some_and(|r| r.find("Dialog", "Panes").is_some() && r.find("TextField", "Word").is_some()));
+    let field = t.b.reading().and_then(|r| r.find("TextField", "Word")).map(|f| f.0).unwrap();
+    t.b.reader_wants(field, Touch::Focus, Instant::now());
+    t.until("the keyboard", |b| b.takes_text());
+    t.b.key(&Key::Text("a".into()), Default::default(), Instant::now());
+    t.until("the letter", |b| b.panes().first().is_some_and(|p| p.2 == "has a"));
+    assert!(t.b.key(&Key::Escape, Default::default(), Instant::now()));
+    assert!(t.b.panes().is_empty());
+
+    t.press("Open Panes");
+    t.press("Beside");
+    t.until("the page beside", |b| b.panes().iter().any(|p| p.2 == "side"));
+    // A click in the page closes the popup, and the page has less room than before.
+    t.b.pointer_moved(20.0, 400.0);
+    t.b.pointer_pressed(Default::default(), Instant::now());
+    t.b.pointer_released(false, Instant::now());
+    assert_eq!(t.b.panes().iter().map(|p| p.2.clone()).collect::<Vec<_>>(), ["side"]);
+    assert_eq!(t.b.page_area().w, SIZE.0 as i32 - 360);
+    t.press("Close Panes");
+    t.until("all the room", |b| b.panes().is_empty() && b.page_area().w == SIZE.0 as i32);
+    drop(t);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn extensions_have_pages_in_no_tab() {
+    pages_in_no_tab(false);
+}
+
+#[test]
+fn extensions_have_pages_in_no_tab_in_processes() {
+    pages_in_no_tab(true);
 }
 
 fn read_a_page(page_processes: bool) {

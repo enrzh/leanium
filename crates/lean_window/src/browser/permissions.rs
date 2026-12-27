@@ -203,6 +203,9 @@ impl Shared {
 impl Browser {
     /// A page wants something. It gets an answer in any case.
     pub(super) fn heed_wish(&mut self, index: usize, from_loading: bool, wish: WantsPermission, now: Instant) {
+        if self.is_pane() {
+            return self.heed_wish_of_pane(index, from_loading, wish, now);
+        }
         // What needs no click is looked at when the page is there: many ask as they load.
         if from_loading && matches!(wish.ask, PermissionAsk::Place | PermissionAsk::StayAwake(_) | PermissionAsk::Capture { .. }) {
             let loading = self.tabs.get_mut(index).and_then(|t| t.loading.as_mut());
@@ -281,16 +284,20 @@ impl Browser {
     }
 
     /// Asks the user whether an extension may have more rights, on a page of it that he has just
-    /// used. False if he is not asked.
+    /// used. The question is over the tab in front if that page is in none. False if he is not asked.
     pub(super) fn ask_for_rights(&mut self, page: PageId, name: String, more: More, now: Instant) -> bool {
         let index = self.active;
-        let waits = self.tabs.get(index).is_none_or(|t| t.wish.is_some() || t.shown.as_ref().is_none_or(|s| s.page.id != page));
-        if waits || !self.in_front || !self.just_used(index, now) {
+        let beside = self.panes.page(page).is_some();
+        let Some(over) = self.tabs.get(index).filter(|t| t.wish.is_none()).and_then(|t| t.shown.as_ref()).map(|s| s.page.id) else { return false };
+        if !beside && over != page || !self.in_front {
+            return false;
+        }
+        if !(if beside { self.pane_was_used(page, now) } else { self.just_used(index, now) }) {
             return false;
         }
         self.leave_fullscreen();
         if let Some(t) = self.tabs.get_mut(index) {
-            t.wish = Some(Question { page, numbers: Vec::new(), kind: Kind::Extension, origin: name, until: now + PATIENCE, since: None, about: None, more: Some(more) });
+            t.wish = Some(Question { page: over, numbers: Vec::new(), kind: Kind::Extension, origin: name, until: now + PATIENCE, since: None, about: None, more: Some(more) });
             self.toolbar_dirty = true;
         }
         true
@@ -411,7 +418,7 @@ impl Browser {
     /// Puts text of the page in front on the clipboard, if the user has just done something
     /// there and is still at it. That is known here, whatever a page process says, and is not
     /// used up: many pages copy more than once, or do something else as well.
-    fn copy_for(&mut self, index: usize, text: &str, now: Instant) -> bool {
+    pub(super) fn copy_for(&mut self, index: usize, text: &str, now: Instant) -> bool {
         if index != self.active || !self.in_front || self.in_field() || text.len() > MAX_PASTE {
             return false;
         }

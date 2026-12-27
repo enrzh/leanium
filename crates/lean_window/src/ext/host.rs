@@ -61,6 +61,12 @@ pub enum Order {
     Front(u64),
     /// It is closed.
     Close(u64),
+    /// The page of a button opens below that, over the tab that the user is at.
+    Popup { extension: String, url: String, tab: u64 },
+    /// A page opens beside the tabs of a window; with a tab, as long as that is in front.
+    Panel { extension: String, url: String, window: u64, tab: Option<u64> },
+    /// Such a page closes.
+    Dismiss(PageId),
     /// It is loaded anew.
     Reload(u64),
     /// Pages that come get these scripts of an extension, besides those of its manifest.
@@ -170,8 +176,9 @@ struct State {
     badge: String,
     /// Tabs where the user has used it, and the address there: `activeTab`.
     lent: Vec<(u64, String)>,
-    /// The page beside the others, if script has chosen another one.
-    panel: Option<String>,
+    /// The picture of the button, if script has chosen another one.
+    icon: Option<String>,
+    panels: Panels,
     beside: Beside,
     rules: Rules,
     /// The blocker has some of it.
@@ -231,6 +238,8 @@ pub struct Host {
     /// What the pages listen to, by extension.
     heeds: BTreeMap<(PageId, String), BTreeSet<String>>,
     tabs: Vec<Tab>,
+    /// Their pages that are in none.
+    panes: Vec<Pane>,
     /// Documents in frames that have something of an extension.
     frames: BTreeMap<PageId, Framed>,
     /// The tab in front of each window that shows no page of an extension.
@@ -341,7 +350,10 @@ impl Host {
     pub fn window_of(&self, order: &Order) -> Option<u64> {
         let find = |f: &dyn Fn(&Tab) -> bool| self.tabs.iter().find(|t| f(t)).map(|t| t.window);
         match order {
-            Order::Send(page, _) | Order::Ask { page, .. } => find(&|t| t.pages.contains(&top(*page))),
+            Order::Send(page, _) | Order::Ask { page, .. } => find(&|t| t.pages.contains(&top(*page))).or_else(|| self.pane(*page).map(|p| p.window)),
+            Order::Dismiss(page) => self.pane(*page).map(|p| p.window),
+            Order::Popup { tab, .. } => find(&|t| t.id == *tab),
+            Order::Panel { window, .. } => Some(*window),
             Order::Go(tab, _) | Order::Front(tab) | Order::Close(tab) | Order::Reload(tab) => find(&|t| t.id == *tab),
             Order::Open { .. } => Some(self.window),
             Order::Start(..) | Order::End(_) | Order::Scripts(..) | Order::Give(..) | Order::StartBeside(..) | Order::Notice { .. } | Order::Rules { .. } => None,
@@ -541,7 +553,7 @@ impl Host {
     }
 
     fn is_own(&self, extension: &str, page: PageId) -> bool {
-        if self.is_beside(extension, page) {
+        if self.is_beside(extension, page) || self.panes.iter().any(|p| p.page == page && p.extension == extension) {
             return true;
         }
         match self.frames.get(&page) {
@@ -872,6 +884,11 @@ impl Host {
                 let which = arg(0);
                 let all = if let Json::List(all) = &which { all.as_slice() } else { std::slice::from_ref(&which) };
                 for one in all.iter().take(100) {
+                    if let Some(p) = self.pane(from.0).filter(|_| one.number() == Some(-1.0)) {
+                        let page = p.page;
+                        self.orders.push_back(Order::Dismiss(page));
+                        continue;
+                    }
                     let t = meant(self, Some(one))?;
                     self.orders.push_back(Order::Close(t.id));
                 }
@@ -887,6 +904,13 @@ impl Host {
                 let sender = self.sender(e, from.0, url, tab);
                 let frame = arg(2).get("frameId").and_then(Json::number);
                 self.message(e, from, sender, Some((t.pages, frame)), arg(1), now)
+            }
+            "action.setIcon" => {
+                let path = arg(0).get("path").and_then(panes::picture_of).ok_or("this is no file of the extension")?;
+                if let Some(s) = self.states.get_mut(&e.id) {
+                    s.icon = Some(path);
+                }
+                done
             }
             "action.setBadgeText" | "action.setTitle" | "action.setPopup" => {
                 let info = arg(0);
@@ -908,7 +932,7 @@ impl Host {
                 Ok(Came::Now(Json::List(e.manifest.commands.iter().map(told).collect())))
             }
             _ if name.starts_with("windows.") => self.windows(e, from, tab, name, args),
-            _ if name.starts_with("sidePanel.") && e.has("sidePanel") => self.panel(e, name, &arg(0)),
+            _ if name.starts_with("sidePanel.") && e.has("sidePanel") => self.panel(e, from.0, tab, name, &arg(0)),
             _ if name.starts_with("offscreen.") && e.has("offscreen") => self.offscreen(e, from, name, &arg(0), now),
             _ if name.starts_with("notifications.") && e.has("notifications") => self.notices(e, name, &arg(0), &arg(1)),
             _ if name.starts_with("declarativeNetRequest.") && e.has("declarativeNetRequest") => self.net_rules(e, name, &arg(0), now),
@@ -1216,7 +1240,8 @@ impl Host {
         let popup = self.popup_of(&e);
         let there = self.tab_for(&e, &tab);
         match (&item.id, popup) {
-            (None, Some(popup)) => self.orders.push_back(Order::Open { url: e.address(&popup), front: true, ask: 0 }),
+            (None, Some(popup)) => self.orders.push_back(Order::Popup { extension: e.id.clone(), url: e.address(&popup), tab: tab.id }),
+            (None, None) if self.button_for_panel(&e, &tab) => {}
             (None, None) => self.tell(&e, "action.onClicked", vec![there], false, now),
             (Some(id), _) => {
                 let mut info = vec![("menuItemId", text(id)), ("pageUrl", text(&tab.url)), ("editable", Json::Bool(under.field)), ("frameId", Json::Number(0.0))];
@@ -1295,6 +1320,7 @@ fn same_site(a: &str, b: &str) -> bool {
     a[..start(a)] == b[..start(b)]
 }
 
+mod panes;
 mod requests;
 mod rights;
 mod services;
@@ -1302,6 +1328,8 @@ mod windows;
 use requests::Rules;
 use services::Beside;
 mod frames;
+pub use panes::{Button, Pane};
+use panes::Panels;
 pub use frames::{at, frame_of, top};
 use frames::{is_in, Framed};
 
