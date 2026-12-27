@@ -3263,7 +3263,7 @@ impl Browser {
         if self.move_drag(Instant::now()) || self.point_at_menu() {
             return;
         }
-        if self.carry_tab() {
+        if self.carry_tab() || self.carry_mark() {
             return;
         }
         self.point_at_offer();
@@ -3312,7 +3312,7 @@ impl Browser {
     /// The pointer left the window.
     pub fn pointer_left(&mut self) {
         // Where a button is held, the pointer is heard of outside of the window too.
-        if self.bars.is_dragging() || self.pressed.is_some() || self.dragging.is_going() || self.row.is_held() {
+        if self.bars.is_dragging() || self.pressed.is_some() || self.dragging.is_going() || self.row.is_held() || self.marks.is_held() {
             return;
         }
         self.pointer = (-1.0, -1.0);
@@ -3527,7 +3527,7 @@ impl Browser {
             Some(Zone::Downloads) => self.toggle_list(),
             Some(Zone::Star) => self.press_star(),
             Some(Zone::Mark(_) | Zone::MoreMarks) if mods.ctrl && cfg!(target_os = "macos") => self.secondary(true, mods, now),
-            Some(Zone::Mark(i)) => self.press_mark(i, mods.primary(), now),
+            Some(Zone::Mark(i)) => self.hold_mark(i, mods.primary()),
             Some(Zone::MoreMarks) => self.open_rest_menu(),
             // As on every Mac.
             Some(Zone::Tab(i) | Zone::Sound(i) | Zone::CloseTab(i)) if mods.ctrl && cfg!(target_os = "macos") => self.open_tab_menu(i),
@@ -3578,6 +3578,9 @@ impl Browser {
     pub fn pointer_released(&mut self, new_tab: bool, now: Instant) {
         self.selecting = false;
         self.let_go_of_tab();
+        if self.let_go_of_mark(now) {
+            return;
+        }
         if self.drop_drag(now) {
             return;
         }
@@ -3774,7 +3777,7 @@ impl Browser {
             // The release may have gone elsewhere.
             self.down.retain(|d| d.1 != *key);
         }
-        if self.tab_key(key) || self.drag_key(key, mods, now) || self.menu_key(key, mods, now) || self.offer_key(key, mods, again, now) {
+        if self.tab_key(key) || self.mark_key(key) || self.drag_key(key, mods, now) || self.menu_key(key, mods, now) || self.offer_key(key, mods, again, now) {
             return true;
         }
         // The page does not see this one, so it cannot keep the user in.

@@ -10,7 +10,8 @@ use lean_style::Url;
 
 use super::menu::brief;
 use super::{Browser, Kind};
-use crate::bookmarks::{Bookmark, Stand};
+use crate::bookmarks::{Bookmark, Spot, Stand};
+use crate::input::Key;
 use crate::settings::{EDIT_BOOKMARK, FORM};
 use crate::ui::{self, Marked, Zone};
 use crate::urlbar::encode_query;
@@ -20,12 +21,38 @@ const MOST: usize = 100;
 /// The most width of one (CSS px), and of the button for the rest.
 const WIDEST: f32 = 160.0;
 const MORE: f32 = 28.0;
+/// Between two of them.
+const GAP: f32 = 2.0;
+/// One is dragged once the pointer has gone so far with it,
+const LOOSE: f32 = 6.0;
+/// and stays where it was if it is let go of so far from the bar.
+const AWAY: f32 = 40.0;
 
 /// What an entry of the bar leads to.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Leads {
     Page(String),
     Folder(String),
+}
+
+impl Leads {
+    fn spot(&self) -> Spot<'_> {
+        match self {
+            Leads::Page(url) => Spot::Page(url),
+            Leads::Folder(name) => Spot::Folder(name),
+        }
+    }
+}
+
+/// The button is down on an entry.
+struct Held {
+    /// Where that is by now.
+    index: usize,
+    from: f32,
+    /// It goes with the pointer.
+    loose: bool,
+    /// Its page is to be opened behind this one.
+    behind: bool,
 }
 
 #[derive(Default)]
@@ -37,6 +64,41 @@ pub(super) struct State {
     /// What is in it, and what each leads to; the button for the rest comes last.
     pub(super) shown: Vec<Marked>,
     pub(super) leads: Vec<Leads>,
+    held: Option<Held>,
+}
+
+impl State {
+    /// The button is down on one of them.
+    pub(super) fn is_held(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Moves the entry at `from` to where the pointer has it among the others, and returns its
+    /// new place.
+    fn carry(&mut self, from: usize, x: f32) -> usize {
+        let count = self.leads.len().min(self.shown.len());
+        if from >= count {
+            return from;
+        }
+        let mut left = self.shown[0].area.x;
+        let mut to = 0;
+        // As they would stand without it, so that it does not matter where it is now.
+        for m in self.shown[..count].iter().enumerate().filter(|(i, _)| *i != from).map(|(_, m)| m) {
+            to += usize::from(left + m.area.width / 2.0 < x);
+            left += m.area.width + GAP;
+        }
+        if to != from {
+            let mut left = self.shown[0].area.x;
+            let (mark, lead) = (self.shown.remove(from), self.leads.remove(from));
+            self.shown.insert(to, mark);
+            self.leads.insert(to, lead);
+            for (i, m) in self.shown[..count].iter_mut().enumerate() {
+                (m.area.x, m.zone) = (left, Zone::Mark(i));
+                left += m.area.width + GAP;
+            }
+        }
+        to
+    }
 }
 
 /// What a bookmark is called.
@@ -67,7 +129,7 @@ impl Browser {
             return;
         }
         (self.marks.shown, self.marks.leads) = if on { self.stand_in_row(width) } else { Default::default() };
-        self.marks.made = Some((revision, width));
+        (self.marks.made, self.marks.held) = (Some((revision, width)), None);
         self.toolbar_dirty = true;
     }
 
@@ -88,7 +150,7 @@ impl Browser {
             }
             shown.push(Marked { label, area: Rect::new(x, ui::HEIGHT + 2.0, wide, ui::MARKS - 5.0), zone: Zone::Mark(shown.len()) });
             leads.push(to);
-            x += wide + 2.0;
+            x += wide + GAP;
         }
         if shown.len() < all.len() {
             let area = Rect::new((width - 8.0 - MORE).max(0.0), ui::HEIGHT + 2.0, MORE, ui::MARKS - 5.0);
@@ -127,6 +189,81 @@ impl Browser {
             }
             None => {}
         }
+    }
+
+    // ----- another order -----
+
+    /// The button went down on an entry. What that leads to comes when it goes up.
+    pub(super) fn hold_mark(&mut self, index: usize, behind: bool) {
+        self.marks.held = Some(Held { index, from: self.pointer.0, loose: false, behind });
+    }
+
+    /// The pointer has moved; true if an entry goes with it.
+    pub(super) fn carry_mark(&mut self) -> bool {
+        let x = self.pointer.0;
+        let Some(held) = &mut self.marks.held else { return false };
+        held.loose |= (x - held.from).abs() > LOOSE;
+        if !held.loose {
+            return false;
+        }
+        let from = held.index;
+        let to = self.marks.carry(from, x);
+        if let Some(held) = self.marks.held.as_mut().filter(|_| to != from) {
+            held.index = to;
+            (self.hover, self.toolbar_dirty) = (Some(Zone::Mark(to)), true);
+        }
+        true
+    }
+
+    /// They stand as before.
+    fn undo_marks(&mut self) {
+        self.marks.held = None;
+        self.marks.made = None;
+        self.dirty = true;
+    }
+
+    /// Escape has an entry stay where it was. Returns whether the key was for that.
+    pub(super) fn mark_key(&mut self, key: &Key) -> bool {
+        let stays = *key == Key::Escape && self.marks.held.as_ref().is_some_and(|h| h.loose);
+        if stays {
+            self.undo_marks();
+        }
+        stays
+    }
+
+    /// The button went up. Returns whether it was down on an entry.
+    pub(super) fn let_go_of_mark(&mut self, now: Instant) -> bool {
+        let Some(held) = self.marks.held.take() else { return false };
+        if !held.loose {
+            if self.hovered_mark() == Some(held.index) {
+                self.press_mark(held.index, held.behind, now);
+            }
+            return true;
+        }
+        let near = (ui::HEIGHT - AWAY..self.top() + AWAY).contains(&self.pointer.1);
+        let kept = {
+            let leads = &self.marks.leads;
+            let mut store = self.home_store();
+            // Another window may have changed them just now.
+            let same = self.marks.made.is_some_and(|m| m.0 == store.bookmarks.revision());
+            let hidden = store.bookmarks.bar().get(leads.len()).map(|s| match s {
+                Stand::Page(b) => Leads::Page(b.url.clone()),
+                Stand::Folder(name) => Leads::Folder((*name).to_owned()),
+            });
+            let next = leads.get(held.index + 1).or(hidden.as_ref()).map(Leads::spot);
+            let what = leads.get(held.index).filter(|_| near && same).map(Leads::spot);
+            let done = what.is_some_and(|what| store.bookmarks.put_before(what, next));
+            done.then(|| store.keep_bookmarks(self.home_profile()))
+        };
+        // Also if nothing has changed.
+        self.undo_marks();
+        if kept == Some(false) {
+            self.tell("Moved until this window closes".into());
+        }
+        if kept.is_some() {
+            (self.waker)();
+        }
+        true
     }
 
     // ----- the star -----

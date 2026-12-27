@@ -42,6 +42,23 @@ pub(crate) enum Stand<'a> {
     Folder(&'a str),
 }
 
+impl Stand<'_> {
+    /// Different for each of them.
+    fn name(&self) -> String {
+        match self {
+            Stand::Page(b) => format!("p{}", b.url),
+            Stand::Folder(name) => format!("f{name}"),
+        }
+    }
+}
+
+/// One of those, by its address or its name.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Spot<'a> {
+    Page(&'a str),
+    Folder(&'a str),
+}
+
 /// What other browsers call their bar when they export it: what is in it stands in ours.
 const BARS: [&str; 6] = ["Bookmarks bar", "Bookmarks Bar", "Bookmarks Toolbar", "Favorites bar", "Favorites Bar", "Lesezeichenleiste"];
 
@@ -159,6 +176,26 @@ impl Bookmarks {
             folder => seen.insert(folder).then_some(Stand::Folder(folder)),
         })
         .collect()
+    }
+
+    /// Puts a page or a folder of the bar in front of another one there, or at the end. The pages
+    /// of a folder go with it, in their order. False if there is no such thing, or nothing changes.
+    pub fn put_before(&mut self, what: Spot, next: Option<Spot>) -> bool {
+        let is = |b: &Bookmark, spot: &Spot| match spot {
+            Spot::Page(url) => in_bar(&b.folder).is_empty() && b.url == *url,
+            Spot::Folder(name) => !name.is_empty() && in_bar(&b.folder) == *name,
+        };
+        if next.as_ref() == Some(&what) || next.as_ref().is_some_and(|n| !self.list.iter().any(|b| is(b, n))) {
+            return false;
+        }
+        let before: Vec<String> = self.bar().iter().map(Stand::name).collect();
+        let (moved, mut rest): (Vec<Bookmark>, Vec<Bookmark>) = std::mem::take(&mut self.list).into_iter().partition(|b| is(b, &what));
+        let at = next.and_then(|n| rest.iter().position(|b| is(b, &n))).unwrap_or(rest.len());
+        rest.splice(at..at, moved);
+        self.list = rest;
+        let changed = self.bar().iter().map(Stand::name).collect::<Vec<_>>() != before;
+        self.revision += u64::from(changed);
+        changed
     }
 
     /// The pages in a folder of the bar.
@@ -320,6 +357,29 @@ mod tests {
         assert_eq!(page.matches("<h2>Work</h2>").count(), 1);
         assert!(page.contains("Hide the bookmark bar"));
         assert!(all.edit_page("https://a.test/").is_some() && all.edit_page("https://x.test/").is_none());
+    }
+
+    #[test]
+    fn what_is_in_the_bar_can_be_put_elsewhere() {
+        let mut all = Bookmarks::default();
+        for (url, folder) in [("https://a.test/", ""), ("https://b.test/", "Work"), ("https://c.test/", ""), ("https://d.test/", "Work"), ("https://e.test/", "Home")] {
+            assert!(all.add(url, "", folder));
+        }
+        let order = |all: &Bookmarks| all.list.iter().map(|b| b.url[8..9].to_owned()).collect::<String>();
+        assert!(all.put_before(Spot::Page("https://c.test/"), Some(Spot::Page("https://a.test/"))));
+        assert_eq!(order(&all), "cabde");
+        assert!(all.put_before(Spot::Folder("Work"), Some(Spot::Page("https://c.test/"))));
+        assert_eq!(order(&all), "bdcae");
+        assert!(all.put_before(Spot::Page("https://c.test/"), None));
+        assert_eq!(order(&all), "bdaec");
+        assert!(all.put_before(Spot::Page("https://c.test/"), Some(Spot::Folder("Home"))));
+        assert_eq!(order(&all), "bdace");
+        let revision = all.revision();
+        // Where it is already, itself, and what is not there.
+        for (what, next) in [("https://a.test/", "https://c.test/"), ("https://a.test/", "https://a.test/"), ("https://x.test/", "https://a.test/"), ("https://a.test/", "https://b.test/")] {
+            assert!(!all.put_before(Spot::Page(what), Some(Spot::Page(next))), "{what} {next}");
+        }
+        assert_eq!((order(&all).as_str(), all.revision(), all.len()), ("bdace", revision, 5));
     }
 
     #[test]

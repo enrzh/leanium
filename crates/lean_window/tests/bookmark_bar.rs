@@ -155,6 +155,51 @@ fn the_bar_is_there_when_the_user_wants_it() {
 }
 
 #[test]
+fn bookmarks_are_put_in_order_by_dragging() {
+    let site = serve();
+    let mut t = Bench::new(Options::default());
+    for page in ["one", "two", "three"] {
+        t.open(&format!("{site}/{page}"));
+        t.key("cmd+d");
+    }
+    t.key("cmd+alt+b");
+    assert!(t.b.choose_menu("Show Bookmark Bar", Instant::now()));
+    t.settle();
+    let y = HEIGHT + 14.0;
+    let drag = |t: &mut Bench, from: f32, to: (f32, f32), escape: bool| {
+        t.b.pointer_moved(from, y);
+        t.b.pointer_pressed(Mods::default(), Instant::now());
+        t.b.pointer_moved((from + to.0) / 2.0, y);
+        t.step();
+        t.b.pointer_moved(to.0, to.1);
+        t.step();
+        if escape {
+            t.key("escape");
+        }
+        t.b.pointer_released(false, Instant::now());
+        t.step();
+    };
+    let order = |t: &mut Bench| {
+        t.key("cmd+alt+b");
+        let all = t.menu()[..3].join(" ");
+        t.key("escape");
+        all
+    };
+    // The first one behind the last.
+    drag(&mut t, 14.0, (300.0, y), false);
+    assert_eq!(order(&mut t), "two three one");
+    assert_eq!(t.b.title(), "three", "it is not opened");
+    drag(&mut t, 14.0, (300.0, y), true);
+    assert_eq!(order(&mut t), "two three one");
+    drag(&mut t, 14.0, (300.0, 300.0), false);
+    assert_eq!(order(&mut t), "two three one");
+    // A click opens what is there now.
+    t.click(14.0, y);
+    t.settle();
+    assert_eq!(t.b.title(), "two");
+}
+
+#[test]
 fn a_bookmark_is_changed_and_removed_in_the_list() {
     let site = serve();
     let mut t = Bench::new(Options::default());
