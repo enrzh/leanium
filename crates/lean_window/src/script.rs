@@ -37,6 +37,7 @@
 //! | `resize W H` | changes the size of the window |
 //! | `drag-size W H W2 H2 MS` | changes it from one size to the other, a step per frame |
 //! | `screenshot FILE` | writes the composed frame as PNG |
+//! | `scheme dark`, `scheme light` | sets the window and page colour scheme (default light). Use `wait-loaded` before a screenshot of an open page. |
 //! | `reduce-motion on\|off` | tells pages that the user wants less motion |
 //! | `idle SECONDS` | does nothing and measures CPU time and frames |
 //! | `mark NAME` | notes the memory use for the statistics |
@@ -130,6 +131,7 @@ pub enum Command {
     DragSize([f32; 5]),
     Screenshot(String),
     Idle(f32),
+    DarkMode(bool),
     ReduceMotion(bool),
     Mark(String),
     ResetStats,
@@ -255,6 +257,11 @@ fn parse_line(line: &str) -> Option<Command> {
         }
         "screenshot" => Command::Screenshot(text()?),
         "idle" => Command::Idle(number(rest).filter(|s| *s > 0.0)?),
+        "scheme" => Command::DarkMode(match rest {
+            "dark" => true,
+            "light" => false,
+            _ => return None,
+        }),
         "reduce-motion" => Command::ReduceMotion(match rest {
             "on" => true,
             "off" => false,
@@ -538,6 +545,7 @@ impl Runner {
                     frames: b.stats.frames,
                 });
             }
+            Command::DarkMode(on) => b.set_dark_mode(*on),
             Command::ReduceMotion(on) => b.set_reduced_motion(*on),
             Command::Mark(name) => {
                 lean_sys::release_free_memory();
@@ -951,6 +959,9 @@ mod tests {
             "open",
             "right-click 1",
             "expect-zoom x",
+            "scheme",
+            "scheme auto",
+            "scheme dark light",
             "scroll x",
             "click 1",
             "glide 5 0",

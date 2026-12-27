@@ -66,6 +66,7 @@ usage: leanium-window [OPTIONS] [URL]
                       the profile, then quit; saved passwords stay
   --clear-passwords   delete the saved passwords, then quit; with --clear-data both
   --script FILE       run a script (see lean_window::script), then quit
+                      use 'scheme dark' or 'scheme light' (default light)
   --stand-ins         with --script and --profile, for tests: passwords can be
                       saved and pages can ask for permissions, but with a key
                       that is no secret, a clipboard inside the process, and
