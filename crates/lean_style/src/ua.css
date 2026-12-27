@@ -82,7 +82,7 @@ iframe { border: 1px solid #c4c8ce }
 video { object-fit: contain }
 video, canvas, audio, iframe, embed { overflow: clip }
 audio:not([controls]) { display: none !important }
-svg:not(:root) { overflow: hidden }
+svg:not(:root), foreignObject { overflow: hidden }
 
 input, select, button, textarea, meter, progress { display: inline-block; appearance: auto }
 input, select, textarea, button {

@@ -30,7 +30,7 @@ impl HintContext {
 
 /// Presentation attributes of SVG that count for more than how a shape is
 /// painted, which is not for this crate.
-const SVG: [&str; 9] = [
+const SVG: [&str; 10] = [
     "cursor",
     "display",
     "font-family",
@@ -38,6 +38,7 @@ const SVG: [&str; 9] = [
     "font-style",
     "font-weight",
     "letter-spacing",
+    "overflow",
     "pointer-events",
     "visibility",
 ];
@@ -578,6 +579,24 @@ fn legacy_color(s: &str) -> Option<Rgba> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreign_object_overflow_cascades() {
+        let doc = lean_dom::parse_html(
+            b"<svg><foreignObject/><foreignObject overflow='visible'/><foreignObject overflow='visible' style='overflow:hidden'/></svg>",
+            None,
+        );
+        let styles = crate::compute_styles(&doc, &crate::StyleContext::new(100.0, 100.0));
+        let overflow: Vec<_> = doc
+            .descendants(doc.root())
+            .filter(|&n| doc.tag_name(n) == Some("foreignObject"))
+            .map(|n| styles.get(n).unwrap().layout.overflow_x)
+            .collect();
+        assert_eq!(
+            overflow,
+            [Overflow::Hidden, Overflow::Visible, Overflow::Hidden]
+        );
+    }
 
     #[test]
     fn legacy_colors() {

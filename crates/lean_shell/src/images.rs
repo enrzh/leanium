@@ -438,7 +438,18 @@ fn near<'a>(doc: &'a Document, styles: &'a StyleMap, layout: &'a LayoutResult, f
     let (index, scrolls) = (RefCell::default(), HashMap::new());
     move |node| {
         let start = lean_paint::Point::new(0.0, 0.0);
-        Places { doc, styles, layout, fonts, index: &index, scroll: (0.0, 0.0), start, scrolls: &scrolls }.is_near(node, margin)
+        Places {
+            doc,
+            styles,
+            layout,
+            fonts,
+            images: &lean_layout::NoImages,
+            index: &index,
+            scroll: (0.0, 0.0),
+            start,
+            scrolls: &scrolls,
+        }
+        .is_near(node, margin)
     }
 }
 

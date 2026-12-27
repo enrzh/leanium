@@ -11,6 +11,8 @@
 //! inherit and resolve `var()` the same way. Those that say where a shape is are
 //! written as attributes, see [`svg_parts::geometry`].
 
+pub(crate) mod foreign;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -183,6 +185,8 @@ pub(crate) fn work_out(value: &str, current: Rgba) -> Option<Rgba> {
 /// What drawings of one page have in common.
 #[derive(Default)]
 struct Shared {
+    /// Total cost of embedded blocks across drawings of one layout pass.
+    foreign: foreign::Budget,
     /// The elements with an id, once someone has asked.
     ids: Option<Ids>,
     /// Colours that only `lean_style` can read, and what they are.
@@ -251,6 +255,7 @@ impl Files {
 }
 
 struct Writer<'a> {
+    surface: Option<foreign::Surface<'a>>,
     doc: &'a Document,
     styles: &'a StyleMap,
     shared: &'a mut Shared,
@@ -424,18 +429,49 @@ impl Writer<'_> {
         }
         let Some(name) = doc.tag_name(node).filter(|n| is_name(n)) else { return };
         // Never drawn, or not by `lean_paint`.
-        let mute = ["script", "foreignObject", "title", "desc", "metadata", "animate", "animateTransform", "set"];
+        let mute = [
+            "script",
+            "title",
+            "desc",
+            "metadata",
+            "animate",
+            "animateTransform",
+            "set",
+        ];
         if doc.namespace(node) != Some(Namespace::Svg) || mute.contains(&name) {
             return;
         }
         let style = self.styles.get(node).map(|s| &**s);
         let shape = matches!(
             name,
-            "g" | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "use" | "image" | "a" | "text" | "tspan" | "textPath"
+            "foreignObject"
+                | "g"
+                | "path"
+                | "rect"
+                | "circle"
+                | "ellipse"
+                | "line"
+                | "polyline"
+                | "polygon"
+                | "use"
+                | "image"
+                | "a"
+                | "text"
+                | "tspan"
+                | "textPath"
         );
         if shape && style.is_some_and(|s| s.layout.display == Display::None) {
             return;
         }
+        let embedded = if name == "foreignObject" {
+            let Some(image) = self.foreign(node) else {
+                return;
+            };
+            Some(image)
+        } else {
+            None
+        };
+        let name = if embedded.is_some() { "g" } else { name };
         let root = size.is_some();
         // What inline symbols inherit comes from their `<use>`.
         let above = doc.parent(node).filter(|_| !root).and_then(|p| self.styles.get(p)).map(|s| &**s);
@@ -480,7 +516,7 @@ impl Writer<'_> {
             }
         }
         let mut replaced = Vec::new();
-        if !root {
+        if !root && embedded.is_none() {
             for property in ["cx", "cy", "r", "rx", "ry", "x", "y", "width", "height", "d"] {
                 if let Some(mut value) = svg_parts::geometry(doc, self.styles, node, property) {
                     // `usvg` does not calculate.
@@ -502,6 +538,7 @@ impl Writer<'_> {
             // Scripts can set `xmlns` like any other attribute, and the root
             // has it. Twice would be no XML.
             let skipped = attr.namespace == Namespace::None && replaced.contains(&name)
+                || embedded.is_some() && matches!(name, "width" | "height" | "x" | "y" | "href")
                 || name.starts_with("on")
                 || name == "xmlns"
                 || moved.is_some() && name == "transform"
@@ -555,6 +592,11 @@ impl Writer<'_> {
             self.attribute("style", &css);
         }
         self.out.push('>');
+        if let Some(image) = embedded {
+            self.out.push_str(&image);
+            self.close(name);
+            return;
+        }
         if name == "style" {
             escape(&doc.text_content(node), &mut self.out);
         }
@@ -707,9 +749,11 @@ fn serialize(
     images: bool,
     files: &Files,
     shared: &mut Shared,
+    surface: Option<foreign::Surface<'_>>,
 ) -> Option<(String, (f32, f32))> {
     let size = size_of(doc, styles.get(svg).map(|s| &**s), svg);
     let mut w = Writer {
+        surface,
         doc,
         styles,
         shared,
@@ -746,6 +790,7 @@ fn serialize(
     let mut written: HashMap<String, HashSet<String>> = HashMap::new();
     while let Some((file, id)) = elsewhere.pop().filter(|_| !failed) {
         let mut w = Writer {
+            surface: None,
             doc: &file.doc,
             styles: &file.styles,
             shared: &mut *shared,
@@ -840,8 +885,22 @@ impl Drawings {
         store: &ImageStore,
         fonts: &FontContext,
         svg: NodeId,
+        images: &dyn lean_layout::ImageResolver,
     ) -> Option<ResolvedImage> {
-        let (text, (width, height)) = serialize(doc, styles, svg, self.images, &self.files, &mut self.shared)?;
+        let surface = foreign::Surface {
+            store,
+            fonts,
+            images,
+        };
+        let (text, (width, height)) = serialize(
+            doc,
+            styles,
+            svg,
+            self.images,
+            &self.files,
+            &mut self.shared,
+            Some(surface),
+        )?;
         let mut hasher = DefaultHasher::new();
         text.hash(&mut hasher);
         let (pass, total) = (self.pass, &mut self.bytes);
@@ -869,13 +928,14 @@ impl Drawings {
 
     /// The document has changed.
     pub fn changed(&mut self) {
+        self.shared.foreign = Default::default();
         self.shared.ids = None;
     }
 
     /// Before the whole page is laid out.
     pub fn begin(&mut self) {
         self.pass += 1;
-        self.shared.ids = None;
+        self.changed();
     }
 
     /// After the whole page was laid out: forgets what it does not use, if
@@ -921,7 +981,7 @@ mod tests {
         let sheets = lean_style::collect_sheets(&doc, &cx);
         let styles = lean_style::compute_styles_with(&doc, &cx, &sheets);
         let svg = doc.descendants(doc.root()).filter(|&n| doc.tag(n) == Some(a::SVG)).last().unwrap();
-        let out = serialize(&doc, &styles, svg, true, &Files::default(), &mut Shared::default()).unwrap();
+        let out = serialize(&doc, &styles, svg, true, &Files::default(), &mut Shared::default(), None).unwrap();
         assert!(add(&ImageStore::new(1 << 20), out.0.clone()).is_some(), "{}", out.0);
         out
     }
@@ -1019,13 +1079,23 @@ mod tests {
         for (link, new) in [("i.svg#a", true), ("i.svg#none", false), ("j.svg#a", true)] {
             assert_eq!(drawings.refers(svg, link, &page.join(link).unwrap()), new);
         }
-        let before = drawings.picture(&doc, &styles, &store, &FontContext::new(), svg).unwrap().id;
+        let before = drawings
+            .picture(
+                &doc,
+                &styles,
+                &store,
+                &FontContext::new(),
+                svg,
+                &lean_layout::NoImages,
+            )
+            .unwrap()
+            .id;
         let file = "<?xml version='1.0'?><svg xmlns='http://www.w3.org/2000/svg'><style>.k{fill:lime}</style>\
             <linearGradient id='p'><stop/></linearGradient><symbol id='a' viewBox='0 0 8 8'><path class='k' d='M0 0h8v8z'/>\
             <path fill='url(#p)' d='M0 0h1'/><script>x</script></symbol></svg>";
         assert_eq!(drawings.arrived("http://a.test/i.svg", file.as_bytes()), [svg]);
-        assert_ne!(drawings.picture(&doc, &styles, &store, &FontContext::new(), svg).unwrap().id, before);
-        let (text, _) = serialize(&doc, &styles, svg, true, &drawings.files, &mut Shared::default()).unwrap();
+        assert_ne!(drawings.picture(&doc, &styles, &store, &FontContext::new(), svg, &lean_layout::NoImages).unwrap().id, before);
+        let (text, _) = serialize(&doc, &styles, svg, true, &drawings.files, &mut Shared::default(), None).unwrap();
         for (part, count) in [("<symbol id=\"leanium0-a\"", 0), ("<symbol", 1), ("href=\"#", 3), ("fill:lime", 1), ("url(#leanium", 1), ("<linearGradient", 1), ("script", 0), (" id=\"p\"", 1)] {
             if count > 0 {
                 assert_eq!(text.matches(part).count(), count, "{part} in {text}");
@@ -1049,13 +1119,13 @@ mod tests {
             doc.set_attr(node, "xmlns", "http://www.w3.org/2000/svg").unwrap();
         }
         let styles = lean_style::compute_styles(&doc, &StyleContext::new(400.0, 300.0));
-        let (text, _) = serialize(&doc, &styles, parts[0], true, &Files::default(), &mut Shared::default()).unwrap();
+        let (text, _) = serialize(&doc, &styles, parts[0], true, &Files::default(), &mut Shared::default(), None).unwrap();
         assert!(add(&ImageStore::new(1 << 20), text.clone()).is_some(), "{text}");
         let deep = format!("<svg>{}</svg>", "<g>".repeat(500));
         let doc = lean_dom::parse_html(deep.as_bytes(), None);
         let styles = lean_style::compute_styles(&doc, &StyleContext::new(400.0, 300.0));
         let svg = doc.descendants(doc.root()).find(|&n| doc.tag(n) == Some(a::SVG)).unwrap();
-        assert!(serialize(&doc, &styles, svg, true, &Files::default(), &mut Shared::default()).is_none());
+        assert!(serialize(&doc, &styles, svg, true, &Files::default(), &mut Shared::default(), None).is_none());
     }
 
     #[test]
@@ -1065,7 +1135,7 @@ mod tests {
         let doc = lean_dom::parse_html(html.as_bytes(), None);
         let styles = lean_style::compute_styles(&doc, &StyleContext::new(400.0, 300.0));
         let svg = doc.descendants(doc.root()).find(|&n| doc.tag(n) == Some(a::SVG)).unwrap();
-        let (text, _) = serialize(&doc, &styles, svg, true, &Files::default(), &mut Shared::default()).unwrap();
+        let (text, _) = serialize(&doc, &styles, svg, true, &Files::default(), &mut Shared::default(), None).unwrap();
         let twice = ["font-family:'Menlo',monospace;", "font-style:italic", "text-anchor:middle"];
         for part in twice.into_iter().chain(["font-weight:700", ">a<tspan", "b &amp;</tspan><a", ">c</a></text>"]) {
             assert_eq!(text.matches(part).count(), 1 + twice.contains(&part) as usize, "{part} in {text}");
@@ -1075,7 +1145,7 @@ mod tests {
         let store = ImageStore::new(1 << 20);
         let fonts = FontContext::new();
         let mut drawings = Drawings::new(&PageSecurity::new(&Url::parse("http://a.test/").unwrap(), &[], None));
-        let id = drawings.picture(&doc, &styles, &store, &fonts, svg).unwrap().id;
+        let id = drawings.picture(&doc, &styles, &store, &fonts, svg, &lean_layout::NoImages).unwrap().id;
         assert!(!store.load_svg_fonts(id, &fonts), "it has them");
     }
 
@@ -1090,7 +1160,16 @@ mod tests {
             let styles = lean_style::compute_styles(&doc, &StyleContext::new(400.0, 300.0));
             let svg = doc.descendants(doc.root()).find(|&n| doc.tag(n) == Some(a::SVG)).unwrap();
             drawings.begin();
-            assert!(drawings.picture(&doc, &styles, &store, &FontContext::new(), svg).is_some());
+            assert!(drawings
+                .picture(
+                    &doc,
+                    &styles,
+                    &store,
+                    &FontContext::new(),
+                    svg,
+                    &lean_layout::NoImages
+                )
+                .is_some());
             drawings.end(&store);
             assert!(drawings.bytes <= BUDGET);
             assert_eq!(store.memory_usage().encoded_bytes, drawings.bytes);

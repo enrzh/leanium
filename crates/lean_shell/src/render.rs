@@ -45,7 +45,14 @@ impl lean_layout::ImageResolver for PageImages<'_> {
     fn element_image(&self, doc: &Document, element: NodeId) -> Option<lean_layout::ResolvedImage> {
         let images = &self.0.images;
         if doc.tag(element) == Some(a::SVG) {
-            return images.drawings.borrow_mut().picture(doc, self.1, &images.store, self.2, element);
+            return images.drawings.borrow_mut().picture(
+                doc,
+                self.1,
+                &images.store,
+                self.2,
+                element,
+                self,
+            );
         }
         if matches!(doc.tag(element), Some(a::CANVAS | a::IFRAME)) {
             return images.canvases.borrow().picture(doc, element);

@@ -528,18 +528,34 @@ pub fn build(
     images: &dyn ImageResolver,
     skips: crate::skip::Skips,
 ) -> Built {
+    build_tree(doc, map, images, skips, None)
+}
+
+/// For an embedded block, intern just the styles used below it. In particular
+/// do not walk the whole page for top-layer elements or background images.
+pub fn build_tree(
+    doc: &Document,
+    map: &StyleMap,
+    images: &dyn ImageResolver,
+    skips: crate::skip::Skips,
+    block: Option<(NodeId, f32)>,
+) -> Built {
     let mut b = Builder::new(doc, map, images);
     b.tree.skips = skips;
-    b.raised = raised(b.nodes, map, images, &b.tree.skips);
-    b.styles = map.styles().to_vec();
-    if map.has_anchors() {
-        b.tree.anchored = true;
-        crate::anchor::forget_in_flow(&mut b.styles);
+    if block.is_some() {
+        b.part = true;
+    } else {
+        b.raised = raised(b.nodes, map, images, &b.tree.skips);
+        b.styles = map.styles().to_vec();
+        if map.has_anchors() {
+            b.tree.anchored = true;
+            crate::anchor::forget_in_flow(&mut b.styles);
+        }
+        b.flow = principal_mode(doc, map);
     }
     // Box 0 is the initial containing block.
     let mut initial = ComputedStyle::default();
     Rc::make_mut(&mut initial.layout).display = Display::Block;
-    b.flow = principal_mode(doc, map);
     let turned = Turn::of(b.flow) != Turn::None;
     let mut kind = Kind::Block;
     if turned {
@@ -557,7 +573,22 @@ pub fn build(
         let inner = b.derive(style, INNER_BOX);
         b.open(Kind::Block, Class::Block, inner, None, BFC);
     }
-    if let Some(root) = doc.document_element() {
+    if let Some((node, height)) = block {
+        // SVG owns the position, clipping and effects. Only inherited text
+        // properties pass through to the anonymous HTML block.
+        let mut container = ComputedStyle::default();
+        if let Some(st) = map.get(node) {
+            container.text = st.text.clone();
+        }
+        let layout = Rc::make_mut(&mut container.layout);
+        layout.display = Display::Block;
+        layout.height = Size::Length(LengthPercentage::Px(height));
+        let style = push_style(&mut b.styles, Rc::new(container));
+        b.open(Kind::Block, Class::Block, style, Some(node), BFC);
+        b.root = b.top().id;
+        b.enter(node, (style, style), NONE, true, None);
+        b.run(0);
+    } else if let Some(root) = doc.document_element() {
         b.element(root, NONE);
         b.run(0);
     }

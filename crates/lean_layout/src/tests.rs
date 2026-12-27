@@ -3652,3 +3652,50 @@ fn a_scrolled_field_moves_its_text() {
         assert!((start(&p) - before + 30.0).abs() < 0.1, "{style}: {before} {}", start(&p));
     }
 }
+
+#[test]
+fn foreign_block_has_its_own_containing_block_and_no_page_background() {
+    let doc = lean_dom::parse_html(
+        b"<!doctype html><body style='background:red'><svg><foreignObject style='opacity:.3;transform:scale(2)'><div style='width:50%;height:100%;background:blue'>Hello</div></foreignObject></svg>",
+        None,
+    );
+    let find = |name| {
+        doc.descendants(doc.root())
+            .find(|&n| doc.tag_name(n) == Some(name))
+            .unwrap()
+    };
+    let styles = lean_style::compute_styles(&doc, &lean_style::StyleContext::new(800.0, 600.0));
+    let fonts = fonts();
+    let page = layout_block(
+        &doc,
+        &styles,
+        &fonts,
+        &NoImages,
+        find("foreignObject"),
+        Size::new(120.0, 40.0),
+    );
+    let div = find("div");
+    let r = page.node_rect(div).unwrap();
+    assert_eq!([r.x, r.y, r.width, r.height], [0.0, 0.0, 60.0, 40.0]);
+    assert!(page.stats().text_runs > 0);
+    let area = Rect::new(0.0, 0.0, 120.0, 40.0);
+    assert_eq!(
+        page.hit_test(&doc, &fonts, area, Point::new(30.0, 30.0))
+            .unwrap()
+            .node,
+        div
+    );
+    let list = page.display_list(&fonts, area);
+    let pixels = lean_paint::render(
+        &list,
+        &lean_paint::ImageStore::default(),
+        &fonts,
+        120,
+        40,
+        1.0,
+        Color::TRANSPARENT,
+    )
+    .unwrap();
+    assert_eq!(pixels.pixel(30, 35).unwrap().blue(), 255);
+    assert_eq!(pixels.pixel(90, 35).unwrap().alpha(), 0);
+}
