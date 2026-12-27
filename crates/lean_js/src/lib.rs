@@ -116,6 +116,7 @@ mod parsing;
 mod platform;
 mod policy;
 mod quick;
+mod own_files;
 mod ranges;
 mod relay;
 mod remotes;
@@ -156,6 +157,7 @@ pub use desk::{
     DatabaseSaid,
 };
 pub use error::{JsError, JsErrorKind};
+pub use own_files::{FileAsk, FileDeed, FILES as OWN_FILES};
 pub use event_loop::{Activity, IdleState, Pending};
 pub use events::{
     EventData, EventOutcome, EventTarget, FormEntry, FormState, FormValue, KeyFields, Listening,

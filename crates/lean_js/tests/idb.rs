@@ -1574,3 +1574,115 @@ fn an_origin_has_only_so_many_databases() {
     // Those that are there still open.
     assert!(open(&mut desk, 0).is_ok());
 }
+
+#[test]
+fn a_page_has_files_of_its_own() {
+    let all = Databases::in_memory();
+    let mut page = Page::on(&all);
+    page.check(
+        r#"
+        const root = await navigator.storage.getDirectory();
+        same([root.name, root.kind, await root.queryPermission({ mode: 'readwrite' })], ['', 'directory', 'granted']);
+        same(await rejection(root.getFileHandle('a')), 'NotFoundError');
+        same(await rejection(root.getFileHandle('a/b', { create: true })), 'TypeError');
+        const dir = await root.getDirectoryHandle('dir', { create: true });
+        const a = await dir.getFileHandle('a.txt', { create: true });
+        same([a.name, a.kind, a instanceof FileSystemFileHandle, 'createSyncAccessHandle' in a, 'FileSystemSyncAccessHandle' in window],
+          ['a.txt', 'file', true, false, false]);
+        const w = await a.createWritable();
+        await w.write('hello ');
+        await w.write(new Uint8Array([119, 111]));
+        await w.write({ type: 'write', position: 8, data: new Blob(['rld!!']) });
+        await w.truncate(12);
+        same((await a.getFile()).size, 0);
+        await w.close();
+        const f = await a.getFile();
+        same([f.name, f.size, await f.text(), f.lastModified > 1e12], ['a.txt', 12, 'hello world!', true]);
+        const k = await a.createWritable({ keepExistingData: true });
+        await k.seek(5);
+        await k.write('-');
+        await k.abort();
+        same(await (await a.getFile()).text(), 'hello world!');
+        const names = [];
+        for await (const [name, h] of root) names.push(name + h.kind);
+        for await (const h of dir.values()) names.push(h.name);
+        same(names, ['dirdirectory', 'a.txt']);
+        same([await root.resolve(a), await dir.resolve(root), await dir.resolve(dir)], [['dir', 'a.txt'], null, []]);
+        same([await a.isSameEntry(await dir.getFileHandle('a.txt')), await a.isSameEntry(dir)], [true, false]);
+        same(await rejection(root.getFileHandle('dir')), 'TypeMismatchError');
+        same(await rejection(root.removeEntry('dir')), 'InvalidModificationError');
+        await a.move(root, 'b');
+        same([a.name, await (await root.getFileHandle('b')).getFile().then((f) => f.text())], ['b', 'hello world!']);
+        // In a database, too, and what it is does not matter to another page.
+        const db = await open('h', 1, (db) => db.createObjectStore('s'));
+        const s = db.transaction('s', 'readwrite').objectStore('s');
+        s.put({ a, root }, 1);
+        const back = await ask(s.get(1));
+        same([await back.a.isSameEntry(a), await back.root.isSameEntry(root)], [true, true]);
+        same((await indexedDB.databases()).map((d) => d.name), ['h']);
+        same(await rejection(ask(indexedDB.open('\x01files'))) !== 'nothing', true);
+        same((await navigator.storage.estimate()).usage > 12, true);
+        same(await navigator.storage.persist(), false);
+        "#,
+    );
+    Page::on(&all).check(
+        r#"
+        const root = await navigator.storage.getDirectory();
+        same(await (await (await root.getFileHandle('b')).getFile()).text(), 'hello world!');
+        await root.removeEntry('dir', { recursive: true });
+        await (await root.getFileHandle('b')).remove();
+        for await (const name of root.keys()) throw new Error(name);
+        "#,
+    );
+    Page::with(None, JsLimits::default(), "data:text/html,x").check("same(await rejection(navigator.storage.getDirectory()), 'SecurityError')");
+}
+
+#[test]
+fn a_worker_reads_and_writes_files_at_once() {
+    let all = Databases::in_memory();
+    let mut page = Page::on(&all);
+    page.check(
+        r#"
+        const inner = async (e) => {
+          try {
+            const root = await navigator.storage.getDirectory();
+            const file = await root.getFileHandle('db', { create: true });
+            const h = await file.createSyncAccessHandle();
+            const said = [h instanceof FileSystemSyncAccessHandle, h.getSize()];
+            const text = (s) => new TextEncoder().encode(s);
+            said.push(h.write(text('abc')), h.write(text('def')), h.write(text('X'), { at: 1 }), h.write(text('Y')));
+            const out = new Uint8Array(10);
+            said.push(h.read(out, { at: 0 }), new TextDecoder().decode(out.subarray(0, 6)), h.read(new DataView(out.buffer)));
+            h.truncate(4); h.flush();
+            said.push(h.getSize());
+            for (const f of [() => h.read(5), () => h.read(out, { at: -1 }), () => h.truncate(-1)]) try { f(); } catch (e) { said.push(e.name); }
+            await file.createSyncAccessHandle().catch((e) => said.push(e.name));
+            await root.removeEntry('db').catch((e) => said.push(e.name));
+            const big = new Uint8Array(5 << 20).fill(7);
+            said.push(h.write(big, { at: 100 }), h.getSize());
+            h.close(); h.close();
+            try { h.getSize(); } catch (e) { said.push(e.name); }
+            // One that nobody closes.
+            globalThis.left = await (await root.getFileHandle('left', { create: true })).createSyncAccessHandle();
+            left.write(text('left'));
+            said.push((await e.data.getFile()).size);
+            postMessage(said);
+          } catch (e) { postMessage(`${e.name} ${e.message}`); }
+        };
+        const root = await navigator.storage.getDirectory();
+        const sent = await root.getFileHandle('sent', { create: true });
+        const w = new Worker(URL.createObjectURL(new Blob([`onmessage = ${inner}`])));
+        const said = await new Promise((ok) => { w.onmessage = (e) => ok(e.data); w.onerror = (e) => ok(e.message); w.postMessage(sent); });
+        same(said, [true, 0, 3, 3, 1, 1, 6, 'aXYdef', 0, 4, 'TypeError', 'TypeError', 'TypeError', 'NoModificationAllowedError',
+          'NoModificationAllowedError', 5 << 20, 100 + (5 << 20), 'InvalidStateError', 0]);
+        const f = await (await root.getFileHandle('db')).getFile();
+        same([f.size, [...new Uint8Array(await f.slice(0, 5).arrayBuffer())], new Uint8Array(await f.slice(-1).arrayBuffer())[0]],
+          [100 + (5 << 20), [97, 88, 89, 100, 0], 7]);
+        // What was written counts, and the file is free again.
+        w.terminate();
+        const left = await root.getFileHandle('left');
+        for (let i = 0; i < 200 && await rejection(left.createWritable()) !== 'nothing'; i++) await tick(10);
+        same(await (await left.getFile()).text(), 'left');
+        "#,
+    );
+}

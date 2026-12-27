@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::desk::DatabaseLine;
 use crate::messages::{Mail, Mailbox};
+use crate::own_files::{FileAsk, FileSaid, OwnFiles, FILES};
 
 /// Values from this size on are kept in pieces.
 const LARGE: usize = 64 << 10;
@@ -227,6 +228,8 @@ pub(crate) enum Fail {
     Failed(String),
     /// The transaction is over.
     Gone,
+    /// A `DOMException` with this name and text.
+    Named(&'static str, &'static str),
 }
 
 impl From<StoreError> for Fail {
@@ -248,6 +251,8 @@ pub struct Databases {
     backend: Mutex<Box<dyn DatabaseBackend>>,
     /// Those that are open, and how many share each.
     open: Mutex<HashMap<String, (Arc<Database>, usize)>>,
+    /// The files that pages keep for themselves, once someone has asked for them.
+    files: Mutex<Option<OwnFiles>>,
     /// Bytes in all of them; `None` until someone has to know.
     used: Mutex<Option<u64>>,
     in_memory: bool,
@@ -291,6 +296,7 @@ impl Databases {
         Arc::new(Databases {
             backend: Mutex::new(backend),
             open: Mutex::default(),
+            files: Mutex::default(),
             used: Mutex::new(None),
             in_memory,
             line,
@@ -308,13 +314,47 @@ impl Databases {
             return used;
         }
         let names = lock(&self.backend).names().unwrap_or_default();
-        let sizes = names.iter().filter_map(|name| {
+        let sizes = names.iter().filter(|name| *name != FILES).filter_map(|name| {
             let database = self.database(name).ok()?;
             let sum = lock(&database.inner).sizes.values().sum::<u64>();
             Some(sum)
         });
-        let sum = sizes.sum();
+        let mut sum: u64 = sizes.sum();
+        if names.iter().any(|name| name == FILES) {
+            sum += self.with_files(|files| Ok(files.total())).unwrap_or(0);
+        }
         *lock(&self.used).get_or_insert(sum)
+    }
+
+    fn with_files<R>(&self, f: impl FnOnce(&mut OwnFiles) -> Result<R, Fail>) -> Result<R, Fail> {
+        let files = &mut *lock(&self.files);
+        if files.is_none() {
+            *files = Some(OwnFiles::read(lock(&self.backend).open(FILES)?)?);
+        }
+        files.as_mut().map_or(Err(Fail::Gone), f)
+    }
+
+    /// Does something with the files of the origin, which with all databases count up to
+    /// `total`. See [`OwnFiles::ask`].
+    pub(crate) fn ask_files(self: &Arc<Self>, ask: FileAsk, total: u64, number: u32) -> Result<FileSaid, Fail> {
+        let left = total.saturating_sub(self.usage());
+        let (said, grown) = self.with_files(|files| {
+            let before = files.total();
+            let said = files.ask(ask, left, number);
+            Ok((said, (files.total() as i64).saturating_sub(before as i64)))
+        })?;
+        self.grow(grown);
+        said
+    }
+
+    /// Whoever had this handle for a file is gone.
+    pub(crate) fn drop_file(&self, number: u32) {
+        let grown = self.with_files(|files| {
+            let before = files.total();
+            files.drop_handle(number);
+            Ok((files.total() as i64).saturating_sub(before as i64))
+        });
+        self.grow(grown.unwrap_or(0));
     }
 
     fn grow(&self, by: i64) {
@@ -326,6 +366,7 @@ impl Databases {
     /// Names and versions.
     pub(crate) fn list(self: &Arc<Self>) -> Result<Vec<(String, u64)>, Fail> {
         let mut names = lock(&self.backend).names()?;
+        names.retain(|name| name != FILES);
         names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
         let mut found = Vec::new();
         for name in names {
@@ -495,7 +536,7 @@ pub(crate) struct Opened {
     pub upgrade: Option<(u64, Box<Transaction>)>,
 }
 
-fn next_id() -> u32 {
+pub(crate) fn next_id() -> u32 {
     static LAST: AtomicU32 = AtomicU32::new(1);
     LAST.fetch_add(1, Ordering::Relaxed)
 }

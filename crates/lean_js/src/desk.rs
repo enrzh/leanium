@@ -11,10 +11,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::databases::{Databases, Detached, Entry, Fail, Handle, Progress, Room, Source, Transaction};
+use crate::databases::{next_id, Databases, Detached, Entry, Fail, Handle, Progress, Room, Source, Transaction};
 use crate::idb::key_length;
 use crate::limits::JsLimits;
 use crate::messages::{Mail, Mailbox};
+use crate::own_files::{FileAsk, FileDeed, FileSaid, FILES};
 
 /// Goes from the last record to the first one.
 const REVERSE: u32 = 1;
@@ -30,6 +31,9 @@ const ROW: usize = 48;
 const PART_BYTES: usize = 1 << 20;
 /// Bytes of events after which the rest waits for the next question.
 const POLL_BYTES: usize = 4 << 20;
+
+/// Files that one document or worker has open.
+const MAX_FILES: usize = 512;
 
 /// Longest [`DatabaseAsk::Describe`]. Everyone who opens the database gets a copy.
 pub const MAX_DESCRIPTION: usize = 1 << 20;
@@ -167,6 +171,8 @@ pub enum DatabaseAsk {
     Detach,
     /// It goes on: puts them back.
     Attach,
+    /// Something about the files that pages keep for themselves.
+    File(FileAsk),
 }
 
 /// An answer to a [`DatabaseAsk`].
@@ -186,6 +192,8 @@ pub enum DatabaseSaid {
     Rows(Vec<(Vec<u8>, Option<Vec<u8>>)>),
     /// See [`DatabaseAsk::Poll`].
     Events(Vec<DatabaseEvent>),
+    /// Of a file.
+    Bytes(Vec<u8>),
 }
 
 /// Something that has happened to a request, a connection or a transaction.
@@ -257,6 +265,8 @@ pub enum DatabaseFail {
     Closed,
     /// Too many requests and transactions wait.
     TooMany,
+    /// A `DOMException` with this name and text.
+    Named(String, String),
 }
 
 impl From<Fail> for DatabaseFail {
@@ -266,6 +276,7 @@ impl From<Fail> for DatabaseFail {
             Fail::Full => DatabaseFail::Full,
             Fail::Failed(why) => DatabaseFail::Failed(why),
             Fail::Gone => DatabaseFail::Gone,
+            Fail::Named(name, why) => DatabaseFail::Named(name.to_owned(), why.to_owned()),
         }
     }
 }
@@ -301,6 +312,10 @@ pub(crate) struct Desk {
     detached: HashMap<u32, Detached>,
     /// Those that could not come back, until script is told.
     lost: Vec<u32>,
+    /// Files that it has open.
+    files: Vec<u32>,
+    /// It has asked for some.
+    uses_files: bool,
 }
 
 impl Desk {
@@ -315,6 +330,8 @@ impl Desk {
             held: 0,
             detached: HashMap::new(),
             lost: Vec::new(),
+            files: Vec::new(),
+            uses_files: false,
         }
     }
 
@@ -324,6 +341,9 @@ impl Desk {
         Ok(match ask {
             DatabaseAsk::Open { name, version } => {
                 self.has_place()?;
+                if name == FILES {
+                    return Err(DatabaseFail::Failed("there can be no database with this name".to_owned()));
+                }
                 let database = self.all.database(&name)?;
                 let id = database.request(version, mail);
                 self.requests.push((id, database));
@@ -411,6 +431,35 @@ impl Desk {
                 self.attach(mail);
                 DatabaseSaid::Nothing
             }
+            DatabaseAsk::File(ask) => self.file(ask)?,
+        })
+    }
+
+    fn file(&mut self, ask: FileAsk) -> DatabaseAnswer {
+        self.uses_files = true;
+        let (deed, handle) = (ask.deed, ask.handle);
+        let mut number = 0;
+        match deed {
+            FileDeed::Open if self.files.len() >= MAX_FILES => return Err(DatabaseFail::TooMany),
+            FileDeed::Open => number = next_id(),
+            // The numbers of others are there, too.
+            _ if handle != 0 && !self.files.contains(&handle) => return Err(Fail::Named("InvalidStateError", "the file is closed").into()),
+            _ => {}
+        }
+        let said = self.all.ask_files(ask, self.room().total, number);
+        if matches!(deed, FileDeed::Close | FileDeed::Drop) {
+            self.files.retain(|own| *own != handle);
+        }
+        Ok(match said? {
+            FileSaid::Nothing => DatabaseSaid::Nothing,
+            FileSaid::Handle(number) => {
+                self.files.push(number);
+                DatabaseSaid::Number(number)
+            }
+            FileSaid::Size(size) => DatabaseSaid::Amount(size as f64),
+            FileSaid::Names(names) => DatabaseSaid::Names(names),
+            FileSaid::Stat(size, time) => DatabaseSaid::Usage(size, time),
+            FileSaid::Bytes(bytes) => DatabaseSaid::Bytes(bytes),
         })
     }
 
@@ -551,6 +600,9 @@ impl Drop for Desk {
         for (id, database) in self.requests.drain(..) {
             database.withdraw(id);
         }
+        for number in self.files.drain(..) {
+            self.all.drop_file(number);
+        }
     }
 }
 
@@ -668,12 +720,18 @@ impl DatabaseDesk {
 
     /// Requests, connections and transactions that are there.
     pub fn waiting(&self) -> usize {
-        self.desk.requests.len() + self.desk.connections.len() + self.desk.detached.len() + self.desk.transactions.len()
+        self.desk.requests.len() + self.desk.connections.len() + self.desk.detached.len() + self.desk.transactions.len() + self.desk.files.len()
     }
 
     /// Bytes of changes that wait in memory for the end of their transactions.
     pub fn held(&self) -> usize {
         self.desk.held
+    }
+
+    /// Whether it uses files that pages keep for themselves. They count as one of its
+    /// [`databases`](Self::databases).
+    pub fn has_files(&self) -> bool {
+        self.desk.uses_files
     }
 
     /// Whose databases it uses, as a number: another desk with the same one has the same.
@@ -686,6 +744,6 @@ impl DatabaseDesk {
     pub fn databases(&self) -> impl Iterator<Item = (usize, &str)> {
         let desk = &self.desk;
         let open = desk.requests.iter().map(|(_, d)| d).chain(desk.connections.values());
-        open.map(Handle::place).chain(desk.detached.values().map(Detached::place)).chain(desk.transactions.values().map(Transaction::place))
+        open.map(Handle::place).chain(desk.detached.values().map(Detached::place)).chain(desk.transactions.values().map(Transaction::place)).chain(desk.uses_files.then(|| (self.whose(), FILES)))
     }
 }

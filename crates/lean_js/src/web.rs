@@ -896,7 +896,7 @@ fn encoding_arg(scope: Scope, label: v8::Local<v8::Value>) -> &'static encoding_
     encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::UTF_8)
 }
 
-fn bytes_of(value: v8::Local<v8::Value>) -> Option<Vec<u8>> {
+pub(crate) fn bytes_of(value: v8::Local<v8::Value>) -> Option<Vec<u8>> {
     let view = v8::Local::<v8::ArrayBufferView>::try_from(value).ok()?;
     let mut bytes = vec![0; view.byte_length()];
     view.copy_contents(&mut bytes);

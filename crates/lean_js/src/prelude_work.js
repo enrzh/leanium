@@ -14,7 +14,7 @@
       if (window[name]) viewTypes[name] = window[name];
     }
     const errorTypes = { EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };
-    // Files and folders of the user. Only a database can have them.
+    // Files and folders. Only a database can have those of the user.
     const handles = [(h) => internals.handleParts(h), (p) => (the('FileSystemHandle'), internals.handleFrom(p))];
     // Interfaces that can be cloned: what they consist of, and back.
     const portable = {
@@ -67,7 +67,7 @@
         if (entry === undefined || (entry === portable.Blob || entry === portable.File) && !internals.isBlob(v)) refuse(v);
         if (entry === handles) {
           if (mode === HERE) return keep(v, internals.handleAgain(v));
-          if (!out.keeps) refuse(v);
+          if (!out.keeps && !internals.isOwnHandle(v)) refuse(v);
         }
         const made = entry[0](v);
         if (made === undefined) refuse(v);
@@ -577,7 +577,8 @@
       + 'IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRecord '
       + 'IDBVersionChangeEvent DOMStringList Observable Subscriber '
       + 'Scheduler scheduler TaskController TaskSignal TaskPriorityChangeEvent TrustedHTML TrustedScript TrustedScriptURL '
-      + 'TrustedTypePolicy TrustedTypePolicyFactory trustedTypes Cache CacheStorage caches LockManager Lock';
+      + 'TrustedTypePolicy TrustedTypePolicyFactory trustedTypes Cache CacheStorage caches LockManager Lock StorageManager '
+      + 'FileSystemHandle FileSystemFileHandle FileSystemDirectoryHandle FileSystemWritableFileStream';
     const enterWorker = (port, name) => {
       const keep = new Set(each(workerNames.split(' ')));
       for (const key of each(languageNames)) keep.add(key);
@@ -585,6 +586,10 @@
       for (const key of each(ownKeys(window))) if (typeof key !== 'string' || !keep.has(key)) Reflect.deleteProperty(window, key);
       inWorker = true;
       lazy('FileReaderSync', () => (the('FileReader'), values.FileReaderSync));
+      if (services !== 2 && services !== 3) {
+        internals.dedicated = true;
+        lazy('FileSystemSyncAccessHandle', () => (the('FileSystemHandle'), values.FileSystemSyncAccessHandle));
+      }
       const make = (cls, members) => {
         const proto = getPrototypeOf(members);
         const f = { [cls]: function () { throw new TypeError('Illegal constructor'); } }[cls];
@@ -598,7 +603,7 @@
       const pageNavigator = the('navigator');
       const members = {};
       for (const key of each(['userAgent', 'appVersion', 'appName', 'appCodeName', 'product', 'platform', 'language',
-        'languages', 'onLine', 'hardwareConcurrency', 'locks'])) {
+        'languages', 'onLine', 'hardwareConcurrency', 'locks', 'storage'])) {
         defineProperty(members, key, { get: () => pageNavigator[key], enumerable: true, configurable: true });
       }
       const navigator = create(make('WorkerNavigator', members));

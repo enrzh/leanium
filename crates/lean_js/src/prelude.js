@@ -1874,8 +1874,13 @@
         const { 0: used, 1: most } = native.part(0).idbUsage(0);
         return { usage: usage + used, quota: 20_000_000 + most };
       }
-      async persist() { return false; }
-      async persisted() { return false; }
+      // Nothing goes before the user removes it, but for private windows.
+      async persist() { return native.part(0).idbUsage(0)[2] === 1; }
+      async persisted() { return native.part(0).idbUsage(0)[2] === 1; }
+      async getDirectory() {
+        the('FileSystemHandle');
+        return internals.ownFolder();
+      }
     }
     tag(StorageManager);
     return { Storage, StorageManager, localStorage, sessionStorage, storageManager: new StorageManager(only) };

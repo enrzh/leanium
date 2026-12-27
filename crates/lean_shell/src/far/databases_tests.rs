@@ -24,6 +24,8 @@ fn questions() -> Vec<DatabaseAsk> {
         DatabaseAsk::Abort(4),
         DatabaseAsk::Detach,
         DatabaseAsk::Attach,
+        DatabaseAsk::File(FileAsk { deed: FileDeed::Write, handle: 3, at: 1 << 40, count: 9, path: "a/ü".into(), more: vec![1, 0] }),
+        DatabaseAsk::File(FileAsk { deed: FileDeed::Drop, handle: 0, at: 0, count: 0, path: String::new(), more: Vec::new() }),
     ]
 }
 
@@ -90,6 +92,8 @@ fn answers_arrive_as_they_were() {
         Err(DatabaseFail::Gone),
         Err(DatabaseFail::Closed),
         Err(DatabaseFail::TooMany),
+        Err(DatabaseFail::Named("NotFoundError".into(), "why".into())),
+        Ok(DatabaseSaid::Bytes(vec![0; 300])),
     ];
     for answer in answers {
         assert_eq!(unpack_answer(&pack_answer(&answer)), Ok(answer));

@@ -23,6 +23,7 @@ use crate::databases::{Databases, Entry, ENTRY};
 use crate::desk::{DatabaseAnswer, DatabaseAsk, DatabaseEnd, DatabaseEvent, DatabaseFail, DatabaseSaid, Desk, COUNT};
 use crate::ffi;
 use crate::messages;
+use crate::own_files::{FileAsk, FileDeed};
 use crate::state::Shared;
 use crate::strings::{js_str, to_text};
 
@@ -152,6 +153,7 @@ fn throw(scope: &mut v8::PinScope, fail: DatabaseFail) {
             "QuotaExceededError",
             "too many requests or transactions are waiting",
         ),
+        DatabaseFail::Named(name, why) => throw_dom(scope, &name, &why),
     }
 }
 
@@ -573,7 +575,8 @@ fn names(scope: Scope, _args: Args, mut rv: Ret) {
     rv.set(v8::Array::new_with_elements(scope, &out).into());
 }
 
-/// `idbUsage(0)`: bytes used, and how many there may be.
+/// `idbUsage(0)`: bytes used, how many there may be, and 1 if they stay until the user removes
+/// them.
 fn usage(scope: Scope, _args: Args, mut rv: Ret) {
     let shared = ffi::shared(scope);
     let mut found = (0, 0);
@@ -585,8 +588,50 @@ fn usage(scope: Scope, _args: Args, mut rv: Ret) {
         }
     }
     let (used, total) = found;
-    let out = [used, total].map(|n| v8::Number::new(scope, n as f64).into());
+    let stays = total > 0 && total >= shared.limits.databases as u64;
+    let out = [used, total, u64::from(stays)].map(|n| v8::Number::new(scope, n as f64).into());
     rv.set(v8::Array::new_with_elements(scope, &out).into());
+}
+
+// ----- files -----
+
+/// `idbFile(deed, handle, at, count, path, more)`: see [`FileDeed`], whose number the deed is.
+/// Returns nothing, a number, bytes, size and time, or names, each followed by whether it is a
+/// folder.
+fn file(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(&deed) = FileDeed::ALL.get(id(scope, &args) as usize) else { return };
+    if !has_databases(scope) {
+        return;
+    }
+    let handle = args.get(1).uint32_value(scope).unwrap_or(0);
+    let at = args.get(2).number_value(scope).unwrap_or(0.0) as u64;
+    let count = args.get(3).uint32_value(scope).unwrap_or(0);
+    let Some(path) = to_text(scope, args.get(4)) else { return };
+    let more = args.get(5);
+    let more = if more.is_string() { to_text(scope, more).map(String::into_bytes) } else { crate::web::bytes_of(more) };
+    let ask_file = FileAsk { deed, handle, at, count, path, more: more.unwrap_or_default() };
+    match ask(scope, DatabaseAsk::File(ask_file)) {
+        Some(DatabaseSaid::Number(n)) => rv.set_uint32(n),
+        Some(DatabaseSaid::Amount(n)) => rv.set_double(n),
+        Some(DatabaseSaid::Bytes(bytes)) => {
+            if let Some(array) = crate::web::byte_array(scope, bytes) {
+                rv.set(array.into());
+            }
+        }
+        Some(DatabaseSaid::Usage(size, time)) => {
+            let out = [size, time].map(|n| v8::Number::new(scope, n as f64).into());
+            rv.set(v8::Array::new_with_elements(scope, &out).into());
+        }
+        Some(DatabaseSaid::Names(names)) => {
+            let mut out = Vec::with_capacity(names.len() * 2);
+            for (name, is_folder) in names {
+                out.push(js_str(scope, &name).into());
+                out.push(v8::Boolean::new(scope, is_folder == 1).into());
+            }
+            rv.set(v8::Array::new_with_elements(scope, &out).into());
+        }
+        _ => {}
+    }
 }
 
 // ----- transactions -----
@@ -834,6 +879,7 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add_native(s, natives, "idbClose", close);
     add_native(s, natives, "idbNames", names);
     add_native(s, natives, "idbUsage", usage);
+    add_native(s, natives, "idbFile", file);
     add_native(s, natives, "idbBegin", begin);
     add_native(s, natives, "idbPack", pack);
     add_native(s, natives, "idbUnpack", unpack);

@@ -17,7 +17,7 @@ use std::sync::{mpsc, Arc, LazyLock};
 use lean_ipc::still::Down;
 use lean_ipc::store::{Note, MAX_QUERY};
 use lean_ipc::wire::{Fault, Reader, Writer};
-use lean_js::{DatabaseAnswer, DatabaseAsk, DatabaseDesk, DatabaseEnd, DatabaseEntry, DatabaseEvent, DatabaseFail, DatabaseLine, DatabaseSaid, Databases, JsLimits, MAX_DESCRIPTION};
+use lean_js::{DatabaseAnswer, DatabaseAsk, DatabaseDesk, DatabaseEnd, DatabaseEntry, DatabaseEvent, DatabaseFail, DatabaseLine, DatabaseSaid, Databases, FileAsk, FileDeed, JsLimits, MAX_DESCRIPTION, OWN_FILES};
 use lean_net::Profile;
 
 use super::keep;
@@ -26,6 +26,8 @@ use super::{Share, Taken};
 
 /// Longest name of a database, in bytes. Requests wait with them.
 const MAX_NAME: usize = 4 << 10;
+/// Longest path of a file that pages keep for themselves, in bytes.
+const MAX_PATH: usize = 4 << 10;
 /// Object stores of a transaction, or indexes that are cleared at once.
 const MAX_STORES: usize = 2000;
 /// Entries that a record has in indexes.
@@ -206,16 +208,22 @@ pub(super) fn work(orders: &mpsc::Receiver<Order>, busy: &AtomicBool, tell: &Tel
 
 /// Whether the process may have more, for the desk with this number.
 fn room_for(id: u64, ask: &DatabaseAsk, desks: &Desks, all: &mut Held) -> Result<(), DatabaseFail> {
-    if matches!(ask, DatabaseAsk::Open { .. } | DatabaseAsk::Begin { .. }) {
+    if matches!(ask, DatabaseAsk::Open { .. } | DatabaseAsk::Begin { .. } | DatabaseAsk::File(FileAsk { deed: FileDeed::Open, .. })) {
         let waiting: usize = desks.values().map(|(desk, _)| desk.waiting()).sum();
         if waiting >= MAX_WAITING {
             return Err(DatabaseFail::TooMany);
         }
     }
+    let opens = match ask {
+        DatabaseAsk::Open { name, .. } => Some(name.as_str()),
+        // They are in one of their own.
+        DatabaseAsk::File(_) if desks.get(&id).is_some_and(|(desk, _)| !desk.has_files()) => Some(OWN_FILES),
+        _ => None,
+    };
     let more = match ask {
-        DatabaseAsk::Open { name, .. } => {
+        _ if opens.is_some() => {
             let open: HashSet<(usize, &str)> = desks.values().flat_map(|(desk, _)| desk.databases()).collect();
-            let is_open = desks.get(&id).is_some_and(|(desk, _)| open.contains(&(desk.whose(), name.as_str())));
+            let is_open = desks.get(&id).is_some_and(|(desk, _)| open.contains(&(desk.whose(), opens.unwrap_or_default())));
             return if is_open || open.len() < MAX_OPEN { Ok(()) } else { Err(DatabaseFail::TooMany) };
         }
         DatabaseAsk::Begin { stores, .. } => 4 * stores.len(),
@@ -259,6 +267,7 @@ pub(super) fn pack(ask: &DatabaseAsk) -> Option<Vec<u8>> {
         DatabaseAsk::Put { value, entries, .. } => value.len() < MAX_QUERY && entries.len() <= MAX_ENTRIES,
         DatabaseAsk::Index { entries, .. } => entries.len() <= MAX_ENTRIES,
         DatabaseAsk::Describe { text, .. } => text.len() <= MAX_DESCRIPTION,
+        DatabaseAsk::File(ask) => ask.path.len() <= MAX_PATH && ask.more.len() < MAX_QUERY,
         _ => true,
     };
     if !fits {
@@ -285,6 +294,7 @@ pub(super) fn pack(ask: &DatabaseAsk) -> Option<Vec<u8>> {
         DatabaseAsk::Abort(id) => (16, *id),
         DatabaseAsk::Detach => (17, 0),
         DatabaseAsk::Attach => (18, 0),
+        DatabaseAsk::File(ask) => (19, ask.handle),
     };
     to.u8(kind);
     to.u32(number);
@@ -334,6 +344,13 @@ pub(super) fn pack(ask: &DatabaseAsk) -> Option<Vec<u8>> {
             to.u32(*limit);
         }
         DatabaseAsk::Commit { durable, .. } => to.bool(*durable),
+        DatabaseAsk::File(ask) => {
+            to.u8(FileDeed::ALL.iter().position(|d| *d == ask.deed).unwrap_or(0) as u8);
+            to.u64(ask.at);
+            to.u32(ask.count);
+            to.text(&ask.path);
+            to.bytes(&ask.more);
+        }
         DatabaseAsk::Poll
         | DatabaseAsk::Acknowledge(_)
         | DatabaseAsk::Close(_)
@@ -387,6 +404,10 @@ pub(super) fn unpack(question: &[u8]) -> Result<DatabaseAsk, Fault> {
         16 => DatabaseAsk::Abort(id),
         17 => DatabaseAsk::Detach,
         18 => DatabaseAsk::Attach,
+        19 => {
+            let deed = *FileDeed::ALL.get(usize::from(from.u8()?)).ok_or(Fault::Value("deed with a file"))?;
+            DatabaseAsk::File(FileAsk { deed, handle: id, at: from.u64()?, count: from.u32()?, path: text(from, MAX_PATH)?, more: bytes(from)? })
+        }
         _ => return Err(Fault::Value("question to a database")),
     };
     end(from)?;
@@ -450,6 +471,10 @@ fn write_said(to: &mut Writer, said: &DatabaseSaid) {
             to.u8(6);
             to.list(all, write_event);
         }
+        DatabaseSaid::Bytes(all) => {
+            to.u8(7);
+            to.bytes(all);
+        }
     }
 }
 
@@ -461,9 +486,13 @@ fn write_fail(to: &mut Writer, fail: &DatabaseFail) {
         DatabaseFail::Gone => (13, ""),
         DatabaseFail::Closed => (14, ""),
         DatabaseFail::TooMany => (15, ""),
+        DatabaseFail::Named(_, why) => (16, why.as_str()),
     };
     to.u8(kind);
     to.text(why);
+    if let DatabaseFail::Named(name, _) = fail {
+        to.text(name);
+    }
 }
 
 fn write_event(to: &mut Writer, event: &DatabaseEvent) {
@@ -530,8 +559,10 @@ pub(super) fn unpack_answer(answer: &[u8]) -> Result<DatabaseAnswer, Fault> {
         4 => DatabaseSaid::Usage(from.u64()?, from.u64()?),
         5 => DatabaseSaid::Rows(many(from, |from| Ok((bytes(from)?, from.option(bytes)?)))?),
         6 => DatabaseSaid::Events(many(from, read_event)?),
+        7 => DatabaseSaid::Bytes(bytes(from)?),
         _ => {
             let why = text(from, MAX_QUERY)?;
+            let name = if kind == 16 { text(from, 100)? } else { String::new() };
             end(from)?;
             return Ok(Err(match kind {
                 10 => DatabaseFail::Constraint(why),
@@ -540,6 +571,7 @@ pub(super) fn unpack_answer(answer: &[u8]) -> Result<DatabaseAnswer, Fault> {
                 13 => DatabaseFail::Gone,
                 14 => DatabaseFail::Closed,
                 15 => DatabaseFail::TooMany,
+                16 => DatabaseFail::Named(name, why),
                 _ => return Err(Fault::Value("answer of a database")),
             }));
         }

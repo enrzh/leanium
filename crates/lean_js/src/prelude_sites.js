@@ -497,7 +497,7 @@
     const states = {
       __proto__: null, notifications, push: notifications, geolocation: always('prompt'), 'clipboard-read': always('prompt'),
       'clipboard-write': always('granted'), 'screen-wake-lock': always('granted'), camera: always('prompt'), microphone: always('prompt'),
-      'persistent-storage': always('prompt'), 'storage-access': always(isForeign() ? 'prompt' : 'granted'),
+      'persistent-storage': () => (native.part(0).idbUsage(0)[2] === 1 ? 'granted' : 'prompt'), 'storage-access': always(isForeign() ? 'prompt' : 'granted'),
       midi: always('denied'), 'background-sync': always('denied'), accelerometer: always('denied'), gyroscope: always('denied'),
       magnetometer: always('denied'), 'local-fonts': always('denied'), 'window-management': always('denied'),
     };

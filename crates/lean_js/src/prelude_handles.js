@@ -4,6 +4,9 @@
   // or for one in such a folder. The browser does all there is to do, and says what came of it:
   // see handles.rs in lean_window for the words. In a database there is only a name that is made up
   // here; what it stands for, and whether the page gets to see that again, is up to the browser.
+  //
+  // The files that pages keep for themselves have a path instead of a number, '' being the folder
+  // above all: see own_files.rs. They are asked for on the spot, and the user has no say in them.
   section('FileSystemHandle FileSystemFileHandle FileSystemDirectoryHandle FileSystemWritableFileStream '
     + 'showOpenFilePicker showSaveFilePicker showDirectoryPicker', () => {
     // Bytes that go to the browser at once, and most wishes that wait there.
@@ -14,6 +17,37 @@
     const { split } = String.prototype;
     const { asyncIterator } = Symbol;
     const parted = (text, mark) => apply(split, text, [mark]);
+
+    // What there is to do with own files, by number.
+    const { 0: FIND, 1: LIST, 2: REMOVE, 3: MOVE, 4: STAT, 5: LOAD, 6: OPEN, 7: READ, 8: WRITE, 9: CUT, 10: SIZE, 11: FLUSH, 12: CLOSE, 13: DROP }
+      = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+    // Bytes of them at a time.
+    const PART = 4 << 20;
+    const own = (deed, path, at = 0, count = 0, more = '') => native.part(0).idbFile(deed, 0, at, count, path, more);
+    const held = (deed, id, at = 0, count = 0, more = '') => native.part(0).idbFile(deed, id, at, count, '', more);
+    const ownHandle = (path, isFolder) => {
+      const handle = new (isFolder ? FileSystemDirectoryHandle : FileSystemFileHandle)(only);
+      facts.set(handle, { id: '', isFolder, name: apply(cut, path, [apply(lastIndexOf, path, ['/']) + 1]), path });
+      return handle;
+    };
+    const isOwn = (handle) => factsOf(handle).path !== undefined;
+    const below = (path, name) => (path === '' ? name : `${path}/${name}`);
+    internals.ownFolder = () => {
+      own(FIND, '', 1);
+      return ownHandle('', true);
+    };
+    internals.isOwnHandle = (handle) => facts.get(handle)?.path !== undefined;
+    // The bytes of something that holds some.
+    const heldBytes = (data) => {
+      if (!ArrayBuffer.isView(data) && !(data instanceof ArrayBuffer) && !(window.SharedArrayBuffer && data instanceof SharedArrayBuffer)) {
+        throw new TypeError('there are no bytes in this');
+      }
+      return bytesOf(data);
+    };
+    const writeOwn = (id, bytes, at) => {
+      const { buffer, byteOffset, length } = bytes;
+      for (let i = 0; i < length; i += PART) held(WRITE, id, at + i, 0, new Uint8Array(buffer, byteOffset + i, Math.min(PART, length - i)));
+    };
 
     const waiting = [];
     let busy = 0;
@@ -62,6 +96,7 @@
     internals.handleParts = (handle) => {
       const its = facts.get(handle);
       if (its === undefined) return undefined;
+      if (its.path !== undefined) return [`/${its.path}`, its.name, its.isFolder];
       if (its.token === undefined) {
         its.token = the('crypto').randomUUID();
         shelve(its);
@@ -69,6 +104,7 @@
       return [its.token, its.name, its.isFolder];
     };
     internals.handleFrom = ({ 0: token, 1: name, 2: isFolder }) => {
+      if (begins(token, '/')) return ownHandle(apply(cut, token, [1]), isFolder);
       const handle = new (isFolder ? FileSystemDirectoryHandle : FileSystemFileHandle)(only);
       facts.set(handle, { id: '', isFolder, name, token });
       return handle;
@@ -91,7 +127,7 @@
       if (`${mode}` !== 'read' && `${mode}` !== 'readwrite') throw new TypeError(`'${mode}' is not a mode`);
       return `${mode}`;
     };
-    const now = async (handle) => ask(`may\n${await idOf(handle)}`);
+    const now = async (handle) => (isOwn(handle) ? 'granted' : ask(`may\n${await idOf(handle)}`));
     // Whether it may be read: only one from a database may not.
     const seen = async (handle) => (factsOf(handle).token === undefined ? 'granted' : ask(`sees\n${await idOf(handle)}`));
     const mayRead = async (handle) => {
@@ -107,15 +143,39 @@
       if (await mayWrite(handle) !== 'granted') throw new DOMException('the user does not allow it', 'NotAllowedError');
     };
 
+    const needOwn = (handle) => {
+      const its = factsOf(handle);
+      if (its.path === undefined) throw new DOMException('only files that the page keeps for itself can do this', 'NotSupportedError');
+      return its;
+    };
+
     class FileSystemHandle {
       constructor(key) { guardHeir(key); }
       get kind() { return factsOf(this).isFolder ? 'directory' : 'file'; }
       get name() { return factsOf(this).name; }
       async isSameEntry(other) {
-        return factsOf(this) === factsOf(other) || await idOf(this) === await idOf(other);
+        const { 0: a, 1: b } = [factsOf(this), factsOf(other)];
+        if (isOwn(this) || isOwn(other)) return a.path === b.path && a.isFolder === b.isFolder;
+        return a === b || await idOf(this) === await idOf(other);
       }
       async queryPermission(options = undefined) { return modeOf(options) === 'read' ? seen(this) : now(this); }
       async requestPermission(options = undefined) { return modeOf(options) === 'read' ? mayRead(this) : mayWrite(this); }
+      async remove(options = undefined) {
+        const { path } = needOwn(this);
+        own(REMOVE, path, options?.recursive ? 1 : 0);
+      }
+      // To another folder, by another name, or both.
+      async move(to, name = undefined) {
+        need(arguments, 1);
+        const its = needOwn(this);
+        const isFolder = facts.get(to)?.isFolder === true;
+        const folder = isFolder ? needOwn(to).path : apply(cut, its.path, [0, Math.max(0, apply(lastIndexOf, its.path, ['/']))]);
+        name = isFolder ? (name === undefined ? its.name : fileName(name)) : fileName(to);
+        const path = below(folder, name);
+        own(MOVE, its.path, 0, 0, path);
+        its.path = path;
+        its.name = name;
+      }
     }
     tag(FileSystemHandle);
 
@@ -125,7 +185,17 @@
         super(heir);
       }
       async getFile() {
-        const { name } = factsOf(this);
+        const { name, path } = factsOf(this);
+        if (path !== undefined) {
+          const { 0: size, 1: lastModified } = own(STAT, path);
+          const bytes = new Uint8Array(size);
+          for (let at = 0; at < size; at += PART) {
+            const part = own(LOAD, path, at, PART);
+            bytes.set(part, at);
+            if (part.length < PART) break;
+          }
+          return new (the('File'))(only, name, { bytes, type: '', lastModified });
+        }
         const id = await idOf(this);
         const { 0: numbers, 1: type } = parted(await ask(`file\n${id}`), '\n');
         const { 0: file, 1: size, 2: lastModified } = parted(numbers, ' ');
@@ -133,15 +203,90 @@
       }
       async createWritable(options = undefined) {
         const keep = !!options?.keepExistingData;
+        const { path } = factsOf(this);
+        if (path !== undefined) return new FileSystemWritableFileStream(only, { isOwn: true, swap: own(OPEN, path, keep ? 2 : 1), at: 0 });
         await needWrite(this);
         const swap = await ask(`start\n${await idOf(this)}\n${keep ? 1 : 0}`);
         return new FileSystemWritableFileStream(only, { swap, at: 0 });
       }
     }
+    if (internals.dedicated) {
+      define(FileSystemFileHandle.prototype, {
+        async createSyncAccessHandle(options = undefined) {
+          const { path } = factsOf(this);
+          const { mode = 'readwrite' } = options ?? {};
+          if (`${mode}` !== 'readwrite') throw new TypeError(`'${mode}' is not a mode here`);
+          if (path === undefined) throw new DOMException('only files that the page keeps for itself can do this', 'InvalidStateError');
+          return new FileSystemSyncAccessHandle(only, own(OPEN, path));
+        },
+      });
+    }
     tag(FileSystemFileHandle);
+
+    // All of it is done when the call returns.
+    class FileSystemSyncAccessHandle {
+      #id; #at = 0;
+      constructor(key, id) {
+        guard(key);
+        this.#id = id;
+      }
+      get mode() { return this.#id, 'readwrite'; }
+      #open() {
+        if (this.#id === 0) throw new DOMException('the file is closed', 'InvalidStateError');
+        return this.#id;
+      }
+      read(buffer, options = undefined) {
+        need(arguments, 1);
+        const to = heldBytes(buffer);
+        const at = options?.at === undefined ? this.#at : place(options.at, 'position');
+        const id = this.#open();
+        const { length } = to;
+        let done = 0;
+        while (done < length) {
+          const wanted = Math.min(PART, length - done);
+          const part = held(READ, id, at + done, wanted);
+          to.set(part, done);
+          done += part.length;
+          if (part.length < wanted) break;
+        }
+        this.#at = at + done;
+        return done;
+      }
+      write(buffer, options = undefined) {
+        need(arguments, 1);
+        const from = heldBytes(buffer);
+        const at = options?.at === undefined ? this.#at : place(options.at, 'position');
+        writeOwn(this.#open(), from, at);
+        this.#at = at + from.length;
+        return from.length;
+      }
+      truncate(size) {
+        need(arguments, 1);
+        size = place(size, 'size');
+        held(CUT, this.#open(), size);
+        this.#at = Math.min(this.#at, size);
+      }
+      getSize() { return held(SIZE, this.#open()); }
+      flush() { held(FLUSH, this.#open()); }
+      close() {
+        const id = this.#id;
+        this.#id = 0;
+        if (id !== 0) held(CLOSE, id);
+      }
+    }
+    tag(FileSystemSyncAccessHandle);
 
     // The names after each other, so that a large folder is not in memory at once.
     async function* walk(handle, give) {
+      const { path } = factsOf(handle);
+      if (path !== undefined) {
+        for (let last = ''; ;) {
+          const some = own(LIST, path, 0, 0, last);
+          if (some.length === 0) return;
+          for (let i = 0; i < some.length; i += 2) yield give(ownHandle(below(path, some[i]), some[i + 1]));
+          last = some[some.length - 2];
+        }
+      }
       const id = await idOf(handle);
       let last = '';
       for (;;) {
@@ -154,6 +299,11 @@
     const child = async (handle, kind, name, options) => {
       name = fileName(name);
       const create = !!options?.create;
+      const { path } = factsOf(handle);
+      if (path !== undefined) {
+        own(FIND, below(path, name), kind === 'd' ? 1 : 0, create ? 1 : 0);
+        return ownHandle(below(path, name), kind === 'd');
+      }
       const id = await idOf(handle);
       const get = (make) => ask(`child\n${id}\n${kind}${make}\n${name}`);
       if (!create) return handleOf(await get(0));
@@ -177,11 +327,19 @@
       async getDirectoryHandle(name, options = undefined) { return child(this, 'd', name, options); }
       async removeEntry(name, options = undefined) {
         name = fileName(name);
+        const { path } = factsOf(this);
+        if (path !== undefined) return void own(REMOVE, below(path, name), options?.recursive ? 1 : 0);
         const id = await idOf(this);
         await needWrite(this);
         await ask(`remove\n${id}\n${options?.recursive ? 1 : 0}\n${name}`);
       }
       async resolve(other) {
+        const { 0: { path }, 1: { path: inner } } = [factsOf(this), factsOf(other)];
+        if (path !== undefined || inner !== undefined) {
+          if (path === inner) return [];
+          const start = path === '' ? '' : `${path}/`;
+          return path === undefined || inner === undefined || !begins(inner, start) ? null : parted(apply(cut, inner, [start.length]), '/');
+        }
         const answer = await ask(`where\n${await idOf(this)}\n${await idOf(other)}`);
         return answer === '' ? null : answer === '.' ? [] : parted(apply(cut, answer, [2]), '/');
       }
@@ -195,6 +353,11 @@
     const put = async (state, data, at) => {
       const bytes = internals.isBlob(data) ? internals.blobBytes(data)
         : ArrayBuffer.isView(data) || data instanceof ArrayBuffer ? bytesOf(data) : native.encode(`${data}`);
+      if (state.isOwn) {
+        writeOwn(state.swap, bytes, at);
+        state.at = at + bytes.length;
+        return;
+      }
       const { buffer, byteOffset, length } = bytes;
       for (let i = 0; i < length; i += PIECE) {
         await ask(`put\n${state.swap}\n${at + i}\n`, new Uint8Array(buffer, byteOffset + i, Math.min(PIECE, length - i)));
@@ -222,7 +385,8 @@
         case 'truncate': {
           if (size === undefined || size === null) throw missing('size');
           const to = place(size, 'size');
-          await ask(`cut\n${state.swap}\n${to}`);
+          if (state.isOwn) held(CUT, state.swap, to);
+          else await ask(`cut\n${state.swap}\n${to}`);
           state.at = Math.min(state.at, to);
           return undefined;
         }
@@ -236,8 +400,8 @@
         super({
           __proto__: null,
           write: (chunk) => written(state, chunk),
-          close: async () => { await ask(`end\n${state.swap}`); },
-          abort: async () => { await ask(`drop\n${state.swap}`); },
+          close: async () => (state.isOwn ? held(CLOSE, state.swap) : ask(`end\n${state.swap}`)),
+          abort: async () => (state.isOwn ? held(DROP, state.swap) : ask(`drop\n${state.swap}`)),
         });
       }
       write(data) { return internals.writeOnce(this, data); }
@@ -283,7 +447,7 @@
       return folder;
     };
     return {
-      FileSystemHandle, FileSystemFileHandle, FileSystemDirectoryHandle, FileSystemWritableFileStream,
+      FileSystemHandle, FileSystemFileHandle, FileSystemDirectoryHandle, FileSystemWritableFileStream, FileSystemSyncAccessHandle,
       showOpenFilePicker, showSaveFilePicker, showDirectoryPicker,
     };
   });
