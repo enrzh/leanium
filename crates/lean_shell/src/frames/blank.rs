@@ -233,6 +233,12 @@ impl JsHost for Blank {
         self.shell().is_some_and(|s| s.observes_layout())
     }
 
+    fn highlights(&mut self, any: bool) {
+        if let Some(shell) = self.shell() {
+            shell.highlights(any);
+        }
+    }
+
     fn zoom(&mut self, view: &DomView, node: NodeId) -> f64 {
         self.shell().map_or(1.0, |s| s.zoom(view, node))
     }

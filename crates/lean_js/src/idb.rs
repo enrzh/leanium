@@ -636,7 +636,7 @@ fn file(scope: Scope, args: Args, mut rv: Ret) {
 
 // ----- transactions -----
 
-fn numbers(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Vec<u32> {
+pub(crate) fn numbers(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Vec<u32> {
     let Ok(list) = v8::Local::<v8::Array>::try_from(value) else {
         return Vec::new();
     };

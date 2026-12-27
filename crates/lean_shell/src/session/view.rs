@@ -140,6 +140,10 @@ pub(crate) struct View {
     pub edited: bool,
     /// Offsets of scrolled elements.
     pub scrolls: HashMap<NodeId, Point>,
+    /// Script has marked ranges with `CSS.highlights`.
+    pub has_highlights: bool,
+    /// They are others since the page was painted.
+    pub new_highlights: bool,
     /// Counts layouts.
     pub generation: u64,
     /// The same for the places and sizes of boxes alone.
@@ -1116,6 +1120,11 @@ impl JsHost for LiveHost {
 
     fn observes_layout(&mut self) -> bool {
         true
+    }
+
+    fn highlights(&mut self, any: bool) {
+        let v = &mut *self.view.borrow_mut();
+        (v.has_highlights, v.new_highlights) = (any, true);
     }
 
     fn zoom(&mut self, dom: &DomView, node: NodeId) -> f64 {

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use cssparser::{Parser, ToCss};
 use lean_dom::{atoms, Atom, AttrRef, Document, FlatChildren, Namespace, NodeId, QuirksMode};
@@ -229,6 +229,8 @@ pub(crate) enum PseudoElement {
     FirstLine,
     /// One of [`APART`], whose styles only scripts ask for.
     Apart(u8),
+    /// `::highlight(name)`, see [`highlight_named`].
+    Highlight(u32),
     /// Parsed, not computed.
     Other,
 }
@@ -243,6 +245,24 @@ const APART: [&str; 5] = [
     "spelling-error",
 ];
 const FIRST_HIGHLIGHT: u8 = 1;
+
+/// Names of highlights that all sheets of the process may have together. Others match nothing.
+const MAX_HIGHLIGHTS: usize = 20_000;
+
+/// The pseudo-element `::highlight(name)`. The same name has the same number in all sheets.
+pub(crate) fn highlight_named(name: &str) -> PseudoElement {
+    static NAMES: LazyLock<Mutex<HashMap<Box<str>, u32>>> = LazyLock::new(Mutex::default);
+    let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(known) = names.get(name) {
+        return PseudoElement::Highlight(*known);
+    }
+    if names.len() >= MAX_HIGHLIGHTS || name.len() > 1000 {
+        return PseudoElement::Other;
+    }
+    let number = names.len() as u32;
+    names.insert(name.into(), number);
+    PseudoElement::Highlight(number)
+}
 
 /// Whether `::placeholder` applies to an element. These never show a marker, so
 /// its style is kept where others have that of `::marker`.
@@ -268,12 +288,12 @@ impl PseudoElement {
 
     /// Whether a [`StyleMap`](crate::StyleMap) has the styles for it.
     pub fn is_kept(self) -> bool {
-        !matches!(self, PseudoElement::Apart(_) | PseudoElement::Other)
+        !matches!(self, PseudoElement::Apart(_) | PseudoElement::Highlight(_) | PseudoElement::Other)
     }
 
     /// Whether it inherits from that of the element around.
     pub fn is_highlight(self) -> bool {
-        matches!(self, PseudoElement::Apart(FIRST_HIGHLIGHT..))
+        matches!(self, PseudoElement::Apart(FIRST_HIGHLIGHT..) | PseudoElement::Highlight(_))
     }
 }
 
@@ -544,8 +564,11 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
         name: &str,
         input: &mut Parser<'i>,
     ) -> SelRes<PseudoElement> {
+        if name.eq_ignore_ascii_case("highlight") {
+            let name = input.expect_ident_cloned()?;
+            return Ok(highlight_named(&name));
+        }
         const KNOWN: &[&str] = &[
-            "highlight",
             "cue",
             "cue-region",
             "picker",

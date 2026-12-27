@@ -224,7 +224,7 @@ impl Painter<'_> {
 
 /// Pairs of offsets, in rendered text and in the text node it comes from,
 /// for every rendered character and the end.
-fn pairs(shown: &str, source: &str, st: &ComputedStyle) -> Vec<(usize, usize)> {
+pub(crate) fn pairs(shown: &str, source: &str, st: &ComputedStyle) -> Vec<(usize, usize)> {
     let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C');
     let folds = collapses(st.text.white_space);
     let mut out = Vec::with_capacity(shown.len() + 1);
@@ -408,7 +408,7 @@ impl LayoutResult {
     }
 
     /// What a text box shows of the text of its node, and where that starts.
-    fn piece<'s>(&self, id: u32, source: &'s str) -> (usize, &'s str) {
+    pub(crate) fn piece<'s>(&self, id: u32, source: &'s str) -> (usize, &'s str) {
         let all = (0, source);
         let Some(&(a, b)) = self.tree.pieces.get(&id) else {
             return all;
@@ -708,7 +708,7 @@ impl LayoutResult {
 
     /// Visits the text boxes of nodes in the order of the boxes until
     /// `visit` returns true.
-    fn texts_until(&self, mut visit: impl FnMut(u32) -> bool) {
+    pub(crate) fn texts_until(&self, mut visit: impl FnMut(u32) -> bool) {
         let t = &self.tree;
         let mut at = 0;
         while at != NONE {

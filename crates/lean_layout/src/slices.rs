@@ -257,6 +257,7 @@ impl LayoutResult {
             moves: self.moves.clone(),
             pending: None,
             chosen: None,
+            marked: None,
             ..*self
         }
     }

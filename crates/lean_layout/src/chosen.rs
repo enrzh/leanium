@@ -111,8 +111,14 @@ impl<'a> Painter<'a> {
         let (a, z) = (f.a as usize, (f.a + f.b) as usize);
         let part = r.chosen.as_ref().and_then(|c| c.0.get(&f.id));
         let Some((first, end, style)) = part.filter(|p| p.0 < z && p.1 > a && p.0 < p.1) else {
-            return self.text(f, x, y);
+            if !self.text_with_marks(f, (x, y), (top, height), None) {
+                self.text(f, x, y);
+            }
+            return;
         };
+        if r.marked.is_some() && self.text_with_marks(f, (x, y), (top, height), Some((*first, *end, &**style))) {
+            return;
+        }
         let whole = *first <= a && *end >= z;
         let (left, right) = match whole {
             true => (0.0, f.w),

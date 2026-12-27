@@ -62,6 +62,7 @@ mod letter;
 mod letter_tests;
 mod letters;
 mod looks;
+mod marked;
 #[cfg(test)]
 mod looks_tests;
 mod nodes;
@@ -114,6 +115,7 @@ pub use apart::{Apart, Moving, Split, Stays};
 pub use hit::{FieldLine, HitResult, ScrollBox, TextPosition};
 pub use lean_paint::{Point, Rect};
 pub use letters::shown_lengths;
+pub use marked::Mark;
 pub use places::{BoxIndex, ElementBox};
 pub use skip::layout_near;
 pub use slices::Progress;
@@ -365,6 +367,8 @@ pub struct LayoutResult {
     pub(crate) pending: Option<Box<slices::Pending>>,
     /// Selected text with a look of its own.
     pub(crate) chosen: Option<Box<chosen::Chosen>>,
+    /// Text that script has marked.
+    pub(crate) marked: Option<Box<marked::Marked>>,
 }
 
 /// Builds the box tree and lays it out for a viewport.
@@ -479,6 +483,7 @@ pub(crate) fn build_boxes(
         pending: None,
         zoomed: false,
         chosen: None,
+        marked: None,
     }
 }
 

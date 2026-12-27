@@ -13,7 +13,7 @@ use super::{
 };
 use crate::map::StyleMap;
 use crate::properties::{ComputedStyle, PropertyId};
-use crate::selector::{is_text_control, PseudoElement};
+use crate::selector::{highlight_named, is_text_control, PseudoElement};
 use crate::{SheetSet, StyleContext};
 
 /// The answers since the styles changed last: the element, the pseudo-element
@@ -54,7 +54,11 @@ impl StyleMap {
         id: NodeId,
         name: &str,
     ) -> Option<Rc<ComputedStyle>> {
-        let which = PseudoElement::by_name(name)?;
+        let named = name.split_once('(').filter(|(kind, _)| kind.eq_ignore_ascii_case("highlight"));
+        let which = match named {
+            Some((_, name)) => highlight_named(name.strip_suffix(')')?.trim()),
+            None => PseudoElement::by_name(name)?,
+        };
         let kept = match which {
             PseudoElement::Before => return self.before(id).cloned(),
             PseudoElement::After => return self.after(id).cloned(),
@@ -92,6 +96,21 @@ impl StyleMap {
     ) -> Vec<Option<Rc<ComputedStyle>>> {
         let which = PseudoElement::by_name("selection");
         which.map_or(Vec::new(), |w| self.find_all_apart(doc, cx, sheets, ids, w))
+    }
+
+    /// The same for `::highlight()` with this name.
+    pub fn highlights(
+        &self,
+        doc: &Document,
+        cx: &StyleContext,
+        sheets: &SheetSet,
+        ids: &[NodeId],
+        name: &str,
+    ) -> Vec<Option<Rc<ComputedStyle>>> {
+        match highlight_named(name) {
+            PseudoElement::Other => Vec::new(),
+            which => self.find_all_apart(doc, cx, sheets, ids, which),
+        }
     }
 
     fn find_apart(

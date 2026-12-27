@@ -2287,6 +2287,103 @@ fn a_pattern_without_an_end() {
     });
 }
 
+/// The mouse is for the element that holds the pointer, as long as the browser says so.
+#[test]
+fn an_element_that_holds_the_pointer_hears_of_the_mouse() {
+    use lean_js::{PermissionAsk, POINTER_HELD};
+    let page = format!("{LOG}<div id=a style='height:100px'>a</div><div id=b style='height:100px'>b</div><script>
+        a.onclick = () => a.requestPointerLock().then(() => note('held'), (e) => note(e.name));
+        b.onmousemove = () => note('b');
+        a.onmousemove = (e) => note('a', e.movementX, e.movementY, e.clientX, e.clientY);
+        a.onmousedown = () => note('down'); document.onpointerlockchange = () => note('change', document.pointerLockElement?.id);</script>");
+    with(&page, |p| {
+        let said = |p: &mut Page| p.eval("log.splice(0).join()");
+        let push = |p: &mut Page, x, y| p.mouse(MouseKind::Push, x, y);
+        push(p, 5.0, 5.0);
+        p.mouse(MouseKind::Move, 10.0, 10.0);
+        said(p);
+        p.click(10.0, 10.0);
+        let asked = |p: &mut Page| {
+            let is = |u: &Update| matches!(u, Update::Permission(w) if matches!(w.ask, PermissionAsk::Pointer(_)));
+            let at = p.updates.iter().position(is).expect("a question");
+            let Update::Permission(wish) = p.updates.remove(at) else { unreachable!() };
+            (wish.number, matches!(wish.ask, PermissionAsk::Pointer(Some(_))))
+        };
+        let (number, begins) = asked(p);
+        assert!(begins);
+        p.send(Command::Permission { number, answer: Some(POINTER_HELD.into()) });
+        let begun = said(p);
+        assert!(begun.starts_with("down") && begun.contains("change:a") && begun.contains("held"), "{begun}");
+        push(p, 3.0, -4.0);
+        p.mouse(MouseKind::Move, 10.0, 150.0);
+        p.mouse(MouseKind::Down(0), 10.0, 150.0);
+        assert_eq!(said(p), "a:3:-4:10:10,down");
+        p.mouse(MouseKind::Up(0), 10.0, 150.0);
+        push(p, f32::NAN, f32::INFINITY);
+        said(p);
+        // The browser ends it.
+        p.send(Command::Permission { number, answer: None });
+        push(p, 3.0, 4.0);
+        assert_eq!(said(p), "change:");
+        p.mouse(MouseKind::Move, 10.0, 150.0);
+        assert_eq!(said(p), "b");
+        // And so does the page, if the element goes.
+        p.updates.clear();
+        p.click(10.0, 10.0);
+        let (number, _) = asked(p);
+        p.send(Command::Permission { number, answer: Some(POINTER_HELD.into()) });
+        p.eval("a.remove(); 0");
+        push(p, 1.0, 1.0);
+        assert_eq!((asked(p), p.eval("document.pointerLockElement").as_str()), ((number, false), "null"));
+    });
+}
+
+/// What script marks is painted as `::highlight()` says, and goes along with the document.
+#[test]
+fn ranges_are_painted_as_highlights() {
+    let page = "<style>body{color:blue}::highlight(a){background:lime;color:red}::highlight(b){background:yellow}</style>\
+        <p id=p style='margin:0'>one two three</p><p id=q>four <b>five</b></p><script>0</script>";
+    with(page, |p| {
+        let seen = |p: &mut Page| {
+            let area = lean_paint::Rect::new(0.0, 0.0, 600.0, 400.0);
+            let list = p.s.paint(|l, fonts, _| l.display_list(fonts, area)).unwrap();
+            let red = list.text_runs().iter().filter(|r| (r.color.r, r.color.b) == (255, 0)).count();
+            let ground = |want| {
+                let one = |c: &lean_paint::Command| match c {
+                    lean_paint::Command::FillRect(r, c) if (c.r, c.g, c.b) == want => Some(r.width.round() as i32),
+                    _ => None,
+                };
+                list.commands().iter().filter_map(one).collect::<Vec<_>>()
+            };
+            (red, ground((0, 255, 0)), ground((255, 255, 0)))
+        };
+        let nothing = (0, Vec::new(), Vec::new());
+        assert_eq!(seen(p), nothing);
+        let before = p.s.generation();
+        p.eval("t = p.firstChild; r = new Range(); r.setStart(t, 4); r.setEnd(t, 7); h = new Highlight(r); CSS.highlights.set('none', h); 0");
+        assert_eq!((seen(p), p.s.generation()), (nothing.clone(), before));
+        p.eval("CSS.highlights.delete('none'); CSS.highlights.set('a', h); 0");
+        let wide = p.eval("Math.round(r.getBoundingClientRect().width)").parse::<i32>().unwrap();
+        let (red, lime, yellow) = seen(p);
+        assert!(red == 1 && lime == [wide] && yellow.is_empty(), "{red} {lime:?} {yellow:?}");
+        assert!(!p.s.is_dirty());
+        // It goes along, and is another one if script says so.
+        p.eval("t.insertData(0, 'a longer start: '); 0");
+        assert_eq!(seen(p).1, [wide]);
+        p.eval("r.setEnd(t, t.length); 0");
+        assert!(seen(p).1[0] > wide);
+        // One over the other: the letters are still red.
+        p.eval("s = new StaticRange({ startContainer: p, startOffset: 0, endContainer: q, endOffset: 2 }); i = new Highlight(s); CSS.highlights.set('b', i); 0");
+        let (red, lime, yellow) = seen(p);
+        assert!(red == 1 && lime.len() == 1 && yellow.len() == 4, "{red} {lime:?} {yellow:?}");
+        p.eval("i.priority = -1; h.clear(); 0");
+        assert!(seen(p).1.is_empty() && seen(p).2.len() == 3);
+        p.eval("CSS.highlights.clear(); 0");
+        assert_eq!(seen(p), nothing);
+        assert!(!p.s.is_dirty());
+    });
+}
+
 /// Nor does an observer that hears of what the end of the document makes.
 #[test]
 fn an_observer_without_an_end() {

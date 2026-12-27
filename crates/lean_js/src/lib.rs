@@ -94,6 +94,7 @@ mod fastmap;
 mod ffi;
 mod files;
 mod frames;
+mod highlights;
 mod host;
 mod html;
 mod idb;
@@ -166,6 +167,7 @@ pub use events::{
 };
 pub use frames::{FrameId, FrameInit, FrameOrigin, Sandbox};
 pub use files::{ChosenFile, InputFile};
+pub use highlights::Highlight;
 pub use host::UserState;
 pub use host::{
     ClipArea, ConsoleHost, FontOrder, FontText, FoundFont, ContentCheck, ContentKind, DialogKind, PolicyViolation, TrustedTypes, DomView, ElementLayout, FetchCache,

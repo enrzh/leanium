@@ -1,11 +1,13 @@
 //! The look of selected text. Most pages say nothing about it: then whoever
 //! shows the page marks the text above it. With rules for `::selection` the
-//! page itself paints the text again, on another ground.
+//! page itself paints the text again, on another ground. So it does with what script
+//! marks by `CSS.highlights`.
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use lean_dom::NodeId;
+use lean_layout::{Mark, TextPosition};
 use lean_paint::{FontContext, Rect};
 use lean_style::ComputedStyle;
 
@@ -155,6 +157,49 @@ impl PageSession<'_> {
             new.at = v.generation;
         }
         self.input.marks = new;
+        differs
+    }
+
+    /// Has the ranges painted that script has marked, where they are now. Returns whether the page
+    /// looks different.
+    pub(super) fn follow_highlights(&mut self) -> bool {
+        let (any, new, at) = {
+            let v = &mut *self.view.borrow_mut();
+            (v.has_highlights, std::mem::take(&mut v.new_highlights), v.generation)
+        };
+        if !any && self.input.marked_at.is_none() || !new && self.input.marked_at == Some(at) {
+            return false;
+        }
+        let all = match &self.engine {
+            Engine::Live(l) if any => l.js().on(|js| js.highlights()).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let mut marks = Vec::new();
+        for (which, highlight) in all.iter().enumerate() {
+            let places = highlight.parts.iter().map(|p| p.map(|(node, offset)| TextPosition { node, offset }));
+            // In one text only those that go forward have something in them.
+            let places = places.filter(|[from, to]| from.node != to.node || from.offset < to.offset);
+            marks.extend(places.map(|[from, to]| Mark { which: which as u32, from, to }));
+        }
+        let services = &mut *self.services.borrow_mut();
+        let v = &mut *self.view.borrow_mut();
+        let (cx, states, styles) = (&v.cx, &v.states, &v.styles);
+        let Some((layout, styles)) = v.layout.as_mut().zip(styles.as_ref()) else { return false };
+        let differs = self.engine.view(|doc, view| {
+            layout.mark(doc, &marks, |which, elements| {
+                let Some(highlight) = all.get(which as usize) else { return Vec::new() };
+                if services.refresh_sheets(cx, doc) {
+                    services.follow_scopes(cx, doc, view, None);
+                }
+                let defined = |n| view.is_some_and(|v| v.is_defined(n));
+                let sheets = services.sheets(&defined);
+                styles.highlights(doc, &sheets.dress(cx, Some(states)), sheets.document, elements, &highlight.name)
+            })
+        });
+        if differs {
+            v.repainted();
+        }
+        self.input.marked_at = any.then_some(v.generation);
         differs
     }
 }

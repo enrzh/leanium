@@ -183,6 +183,8 @@ pub(super) struct Input {
     left: Left,
     /// Its rectangles in a layout.
     pub(super) marks: super::highlight::Marks,
+    /// The version of the page that has what `CSS.highlights` marks, if there is anything.
+    pub(super) marked_at: Option<u64>,
     pub(super) gesture: Gesture,
     /// What the wheel was last told to, where the pointer was, and when.
     wheeled: Option<Wheeled>,

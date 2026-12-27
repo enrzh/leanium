@@ -56,6 +56,7 @@ pub(crate) struct Shared {
     pub workers: RefCell<Workers>,
     pub sockets: RefCell<Sockets>,
     pub idb: RefCell<crate::idb::Idb>,
+    pub highlights: RefCell<crate::highlights::Highlights>,
     pub pointers: RefCell<crate::events::Pointers>,
     pub players: RefCell<crate::media::Players>,
     /// Whether transactions wait for the end of the microtasks.

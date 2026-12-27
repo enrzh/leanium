@@ -1445,6 +1445,8 @@ impl<'a> PageSession<'a> {
             old: None,
             edited: false,
             scrolls: HashMap::new(),
+            has_highlights: false,
+            new_highlights: false,
             generation: 0,
             geometry: 0,
             heard: Default::default(),
@@ -2135,7 +2137,7 @@ impl<'a> PageSession<'a> {
             return false;
         }
         let v = self.view.borrow();
-        self.pending.any() || v.computed || self.show.is_some() || v.generation != self.seen || v.is_unfinished() || v.wants_update() || self.has_other_selection()
+        self.pending.any() || v.computed || self.show.is_some() || v.generation != self.seen || v.is_unfinished() || v.wants_update() || v.new_highlights || self.has_other_selection()
     }
 
     /// Whether a script waits for [`animate`](Self::animate).
@@ -3087,6 +3089,7 @@ impl<'a> PageSession<'a> {
         let new = !self.is_held(Instant::now()) && self.refresh_now();
         self.reach_target();
         let new = self.seek_caret() || new;
+        let new = self.follow_highlights() || new;
         let new = self.follow_selection() || new;
         self.view.borrow_mut().end_frame();
         new

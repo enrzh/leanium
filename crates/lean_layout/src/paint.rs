@@ -83,6 +83,8 @@ pub struct Painter<'a> {
     lead: bool,
     /// The style of the highlight that the text is painted in.
     pub(crate) chosen: Option<&'a ComputedStyle>,
+    /// Others that lie there, too: only their lines are seen.
+    pub(crate) below: Vec<&'a ComputedStyle>,
     fonts: &'a FontContext,
     texts: RefMut<'a, TextCache>,
     /// Reused by `line_of_words`.
@@ -180,6 +182,7 @@ pub fn painter<'a>(
         probe: point.map(Probe::new),
         lead: false,
         chosen: None,
+        below: Vec::new(),
         fonts,
         texts: r.texts.borrow_mut(),
         glyphs: Vec::new(),
@@ -1487,7 +1490,7 @@ impl<'a> Painter<'a> {
             for f in t.frags_of(l) {
                 let (fx, fy) = (x + f.x, y + f.y);
                 match f.kind {
-                    FragKind::Text if self.r.chosen.is_some() && self.probe.is_none() => {
+                    FragKind::Text if (self.r.chosen.is_some() || self.r.marked.is_some()) && self.probe.is_none() => {
                         self.text_with_chosen(f, (fx, fy), (y + l.y, l.h));
                     }
                     FragKind::Text => self.text(f, fx, fy),
@@ -1624,7 +1627,7 @@ impl<'a> Painter<'a> {
                 Some(_) => more.push(line),
             }
         }
-        if let Some(st) = self.chosen.filter(|st| crate::build::decorates(st)) {
+        for st in self.below.iter().copied().chain(self.chosen).filter(|st| crate::build::decorates(st)) {
             let line = decoration(st, &dim);
             match first {
                 None => first = Some(line),

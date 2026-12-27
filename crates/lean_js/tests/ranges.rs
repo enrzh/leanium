@@ -352,3 +352,45 @@ fn dropped_ranges_are_gone() {
     assert!(after.as_millis() < 500, "{after:?}");
 }
 
+/// `CSS.highlights`, and where its ranges are.
+#[test]
+fn highlights_are_told() {
+    let (mut js, _) = page("<!DOCTYPE html><body><p>h\u{e4}\u{1f600}llo <b>big</b> <i></i>world</p></body>");
+    let run = |js: &mut JsRuntime, source: &str| {
+        let out = js.eval(source, "test").expect("no exception").to_string();
+        js.run_until_idle(std::time::Duration::from_millis(20));
+        out
+    };
+    assert!(js.highlights().is_empty());
+    let out = run(
+        &mut js,
+        "p = document.querySelector('p'); t = p.firstChild; range = (a, i, b, j) => { const r = new Range(); r.setStart(a, i); r.setEnd(b, j); return r; };
+         one = new Highlight(range(t, 4, t, 6), range(t, 1, t, 2)); two = new Highlight(range(p, 1, p, 3)); two.priority = -1.5;
+         three = new Highlight(new StaticRange({ startContainer: p, startOffset: 3, endContainer: p, endOffset: 4 }));
+         const { highlights: all } = CSS, said = [one.size, one.priority, two.priority, one.type, all.size];
+         all.set('one', one).set('two', two).set('three', three);
+         one.type = 'nothing'; two.type = 'grammar-error'; one.add([...one][0]);
+         for (const f of [() => new Highlight(p), () => all.set('x', {}), () => new HighlightRegistry()]) try { f(); } catch (e) { said.push(e.name); }
+         said.push(one.type, two.type, one.size, [...all.keys()].join('+'), all.get('one') === one, all.has('x'), [...all][1][1] === two, one.has(p));
+         said.join()",
+    );
+    assert_eq!(out, "2,0,-1,highlight,0,TypeError,TypeError,TypeError,highlight,grammar-error,2,one+two+three,true,false,true,false");
+    let texts = |js: &mut JsRuntime| {
+        let all = js.highlights();
+        js.with_document(|doc| {
+        let show = |[from, to]: [(lean_dom::NodeId, usize); 2]| match from.0 == to.0 {
+            true => doc.text(from.0).unwrap().get(from.1..to.1).unwrap_or("-").to_owned(),
+            false => format!("{}..{}", &doc.text(from.0).unwrap()[from.1..], &doc.text(to.0).unwrap()[..to.1]),
+        };
+        all.iter().map(|h| format!("{}: {}", h.name, h.parts.iter().map(|p| show(*p)).collect::<Vec<_>>().join("|"))).collect::<Vec<_>>()
+        })
+    };
+    // Between `<i>` and the text there is nothing: such a part ends before it begins.
+    assert_eq!(texts(&mut js), ["two: big.. ", "one: ll|\u{e4}", "three: world.. "]);
+    run(&mut js, "t.insertData(0, 'xx'); p.querySelector('b').remove(); one.priority = -9; 0");
+    assert_eq!(texts(&mut js), ["one: ll|\u{e4}", "two:  ", "three: world"]);
+    run(&mut js, "p.remove(); CSS.highlights.delete('two'); 0");
+    assert_eq!(texts(&mut js), ["one: ", "three: "]);
+    run(&mut js, "CSS.highlights.clear(); 0");
+    assert!(js.highlights().is_empty());
+}

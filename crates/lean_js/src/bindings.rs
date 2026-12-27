@@ -988,6 +988,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
         );
     }
     crate::ranges::natives_into(s, natives);
+    crate::highlights::natives_into(s, natives);
     crate::editing::natives_into(s, natives);
     add(s, natives, "nodeOf", create_xml_node);
     add(s, natives, "byNamespace", by_namespace);

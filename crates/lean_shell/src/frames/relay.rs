@@ -184,6 +184,10 @@ impl JsHost for Relay {
         self.0.borrow_mut().observes_layout()
     }
 
+    fn highlights(&mut self, any: bool) {
+        self.0.borrow_mut().highlights(any);
+    }
+
     fn zoom(&mut self, view: &DomView, node: NodeId) -> f64 {
         self.0.borrow_mut().zoom(view, node)
     }

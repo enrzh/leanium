@@ -3250,6 +3250,7 @@
       get collapsed() { return point(this, 5); }
       static {
         keep = (range, at) => { range.#at = at; };
+        internals.rangeAt = (range) => (typeof range === 'object' && range !== null && #at in range ? range.#at : undefined);
         point = (range, i) => {
           const at = range.#at;
           return typeof at === 'number' ? rare(7).rangeGet(at, i) : i === 5 ? at[0] === at[2] && at[1] === at[3] : at[i];

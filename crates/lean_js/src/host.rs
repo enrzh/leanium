@@ -909,6 +909,12 @@ pub trait JsHost {
         None
     }
 
+    /// Script has changed what `CSS.highlights` marks, or a range that may be marked. `any`:
+    /// something is. See [`JsRuntime::highlights`](crate::JsRuntime::highlights).
+    fn highlights(&mut self, any: bool) {
+        let _ = any;
+    }
+
     /// How much larger an element is because of the `zoom` of it and of what is
     /// around it: `offsetWidth` and the like are told without that.
     fn zoom(&mut self, view: &DomView, node: NodeId) -> f64 {

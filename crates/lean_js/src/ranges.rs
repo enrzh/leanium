@@ -1037,6 +1037,10 @@ fn range_set(scope: Scope, args: Args, mut rv: Ret) {
         set(state, id, how, node.unwrap_or(state.doc.root()), offset)
             .map(|()| state.ranges.selected.is_some_and(|s| s.id == id))
     };
+    let shared = ffi::shared(scope);
+    if !shared.highlights.borrow().is_empty() {
+        shared.host.borrow_mut().highlights(true);
+    }
     match result {
         Ok(selected) => rv.set_bool(selected),
         Err(error) => throw_range(scope, error),
