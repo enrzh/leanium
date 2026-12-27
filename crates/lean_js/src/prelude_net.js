@@ -748,7 +748,8 @@
         internals.cloneBody = (b) => {
           const body = b.#body;
           if (b.bodyUsed || body.stream?.locked) throw new TypeError('body stream already read');
-          if (!body.stream) return body;
+          // Not the same object: the stream that one of them makes is not for the other.
+          if (!body.stream) return { ...body };
           const { 0: one, 1: two } = body.stream.tee();
           body.stream = one;
           return { stream: two, type: body.type };

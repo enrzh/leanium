@@ -127,6 +127,9 @@ fn bodies_are_read_as_they_arrive() {
     p.begin(id, "text/plain", "x");
     p.more(id, "y");
     assert_eq!(p.end(id), "xy|xy|true");
+    // What is done with the stream of a copy is nothing to the other.
+    assert_eq!(p.run("var r = new Response('all'), c = r.clone(); c.body.cancel(); r.text().then((t) => log.push(t, c.bodyUsed))"), "all|true");
+    assert_eq!(p.run("r = new Response('all'); c = r.clone(); c.body.getReader(); log.push(r.bodyUsed, r.body.locked); r.text().then((t) => log.push(t))"), "false|false|all");
     assert_eq!(p.aborted(), []);
 }
 
