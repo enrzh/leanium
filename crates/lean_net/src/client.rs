@@ -261,6 +261,8 @@ pub struct ClientConfig {
     pub test_resolver: Option<TestResolver>,
     /// Hosts that are here and not in the network, see [`OwnHosts`].
     pub own_hosts: Option<OwnHosts>,
+    /// Which other hosts the pages of those may read, see [`OwnReach`].
+    pub own_reach: Option<OwnReach>,
 }
 
 /// The type and the bytes of what is at an address of an own host; `None` if there is nothing.
@@ -270,6 +272,11 @@ pub type OwnAnswer = Option<(String, Vec<u8>)>;
 /// addresses. Only pages of the same host can use what is there, or have it in a frame.
 #[derive(Clone)]
 pub struct OwnHosts(pub Arc<dyn Fn(&str) -> Option<OwnAnswer> + Send + Sync>);
+
+/// Whether pages of an own host, given its origin, may read what is at an address of the web as
+/// if it was their own. The user has allowed it, so the server is not asked.
+#[derive(Clone)]
+pub struct OwnReach(pub Arc<dyn Fn(&str, &str) -> bool + Send + Sync>);
 
 /// The policy for the pages of own hosts: scripts of their own only.
 const OWN_POLICY: &str = "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; base-uri 'self'; frame-ancestors 'self'";
@@ -307,6 +314,7 @@ impl Default for ClientConfig {
             test_address_spaces: Vec::new(),
             test_resolver: None,
             own_hosts: None,
+            own_reach: None,
         }
     }
 }
@@ -1265,6 +1273,11 @@ impl Client {
             Err(_) if req.cancel.as_ref().is_some_and(|c| c.is_cancelled()) => Err(NetError::Cancelled),
             r => r,
         }
+    }
+
+    /// See [`OwnReach`]. The answer holds for this one request.
+    pub fn reaches(&self, origin: &str, url: &str) -> bool {
+        self.config.own_reach.as_ref().is_some_and(|r| (r.0)(origin, url))
     }
 
     fn fetch_scoped(&self, req: &Request, sink: &mut Sink<'_>) -> Result<Fetched, NetError> {

@@ -148,6 +148,12 @@ impl Extensions {
         Some(found.map(|(kind, body)| (kind.to_owned(), body)))
     }
 
+    /// Whether pages of an extension, given their origin, may read what is at an address of the web
+    /// without asking its server: the user has allowed that site.
+    pub fn reaches(&self, origin: &str, url: &str, private: bool) -> bool {
+        self.is_used() && owner(url).is_none() && owner(origin).and_then(|id| self.find(id, private)).is_some_and(|e| e.may_see(url))
+    }
+
     /// What a page at this address gets of the extensions. Reads their files, so this is for the
     /// thread of the page. It is noted under its number until the second value is dropped.
     pub fn world(self: &Arc<Self>, page: u64, url: &str, private: bool) -> Option<(World, Noted)> {
