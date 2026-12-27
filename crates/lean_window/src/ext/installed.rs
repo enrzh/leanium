@@ -4,8 +4,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use lean_net::OWN_POLICY;
+
 use super::json::Json;
 use super::manifest::{file_name, is_locale, translate, ContentScript, Manifest, Place, MAX_MANIFEST};
+use super::pattern::fits;
 
 /// The permissions that there is something for.
 pub const WORKS: [&str; 8] = ["storage", "unlimitedStorage", "tabs", "activeTab", "scripting", "alarms", "contextMenus", "webNavigation"];
@@ -134,17 +137,49 @@ impl Extension {
         format!("https://{}{ZONE}/{name}", self.id)
     }
 
-    /// The answer to a request for one of its files: the type, and the bytes.
-    pub fn answer(&self, path: &str) -> Option<(&'static str, Vec<u8>)> {
+    /// The answer to a request for one of its files: the type, the bytes, and its policies.
+    pub fn answer(&self, path: &str) -> Option<(&'static str, Vec<u8>, Option<String>)> {
         let path = path.strip_prefix('/')?;
         if path == BACKGROUND {
             let (script, module) = self.manifest.background.as_ref()?;
             let kind = if *module { " type=module" } else { "" };
             // The name has no quote or bracket that would end the attribute.
             let script = script.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
-            return Some(("text/html; charset=utf-8", format!("<!doctype html><script src=\"/{script}\"{kind}></script>").into_bytes()));
+            return Some(("text/html; charset=utf-8", format!("<!doctype html><script src=\"/{script}\"{kind}></script>").into_bytes(), self.policy(path)));
         }
-        Some((kind_of(path), self.file(path)?))
+        Some((kind_of(path), self.file(path)?, self.policy(path)))
+    }
+
+    /// The policies of one of its pages. It can only forbid itself more than all have to: but a
+    /// page in a sandbox, which has no interfaces and an origin like no other, has its own.
+    fn policy(&self, path: &str) -> Option<String> {
+        const BOXED: &str = "sandbox allow-scripts allow-forms allow-popups allow-modals; script-src 'self' 'unsafe-inline' 'unsafe-eval'; child-src 'self'";
+        let own = |name: &str| {
+            let all = self.manifest.whole.get("content_security_policy")?.get(name)?.text()?;
+            Some(all.chars().filter(|c| (' '..='~').contains(c) && *c != ',').take(4000).collect::<String>())
+        };
+        if !self.manifest.boxed.iter().any(|p| fits(p, path)) {
+            return own("extension_pages").map(|more| format!("{OWN_POLICY}, {more}"));
+        }
+        // It is one only if the words say so.
+        let is_boxed = |p: &String| {
+            let words = p.split(';').map(|d| d.trim().to_ascii_lowercase()).find(|d| d.split(' ').next() == Some("sandbox"));
+            words.is_some_and(|w| !w.contains("allow-same-origin") && !w.contains("allow-top-navigation"))
+        };
+        Some(format!("{}, frame-ancestors 'self'", own("sandbox").filter(is_boxed).unwrap_or_else(|| BOXED.into())))
+    }
+
+    /// Whether the page at this address of it is in a sandbox.
+    pub fn is_boxed(&self, url: &str) -> bool {
+        let path = url.split(['?', '#']).next().unwrap_or_default().splitn(4, '/').nth(3).unwrap_or_default();
+        self.manifest.boxed.iter().any(|p| fits(p, path))
+    }
+
+    /// Whether pages with this origin may have the file at this address: `web_accessible_resources`.
+    pub fn lends(&self, origin: &str, url: &str) -> bool {
+        let path = url.split(['?', '#']).next().unwrap_or_default().splitn(4, '/').nth(3).unwrap_or_default();
+        let page = format!("{origin}/");
+        self.manifest.lent.iter().any(|(files, pages)| files.iter().any(|f| fits(f, path)) && pages.iter().any(|p| p.matches_origin(&page)))
     }
 
     fn config(&self, private: bool) -> Vec<(String, Json)> {

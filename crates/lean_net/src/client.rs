@@ -263,12 +263,15 @@ pub struct ClientConfig {
     pub own_hosts: Option<OwnHosts>,
     /// Which other hosts the pages of those may read, see [`OwnReach`].
     pub own_reach: Option<OwnReach>,
+    /// Which of their files are for others, see [`OwnLends`].
+    pub own_lends: Option<OwnLends>,
     /// What they add to the documents of frames, see [`OwnWorlds`].
     pub own_worlds: Option<OwnWorlds>,
 }
 
-/// The type and the bytes of what is at an address of an own host; `None` if there is nothing.
-pub type OwnAnswer = Option<(String, Vec<u8>)>;
+/// The type and the bytes of what is at an address of an own host, and its policies if they are
+/// others than [`OWN_POLICY`]; `None` if there is nothing.
+pub type OwnAnswer = Option<(String, Vec<u8>, Option<String>)>;
 
 /// Answers requests for hosts that are here, for the pages of extensions. `None` for all other
 /// addresses. Only pages of the same host can use what is there, or have it in a frame.
@@ -280,6 +283,11 @@ pub struct OwnHosts(pub Arc<dyn Fn(&str) -> Option<OwnAnswer> + Send + Sync>);
 #[derive(Clone)]
 pub struct OwnReach(pub Arc<dyn Fn(&str, &str) -> bool + Send + Sync>);
 
+/// Whether a page of the web, given its origin, may have what is at an address of an own host: load
+/// it, read it and show it in a frame.
+#[derive(Clone)]
+pub struct OwnLends(pub Arc<dyn Fn(&str, &str) -> bool + Send + Sync>);
+
 /// What there is for the document of a frame at this address, or, if the second is true, for one
 /// that the document at this address has made itself: whether it is a page of an own host, and a
 /// text for its scripts. The network has nothing to do with it; it is here as all frames have
@@ -289,7 +297,7 @@ pub struct OwnReach(pub Arc<dyn Fn(&str, &str) -> bool + Send + Sync>);
 pub struct OwnWorlds(pub Arc<dyn Fn(&str, bool) -> Option<(bool, String)> + Send + Sync>);
 
 /// The policy for the pages of own hosts: scripts of their own only.
-const OWN_POLICY: &str = "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; base-uri 'self'; frame-ancestors 'self'";
+pub const OWN_POLICY: &str = "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; base-uri 'self'; frame-ancestors 'self'";
 
 impl Default for ClientConfig {
     fn default() -> Self {
@@ -325,6 +333,7 @@ impl Default for ClientConfig {
             test_resolver: None,
             own_hosts: None,
             own_reach: None,
+            own_lends: None,
             own_worlds: None,
         }
     }
@@ -1291,6 +1300,11 @@ impl Client {
         self.config.own_reach.as_ref().is_some_and(|r| (r.0)(origin, url))
     }
 
+    /// See [`OwnLends`].
+    pub fn lends(&self, origin: &str, url: &str) -> bool {
+        self.config.own_lends.as_ref().is_some_and(|l| (l.0)(origin, url))
+    }
+
     /// See [`OwnWorlds`].
     pub fn world_of(&self, url: &str, inline: bool) -> Option<(bool, String)> {
         self.config.own_worlds.as_ref().and_then(|w| (w.0)(url, inline))
@@ -1320,7 +1334,7 @@ impl Client {
         };
         if let Some(answer) = own {
             let status = if answer.is_some() { 200 } else { 404 };
-            let (kind, body) = answer.unwrap_or_else(|| ("text/plain".into(), Vec::new()));
+            let (kind, body, policy) = answer.unwrap_or_else(|| ("text/plain".into(), Vec::new(), None));
             if body.len() > limit {
                 return Err(NetError::TooLarge { limit });
             }
@@ -1330,7 +1344,7 @@ impl Client {
                 status,
                 headers: vec![
                     header("content-type", &kind),
-                    header("content-security-policy", OWN_POLICY),
+                    header("content-security-policy", policy.as_deref().unwrap_or(OWN_POLICY)),
                     header("cross-origin-resource-policy", "same-origin"),
                     header("x-content-type-options", "nosniff"),
                     header("cache-control", "no-store"),

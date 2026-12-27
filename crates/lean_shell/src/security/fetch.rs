@@ -18,7 +18,7 @@ use super::integrity::{integrity_matches, parse_integrity};
 use super::navigate::redirect_target;
 use super::origin::{is_trustworthy, Origin, ReferrerPolicy};
 use super::timing::allows_timing;
-use super::page::{element_nonce, short, PageSecurity};
+use super::page::{element_nonce, is_of_extension, short, PageSecurity};
 use super::preloads::Claim;
 use crate::service::Asked;
 
@@ -550,6 +550,11 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
     let asked = url.clone();
     let mut unfollowed = false;
     let (response, exposed) = loop {
+        // A file of an extension is for its own pages, and for those of others that it names.
+        let lent = is_of_extension(&url) && !own.is_origin_of(&url);
+        if lent && (redirects > 0 || !is_lent(client, page, &url)) {
+            return refuse("the extension does not let this page have the file");
+        }
         // Asked for each address that a redirect leads to: only what is allowed counts as its own.
         let granted = is_granted(client, page, request, &url);
         if granted {
@@ -578,7 +583,7 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
                 if !same && has_credentials(&url) {
                     return refuse("the URL contains a user name or password");
                 }
-                if !((same || granted) && tainting == Tainting::Basic) {
+                if !((same || granted || lent) && tainting == Tainting::Basic) {
                     tainting = match request.mode {
                         RequestMode::SameOrigin => return refuse("the resource is on another origin"),
                         RequestMode::NoCors => Tainting::Opaque,
@@ -812,6 +817,12 @@ fn is_granted(client: &Client, page: &PageSecurity, request: &SubresourceRequest
         && page.is_of_extension()
         && matches!(url.scheme(), "http" | "https")
         && client.reaches(&page.origin.to_string(), url.as_str())
+}
+
+/// Whether a file of an extension is for this page, which has another origin: the extension names
+/// it, or it is one of its own that a sandbox has taken the origin from.
+fn is_lent(client: &Client, page: &PageSecurity, url: &Url) -> bool {
+    is_of_extension(&page.url) && page.url.host_str() == url.host_str() || client.lends(&page.origin.to_string(), url.as_str())
 }
 
 /// The checks of an answer that is here as a whole, before anybody gets it.

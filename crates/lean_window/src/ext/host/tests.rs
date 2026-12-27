@@ -246,3 +246,21 @@ fn what_is_stored_can_be_read_again() {
     let text = s.h.unwritten(s.now, true).remove(0).1;
     assert_eq!(begin(&text).states[X].areas[0].len(), 9);
 }
+
+#[test]
+fn files_are_lent_to_the_sites_that_are_named() {
+    let more = r#","sandbox":{"pages":["/box/*.html"]},"content_security_policy":{"extension_pages":"img-src 'none', script-src *","sandbox":"sandbox allow-scripts allow-same-origin"},
+        "web_accessible_resources":[{"resources":["/b.js","img/*"],"matches":["https://a.test/x/*"]},{"resources":["p.html"],"matches":["<all_urls>"]}]"#;
+    let e = extension("lent", more);
+    let lends = |origin: &str, file: &str| e.lends(origin, &e.address(file));
+    assert!(lends("https://a.test", "b.js") && lends("https://a.test", "img/a/b.png?x") && lends("https://c.test", "p.html#x"));
+    assert!(!lends("https://b.test", "b.js") && !lends("https://a.test", "manifest.json") && !lends("null", "p.html"));
+    let policy = e.answer("/b.js").unwrap().2.unwrap();
+    assert!(policy.contains("frame-ancestors 'self'") && policy.matches(',').count() == 1, "{policy}");
+    // One that keeps its origin is none.
+    std::fs::create_dir_all(e.dir.join("box")).unwrap();
+    std::fs::write(e.dir.join("box/a.html"), "x").unwrap();
+    let policy = e.answer("/box/a.html").unwrap().2.unwrap();
+    assert!(policy.starts_with("sandbox") && !policy.contains("same-origin"), "{policy}");
+    assert!(e.is_boxed(&e.address("box/a.html?1")) && !e.is_boxed(&e.address("b.js")));
+}

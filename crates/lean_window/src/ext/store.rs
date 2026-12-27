@@ -147,13 +147,18 @@ impl Extensions {
             let path = url.splitn(4, '/').nth(3).unwrap_or_default();
             e.answer(&format!("/{}", path.split(['?', '#']).next()?))
         });
-        Some(found.map(|(kind, body)| (kind.to_owned(), body)))
+        Some(found.map(|(kind, body, policy)| (kind.to_owned(), body, policy)))
     }
 
     /// Whether pages of an extension, given their origin, may read what is at an address of the web
     /// without asking its server: the user has allowed that site.
     pub fn reaches(&self, origin: &str, url: &str, private: bool) -> bool {
         self.is_used() && owner(url).is_none() && owner(origin).and_then(|id| self.find(id, private)).is_some_and(|e| e.may_see(url))
+    }
+
+    /// Whether a page with this origin may have the file of an extension at this address.
+    pub fn lends(&self, origin: &str, url: &str, private: bool) -> bool {
+        self.is_used() && owner(url).and_then(|id| self.find(id, private)).is_some_and(|e| e.lends(origin, url))
     }
 
     /// What a page at this address gets of the extensions. Reads their files, so this is for the
@@ -165,7 +170,7 @@ impl Extensions {
         let world = match owner(url) {
             Some(id) => {
                 let url = url.split(['?', '#']).next()?;
-                World { own: true, text: self.find(id, private)?.for_own(url, private) }
+                World { own: true, text: self.find(id, private).filter(|e| !e.is_boxed(url))?.for_own(url, private) }
             }
             None => World { own: false, text: self.scripts_for(url, private, Place::Page)? },
         };
@@ -182,7 +187,10 @@ impl Extensions {
         match owner(url) {
             // Such a one can reach into the page of the extension that has made it.
             Some(_) if inline => None,
-            Some(id) => Some((true, self.find(id, private)?.for_own(url.split(['?', '#']).next()?, private))),
+            Some(id) => {
+                let url = url.split(['?', '#']).next()?;
+                Some((true, self.find(id, private).filter(|e| !e.is_boxed(url))?.for_own(url, private)))
+            }
             None => Some((false, self.scripts_for(url, private, if inline { Place::Made } else { Place::Frame })?)),
         }
     }

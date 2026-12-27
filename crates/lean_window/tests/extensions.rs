@@ -71,18 +71,19 @@ impl Bench {
     }
 }
 
-fn files(dir: &Path) -> PathBuf {
+fn files(dir: &Path, all: &[(&str, &str)]) -> PathBuf {
     let folder = dir.join("reader");
     std::fs::create_dir_all(&folder).unwrap();
-    for (name, text) in [("manifest.json", MANIFEST), ("reader.js", READER), ("back.js", BACK), ("reader.css", "article { color: rgb(1, 2, 3) }")] {
+    for (name, text) in all {
         std::fs::write(folder.join(name), text).unwrap();
     }
     folder
 }
 
-fn read_a_page(page_processes: bool) {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("extensions-{page_processes}-{}", std::process::id()));
-    let folder = files(&dir);
+/// A window with a profile of its own, for an extension with these files.
+fn bench(name: &str, page_processes: bool, all: &[(&str, &str)]) -> (Bench, PathBuf) {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{page_processes}-{}", std::process::id()));
+    let folder = files(&dir, all);
     let profile = Profile::open_with(&dir.join("profile"), ProfileOptions::default()).unwrap();
     let (tx, wake) = channel();
     let waker = Arc::new(move || {
@@ -99,6 +100,46 @@ fn read_a_page(page_processes: bool) {
     };
     let mut t = Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake };
     t.b.read_aloud(true);
+    (t, dir)
+}
+
+/// The extension puts a page of its own into the page of the site, which speaks to the background,
+/// and that to the page around it. A file that it does not lend is not shown.
+fn a_bar_in_a_page(page_processes: bool) {
+    let manifest = r#"{ "manifest_version": 3, "name": "Bar", "version": "1.0", "permissions": ["tabs"], "background": { "service_worker": "back.js" },
+        "content_scripts": [{ "matches": ["http://127.0.0.1/*"], "js": ["bar.js"] }],
+        "web_accessible_resources": [{ "resources": ["bar.html"], "matches": ["<all_urls>"] }] }"#;
+    let script = "const seen = []; chrome.runtime.onMessage.addListener((m) => { seen.push(m); document.title = seen.join(); });
+        for (const name of ['kept.html', 'bar.html']) { const f = document.createElement('iframe'); f.src = chrome.runtime.getURL(name); document.body.append(f); }";
+    let back = "chrome.runtime.onMessage.addListener((m, sender) => { chrome.tabs.sendMessage(sender.tab.id, m + ' ' + (sender.frameId > 0), { frameId: 0 }); });";
+    let all = [("manifest.json", manifest), ("bar.js", script), ("back.js", back), ("bar.html", "<script src=in.js></script>"), ("kept.html", "<script src=in.js></script>"),
+        ("in.js", "chrome.runtime.sendMessage(location.pathname);")];
+    let (mut t, dir) = bench("bar", page_processes, &all);
+    let url = serve();
+    t.go("about:settings", "Settings");
+    t.press("Choose a folder");
+    t.press("Allow, and turn on");
+    t.until("that it is on", |b| b.reading().is_some_and(|r| r.find("Button", "Turn off").is_some()));
+    t.b.navigate(&url, Instant::now());
+    t.until("the bar", |b| b.title().contains("bar.html"));
+    assert_eq!(t.b.title(), "/bar.html true");
+    drop(t);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_extension_shows_its_page_in_another() {
+    a_bar_in_a_page(false);
+}
+
+#[test]
+fn an_extension_shows_its_page_in_another_in_processes() {
+    a_bar_in_a_page(true);
+}
+
+fn read_a_page(page_processes: bool) {
+    let all = [("manifest.json", MANIFEST), ("reader.js", READER), ("back.js", BACK), ("reader.css", "article { color: rgb(1, 2, 3) }")];
+    let (mut t, dir) = bench("extensions", page_processes, &all);
     let url = serve();
 
     t.go("about:settings", "Settings");

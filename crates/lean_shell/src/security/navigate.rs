@@ -180,7 +180,7 @@ pub(crate) fn fetch_document(
                     (current, policy) = (next, now);
                     continue;
                 }
-                if let Some(frame) = frame {
+                if let Some(frame) = frame.filter(|f| !f.is_lent(client, &current)) {
                     frame.accepts(&current, &reply.head)?;
                 }
                 let request = Request::get(current.as_str());
@@ -251,7 +251,7 @@ pub(crate) fn fetch_document(
             }
             // The client may have learned a moment ago that the host wants https.
             let answered = Url::parse(&head.final_url).unwrap_or_else(|_| current.clone());
-            if let Some(Err(why)) = frame.map(|f| f.accepts(&answered, head)) {
+            if let Some(Err(why)) = frame.filter(|f| !f.is_lent(client, &answered)).map(|f| f.accepts(&answered, head)) {
                 unwanted.replace(Some(why));
                 return false;
             }

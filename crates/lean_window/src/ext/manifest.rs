@@ -130,6 +130,10 @@ pub struct Manifest {
     pub options: Option<String>,
     /// The folder of the language that has all texts.
     pub locale: Option<String>,
+    /// Files that pages of these sites may have. A star stands for anything.
+    pub lent: Vec<(Vec<String>, Vec<Pattern>)>,
+    /// Its pages that are in a sandbox.
+    pub boxed: Vec<String>,
     /// All of it, for `runtime.getManifest`.
     pub whole: Json,
 }
@@ -188,6 +192,11 @@ impl Manifest {
             Some(f) => file_name(f).map(Some).ok_or_else(|| format!("{f} is no name of a file in it")),
             None => Ok(None),
         };
+        // With or without a slash.
+        let paths = |of: &Json, name: &str| of.texts(name).iter().take(MAX_LIST).map(|p| p.trim_start_matches('/').to_owned()).collect::<Vec<_>>();
+        let lent = whole.get("web_accessible_resources").map(Json::items).unwrap_or_default().iter().take(MAX_LIST);
+        let lent = lent.map(|l| (paths(l, "resources"), patterns(l, "matches"))).collect();
+        let boxed = whole.get("sandbox").map(|s| paths(s, "pages")).unwrap_or_default();
         let background = whole.get("background");
         let is_module = background.and_then(|b| b.get("type")).and_then(Json::text) == Some("module");
         let options = whole.get("options_ui").and_then(|o| o.get("page")).or_else(|| whole.get("options_page"));
@@ -203,6 +212,8 @@ impl Manifest {
             popup: one(whole.get("action").and_then(|a| a.get("default_popup")))?,
             options: one(options)?,
             locale: whole.get("default_locale").and_then(Json::text).filter(|l| is_locale(l)).map(str::to_owned),
+            lent,
+            boxed,
             whole,
         })
     }

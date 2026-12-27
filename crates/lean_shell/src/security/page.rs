@@ -487,6 +487,11 @@ impl PageSecurity {
     }
 
     pub(super) fn check_url(&self, kind: CspUse, url: &Url, subject: CspSubject) -> Result<(), String> {
+        // A page has no say about what extensions put into it. Whether this one lends the file is
+        // asked where that comes from.
+        if is_of_extension(url) && !self.origin.is_origin_of(url) {
+            return Ok(());
+        }
         let mut blocked = Ok(());
         for policy in &self.policies {
             if let Err(directive) = policy.allows_url(kind, url, &self.origin, subject) {
