@@ -155,6 +155,9 @@ shorthands! {
 /// Other names for longhands. Logical properties map to their physical
 /// counterparts in horizontal left-to-right text; see [`Flow`].
 const ALIASES: &[(&str, PropertyId)] = &[
+    ("-webkit-box-pack", P::JustifyContent),
+    ("-webkit-box-align", P::AlignItems),
+    ("-webkit-box-flex", P::FlexGrow),
     ("word-wrap", P::OverflowWrap),
     ("page-break-before", P::BreakBefore),
     ("page-break-after", P::BreakAfter),
@@ -463,6 +466,8 @@ const PREFIXED: &[PropertyId] = &[
     P::MaskImage,
     P::MaskRepeat,
     P::MaskPosition,
+    P::MaskPositionX,
+    P::MaskPositionY,
     P::MaskSize,
     P::MaskOrigin,
     P::MaskClip,

@@ -1301,6 +1301,41 @@ fn paddings_in_percent_go_by_the_content_around() {
 }
 
 #[test]
+fn local_face_line_height() {
+    let name = if cfg!(target_os = "macos") {
+        "Arial"
+    } else {
+        "DejaVu Sans"
+    };
+    let request = lean_paint::FontRequest::new([lean_paint::FontFamily::Named(name.into())]);
+    let Some(id) = fonts().primary_font(&request, 20.0) else {
+        return;
+    };
+    if fonts().family_name(id).as_deref() != Some(name) {
+        return;
+    }
+    let p = page(&format!(
+        "<style>@font-face{{font-family:Fallback;src:local('{name}');
+        size-adjust:125%;ascent-override:80%;descent-override:20%;line-gap-override:20%}}</style>
+        <div id=x style='font:20px Fallback'>Hello</div>"
+    ));
+    assert_eq!(p.rect("x").height, 30.0);
+}
+
+#[test]
+fn dark_canvas() {
+    let p = page("<style>html{color-scheme:dark}</style>Hello<input type=checkbox>");
+    assert_eq!(p.out.canvas_color(), Color::rgb(18, 18, 18));
+    assert!(p.fills().contains(&(18, 18, 18)));
+    let list = p.paint();
+    assert_eq!(list.text_runs()[0].color, Color::WHITE);
+    assert!(list.commands().iter().any(|c| matches!(c,
+        Command::FillRoundedRect(_, ink) if *ink == Color::rgb(48, 48, 48))));
+    let p = page("<style>html{color-scheme:dark;background:#fff8}</style>");
+    assert_eq!(p.out.canvas_color(), Color::rgb(144, 144, 144));
+}
+
+#[test]
 fn canvas_background() {
     let p = page("<style>body{background:red}</style>");
     assert_eq!(p.fills(), [RED]);
@@ -1400,6 +1435,74 @@ fn masked_icons_are_no_squares() {
     assert_eq!(masks.collect::<Vec<_>>(), [1, 0, 1]);
     let icon = list.tiled_images()[0];
     assert_eq!(icon.tiling.tile, Rect::new(1.0, 1.0, 40.0, 40.0));
+}
+
+#[test]
+fn controls_without_appearance_paint_their_parts() {
+    let p = page(
+        "<style>input,progress{appearance:none;display:block;width:100px;height:20px}
+         ::-webkit-slider-runnable-track{background:red;height:6px}
+         ::-webkit-slider-thumb{background:lime;width:12px;height:14px;border-radius:4px}
+         ::-webkit-progress-bar{background:blue}
+         ::-webkit-progress-value{background:red;border-radius:2px}</style>
+         <input type=range value=50><progress value=25 max=100></progress>",
+    );
+    assert_eq!(p.fills(), [RED, BLUE]);
+    let list = p.paint();
+    let rounded = list.rounded_rects();
+    assert!(rounded
+        .iter()
+        .any(|r| (r.rect.width, r.rect.height) == (12.0, 14.0)));
+    assert!(rounded.iter().any(|r| r.rect.width == 25.0));
+
+    let plain = page("<input type=range style='appearance:none'><progress value=1 style='appearance:none'></progress>");
+    assert!(plain.paint().rounded_rects().len() >= 5);
+}
+
+#[test]
+fn file_button_has_its_own_box() {
+    for selector in ["file-selector-button", "-webkit-file-upload-button"] {
+        let p = page(&format!(
+            "<style>input::{selector}{{background:red;border:0;border-radius:0;padding:8px}}</style>
+             <input id=f type=file value=ignored>"
+        ));
+        assert!(p.fills().contains(&RED));
+        assert!(p.rect("f").height > 25.0);
+        let lines = p.lines();
+        assert!(lines.iter().any(|s| s == "Choose File"));
+        assert!(lines.iter().any(|s| s == "No file chosen"));
+    }
+    let mut doc = lean_dom::parse_html(b"<!doctype html><input type=file>", None);
+    let file = doc
+        .descendants(doc.root())
+        .find(|&n| doc.tag_name(n) == Some("input"))
+        .unwrap();
+    doc.set_typed_value(file, Some("report.txt")).unwrap();
+    assert!(lay_out(doc).lines().iter().any(|s| s == "report.txt"));
+}
+
+#[test]
+fn hidden_backfaces_follow_preserve_3d() {
+    let card = |angle| {
+        page(&format!(
+            "<style>section,div{{width:80px;height:80px}}
+         section{{transform-style:preserve-3d;transform:rotateY({angle}deg)}}
+         div{{position:absolute;backface-visibility:hidden;background:red}}
+         #back{{transform:rotateY(180deg);background:blue}}</style>
+         <section><div id=front></div><div id=back></div></section>"
+        ))
+    };
+    for (angle, face, color) in [(0, "front", RED), (180, "back", BLUE)] {
+        let p = card(angle);
+        assert_eq!(p.fills(), [color]);
+        let view = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let hit = p
+            .out
+            .hit_test(&p.doc, &fonts(), view, Point::new(40.0, 40.0));
+        assert_eq!(hit.map(|h| h.node), Some(p.node(face)));
+    }
+    let flat = page("<div style='transform:rotateX(180deg)'><div style='height:20px;background:red;backface-visibility:hidden'></div></div>");
+    assert_eq!(flat.fills(), [RED]);
 }
 
 #[test]

@@ -234,10 +234,22 @@ impl PageSession<'_> {
         self.input.bars.show(None, ways, now);
     }
 
+    /// CSS of the viewport scrollbars drawn by the window.
+    pub fn viewport_bars(&self) -> lean_ipc::favor::BarStyle {
+        self.scrolled_now(None).map(|s| s.style).unwrap_or_default()
+    }
+
     /// What is scrolled, in coordinates of the viewport.
     pub(super) fn scrolled_now(&self, node: Option<NodeId>) -> Option<Scrolled> {
         let v = self.view.borrow();
         let (layout, styles) = (v.layout.as_ref()?, v.styles.as_ref()?);
+        let style = |id: Option<NodeId>| {
+            let pseudo = id.and_then(|n| styles.scrollbar(n)).map(|s| &**s);
+            layout
+                .scrolled_style(node)
+                .map(|s| crate::bars::bar_style(s, pseudo))
+                .unwrap_or_default()
+        };
         let bright = |n: NodeId| {
             let c = styles.get(n)?.text.color;
             // Bright text is on something dark.
@@ -251,6 +263,7 @@ impl PageSession<'_> {
                 content: (content.width, content.height),
                 offset: v.scroll,
                 ways: (true, true),
+                style: style(root),
                 dark: root.and_then(bright).unwrap_or(false),
             });
         };
@@ -265,6 +278,7 @@ impl PageSession<'_> {
             // to negative values; bars count from the top left end.
             offset: (b.offset.x - b.start.x, b.offset.y - b.start.y),
             ways: (b.scroll_x, b.scroll_y),
+            style: style(Some(node)),
             dark: bright(node).unwrap_or(false),
         })
     }

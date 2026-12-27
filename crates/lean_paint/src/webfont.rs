@@ -256,9 +256,41 @@ pub enum FontFaceStyle {
     Oblique,
 }
 
+/// CSS face metrics in ten-thousandths of an em, with zero meaning absent.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
+pub struct FaceMetrics([u16; 4]);
+
+impl FaceMetrics {
+    /// Size adjustment and ascent, descent and line-gap overrides as fractions.
+    pub fn new(values: [Option<f32>; 4]) -> Self {
+        Self(values.map(|v| v.map_or(0, |f| ((f * 10000.0).round() as u16).saturating_add(1))))
+    }
+
+    fn value(self, index: usize, em: f32, default: f32) -> f32 {
+        match self.0[index] {
+            0 => default,
+            v => em * (f32::from(v - 1) / 10000.0),
+        }
+    }
+
+    pub(crate) fn size(self, size: f32) -> f32 {
+        crate::fonts::clean_size(self.value(0, size, size))
+    }
+
+    pub(crate) fn line(self, size: f32, a: f32, d: f32, gap: f32) -> (f32, f32, f32) {
+        (
+            self.value(1, size, a),
+            self.value(2, size, d),
+            self.value(3, size, gap),
+        )
+    }
+}
+
 /// The descriptors of an `@font-face` rule.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct FontFace {
+    /// CSS metric descriptors.
+    pub metrics: FaceMetrics,
     /// `font-family`, unquoted.
     pub family: String,
     /// `font-weight` as lowest and highest weight. Equal unless the font is
@@ -277,6 +309,7 @@ impl FontFace {
     /// A regular face for all characters.
     pub fn new(family: impl Into<String>) -> Self {
         Self {
+            metrics: FaceMetrics::default(),
             family: family.into(),
             weight: (400, 400),
             width: (NORMAL_WIDTH, NORMAL_WIDTH),

@@ -67,6 +67,10 @@ impl StyleMap {
             PseudoElement::Marker if !is_text_control(doc, id) => self.marker(id),
             PseudoElement::Placeholder => self.placeholder(doc, id),
             PseudoElement::Backdrop => self.backdrop(id),
+            PseudoElement::Scrollbar => self.scrollbar(id),
+            p if p.is_kept() => p
+                .control_slot(doc, id)
+                .and_then(|i| self.control_parts(id)[i]),
             _ => None,
         };
         if kept.is_some() {

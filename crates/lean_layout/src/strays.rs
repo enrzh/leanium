@@ -60,7 +60,7 @@ impl Faces {
         };
         // Runs are in logical order, also from right to left.
         for r in runs.iter().filter(|r| r.font_id != first) {
-            let (font, size) = (r.font_id, r.size_px);
+            let (font, size) = (r.font_id, r.css_size);
             let known = self.room.entry((font, size.to_bits()));
             let (above, below) = *known.or_insert_with(|| room(font, size, fonts));
             let stray = Stray {

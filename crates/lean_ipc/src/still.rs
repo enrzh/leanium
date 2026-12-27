@@ -549,6 +549,8 @@ pub struct Laid {
     pub content: (u32, u32),
     /// The colour behind it, as `0xRRGGBB`.
     pub background: u32,
+    /// CSS for the viewport scrollbars.
+    pub bars: crate::favor::BarStyle,
     /// Its title.
     pub title: String,
     /// Where the fragment of its address leads, down from the top in CSS px. The browser
@@ -677,6 +679,7 @@ impl Message for Up {
                 to.u32(l.content.0);
                 to.u32(l.content.1);
                 to.u32(l.background);
+                l.bars.write(to);
                 to.text(&l.title[..l.title.floor_char_boundary(MAX_TEXT)]);
                 to.option(l.anchor, Writer::f32);
                 l.window.write(to);
@@ -762,11 +765,12 @@ impl Message for Up {
                     return Err(Fault::Value("size of the page"));
                 }
                 let background = from.u32()?;
+                let bars = crate::favor::BarStyle::read(from)?;
                 let title = from.text(MAX_TEXT, "title")?.to_owned();
                 // Nobody is scrolled beyond the page, whatever this is.
                 let anchor = from.option(|from| from.f32())?.map(|y| y.max(0.0));
                 let window = Window::read(from)?;
-                Ok(Up::Laid(Laid { content, background, title, anchor, window, pads: pad::read(from, window)? }))
+                Ok(Up::Laid(Laid { content, background, bars, title, anchor, window, pads: pad::read(from, window)? }))
             }
             SHIFTS => pad::read_shifts(from).map(Up::Shifts),
             DONE => from.bool().map(|quiet| Up::Done { quiet }),

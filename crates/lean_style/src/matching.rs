@@ -233,7 +233,7 @@ impl<'a> Matcher<'a> {
             element: self.number(0),
             pseudo: match self.ranks[1..].iter().all(Vec::is_empty) {
                 true => [0; PSEUDOS],
-                false => [1, 2, 3, 4, 5, 6].map(|list| self.number(list)),
+                false => std::array::from_fn(|i| self.number(i + 1)),
             },
             attrs: others
                 && (doc.attr(id, atoms::STYLE).is_some()
@@ -481,6 +481,15 @@ impl<const FLAT: bool> Search<'_, '_, FLAT> {
                             Some(PseudoElement::Backdrop) => 4,
                             Some(PseudoElement::FirstLetter) => 5,
                             Some(PseudoElement::FirstLine) => 6,
+                            Some(PseudoElement::Scrollbar) => 7,
+                            Some(PseudoElement::Marker | PseudoElement::Placeholder) => 3,
+                            Some(p) if p.is_kept() => {
+                                let ElementRef { tree, id } = self.element;
+                                let Some(slot) = p.control_slot(tree.doc, id) else {
+                                    continue;
+                                };
+                                8 + slot
+                            }
                             Some(_) => 3,
                         };
                         self.ranks[list].push(match FLAT {

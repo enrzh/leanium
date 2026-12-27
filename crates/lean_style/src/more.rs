@@ -156,7 +156,7 @@ impl PositionVisibility {
 
 /// `color-scheme`; empty is `normal`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct ColorSchemes(Option<Rc<(Vec<Rc<str>>, bool)>>);
+pub struct ColorSchemes(Option<Rc<(Vec<Rc<str>>, bool, bool)>>);
 
 impl ColorSchemes {
     /// `normal`.
@@ -173,6 +173,11 @@ impl ColorSchemes {
         self.has("dark") && (wanted || !self.has("light"))
     }
 
+    /// The scheme selected for this element during the cascade.
+    pub fn used_dark(&self) -> bool {
+        self.0.as_ref().is_some_and(|v| v.2)
+    }
+
     pub(crate) fn to_css(&self) -> String {
         let Some(v) = &self.0 else {
             return "normal".into();
@@ -183,7 +188,7 @@ impl ColorSchemes {
     }
 }
 
-pub(crate) fn color_scheme(input: &mut Parser, _: &Cx) -> Res<ColorSchemes> {
+pub(crate) fn color_scheme(input: &mut Parser, cx: &Cx) -> Res<ColorSchemes> {
     if try_word(input, "normal") {
         return Ok(ColorSchemes::NORMAL);
     }
@@ -205,7 +210,14 @@ pub(crate) fn color_scheme(input: &mut Parser, _: &Cx) -> Res<ColorSchemes> {
     }
     match names.is_empty() {
         true => err(),
-        false => Ok(ColorSchemes(Some(Rc::new((names, only))))),
+        false => {
+            let has = |s: &str| names.iter().any(|n| **n == *s);
+            let dark = has("dark") && (cx.dark || !has("light"));
+            if has("dark") && has("light") {
+                cx.dependent.set(true);
+            }
+            Ok(ColorSchemes(Some(Rc::new((names, only, dark)))))
+        }
     }
 }
 

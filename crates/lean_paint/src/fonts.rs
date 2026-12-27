@@ -10,6 +10,7 @@ use crate::features::{tune, Axis, FontVariation};
 use crate::glyphs::GlyphCache;
 use crate::installed;
 use crate::opened::{self, Face, Plan};
+use crate::webfont::FaceMetrics;
 use crate::webfont::{font_width, matching, unpack_font, FontError, FontFace, FontFaceStyle, WebFace, NORMAL_WIDTH};
 use fontique::{
     Attributes, Blob, Collection, FallbackKey, FamilyId, FamilyInfo, FontInfo, FontInfoOverride,
@@ -54,6 +55,8 @@ pub enum GenericFamily {
 pub enum FontFamily {
     /// A family name, matched without regard to case.
     Named(String),
+    /// A local face named by CSS, bypassing downloaded families.
+    Local(String, FaceMetrics),
     /// A generic family.
     Generic(GenericFamily),
 }
@@ -276,6 +279,7 @@ enum Source {
 /// Everything needed to load a face again after eviction.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct RecordKey {
+    metrics: FaceMetrics,
     source: Source,
     /// Axis settings as tag and `f32` bits.
     axes: Vec<([u8; 4], u32)>,
@@ -561,10 +565,7 @@ impl FontContext {
     /// Metrics of a font at a size.
     pub fn metrics(&self, font: FontId, size_px: f32) -> FontMetrics {
         let inner = &mut *self.inner.borrow_mut();
-        inner
-            .load(font)
-            .map(|l| scaled_metrics(&l.face.font, clean_size(size_px)))
-            .unwrap_or_default()
+        inner.metrics(font, clean_size(size_px)).unwrap_or_default()
     }
 
     /// How far lines of a font reach above and below the baseline, in whole
@@ -722,6 +723,10 @@ impl Inner {
         for family in &request.families {
             match family {
                 FontFamily::Named(name) if self.push_web(name, request, &mut fonts) => {}
+                FontFamily::Local(name, metrics) => {
+                    let id = self.family_id(name);
+                    fonts.extend(id.and_then(|f| self.local_face(f, request, *metrics)));
+                }
                 FontFamily::Named(name) => {
                     let id = self.family_id(name);
                     fonts.extend(id.and_then(|f| self.face(f, request)));
@@ -830,6 +835,7 @@ impl Inner {
                 size_axis = size_axis.filter(|_| open);
             }
             let key = RecordKey {
+                metrics: web.face.metrics,
                 source: Source::Web(i),
                 axes,
                 embolden: request.font_synthesis.weight && weight >= 600 && high < 600,
@@ -842,6 +848,15 @@ impl Inner {
 
     /// Best face of a family. Does not load the font.
     fn face(&mut self, family: FamilyId, request: &FontRequest) -> Option<FontId> {
+        self.local_face(family, request, FaceMetrics::default())
+    }
+
+    fn local_face(
+        &mut self,
+        family: FamilyId,
+        request: &FontRequest,
+        metrics: FaceMetrics,
+    ) -> Option<FontId> {
         let attributes = Attributes::new(
             FontWidth::from_ratio(f32::from(request.width) / 1000.0),
             if request.italic {
@@ -886,6 +901,7 @@ impl Inner {
         let skew = synthesis.skew().filter(|_| may.style);
         Some(self.intern(
             RecordKey {
+                metrics,
                 source: Source::Family(family, index),
                 axes,
                 embolden: may.weight && synthesis.embolden(),
@@ -898,12 +914,22 @@ impl Inner {
 
     fn intern(
         &mut self,
-        key: RecordKey,
+        mut key: RecordKey,
         opsz: Option<(f32, f32)>,
         info: Option<&FontInfo>,
     ) -> FontId {
         if let Some(id) = self.ids.get(&key) {
             return *id;
+        }
+        // Varying CSS metrics must not mint unlimited IDs for one local font.
+        if self.records.len() >= 4096
+            && key.metrics != FaceMetrics::default()
+            && matches!(key.source, Source::Family(..))
+        {
+            key.metrics = FaceMetrics::default();
+            if let Some(id) = self.ids.get(&key) {
+                return *id;
+            }
         }
         let id = FontId(self.records.len() as u32);
         let new = || NEXT_FACE.fetch_add(1, Ordering::Relaxed);
@@ -992,12 +1018,26 @@ impl Inner {
         Some(loaded)
     }
 
+    pub(crate) fn adjustments(&self, id: FontId) -> FaceMetrics {
+        self.records
+            .get(id.0 as usize)
+            .map(|r| r.key.metrics)
+            .unwrap_or_default()
+    }
+
+    fn metrics(&mut self, id: FontId, size: f32) -> Option<FontMetrics> {
+        let adjust = self.adjustments(id);
+        let size = adjust.size(size);
+        let mut m = scaled_metrics(&self.load(id)?.face.font, size);
+        (m.ascent, m.descent, m.line_gap) = adjust.line(size, m.ascent, m.descent, m.line_gap);
+        Some(m)
+    }
+
     /// See [`FontContext::line_extent`].
     pub fn line_extent(&mut self, id: FontId, size: f32) -> (f32, f32) {
-        let Some(loaded) = self.load(id) else {
+        let Some(m) = self.metrics(id, size) else {
             return (0.0, 0.0);
         };
-        let m = scaled_metrics(&loaded.face.font, size);
         let (mut ascent, descent) = (m.ascent.round(), m.descent.round());
         if cfg!(target_os = "macos") {
             // Browsers on macOS give these three old families more room, and
@@ -1008,7 +1048,7 @@ impl Inner {
                 Some(Source::Web(i)) => self.web.get(i as usize).is_some_and(|w| old(&w.face.family)),
                 None => false,
             };
-            if old {
+            if old && self.adjustments(id) == FaceMetrics::default() {
                 ascent += ((ascent + descent) * 0.15 + 0.5).floor();
             }
         }

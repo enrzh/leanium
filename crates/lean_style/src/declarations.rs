@@ -336,6 +336,13 @@ impl BlockBuilder {
                 return false;
             }
         }
+        let text = if name.eq_ignore_ascii_case("-webkit-box-pack")
+            && text.eq_ignore_ascii_case("justify")
+        {
+            "space-between"
+        } else {
+            text
+        };
         self.add_property(property, name, text, important, logical)
     }
 

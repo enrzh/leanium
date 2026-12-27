@@ -1994,7 +1994,12 @@ impl<'a> Engine<'a> {
     fn layout_control(&mut self, id: u32, w: f32, h: Option<f32>, e: &Edges, full: bool) -> Laid {
         let b = *self.t.b(id);
         let mut natural = self.control_size(id).1;
-        if h.is_none() && b.first != NONE && self.sized_by_content(id) {
+        let button = self
+            .t
+            .controls
+            .get(b.aux as usize)
+            .is_some_and(|c| c.kind == ControlKind::Push && c.parts[0] != NONE);
+        if h.is_none() && b.first != NONE && (button || self.sized_by_content(id)) {
             let cw = (w - e.x()).max(0.0);
             let c = self.layout_root(b.first, cw, None, Cb { w: cw, h: None }, false);
             natural = natural.max(c.h);

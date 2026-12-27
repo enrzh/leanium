@@ -4893,15 +4893,19 @@ fn bar_rects(bar: &Bar, now: Instant, origin: (i32, i32), scale: f32, mut rect: 
     let px = |v: f32| (v * scale).clamp(-1e8, 1e8).round() as i32;
     let (left, top) = (px(bar.clip.x), px(bar.clip.y));
     let (right, bottom) = (px(bar.clip.right()), px(bar.clip.bottom()));
-    let ink = f32::from(colors::of(bar.shape.dark).bar);
-    let mut pill = |r: &Rect, alpha: f32| {
+    let ink = colors::of(bar.shape.dark).bar;
+    let mut pill = |r: &Rect, [red, green, blue, alpha]: [u8; 4]| {
+        let alpha = f32::from(alpha) * bar.opacity(now);
         let (x0, y0, x1, y1) = (px(r.x), px(r.y), px(r.right()), px(r.bottom()));
         let mut fill = |x0: i32, y0: i32, x1: i32, y1: i32, part: f32| {
             let (x0, y0, x1, y1) = (x0.max(left), y0.max(top), x1.min(right), y1.min(bottom));
             let a = (alpha * part).round();
             if x1 > x0 && y1 > y0 && a >= 1.0 {
-                let c = (ink * a / 255.0).round() as u8;
-                rect(PxRect::new(origin.0 + x0, origin.1 + y0, x1 - x0, y1 - y0), u32::from_be_bytes([a as u8, c, c, c]));
+                let c = |v| (f32::from(v) * a / 255.0).round() as u8;
+                rect(
+                    PxRect::new(origin.0 + x0, origin.1 + y0, x1 - x0, y1 - y0),
+                    u32::from_be_bytes([a as u8, c(red), c(green), c(blue)]),
+                );
             }
         };
         let radius = (x1 - x0).min(y1 - y0) / 2;
@@ -4918,11 +4922,18 @@ fn bar_rects(bar: &Bar, now: Instant, origin: (i32, i32), scale: f32, mut rect: 
         }
         fill(x0, y0 + radius, x1, y1 - radius, 1.0);
     };
-    let opacity = bar.opacity(now);
-    if bar.shape.wide {
-        pill(&bar.shape.track(), 28.0 * opacity);
+    if let Some([front, back]) = bar.style.colors {
+        pill(&bar.shape.track(), back.to_be_bytes());
+        pill(&thumb, front.to_be_bytes());
+    } else {
+        if bar.shape.wide {
+            pill(&bar.shape.track(), [ink, ink, ink, 28]);
+        }
+        pill(
+            &thumb,
+            [ink, ink, ink, if bar.shape.wide { 150 } else { 112 }],
+        );
     }
-    pill(&thumb, if bar.shape.wide { 150.0 } else { 112.0 } * opacity);
 }
 
 /// Draws the scrollbars of the page and those inside it. Returns when they look
@@ -4969,6 +4980,7 @@ fn scrolled(s: &Shown) -> Scrolled {
         content: (v.width + x, v.height + y),
         offset: s.scroll.offset(),
         ways: (x > 0.5, y > 0.5),
+        style: s.info.bars,
         dark: colors::is_dark(s.info.background),
     }
 }
@@ -4983,7 +4995,14 @@ mod tests {
     fn bars_have_round_ends_and_stay_inside() {
         let now = Instant::now();
         let shape = Scrollbar::new(Rect::new(0.0, 0.0, 100.0, 100.0), true, 400.0, 300.0);
-        let mut bar = Bar { shape, clip: shape.area, fixed: true, since: now, held: false };
+        let mut bar = Bar {
+            style: Default::default(),
+            shape,
+            clip: shape.area,
+            fixed: true,
+            since: now,
+            held: false,
+        };
         let painted = |bar: &Bar, now| {
             let mut pixels = vec![0u32; 220 * 220];
             let mut f = Frame::new(&mut pixels, 220, 220);
@@ -4997,6 +5016,11 @@ mod tests {
         let at = |x: usize, y: usize| pixels[y * 220 + x] >> 24;
         assert_eq!((at(200, 200), at(200, 214), at(200, 217), at(194, 215)), (112, 112, 0, 0));
         assert!(count > 12 * 50 && count < 12 * 56, "{count}");
+        bar.style.colors = Some([0xff0000ff, 0x0000ffff]);
+        let (_, colored) = painted(&bar, now);
+        assert_eq!(colored[200 * 220 + 200], 0xffff0000);
+        assert_eq!(colored[100 * 220 + 200], 0xff0000ff);
+        bar.style.colors = None;
         bar.clip.height = 80.0;
         assert!(painted(&bar, now).0 < count);
         assert_eq!(painted(&bar, now + Duration::from_secs(2)).0, 0);

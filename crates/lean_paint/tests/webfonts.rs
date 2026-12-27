@@ -330,3 +330,24 @@ fn faces_of_the_system_are_chosen_by_width() {
     }
     assert!(long(&request.clone().with_width(0.75)) < long(&request) * 0.9);
 }
+
+#[test]
+fn face_metrics_and_glyph_size() {
+    let Some(data) = serif() else { return };
+    let fonts = context();
+    let mut face = FontFace::new("Sized");
+    face.metrics = FaceMetrics::new([Some(1.25), Some(0.8), Some(0.2), Some(0.04)]);
+    fonts.register_font_face(data.clone(), face).unwrap();
+    fonts
+        .register_font_face(data, FontFace::new("Plain"))
+        .unwrap();
+    let run = &fonts.shape("Test", &named("Sized"), 20.0)[0];
+    assert_eq!(run.size_px, 25.0);
+    assert_eq!(
+        run.advance,
+        fonts.shape("Test", &named("Plain"), 25.0)[0].advance
+    );
+    assert_eq!((run.ascent, run.descent, run.line_gap), (20.0, 5.0, 1.0));
+    assert_eq!(fonts.line_extent(run.font_id, 20.0), (20.0, 5.0));
+    assert_eq!(fonts.metrics(run.font_id, 20.0).line_gap, 1.0);
+}

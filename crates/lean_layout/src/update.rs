@@ -1469,6 +1469,7 @@ impl<'a> Update<'a> {
             let c = t.controls.get(n.aux as usize);
             let same = |c: &Control| {
                 c.kind == was.kind
+                    && c.parts == was.parts
                     && (c.cols, c.rows, c.value) == (was.cols, was.rows, was.value)
                     && c.measure.1 == 0
                     && was.measure.1 == 0
@@ -2980,14 +2981,22 @@ impl<'a> Update<'a> {
             || item && (mark != NONE || self.map.marker(node).is_some())
             || pseudo && !self.same_pseudo(node, id)
             || match b.kind {
-                Kind::Control => !self.same_hint(node, b.aux),
+                Kind::Control => !self.same_control_parts(node, b.aux),
                 _ => !pseudo && self.has_generated(id),
             }
     }
 
-    /// Whether the `::placeholder` that a control shows looks as it did.
-    fn same_hint(&self, node: NodeId, control: u32) -> bool {
-        let hint = self.r.tree.controls.get(control as usize).map_or(NONE, |c| c.hint);
+    /// Whether the placeholder and other parts of a control look as they did.
+    fn same_control_parts(&self, node: NodeId, control: u32) -> bool {
+        let Some(c) = self.r.tree.controls.get(control as usize) else {
+            return true;
+        };
+        for (old, now) in c.parts.into_iter().zip(self.map.control_parts(node)) {
+            if self.r.styles.get(old as usize) != now {
+                return false;
+            }
+        }
+        let hint = c.hint;
         let Some(old) = self.r.styles.get(hint as usize) else {
             return true;
         };

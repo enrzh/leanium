@@ -141,6 +141,8 @@ impl Hasher for Identity {
 type Shelf = HashMap<u64, Entry, BuildHasherDefault<Identity>>;
 
 pub struct TextCache {
+    /// Local-only fallback families, scoped to this page.
+    locals: Rc<HashMap<String, FontFamily>>,
     /// Font info per style index.
     by_style: PageVec<u32>,
     by_text: HashMap<usize, u32>,
@@ -187,10 +189,40 @@ pub fn hash(info: u32, rtl: bool, text: &str) -> u64 {
 }
 
 impl TextCache {
+    /// Index simple local aliases once for this layout.
+    pub fn for_page(styles: usize, faces: &[lean_style::FontFace]) -> Self {
+        let mut cache = Self::new(styles);
+        // Only an unambiguous alias. Ranged and downloaded faces need the
+        // full matching and loading path.
+        if !faces
+            .iter()
+            .any(|f| matches!(f.sources.as_slice(), [lean_style::FontSource::Local(_)]))
+        {
+            return cache;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let locals = Rc::make_mut(&mut cache.locals);
+        for face in faces {
+            let key = face.family.trim().to_lowercase();
+            if !seen.insert(key.clone()) {
+                locals.remove(&key);
+                continue;
+            }
+            if let [lean_style::FontSource::Local(name)] = face.sources.as_slice() {
+                if face.unicode_range.is_empty() && name.len() <= 256 {
+                    let metrics = lean_paint::FaceMetrics::new(face.metrics);
+                    locals.insert(key, FontFamily::Local(name.to_string(), metrics));
+                }
+            }
+        }
+        cache
+    }
+
     pub fn new(styles: usize) -> Self {
         let mut by_style = PageVec::new();
         by_style.resize(styles, NONE);
         TextCache {
+            locals: Rc::default(),
             by_style,
             by_text: HashMap::new(),
             by_info: HashMap::new(),
@@ -212,6 +244,7 @@ impl TextCache {
     /// painted. It gets what only layout needs.
     pub fn fork(&mut self) -> TextCache {
         TextCache {
+            locals: self.locals.clone(),
             by_style: self.by_style.clone(),
             by_text: self.by_text.clone(),
             by_info: self.by_info.clone(),
@@ -295,7 +328,16 @@ impl TextCache {
     }
 
     fn measure(&mut self, t: &TextStyle, fonts: &FontContext) -> (FontInfo, Option<FontId>) {
-        let (request, features) = (request(t), crate::looks::features(t));
+        let (mut request, features) = (request(t), crate::looks::features(t));
+        if !self.locals.is_empty() {
+            for family in &mut request.families {
+                if let FontFamily::Named(n) = family {
+                    if let Some(local) = self.locals.get(&n.trim().to_lowercase()) {
+                        *family = local.clone();
+                    }
+                }
+            }
+        }
         let size = if t.font_size.is_finite() {
             t.font_size.clamp(0.0, 10_000.0)
         } else {

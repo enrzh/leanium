@@ -206,6 +206,7 @@ fn player(p: &PlayerControls) -> PlayerMark {
 /// time, so the page looks for itself whether there is something to send.
 pub fn bars(all: &[Bar], now: Instant) -> Vec<ScrollMark> {
     let one = |b: &Bar| ScrollMark {
+        style: b.style,
         area: area(&b.shape.area),
         clip: area(&b.clip),
         content: b.shape.content,
@@ -224,9 +225,10 @@ pub fn bars(all: &[Bar], now: Instant) -> Vec<ScrollMark> {
 fn bar(b: &ScrollMark, now: Instant) -> Bar {
     let rect = |[x, y, width, height]: [f32; 4]| Rect::new(x, y, width, height);
     let mut shape = Scrollbar::new(rect(b.area), b.vertical, b.content, b.offset);
+    shape.thin = b.style.thin;
     (shape.both, shape.wide, shape.dark) = (b.both, b.wide, b.dark);
     let since = now.checked_sub(Duration::from_millis(b.age.into())).unwrap_or(now);
-    Bar { shape, clip: rect(b.clip), fixed: b.fixed, since, held: b.held }
+    Bar { style: b.style, shape, clip: rect(b.clip), fixed: b.fixed, since, held: b.held }
 }
 
 /// The same back, in the browser.
@@ -435,7 +437,7 @@ mod tests {
     fn scrollbars_keep_their_age() {
         let now = Instant::now();
         let shape = Scrollbar { both: true, dark: true, ..Scrollbar::new(Rect::new(1.0, 2.0, 30.0, 40.0), true, 400.0, 12.0) };
-        let old = Bar { shape, clip: shape.area, fixed: true, since: now, held: false };
+        let old = Bar { style: Default::default(), shape, clip: shape.area, fixed: true, since: now, held: false };
         let later = now + Duration::from_millis(300);
         let all = bars(&[old], later);
         let [sent] = &all[..] else { panic!("one") };

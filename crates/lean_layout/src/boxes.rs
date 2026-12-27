@@ -254,6 +254,8 @@ pub struct Control {
     pub value: f32,
     /// The style of the `::placeholder` that it has now, or `NONE`.
     pub hint: u32,
+    /// Track and thumb, bar and value, or file button and NONE.
+    pub parts: [u32; 2],
 }
 
 /// The part of a table box without captions, relative to the box.

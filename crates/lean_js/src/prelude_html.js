@@ -256,6 +256,7 @@
     }
     inputFiles.set(input, { list });
     rare(6).filesSet(input, parts);
+    native.setCurrentValue(input, list.length ? list[0].name : null);
   };
   // Whether a control was checked in the markup. Rendering reads that in the document, so
   // that is where script changes go too. What is in an <input> or a <textarea> is a state of

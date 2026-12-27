@@ -815,7 +815,7 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
             [] => "0% 0%".into(),
             v => all(v, ", ", position),
         };
-        BackgroundPositionX | BackgroundPositionY(v) => match &*v {
+        BackgroundPositionX | BackgroundPositionY | MaskPositionX | MaskPositionY(v) => match &*v {
             [] => "0%".into(),
             v => all(v, ", ", length),
         };

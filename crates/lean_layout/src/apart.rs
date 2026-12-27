@@ -503,6 +503,12 @@ impl Painter<'_> {
         let why = match a.around.blocked {
             Some(why) => Some(why),
             _ if cut => Some(Stays::Clip),
+            // Turning the layer can change which faces need to be recorded.
+            _ if st.extra().backface_visibility == lean_style::BackfaceVisibility::Hidden
+                || st.extra().transform_style == lean_style::TransformStyle::Preserve3d =>
+            {
+                Some(Stays::Effect)
+            }
             _ if !st.rare.backdrop_filter.is_empty() => Some(Stays::Backdrop),
             _ if st.rare.mix_blend_mode != lean_style::BlendMode::Normal => Some(Stays::Blend),
             _ if !stacks(st, is_item(self.t, id)) && !is_whole(self.t, id) => Some(Stays::NoBox),

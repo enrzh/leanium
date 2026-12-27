@@ -30,6 +30,8 @@ pub struct Scrollbar {
     pub both: bool,
     /// The pointer is on it: a wider bar, and its track shows.
     pub wide: bool,
+    /// CSS requests a narrower bar.
+    pub thin: bool,
     /// The content is dark, so the bar is bright.
     pub dark: bool,
     /// 1 is opaque. [`opacity_after`](Self::opacity_after) has the fading.
@@ -46,6 +48,7 @@ impl Scrollbar {
             offset,
             both: false,
             wide: false,
+            thin: false,
             dark: false,
             opacity: 1.0,
         }
@@ -57,10 +60,11 @@ impl Scrollbar {
     }
 
     fn thickness(&self) -> f32 {
-        if self.wide {
-            WIDE
+        let normal = if self.wide { WIDE } else { THIN };
+        if self.thin {
+            normal / 2.0
         } else {
-            THIN
+            normal
         }
     }
 
@@ -114,7 +118,7 @@ impl Scrollbar {
     /// it changes, and the one where the pointer makes it wide.
     pub fn track(&self) -> Rect {
         let (start, room) = self.room();
-        self.across(start, room, WIDE)
+        self.across(start, room, if self.thin { WIDE / 2.0 } else { WIDE })
     }
 
     /// The offset that puts the start of the thumb at `at`, while it is
@@ -170,6 +174,14 @@ mod tests {
         assert_eq!((end.height, end.bottom()), (28.0, 222.0));
         assert_eq!(bar(408.0, f32::NAN).thumb(), bar(408.0, 0.0).thumb());
         assert_eq!(bar(408.0, 0.0).offset_at(72.0), 102.0);
+        let normal = bar(408.0, 0.0);
+        let thin = Scrollbar {
+            thin: true,
+            ..normal
+        };
+        assert_eq!(thin.thumb().unwrap().width, 3.0);
+        assert_eq!(thin.track().width, normal.track().width / 2.0);
+        assert_eq!(thin.offset_at(72.0), normal.offset_at(72.0));
         let flat = Scrollbar {
             both: true,
             ..Scrollbar::new(area, false, 600.0, 300.0)

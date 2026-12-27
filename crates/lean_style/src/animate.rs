@@ -2094,9 +2094,15 @@ impl Styler {
                     differ.push(prop);
                 }
             };
-            if id == P::BackgroundPosition && self.wanted(m, &Prop::Long(id), flow).is_none() {
+            if matches!(id, P::BackgroundPosition | P::MaskPosition)
+                && self.wanted(m, &Prop::Long(id), flow).is_none()
+            {
                 // A transition can also be for one of its parts.
-                let parts = [P::BackgroundPositionX, P::BackgroundPositionY];
+                let parts = if id == P::MaskPosition {
+                    [P::MaskPositionX, P::MaskPositionY]
+                } else {
+                    [P::BackgroundPositionX, P::BackgroundPositionY]
+                };
                 let is = |id: &P| rest.value(*id) != new.value(*id);
                 parts.into_iter().filter(is).for_each(add);
             } else if id == P::VerticalAlign {
@@ -3170,7 +3176,7 @@ impl StyleMap {
             return false;
         }
         styles[which] = to;
-        let [most, seldom] = PseudoStyles::of(node, styles);
+        let [most, seldom, _] = PseudoStyles::of(node, styles);
         let entry = if which < 3 { most } else { seldom };
         self.update_pseudo(vec![entry]);
         true
@@ -4032,5 +4038,5 @@ fn script_frames(
     }))
 }
 
-/// How many parts [`AnimatedPart`] knows besides the element.
-const _: () = assert!(AnimatedPart::ALL.len() == PSEUDOS + 1);
+/// Scrollbars and control parts do not animate independently.
+const _: () = assert!(AnimatedPart::ALL.len() - 1 == PSEUDOS - 3);

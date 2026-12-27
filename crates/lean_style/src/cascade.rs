@@ -271,7 +271,11 @@ impl Styler {
             // Colours can depend on it.
             rest.apply(P::ColorScheme, &mut style);
         }
-        rest.values.dark = style.fine().color_scheme.is_dark(self.dark);
+        rest.values.dark = style.fine().color_scheme.used_dark();
+        if is_root && rest.values.dark {
+            rest.values.current = Rgba::rgb(255, 255, 255);
+            style.set(&Value::Color(rest.values.current));
+        }
         if typed {
             let cx = &rest.values;
             let (mut set, ties) = cascade.typed(parent_style, cx, is_root, &banned);
@@ -293,12 +297,21 @@ impl Styler {
             rest.vars = set.clone();
             style.custom = set;
         }
+        // Only color itself resolves currentcolor against the parent.
+        if cascade.winner(P::Color).is_some() {
+            rest.apply(P::Color, &mut style);
+        }
+        rest.values.current = style.text.color;
         let mut parts = false;
         for &id in &cascade.touched {
             match id {
                 P::LineHeight if rest.no_line => {}
-                P::FontFamily | P::FontSize | P::SizeFromKeyword => {}
-                P::BackgroundPositionX | P::BackgroundPositionY | P::BaselineShift => parts = true,
+                P::Color | P::ColorScheme | P::FontFamily | P::FontSize | P::SizeFromKeyword => {}
+                P::BackgroundPositionX
+                | P::BackgroundPositionY
+                | P::MaskPositionX
+                | P::MaskPositionY
+                | P::BaselineShift => parts = true,
                 // The `font` shorthand is relative to the parent as a whole.
                 _ if cascade.is_font_shorthand(id) => font.apply(id, &mut style),
                 _ => rest.apply(id, &mut style),
@@ -308,6 +321,8 @@ impl Styler {
             // They change what the whole has set.
             rest.apply(P::BackgroundPositionX, &mut style);
             rest.apply(P::BackgroundPositionY, &mut style);
+            rest.apply(P::MaskPositionX, &mut style);
+            rest.apply(P::MaskPositionY, &mut style);
             rest.apply(P::BaselineShift, &mut style);
         }
         if rest.flow_sides != 0 {
@@ -473,10 +488,14 @@ impl<'s> Cascade<'s> {
             match decl_id(d, self.flow) {
                 Some((id, logical)) => {
                     self.has_flow |= logical;
-                    if matches!(id, P::FontRest | P::BackgroundPosition | P::VerticalAlign) {
+                    if matches!(
+                        id,
+                        P::FontRest | P::BackgroundPosition | P::MaskPosition | P::VerticalAlign
+                    ) {
                         let covered: &[P] = match id {
                             P::FontRest => Shorthand::font_rest(),
                             P::VerticalAlign => &[P::BaselineShift],
+                            P::MaskPosition => &[P::MaskPositionX, P::MaskPositionY],
                             _ => &[P::BackgroundPositionX, P::BackgroundPositionY],
                         };
                         // Those that were set before lose; the others follow
@@ -857,6 +876,7 @@ impl<'c, 's> Resolver<'c, 's> {
                 .units(parent.text.container, styler.viewport),
             medium,
             dark: styler.dark,
+            pixel_ratio: styler.pixel_ratio,
             body_color: styler.body_color,
             vertical: cascade.flow.mode != WritingMode::HorizontalTb,
             siblings: Some(cascade.attributes.map_or((1, 1), |a| a.siblings())),
@@ -948,12 +968,19 @@ impl<'c, 's> Resolver<'c, 's> {
                     all.add(id.whole().unwrap_or(id));
                     e.set(all);
                 }
-                style.copy(id, self.parent);
-                crate::color::inherit(style, id, self.parent);
+                // Color starts inherited, or as the root's initial CanvasText.
+                if id != P::Color {
+                    style.copy(id, self.parent);
+                    crate::color::inherit(style, id, self.parent);
+                }
             }
             Some(Settled::Initial) => {
                 crate::color::forget(style, id);
-                style.copy(id, &self.cascade.styler.initial)
+                if id == P::Color && self.values.dark {
+                    style.set(&Value::Color(Rgba::rgb(255, 255, 255)));
+                } else {
+                    style.copy(id, &self.cascade.styler.initial)
+                }
             }
         }
     }

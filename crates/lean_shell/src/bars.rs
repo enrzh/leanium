@@ -4,6 +4,7 @@
 
 use std::time::{Duration, Instant};
 
+use lean_ipc::favor::BarStyle;
 use lean_paint::{Point, Rect, Scrollbar};
 
 /// Time between two steps of the fading.
@@ -15,6 +16,8 @@ const PAGE: f32 = 0.875;
 /// [`opacity`](Self::opacity).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bar {
+    /// Colours and width requested by CSS.
+    pub style: BarStyle,
     /// What it looks like, but for the opacity.
     pub shape: Scrollbar,
     /// The rest of the page hides what is outside.
@@ -74,6 +77,8 @@ pub(crate) fn common(a: &Rect, b: &Rect) -> Rect {
 /// Something that is scrolled, as it is now.
 #[derive(Clone, Copy, Debug)]
 pub struct Scrolled {
+    /// Colours and width requested by CSS.
+    pub style: BarStyle,
     /// What is seen of the content.
     pub area: Rect,
     /// Size of the content.
@@ -86,8 +91,34 @@ pub struct Scrolled {
     pub dark: bool,
 }
 
+pub(crate) fn bar_style(
+    st: &lean_style::ComputedStyle,
+    pseudo: Option<&lean_style::ComputedStyle>,
+) -> BarStyle {
+    use lean_style::{Display, ScrollbarWidth};
+    let width = st.scroll().scrollbar_width;
+    let colors = st.fine().scrollbar_color.as_deref().map(|pair| {
+        pair.map(|ink| {
+            let c = ink.resolve(st.text.color);
+            u32::from_be_bytes([c.r, c.g, c.b, c.a])
+        })
+    });
+    let hide = pseudo.is_some_and(|p| {
+        p.layout.display == Display::None || p.layout.width.resolve(100.0) == Some(0.0)
+    });
+    BarStyle {
+        hidden: width == ScrollbarWidth::None
+            || width == ScrollbarWidth::Auto && colors.is_none() && hide,
+        thin: width == ScrollbarWidth::Thin,
+        colors,
+    }
+}
+
 impl Scrolled {
     fn shape(&self, vertical: bool) -> Option<Scrollbar> {
+        if self.style.hidden {
+            return None;
+        }
         let (content, offset, way) = match vertical {
             true => (self.content.1, self.offset.1, self.ways.1),
             false => (self.content.0, self.offset.0, self.ways.0),
@@ -95,6 +126,7 @@ impl Scrolled {
         let mut shape = Scrollbar::new(self.area, vertical, content, offset);
         shape.both = self.ways.0 && self.ways.1;
         shape.dark = self.dark;
+        shape.thin = self.style.thin;
         shape.thumb().filter(|_| way).map(|_| shape)
     }
 
@@ -161,9 +193,21 @@ impl<K: Copy + PartialEq> Bars<K> {
         let drag = self.drag.map(|d| (d.0, d.1));
         self.lit.retain(|l| {
             let held = l.held || drag == Some((l.of, l.vertical));
-            let Some(mut shape) = find(l.of).and_then(|s| s.shape(l.vertical)) else { return false };
+            let Some(scrolled) = find(l.of) else {
+                return false;
+            };
+            let Some(mut shape) = scrolled.shape(l.vertical) else {
+                return false;
+            };
             shape.wide = held;
-            let bar = Bar { shape, clip: shape.area, fixed: false, since: l.since, held };
+            let bar = Bar {
+                style: scrolled.style,
+                shape,
+                clip: shape.area,
+                fixed: false,
+                since: l.since,
+                held,
+            };
             let seen = bar.opacity(now) > 0.0;
             if seen {
                 out.push((l.of, bar));
@@ -249,7 +293,34 @@ mod tests {
             content: (100.0, 816.0),
             offset: (0.0, offset),
             ways: (false, true),
+            style: BarStyle::default(),
             dark: false,
+        }
+    }
+
+    #[test]
+    fn css_controls_overlay_bars() {
+        for (css, hidden) in [
+            ("div{scrollbar-width:none}", true),
+            ("div::-webkit-scrollbar{display:none}", true),
+            ("div::-webkit-scrollbar{width:0}", true),
+            ("div{scrollbar-width:thin;scrollbar-color:red blue}", false),
+        ] {
+            let html = format!("<!doctype html><style>{css}</style><div></div>");
+            let doc = lean_dom::parse_html(html.as_bytes(), None);
+            let id = doc
+                .descendants(doc.root())
+                .find(|&n| doc.tag_name(n) == Some("div"))
+                .unwrap();
+            let map =
+                lean_style::compute_styles(&doc, &lean_style::StyleContext::new(800.0, 600.0));
+            let mut s = long(0.0);
+            s.style = bar_style(map.get(id).unwrap(), map.scrollbar(id).map(|p| &**p));
+            assert_eq!(s.shape(true).is_none(), hidden, "{css}");
+            if !hidden {
+                assert!(s.shape(true).unwrap().thin);
+                assert_eq!(s.style.colors, Some([0xff0000ff, 0x0000ffff]));
+            }
         }
     }
 
