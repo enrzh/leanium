@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::words::Server;
@@ -15,6 +16,20 @@ use crate::words::Server;
 const MAX_NAMES: usize = 1024;
 /// Longest name of a host.
 const MAX_HOST: usize = 253;
+
+/// Nothing may leave this machine, as in tests and measurements.
+static HOME: AtomicBool = AtomicBool::new(false);
+
+/// From now on, connections of this process reach nothing but this machine.
+pub fn stay_home() {
+    HOME.store(true, Ordering::Relaxed);
+}
+
+/// Whether packets may go there.
+fn may_reach(ip: IpAddr) -> bool {
+    // The addresses of this machine that others go by have a name here.
+    !HOME.load(Ordering::Relaxed) || ip.is_loopback() || names().as_ref().is_some_and(|all| all.values().any(|own| *own == ip))
+}
 
 static NAMES: Mutex<Option<HashMap<String, IpAddr>>> = Mutex::new(None);
 
@@ -55,8 +70,8 @@ pub(crate) fn candidate(text: &str) -> Option<String> {
         return None;
     }
     let host = words[4];
-    if host.parse::<IpAddr>().is_ok() {
-        return Some(words.join(" "));
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return may_reach(ip).then(|| words.join(" "));
     }
     let host = host.to_ascii_lowercase();
     // Any other name would let a page ask the name servers of the user for whatever it likes.
@@ -64,7 +79,9 @@ pub(crate) fn candidate(text: &str) -> Option<String> {
         return None;
     }
     let known = names().as_ref().and_then(|all| all.get(&host).copied());
-    let ip = known.or_else(|| Some((host.as_str(), 0).to_socket_addrs().ok()?.next()?.ip()))?.to_string();
+    // Who stays at home asks nobody else.
+    let ask = || Some((host.as_str(), 0).to_socket_addrs().ok()?.next()?.ip());
+    let ip = known.or_else(|| if HOME.load(Ordering::Relaxed) { None } else { ask() })?.to_string();
     words[4] = &ip;
     Some(words.join(" "))
 }
@@ -99,6 +116,9 @@ pub(crate) fn servers(named: Vec<[String; 3]>) -> Vec<Server> {
     let mut all: Vec<Server> = Vec::new();
     for [url, user, password] in named {
         let Some((host, port, passes_on)) = address(&url) else { continue };
+        if HOME.load(Ordering::Relaxed) && !host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
+            continue;
+        }
         let Ok(found) = (host, port).to_socket_addrs() else { continue };
         let found: Vec<SocketAddr> = found.collect();
         for wants_four in [true, false] {

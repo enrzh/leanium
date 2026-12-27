@@ -2,12 +2,13 @@
 //! fenced process for each document that has a connection. Words of script are read here before
 //! they go on, and only news that is for script goes back.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use lean_call::client::{self, Call};
 use lean_call::words::{News, Order};
 use lean_ipc::call::Word;
 use lean_js::{CallEar, CallHost, CallLine, CallWord};
+use lean_net::ProxyConfig;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -66,8 +67,23 @@ impl CallLine for Line {
     }
 }
 
+/// Whether the user has put a proxy between this machine and the rest, as `lean_net` sees it. UDP would go
+/// around it, and show the other side the address that the proxy hides.
+fn has_proxy() -> bool {
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| !ProxyConfig::from_vars(|name| std::env::var(name).ok()).is_direct())
+}
+
+/// Connections of this process reach only this machine from now on.
+pub fn calls_stay_home() {
+    lean_call::names::stay_home();
+}
+
 impl CallHost for Calls {
     fn open(&self, relayed: bool, ear: CallEar) -> Option<Box<dyn CallLine>> {
+        if has_proxy() {
+            return None;
+        }
         let ear = Arc::new(ear);
         let hears = ear.clone();
         // Script sees no address of this machine: no page has a camera or a microphone yet.

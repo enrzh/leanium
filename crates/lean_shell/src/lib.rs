@@ -107,6 +107,7 @@ mod webgl;
 mod webm;
 
 pub use lean_js::use_lean_malloc;
+pub use calls::calls_stay_home;
 pub use codestore::clear_data;
 pub use databases::{new_key, open_profile};
 pub use images::pick_image_source;
