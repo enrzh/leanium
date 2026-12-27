@@ -77,6 +77,7 @@ mod bindings;
 mod canvas;
 mod canvas_color;
 mod canvas_path;
+mod calls;
 mod codecache;
 mod collect;
 mod collections;
@@ -178,6 +179,7 @@ pub use media::{
     MediaUpdate, SourceAnswer, SourceOrder,
 };
 pub use audio::{AudioClip, AudioHost, AudioOutput, AudioTap};
+pub use calls::{CallEar, CallHost, CallLine, CallWord};
 pub use locks::{LockAnswer, LockBook, LockEar};
 pub use messages::{BroadcastGroup, BroadcastLine, CastEar, Waker};
 pub use modules::{ModuleRequest, ModuleScript, ModuleSource, ModuleType};

@@ -28,7 +28,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 IDENTIFIER = "de.aiity.leanium"
-PROGRAMS = ["leanium-window", "leanium-watch", "leanium-page", "leanium-decode", "leanium-gpu"]
+PROGRAMS = ["leanium-window", "leanium-watch", "leanium-page", "leanium-decode", "leanium-gpu", "leanium-call"]
 SYSTEMS = {"arm64": "macos-arm64", "x86_64": "macos-x86_64"}
 LIST = "updates.list"
 MOST = 1 << 30

@@ -1413,7 +1413,7 @@ impl Driver {
 
     /// Whether something may arrive that rings the bell.
     fn hears(&self) -> bool {
-        !self.streams.is_empty() || !self.sockets.is_empty()
+        !self.streams.is_empty() || !self.sockets.is_empty() || self.services.borrow().calls.is_open()
     }
 
     /// Does what script has asked of its players.

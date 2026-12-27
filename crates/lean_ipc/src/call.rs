@@ -13,9 +13,9 @@ use crate::FIRST_OWN;
 /// Names these messages in the greeting; change it with them and with `lean_call::words`.
 pub const BUILD: u64 = 0x6361_6c6c_0001;
 /// Most numbers of a word.
-pub const MAX_NUMBERS: usize = 256;
+pub const MAX_NUMBERS: usize = 512;
 /// Most texts of a word.
-pub const MAX_TEXTS: usize = 512;
+pub const MAX_TEXTS: usize = 1024;
 /// Longest text: a session description of a large conference.
 pub const MAX_TEXT: usize = 1 << 20;
 /// Longest bytes: a picture that needs no other one.

@@ -343,6 +343,8 @@ pub(crate) struct Players {
     films: HashSet<MediaId>,
     /// With the first context or buffer of Web Audio.
     pub audio: Option<Box<crate::audio::Audio>>,
+    /// With the first `RTCPeerConnection` that does something.
+    pub calls: Option<Box<crate::calls::Calls>>,
 }
 
 /// Ends all. The host is told, as it lives on when a document is replaced.

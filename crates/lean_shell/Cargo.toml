@@ -28,6 +28,8 @@ lean_js = { path = "../lean_js" }
 lean_mem = { path = "../lean_mem" }
 # The decoders of the system, in fenced processes.
 lean_decode = { path = "../lean_decode" }
+# The network of `RTCPeerConnection`, in another one.
+lean_call = { path = "../lean_call" }
 # WebGL, in another one.
 lean_gpu = { path = "../lean_gpu" }
 lean_sys = { path = "../lean_sys" }

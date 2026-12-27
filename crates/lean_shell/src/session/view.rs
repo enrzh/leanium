@@ -1093,6 +1093,10 @@ impl JsHost for LiveHost {
         self.shell.audio_host()
     }
 
+    fn call_host(&mut self) -> Option<std::sync::Arc<dyn lean_js::CallHost>> {
+        self.shell.call_host()
+    }
+
     fn media_tap(&mut self, id: MediaId) -> Option<std::sync::Arc<dyn lean_js::AudioTap>> {
         self.shell.media_tap(id)
     }

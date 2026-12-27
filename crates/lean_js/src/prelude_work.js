@@ -536,6 +536,7 @@
         }
         case 10: return internals.lockAnswered?.(id, args[0], args[1]);
         case 11: return internals.audioNews?.(id, args[0], args[1], args[2]);
+        case 12: return internals.callNews?.(id, args[0], args[1], args[2], args[3]);
         case 8: return internals.idbWork !== undefined && internals.idbWork();
         case 9: return internals.idbSettle();
         case 7: return restored(args[0] === null ? null : unpack(args[0], []), args[1]);

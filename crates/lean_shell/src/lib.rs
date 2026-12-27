@@ -29,6 +29,7 @@
 mod arrive;
 pub mod bars;
 pub mod blocker;
+mod calls;
 mod canvas;
 mod clips;
 mod clock;

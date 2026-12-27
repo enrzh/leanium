@@ -35,6 +35,8 @@ const AT_ONCE: usize = 64;
 const MAX_WAITING: usize = 32 << 20;
 /// Most channels.
 const MAX_CHANNELS: usize = 1024;
+/// Without a packet for so long after it was missed, a connection has failed.
+const SILENCE: Duration = Duration::from_secs(15);
 /// So long nothing is waited for at most.
 const LONG: Duration = Duration::from_secs(3600);
 
@@ -77,6 +79,10 @@ struct Peer {
     /// Whether nothing has been agreed on.
     fresh: bool,
     pending: Option<Pending>,
+    /// What that offer was made of, and the names of its media.
+    wished: Option<(bool, Vec<Line>, Vec<String>)>,
+    /// Since when nothing comes.
+    silent: Option<Instant>,
     mids: Mids,
     /// The last offer or answer of this side, by `str0m`.
     text: String,
@@ -192,6 +198,8 @@ pub(crate) fn run(voice: Voice, orders: &Receiver<Order>, mut wake: UnixStream) 
         shown,
         fresh: true,
         pending: None,
+        wished: None,
+        silent: None,
         mids: Mids::default(),
         text: String::new(),
         sockets: Vec::new(),
@@ -236,7 +244,7 @@ impl Peer {
 
     /// Waits for an order, a packet or the time, and deals with the last two. `false` at the end.
     fn wait(&mut self, wake: &mut UnixStream) -> bool {
-        let next = self.servers.iter().filter_map(|s| s.1.next()).chain((!self.over).then_some(self.next)).min();
+        let next = self.servers.iter().filter_map(|s| s.1.next()).chain((!self.over).then_some(self.next)).chain(self.silent.map(|at| at + SILENCE)).min();
         let patience = next.map_or(LONG, |at| at.saturating_duration_since(Instant::now()).min(LONG));
         let files: Vec<_> = std::iter::once(wake.as_fd()).chain(self.sockets.iter().map(|s| s.udp.as_fd())).collect();
         let Ok(ready) = lean_sys::wait_readable(&files, patience) else { return false };
@@ -260,6 +268,11 @@ impl Peer {
                 let got = server.tick(now);
                 self.got(at, got, now);
             }
+        }
+        if self.silent.is_some_and(|at| at + SILENCE <= now) {
+            // A restart may still find another way.
+            self.silent = None;
+            self.voice.say(News::State(State::Failed));
         }
         if self.next <= now && !self.over {
             let done = self.rtc.handle_input(Input::Timeout(now));
@@ -407,6 +420,7 @@ impl Peer {
                 self.voice.say(News::State(State::Connected));
             }
             Event::IceConnectionStateChange(state) => {
+                self.silent = (state == IceConnectionState::Disconnected).then(Instant::now);
                 let state = match state {
                     IceConnectionState::New => return,
                     IceConnectionState::Checking => State::Checking,
@@ -585,6 +599,13 @@ impl Peer {
     }
 
     fn offer(&mut self, restart: bool, data: bool, lines: &[Line]) -> News {
+        // Script may ask twice and use the first one.
+        if let Some((had, same, mids)) = self.wished.as_ref().filter(|_| self.pending.is_some() && !restart) {
+            if (*had, same.as_slice()) == (data, lines) {
+                let named: Vec<Line> = lines.iter().zip(mids).map(|(line, mid)| Line { mid: mid.clone(), ..line.clone() }).collect();
+                return self.written(&named, &[]);
+            }
+        }
         self.drop_pending();
         let known: Vec<Option<Mid>> =
             lines.iter().map(|l| self.mids.inner(&l.mid).map(Mid::from).filter(|mid| !l.mid.is_empty() && self.rtc.media(*mid).is_some())).collect();
@@ -630,7 +651,11 @@ impl Peer {
             }
             None => return News::Failed("there is nothing to be offered".into()),
         }
-        self.written(lines, &added)
+        let news = self.written(lines, &added);
+        if let News::Text(_, mids) = &news {
+            self.wished = Some((data, lines.to_vec(), mids.clone()));
+        }
+        news
     }
 
     /// The last text of this side as script shall see it. `added` are the new ones of the lines.

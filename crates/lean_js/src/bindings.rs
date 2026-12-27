@@ -923,6 +923,7 @@ fn native_part(scope: Scope, args: Args, mut rv: Ret) {
     };
     match args.get(0).uint32_value(scope) {
         Some(10) => crate::audio::natives_into(scope, natives),
+        Some(11) => crate::calls::natives_into(scope, natives),
         Some(group @ 5..) => all_natives(scope, Natives { template, group }),
         Some(0) => crate::idb::natives_into(scope, natives),
         Some(1) => crate::canvas::natives_into(scope, natives),
