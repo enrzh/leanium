@@ -146,7 +146,8 @@ impl Default for ScriptOptions {
             jitless: false,
             budget: Duration::from_millis(3000),
             console: false,
-            max_script_bytes: 16 << 20,
+            // Editors come as one file of 20 MB and more.
+            max_script_bytes: 64 << 20,
             max_heap: 512 << 20,
             until: Until::default(),
         }

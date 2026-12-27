@@ -948,6 +948,8 @@ impl Driver {
                                 ..SubresourceRequest::new(target, Destination::Module)
                             });
                             self.links.module_sent(&url);
+                            // A link may still name it, which is then not for later.
+                            self.wanted.push(url.clone());
                             self.submit(Tag::Module(url), script_job(request, &self.opts));
                         }
                         None => {
@@ -1121,15 +1123,13 @@ impl Driver {
                 self.note_failure(Some(url.clone()), &result);
                 let came = result.is_ok();
                 let waiting = self.links.module_landed(&url, came);
-                match self.early.remove(&url) {
-                    Some(_) if !self.wanted.contains(&url) => {
-                        self.early.insert(url, Some(result));
-                    }
-                    _ => {
-                        self.wanted.retain(|w| *w != url);
-                        self.answers.push_back(module_answer(&url, result));
-                        self.deliver();
-                    }
+                if self.wanted.contains(&url) {
+                    self.wanted.retain(|w| *w != url);
+                    self.early.remove(&url);
+                    self.answers.push_back(module_answer(&url, result));
+                    self.deliver();
+                } else if let Some(kept) = self.early.get_mut(&url) {
+                    *kept = Some(result);
                 }
                 if !waiting.is_empty() {
                     self.answers.extend(waiting.into_iter().map(|link| Answer::Resource(link, came)));

@@ -23,6 +23,11 @@ fn file(host: &str, path: &str) -> (u16, File) {
             std::thread::sleep(Duration::from_millis(200));
             (200, ("text/javascript", open, "window.ran = (window.ran || 0) + 1"))
         }
+        "root.js" => (200, ("text/javascript", open, "import late from '/late.js'; window.said = late")),
+        "late.js" => {
+            std::thread::sleep(Duration::from_millis(500));
+            (200, ("text/javascript", open, "export default 'late'"))
+        }
         _ if name.ends_with(".js") && host == "closed.test" => (200, ("text/javascript", "", "")),
         _ if name.ends_with("m.js") => (200, ("text/javascript", open, "export default 'module'")),
         _ if name.ends_with(".js") => (200, ("text/javascript", open, "window.ran = (window.ran || 0) + 1")),
@@ -315,4 +320,11 @@ fn policies_hold_after_redirects_and_when_they_come_later() {
         p.linger();
         assert_eq!((p.eval("log.includes('shown')").as_str(), w.hits("/x.svg")), ("false", 1));
     });
+}
+
+/// A link for a module that a script waits for already: it is no reason to keep it for later.
+#[test]
+fn a_link_does_not_take_a_module_from_who_waits_for_it() {
+    let w = world("", "<script type=module src=/root.js></script><script src=/slow.js></script><link rel=modulepreload href=/late.js><p>text");
+    visit(&w, |p| p.until("window.said", "late"));
 }
