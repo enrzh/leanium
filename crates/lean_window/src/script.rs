@@ -29,6 +29,7 @@
 //! | `drag X Y X2 Y2` | drags the pointer from one point to the other within half a second |
 //! | `drop-file X Y PATH` | drops a file there, as from another program |
 //! | `mouse-move X Y`, `move X Y` | moves the pointer |
+//! | `click-on JS`, `point-at JS` | clicks the middle of the element in view that the script gives, or moves the pointer there |
 //! | `click-link TEXT` | scrolls to the first link whose text or address contains TEXT and clicks it |
 //! | `key NAME` | presses a key: `PageDown`, `cmd+l`, `shift+Space` |
 //! | `type TEXT` | types text |
@@ -56,9 +57,12 @@
 //! | `check-words on\|off` | has the checker of the system look for wrong words in the field in use; without it a script has none |
 //! | `expect-part ROLE TEXT` | waits for a part of the window or page with this role (`*` for any) and a name or value that contains TEXT |
 //! | `press-part ROLE TEXT`, `focus-part ROLE TEXT` | the same, then presses it or gives it the keyboard as VoiceOver would |
+//! | `follow` | takes further commands from the standard input, one by one, until it ends; each is answered by a line `done` or `failed: WHY`, and a failure does not end the script |
 //! | `quit` | ends the script |
 
+use std::io::BufRead;
 use std::path::Path;
+use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use lean_ipc::access::Touch;
@@ -114,6 +118,9 @@ pub enum Command {
     DropFile(f32, f32, String),
     Move(f32, f32),
     ClickLink(String),
+    /// With whether to press there.
+    ClickOn(String, bool),
+    Follow,
     Key(Key, Mods),
     Type(String),
     Back,
@@ -230,6 +237,9 @@ fn parse_line(line: &str) -> Option<Command> {
         "expect-zoom" => Command::ExpectZoom(rest.parse().ok()?),
         "move" | "mouse-move" => pair().map(|(a, b)| Command::Move(a, b))?,
         "click-link" => Command::ClickLink(text()?),
+        "click-on" => Command::ClickOn(text()?, true),
+        "point-at" => Command::ClickOn(text()?, false),
+        "follow" => Command::Follow,
         "key" => parse_key(rest).map(|(k, m)| Command::Key(k, m))?,
         "type" => Command::Type(text()?),
         "back" => Command::Back,
@@ -320,6 +330,8 @@ struct Mark {
 /// Runs a script against a [`Browser`].
 pub struct Runner {
     commands: std::vec::IntoIter<(usize, Command)>,
+    /// Commands from the standard input, after `follow`.
+    live: Option<Receiver<Result<(usize, Command), String>>>,
     /// The command being waited for, since when, and its line.
     current: Option<(usize, Command, Instant)>,
     idle: Option<Idle>,
@@ -349,6 +361,7 @@ impl Runner {
     pub fn new(commands: Vec<(usize, Command)>) -> Self {
         Runner {
             commands: commands.into_iter(),
+            live: None,
             current: None,
             idle: None,
             idled: None,
@@ -362,17 +375,47 @@ impl Runner {
     /// Runs commands until one has to wait. Call it after
     /// [`Browser::update`] and after each frame. `period` is the time between
     /// two frames of the display.
-    pub fn step(
-        &mut self,
-        b: &mut Browser,
-        now: Instant,
-        period: Duration,
-    ) -> Result<Step, String> {
+    pub fn step(&mut self, b: &mut Browser, now: Instant, period: Duration) -> Result<Step, String> {
+        loop {
+            match self.advance(b, now, period) {
+                // Whoever types the commands wants to go on.
+                Err(e) if self.live.is_some() => {
+                    println!("failed: {e}");
+                    self.current = None;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// The next command of the script, or of the standard input.
+    fn next_command(&mut self) -> Result<Option<(usize, Command)>, TryRecvError> {
+        if let Some(next) = self.commands.next() {
+            return Ok(Some(next));
+        }
+        let Some(live) = &self.live else { return Ok(None) };
+        loop {
+            match live.try_recv() {
+                Ok(Ok(next)) => return Ok(Some(next)),
+                Ok(Err(e)) => println!("failed: {e}"),
+                Err(TryRecvError::Disconnected) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn advance(&mut self, b: &mut Browser, now: Instant, period: Duration) -> Result<Step, String> {
         loop {
             if self.current.is_none() {
-                let Some((line, command)) = self.commands.next() else {
-                    return Ok(Step::Done);
+                let (line, command) = match self.next_command() {
+                    Ok(Some(next)) => next,
+                    Ok(None) => return Ok(Step::Done),
+                    Err(_) => return Ok(Step::Wait(now + Duration::from_millis(10))),
                 };
+                if command == Command::Follow {
+                    self.live.get_or_insert_with(follow);
+                    continue;
+                }
                 if let Command::Resize(w, h) = command {
                     return Ok(Step::Resize(w, h));
                 }
@@ -403,6 +446,9 @@ impl Runner {
                 Ok(None) => {
                     if command == Command::WaitLoaded {
                         self.loads_ms.push((now - since).as_secs_f32() * 1000.0);
+                    }
+                    if self.live.is_some() {
+                        println!("done");
                     }
                 }
                 Ok(Some(at)) => {
@@ -464,6 +510,10 @@ impl Runner {
             Command::Dialog(accept, stop) => expect(b.answer_dialog(*accept, *stop), "there is no dialog".into())?,
             Command::Move(x, y) => b.pointer_moved(*x, *y),
             Command::ClickLink(text) => b.find_link(text),
+            Command::ClickOn(js, _) => b.eval(&format!(
+                "(()=>{{const e=({js}),r=e&&e.getBoundingClientRect();if(!r||!r.width||!r.height)return'';\
+                 const x=r.x+r.width/2,y=r.y+r.height/2;return x<0||y<0||x>innerWidth||y>innerHeight?'':x+' '+y}})()"
+            )),
             Command::Key(k, m) => {
                 b.key(k, *m, now);
                 b.key_up(k, *m);
@@ -557,6 +607,7 @@ impl Runner {
             | Command::Resize(..)
             | Command::DragSize(_)
             | Command::CloseWindow
+            | Command::Follow
             | Command::Quit => {}
         }
         Ok(())
@@ -670,6 +721,22 @@ impl Runner {
                 screenshot(b, Path::new(file), now)?;
                 Ok(None)
             }
+            Command::ClickOn(_, press) => match b.take_evaluated() {
+                Some(Ok(at)) => {
+                    let at = at.trim_matches('"').split_once(' ').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?)));
+                    let (x, y) = at.ok_or("no such element, or it is not in view")?;
+                    let (x, y) = (x * b.enlarged(), y * b.enlarged() + b.top());
+                    if *press {
+                        click(b, x, y, now);
+                    } else {
+                        b.pointer_moved(x, y);
+                    }
+                    Ok(None)
+                }
+                Some(Err(e)) => Err(e),
+                None if now - since > SCRIPT_PATIENCE => Err("no answer".into()),
+                None => Ok(Some(soon)),
+            },
             Command::ClickLink(text) => match b.take_found_link() {
                 None if now - since > Duration::from_secs(10) => Err("no answer".into()),
                 None => Ok(Some(soon)),
@@ -804,6 +871,25 @@ impl Runner {
     }
 }
 
+/// Reads commands from the standard input on a thread of its own.
+fn follow() -> Receiver<Result<(usize, Command), String>> {
+    let (send, receive) = sync_channel(64);
+    std::thread::spawn(move || {
+        for (i, line) in std::io::stdin().lock().lines().enumerate() {
+            let Ok(line) = line else { return };
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let next = parse_line(line).map(|c| (i + 1, c)).ok_or_else(|| format!("cannot understand \"{line}\""));
+            if send.send(next).is_err() {
+                return;
+            }
+        }
+    });
+    receive
+}
+
 /// Bytes of a page, all parts.
 pub(crate) fn total(m: &crate::page::PageMemory) -> usize {
     m.total()
@@ -857,6 +943,8 @@ mod tests {
         let s = parse("right-click 1 2\nshift-right-click 1 2\nctrl-click 1 2\nexpect-menu Save Link\nmenu Back\nexpect-zoom 110").unwrap();
         assert_eq!((&s[0].1, &s[1].1), (&Command::RightClick(1.0, 2.0, false), &Command::RightClick(1.0, 2.0, true)));
         assert_eq!((&s[3].1, &s[5].1), (&Command::ExpectMenu("Save Link".into()), &Command::ExpectZoom(110)));
+        let s = parse("click-on document.links[0]\npoint-at document.body\nfollow").unwrap();
+        assert_eq!((&s[0].1, &s[2].1), (&Command::ClickOn("document.links[0]".into(), true), &Command::Follow));
         let s = parse("read-aloud on\npress-part Button Two words").unwrap();
         assert_eq!((&s[0].1, &s[1].1), (&Command::ReadAloud(true), &Command::Part("Button".into(), "Two words".into(), Some(Touch::Press))));
         for bad in [
