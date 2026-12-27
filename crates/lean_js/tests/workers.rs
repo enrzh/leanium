@@ -200,6 +200,14 @@ fn messages_go_both_ways() {
 }
 
 #[test]
+fn builtin_text_in_workers() {
+    let mut page = Page::new(&[("w.js", "postMessage(String(Event))")]);
+    page.worker("{}");
+    page.until("seen.length === 1");
+    assert_eq!(page.run("seen[0]"), "function Event() { [native code] }");
+}
+
+#[test]
 fn a_worker_has_no_document() {
     let mut page = Page::new(&[(
         "w.js",

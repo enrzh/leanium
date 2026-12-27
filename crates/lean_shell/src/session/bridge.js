@@ -22,8 +22,9 @@
   const { apply } = Reflect;
   const method = (target, key, value) =>
     defineProperty(target, key, { __proto__: null, value, writable: true, configurable: true, enumerable: true });
-  const getter = (target, key, get, set) =>
-    defineProperty(target, key, { __proto__: null, get, set, configurable: true, enumerable: true });
+  const getters = (target, members) => {
+    for (const key of each(ownKeys(members))) defineProperty(target, key, setPrototypeOf(own(members, key), null));
+  };
 
   // What the browser does with it: the page as a PDF file.
   method(window, 'print', function print() { tellHost('print'); });
@@ -79,11 +80,11 @@
     if (go && event.type === 'click') follow(this);
     return go;
   });
-  const click = window.HTMLElement.prototype.click;
-  method(window.HTMLElement.prototype, 'click', function () {
+  const originalClick = window.HTMLElement.prototype.click;
+  method(window.HTMLElement.prototype, 'click', function click() {
     if (this.disabled) return;
     const kind = this.localName === 'input' && this.type;
-    if (kind === 'checkbox' || kind === 'radio') return void apply(click, this, []);
+    if (kind === 'checkbox' || kind === 'radio') return void apply(originalClick, this, []);
     const event = new PointerEvent('click', { bubbles: true, cancelable: true, composed: true, view: window });
     if (apply(send, this, [event])) follow(this);
   });
@@ -130,16 +131,19 @@
   let visible = seenAtFirst !== 'hidden';
   const D = window.Document.prototype;
   // Documents that scripts have made are never seen.
-  getter(D, 'visibilityState', function () { return visible && !inert.has(this) ? 'visible' : 'hidden'; });
-  getter(D, 'hidden', function () { return !visible || inert.has(this); });
+  getters(D, {
+    get visibilityState() { return visible && !inert.has(this) ? 'visible' : 'hidden'; },
+    get hidden() { return !visible || inert.has(this); },
+  });
   const media = window.matchMedia;
   const lists = new Set();
   const { deref } = WeakRef.prototype;
-  method(window, 'matchMedia', (query) => {
+  const matchMedia = (query) => {
     const list = media(query);
     lists.add({ list: new WeakRef(list), matches: list.matches });
     return list;
-  });
+  };
+  method(window, 'matchMedia', matchMedia);
 
   // How the page is seen, and `visualViewport` once that was anything but usual.
   let look = { __proto__: null, scale: 1, left: 0, top: 0 };
@@ -171,8 +175,6 @@
       innerWidth = width;
       innerHeight = height;
       pixelRatio = ratio;
-      assign(window, { innerWidth: width, innerHeight: height, outerWidth: width, outerHeight: height,
-        devicePixelRatio: ratio });
       const seen = window.visualViewport ?? {};
       assign(seen, { width: width / look.scale, height: height / look.scale });
       api.fire('resize');
@@ -184,8 +186,10 @@
       if (!lens) {
         lens = window.visualViewport;
         if (!lens || typeof lens !== 'object') return void (lens = undefined);
-        getter(lens, 'pageLeft', () => window.scrollX + look.left);
-        getter(lens, 'pageTop', () => window.scrollY + look.top);
+        getters(lens, {
+          get pageLeft() { return window.scrollX + look.left; },
+          get pageTop() { return window.scrollY + look.top; },
+        });
       }
       const larger = scale !== look.scale;
       const moved = left !== look.left || top !== look.top;

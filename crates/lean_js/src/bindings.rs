@@ -889,6 +889,7 @@ const RARE: &[(u32, &str)] = &[
          random allowsTypes typesViolated setScriptText trustSource typesLevel isHandler adoptSheets linkSheet setLinkSheet isOf nameIs registerProperty openWindow dialog maySteer mayOpen historyGo historyPush \
          historyLength permission compileNamed compilePiece compileEnd",
     ),
+    (9, "preludeName"),
 ];
 
 fn group_of(name: &str) -> u32 {
@@ -1030,6 +1031,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "environment", environment);
     add(s, natives, "hooks", set_hooks);
     add(s, natives, "provide", crate::html::provide);
+    add(s, natives, "preludeName", prelude_name);
     add(s, natives, "now", performance_now);
     add(s, natives, "runs", crate::event_loop::runs);
     add(s, natives, "unixTime", unix_time);
@@ -3859,6 +3861,31 @@ fn environment(scope: Scope, _args: Args, mut rv: Ret) {
 fn set_hooks(scope: Scope, args: Args, _rv: Ret) {
     let hooks = crate::state::Hooks::from_values(scope, |i| args.get(i as i32));
     ffi::shared(scope).state.borrow_mut().hooks = hooks;
+}
+
+/// Compare with a hook from the same script, also after snapshot restore.
+/// A URL (even the prelude's) can belong to page code. Neither the name
+/// property nor a proxy trap should run when printing a function.
+fn prelude_name(scope: Scope, args: Args, mut rv: Ret) {
+    let value = args.get(0);
+    if value.is_proxy() {
+        return;
+    }
+    let Ok(f) = v8::Local::<v8::Function>::try_from(value) else {
+        return;
+    };
+    let id = f.script_id();
+    if id <= 0 {
+        return;
+    }
+    crate::frames::at_home_of(scope, f.into(), |scope| {
+        let state = ffi::shared(scope).state.borrow();
+        if let Some(hook) = &state.hooks.provide {
+            if v8::Local::new(scope, hook).script_id() == id {
+                rv.set(f.get_name(scope).into());
+            }
+        }
+    });
 }
 
 // ----- messages and workers -----
