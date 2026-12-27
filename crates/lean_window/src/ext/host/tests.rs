@@ -423,3 +423,35 @@ fn nothing_works_that_was_not_allowed() {
         assert!(orders.is_empty() && said.contains("error"), "{name}: {orders:?} {said}");
     }
 }
+
+#[test]
+fn an_extension_says_who_has_its_storage() {
+    let mut s = set(&extension("levels", ALL));
+    s.page(r#"{"do":"listen","name":"storage.onChanged"}"#);
+    s.call("storage.session.set", r#"{"key":"secret"}"#);
+    s.page(r#"{"do":"call","n":1,"name":"storage.session.get","args":[]}"#);
+    let sent = s.sent();
+    assert!(sent.len() == 1 && sent[0].1.contains("not allowed"), "{sent:?}");
+    // A script in a page cannot open it.
+    let open = r#"{"accessLevel":"TRUSTED_AND_UNTRUSTED_CONTEXTS"}"#;
+    s.page(&format!(r#"{{"do":"call","n":1,"name":"storage.session.setAccessLevel","args":[{open}]}}"#));
+    assert!(s.sent()[0].1.contains("not allowed"));
+    s.call("storage.session.setAccessLevel", open);
+    s.page(r#"{"do":"call","n":1,"name":"storage.session.get","args":[]}"#);
+    assert!(s.sent()[0].1.contains("secret"));
+    s.call("storage.local.set", r#"{"k":1}"#);
+    s.call("storage.local.setAccessLevel", r#"{"accessLevel":"TRUSTED_CONTEXTS"}"#);
+    s.page(r#"{"do":"call","n":1,"name":"storage.local.get","args":[]}"#);
+    assert!(s.sent().iter().any(|(p, t)| *p == 50 && t.contains("not allowed")));
+    assert!(s.call("storage.local.setAccessLevel", r#"{"accessLevel":"all"}"#).1.contains("error"));
+    assert!(s.call("storage.managed.get", r#"{"a":1}"#).1.contains(r#"{"a":1}"#) && s.call("storage.managed.set", r#"{"a":1}"#).1.contains("read-only"));
+}
+
+#[test]
+fn style_sheets_have_the_texts() {
+    let e = extension("css", "");
+    std::fs::write(e.dir.join("a.css"), "a { x: __MSG_@@bidi_start_edge__ __MSG_Name__ __MSG_none__ __MSG_b }").unwrap();
+    let mut e = (*e).clone();
+    (e.locale, e.messages) = ("he".into(), Json::parse(r#"{"name":{"message":"N"}}"#).unwrap());
+    assert_eq!(e.answer("/a.css").unwrap().1, b"a { x: right N __MSG_none__ __MSG_b }");
+}

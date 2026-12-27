@@ -149,6 +149,8 @@ type Area = BTreeMap<String, (Json, usize, usize)>;
 struct State {
     /// `local`, `sync` and `session`.
     areas: [Area; 3],
+    /// Whether scripts in pages have the area, if the extension has said so.
+    open: [Option<bool>; 3],
     unwritten: Option<Instant>,
     back: Back,
     /// What the page in the background listens to, also while it sleeps.
@@ -958,11 +960,30 @@ impl Host {
         if !e.has("storage") {
             return Err("the extension has no storage".into());
         }
+        if area == "managed" {
+            // Nobody manages this browser.
+            return match (what, &arg) {
+                ("get", Json::Object(all)) => Ok(Json::Object(all.clone())),
+                ("get", _) => Ok(Json::Object(Vec::new())),
+                ("getBytesInUse", _) => Ok(Json::Number(0.0)),
+                _ => Err("This is a read-only store.".into()),
+            };
+        }
         let at = AREAS.iter().position(|a| *a == area).ok_or("there is no such storage")?;
-        if at == 2 && !own {
+        let Some(state) = self.states.get_mut(&e.id) else { return Err("the extension is off".into()) };
+        // What is in `session` is for the extension alone at first.
+        let open = state.open[at].unwrap_or(at != 2);
+        if !own && (!open || what == "setAccessLevel") {
             return Err("Access to storage is not allowed from this context.".into());
         }
-        let Some(state) = self.states.get_mut(&e.id) else { return Err("the extension is off".into()) };
+        if what == "setAccessLevel" {
+            state.open[at] = Some(match arg.get("accessLevel").and_then(Json::text) {
+                Some("TRUSTED_CONTEXTS") => false,
+                Some("TRUSTED_AND_UNTRUSTED_CONTEXTS") => true,
+                _ => return Err("there is no such access level".into()),
+            });
+            return Ok(Json::Null);
+        }
         let there = &mut state.areas[at];
         // Names, and what counts without a value.
         let names: Option<Vec<(String, Option<Json>)>> = match arg.clone() {
@@ -1028,8 +1049,8 @@ impl Host {
             (name, object(sides))
         });
         let told = Json::Object(told.collect());
-        self.tell(e, "storage.onChanged", vec![told.clone(), text(area)], at < 2, now);
-        self.tell(e, &format!("storage.{area}.onChanged"), vec![told], at < 2, now);
+        self.tell(e, "storage.onChanged", vec![told.clone(), text(area)], open, now);
+        self.tell(e, &format!("storage.{area}.onChanged"), vec![told], open, now);
         Ok(Json::Null)
     }
 

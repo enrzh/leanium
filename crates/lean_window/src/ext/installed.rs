@@ -182,7 +182,47 @@ impl Extension {
             let script = script.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
             return Some(("text/html; charset=utf-8", format!("<!doctype html><script src=\"/{script}\"{kind}></script>").into_bytes(), self.policy(path)));
         }
-        Some((kind_of(path), self.file(path)?, self.policy(path)))
+        let mut file = self.file(path)?;
+        if path.ends_with(".css") {
+            file = self.with_texts(&String::from_utf8_lossy(&file)).into_bytes();
+        }
+        Some((kind_of(path), file, self.policy(path)))
+    }
+
+    /// A style sheet with the texts of the language in place of `__MSG_name__`.
+    fn with_texts(&self, css: &str) -> String {
+        let is_right = ["ar", "fa", "he", "iw", "ur", "yi"].contains(&self.locale.split('_').next().unwrap_or_default());
+        let (start, end) = if is_right { ("right", "left") } else { ("left", "right") };
+        let mut parts = css.split("__MSG_");
+        let mut out = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            let found = part.split_once("__").and_then(|(name, rest)| {
+                let text = match name {
+                    "@@extension_id" => self.id.clone(),
+                    "@@ui_locale" => self.locale.clone(),
+                    "@@bidi_dir" => if is_right { "rtl" } else { "ltr" }.into(),
+                    "@@bidi_reversed_dir" => if is_right { "ltr" } else { "rtl" }.into(),
+                    "@@bidi_start_edge" => start.into(),
+                    "@@bidi_end_edge" => end.into(),
+                    _ => {
+                        let (_, entry) = self.messages.members().iter().find(|(n, _)| n.eq_ignore_ascii_case(name))?;
+                        entry.get("message")?.text()?.to_owned()
+                    }
+                };
+                Some((text, rest))
+            });
+            match found {
+                Some((text, rest)) => {
+                    out.push_str(&text);
+                    out.push_str(rest);
+                }
+                None => {
+                    out.push_str("__MSG_");
+                    out.push_str(part);
+                }
+            }
+        }
+        out
     }
 
     /// The policies of one of its pages. It can only forbid itself more than all have to: but a
@@ -247,7 +287,7 @@ impl Extension {
         // Those that it has added need the right to the site, too.
         let more = more.iter().filter(|_| self.has("scripting") && self.may_see(url));
         for script in self.manifest.scripts.iter().chain(more).filter(|s| self.is_let_to(url) && s.is_at(url, place)) {
-            css.extend(script.css.iter().filter_map(read).map(Json::Text));
+            css.extend(script.css.iter().filter_map(read).map(|t| Json::Text(self.with_texts(&t))));
             let files = script.js.iter().filter_map(|name| Some(code(name, read(name)?))).collect();
             let when = Json::Text(script.when.name().into());
             scripts.push(Json::Object(vec![("when".into(), when), ("main".into(), Json::Bool(script.main)), ("files".into(), Json::List(files))]));

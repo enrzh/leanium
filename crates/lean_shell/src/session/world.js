@@ -106,19 +106,32 @@
       get: method('storage.' + name + '.get'), set: method('storage.' + name + '.set'),
       remove: method('storage.' + name + '.remove'), clear: method('storage.' + name + '.clear'),
       getBytesInUse: method('storage.' + name + '.getBytesInUse'),
-      setAccessLevel: async () => {},
+      setAccessLevel: method('storage.' + name + '.setAccessLevel'),
       onChanged: event('storage.' + name + '.onChanged'),
       QUOTA_BYTES: 10485760,
     });
-    const message = (key, values = []) => {
-      const all = config.messages ?? {};
-      const entry = all[Object.keys(all).find((k) => k.toLowerCase() === String(key).toLowerCase())];
-      if (entry === undefined) return { '@@extension_id': config.id, '@@ui_locale': config.locale ?? 'en', '@@bidi_dir': 'ltr' }[key] ?? '';
-      const list = Array.isArray(values) ? values : [values];
-      return String(entry.message ?? '').replace(/\$(\w+)\$/g, (all, name) => {
-        const found = Object.keys(entry.placeholders ?? {}).find((k) => k.toLowerCase() === name.toLowerCase());
-        return found === undefined ? all : String(entry.placeholders[found].content ?? '');
-      }).replace(/\$(\d)/g, (_, n) => String(list[n - 1] ?? '')).replace(/\$\$/g, '$');
+    const locale = String(config.locale ?? 'en');
+    const isRight = /^(ar|fa|he|iw|ur|yi)(_|$)/.test(locale);
+    const known = {
+      '@@extension_id': config.id, '@@ui_locale': locale, '@@bidi_dir': isRight ? 'rtl' : 'ltr', '@@bidi_reversed_dir': isRight ? 'ltr' : 'rtl',
+      '@@bidi_start_edge': isRight ? 'right' : 'left', '@@bidi_end_edge': isRight ? 'left' : 'right',
+    };
+    // The names count without their case. Some extensions have thousands.
+    let texts;
+    const message = (key, values) => {
+      if (texts === undefined) texts = new Map(Object.entries(config.messages ?? {}).map(([name, entry]) => [name.toLowerCase(), entry]));
+      const entry = texts.get(String(key).toLowerCase());
+      if (entry === undefined) return Object.hasOwn(known, key) ? known[key] : '';
+      const list = (Array.isArray(values) ? values : values === undefined || values === null ? [] : [values]).map(String);
+      if (list.length > 9) return undefined;
+      const holders = new Map(Object.entries(entry.placeholders ?? {}).map(([name, holder]) => [name.toLowerCase(), String(holder?.content ?? '')]));
+      // What was put in is not looked at again: it may be what somebody has typed.
+      const numbers = (part) => part.replace(/\$(\$+|\d)/g, (_, what) => (what[0] === '$' ? what : list[what - 1] ?? ''));
+      return String(entry.message ?? '').replace(/\$([\w@]+)\$|\$(\$+|\d)/g, (all, name, other) => {
+        if (name === undefined) return numbers('$' + other);
+        const holder = holders.get(name.toLowerCase());
+        return holder === undefined ? all : numbers(holder);
+      });
     };
     const runtime = {
       id: config.id,
@@ -145,8 +158,8 @@
     };
     const chrome = {
       runtime,
-      storage: { local: area('local'), sync: area('sync'), session: area('session'), onChanged: event('storage.onChanged') },
-      i18n: { getMessage: message, getUILanguage: () => config.locale ?? 'en', getAcceptLanguages: async () => [config.locale ?? 'en'] },
+      storage: { local: area('local'), sync: area('sync'), session: area('session'), managed: area('managed'), AccessLevel: { TRUSTED_CONTEXTS: 'TRUSTED_CONTEXTS', TRUSTED_AND_UNTRUSTED_CONTEXTS: 'TRUSTED_AND_UNTRUSTED_CONTEXTS' }, onChanged: event('storage.onChanged') },
+      i18n: { getMessage: message, getUILanguage: () => locale.replace(/_/g, '-'), getAcceptLanguages: (back) => { const all = [locale.replace(/_/g, '-')]; if (typeof back === 'function') back(all); return Promise.resolve(all); } },
       extension: { getURL: runtime.getURL, inIncognitoContext: config.private === true },
     };
     if (config.own === true) {
