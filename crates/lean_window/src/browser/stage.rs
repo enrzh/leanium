@@ -432,6 +432,45 @@ mod tests {
         assert!(press(StageKey::Play).is_empty());
     }
 
+    /// A page says once what it plays, also before it can be seen.
+    #[test]
+    fn what_a_page_plays_before_it_is_shown() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut head = [0u8; 4096];
+                    let n = stream.read(&mut head).unwrap_or(0);
+                    let slow = head[..n].starts_with(b"GET /slow.css ");
+                    if slow {
+                        std::thread::sleep(std::time::Duration::from_millis(1000));
+                    }
+                    let (kind, body) = if slow { ("css", "") } else { ("html", "<link rel=stylesheet href=/slow.css><p>x") };
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/{kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        let tools = Arc::new(Tools::default());
+        let options = crate::Options { stage: Some(Stage::new(tools.clone())), ..crate::Options::default() };
+        let mut b = Browser::new(options, (300, 200), 1.0, Arc::new(|| ()));
+        b.navigate(&at, Instant::now());
+        let start = Instant::now();
+        let mut wait = |b: &mut Browser, done: &dyn Fn(&Browser) -> bool| {
+            while !done(b) {
+                assert!(start.elapsed().as_secs() < 20);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                b.update(Instant::now());
+            }
+        };
+        wait(&mut b, &|b| b.tabs[0].loading.is_some());
+        b.heed_playing(0, true, song("early", true));
+        assert!(tools.said().is_empty());
+        wait(&mut b, &|b| b.tabs[0].loading.is_none() && b.url() == at);
+        assert_eq!(tools.said(), ["early true"]);
+    }
+
     #[test]
     fn a_page_stays_on_the_stage_when_its_tab_moves() {
         let tools = Arc::new(Tools::default());

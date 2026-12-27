@@ -242,9 +242,10 @@ fn long_wav() -> Vec<u8> {
     out
 }
 
-/// The song has begun long before the page can be seen, and nothing about it changes after that.
+/// What begins without sound and wants to be heard later, without the user, is stopped: it never
+/// gets the keys.
 #[test]
-fn what_plays_before_the_page_is_there() {
+fn nobody_has_let_it_be_heard() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -259,7 +260,7 @@ fn what_plays_before_the_page_is_there() {
                     ("text/css", Vec::new())
                 } else {
                     let page = "<!doctype html><script>navigator.mediaSession.metadata = new MediaMetadata({ title: 'early' });
-                        const a = new Audio('/long.wav'); a.muted = true; a.play().then(() => { a.muted = false; });</script>
+                        const a = new Audio('/long.wav'); a.muted = true; a.play().then(() => { a.muted = false; setTimeout(() => document.title = a.paused, 300); });</script>
                         <link rel=stylesheet href=/slow.css><p>x";
                     ("text/html", page.into())
                 };
@@ -271,6 +272,7 @@ fn what_plays_before_the_page_is_there() {
     for page_processes in [false, true] {
         let mut t = Bench::new(page_processes, false);
         t.open(&format!("{at}/"));
-        t.until("the song", |t| t.tools.playing.lock().unwrap().as_ref().is_some_and(|p| p.plays && p.title == "early"));
+        t.titled("true");
+        assert!(t.tools.playing.lock().unwrap().is_none());
     }
 }
