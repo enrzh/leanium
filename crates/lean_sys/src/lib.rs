@@ -125,7 +125,7 @@ pub use opener::{open_outside, outside_scheme, program_for, MAX_OUTSIDE};
 pub use pasteboard::{copy_html, copy_png, copy_secret, pasted_html};
 pub use pages::{page_size, PageString, PageVec, HEAP_LIMIT};
 pub use pressure::{OsPressure, OsPressureConfig, PressureLevel};
-pub use sheet::{Sheet, MAX_SHEET};
+pub use sheet::{Sheet, SheetPen, MAX_SHEET};
 #[cfg(target_os = "macos")]
 pub use spelling::SpellChecker;
 #[cfg(target_os = "macos")]

@@ -28,7 +28,7 @@ pub const MAX_NOTICE: usize = 1024;
 const COPIES: u8 = 3;
 const FILES: u8 = 7;
 /// How many it is for, see `hand.rs` in `lean_window`.
-const ASKS: u8 = 10;
+const ASKS: u8 = 15;
 
 fn longest(what: u8) -> usize {
     if matches!(what, COPIES | FILES) { MAX_PASTE } else { MAX_NOTICE }
