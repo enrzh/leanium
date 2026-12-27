@@ -16,6 +16,8 @@ const LEAST: f32 = 0.2;
 const MOST: f32 = 0.6;
 /// Offsets of the page that the browser may still tell of.
 const STEPS: usize = 60;
+/// So long the browser may still say where the page was before.
+const BEGINS: Duration = Duration::from_millis(250);
 /// When nothing has moved for this long, the user is done with scrolling.
 pub(super) const REST: Duration = Duration::from_millis(100);
 /// Scrolling that has not ended; more than that is no user.
@@ -97,7 +99,10 @@ impl Glides {
         if self.all.iter().all(|g| g.node.is_some()) {
             return false;
         }
-        let echo = self.steps.iter().any(|s| (s.0 - x).abs() <= 1.0 && (s.1 - y).abs() <= 1.0);
+        let near = |at: (f32, f32)| (at.0 - x).abs() <= 1.0 && (at.1 - y).abs() <= 1.0;
+        // It may not have heard of the first step yet, as when it takes in a new layout just then.
+        let begins = |g: &Glide| g.node.is_none() && g.since.elapsed() < BEGINS && near((g.from.x, g.from.y));
+        let echo = self.steps.iter().any(|s| near(*s)) || self.all.iter().any(begins);
         if !echo {
             self.stop(None);
         }

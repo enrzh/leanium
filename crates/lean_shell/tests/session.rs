@@ -1231,7 +1231,25 @@ fn smooth_scrolling_takes_time() {
         p.eval("scrollTo({ top: 0, behavior: 'smooth' }); scrollTo(0, 50)");
         steps(p);
         assert_eq!(p.eval("scrollY"), "50");
+        // The browser may say where the page was before it has heard of the first step.
+        p.eval("scrollTo({ top: 900, behavior: 'smooth' })");
+        p.s.animate();
+        p.send(Command::Scroll(0.0, 50.0));
+        steps(p);
+        assert_eq!(p.eval("scrollY"), "900");
     });
+}
+
+/// A field in a dialog that is closed would take the keys from the page.
+#[test]
+fn only_what_is_there_gets_the_focus_at_first() {
+    for (html, focus) in [
+        ("<dialog><input id=a autofocus></dialog><input id=b>", "BODY"),
+        ("<dialog><input id=a autofocus></dialog><p><input id=b autofocus>", "INPUTb"),
+        ("<div style='display:none'><input id=a autofocus></div>", "BODY"),
+    ] {
+        with(&format!("{html}<script>0</script>"), |p| assert_eq!(p.eval("document.activeElement.tagName + document.activeElement.id"), focus, "{html}"));
+    }
 }
 
 /// Content that is far away is not laid out until someone comes near it or

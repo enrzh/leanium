@@ -1284,10 +1284,14 @@ impl PageSession<'_> {
         if self.input.focus.is_some() {
             return;
         }
+        // One in a dialog that is closed is not on the page, and would only take the keys away.
+        let v = self.view.borrow();
+        let is_there = |n| v.layout.as_ref().is_none_or(|l| l.node_rect(n).is_some());
         let wanted = self.engine.doc(|d| {
             let mut all = below(d, d.root()).filter(|&n| d.is_element(n));
-            all.find(|&n| d.attr_by_name(n, "autofocus").is_some() && forms::is_focusable(d, n))
+            all.find(|&n| d.attr_by_name(n, "autofocus").is_some() && forms::is_focusable(d, n) && is_there(n))
         });
+        drop(v);
         if wanted.is_some() {
             self.set_focus(wanted);
         }
