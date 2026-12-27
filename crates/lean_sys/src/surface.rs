@@ -113,14 +113,14 @@ impl Ring {
     }
 
     /// The one with the last frame, which is on screen from now on.
-    fn show(&mut self) -> Option<&IOSurfaceRef> {
+    fn show(&mut self) -> Option<CFRetained<IOSurfaceRef>> {
         self.close();
         let now = self.frames;
         let new = self.held.iter().position(|s| s.frame == now)?;
         self.shown = now;
         self.held.swap(0, new);
         self.held.retain(|s| s.frame + UNUSED > now);
-        self.held.first().map(|s| &*s.surface)
+        self.held.first().map(|s| s.surface.clone())
     }
 
     /// Gives back all that is not on screen.
@@ -185,7 +185,7 @@ impl WindowSurface {
         // SAFETY: an `IOSurfaceRef` is an object like any other, and one of
         // those that a layer takes as its contents.
         unsafe {
-            let object: *const IOSurfaceRef = surface;
+            let object: *const IOSurfaceRef = &*surface;
             self.layer.setContents(Some(&*object.cast::<AnyObject>()));
         }
         CATransaction::commit();

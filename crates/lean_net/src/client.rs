@@ -820,7 +820,7 @@ pub struct Client {
     /// Origins each page (partition) asked to preconnect to lately; see `preconnect_for`.
     preconnected: Arc<Mutex<HashMap<String, Vec<(String, Instant)>>>>,
     /// For the developer tools.
-    pub(crate) watching: crate::watch::Watching,
+    pub(crate) watching: Arc<crate::watch::Watching>,
     /// The thread of the WebSockets, started with the first one.
     pub(crate) ws_runtime: crate::ws::WsRuntimeCell,
 }
@@ -1091,6 +1091,7 @@ impl Client {
             spaces: self.spaces.clone(),
             swr_running: self.swr_running.clone(),
             preconnected: self.preconnected.clone(),
+            watching: self.watching.clone(),
             ws_runtime: crate::ws::WsRuntimeCell::new(),
         }
     }

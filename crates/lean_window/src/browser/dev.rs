@@ -189,7 +189,7 @@ impl Browser {
         }
         self.tend_dev(now);
         if self.dev.view == View::Elements && self.dev.element.is_empty() {
-            self.look(None, "");
+            self.inspect(None, "");
         }
         self.redraw_panel();
     }
@@ -269,7 +269,7 @@ impl Browser {
         }
     }
 
-    fn look(&mut self, point: Option<(f32, f32)>, step: &str) {
+    fn inspect(&mut self, point: Option<(f32, f32)>, step: &str) {
         if self.dev.asked.len() > 20 {
             return;
         }
@@ -288,7 +288,7 @@ impl Browser {
         }
         if self.dev.view == View::Elements && self.dev.keys {
             let at = self.page_point();
-            self.look(Some((at.x, at.y)), "");
+            self.inspect(Some((at.x, at.y)), "");
             return true;
         }
         if std::mem::take(&mut self.dev.keys) {
@@ -338,11 +338,11 @@ impl Browser {
                 self.dev.back = back;
                 self.dev.typed = if back == 0 { String::new() } else { self.dev.before.get(count - back).cloned().unwrap_or_default() };
             }
-            (View::Elements, Key::Up) => self.look(None, "last"),
-            (View::Elements, Key::Down) => self.look(None, "next"),
-            (View::Elements, Key::Left) => self.look(None, "up"),
-            (View::Elements, Key::Right) => self.look(None, "in"),
-            (View::Elements, Key::Enter) => self.look(None, ""),
+            (View::Elements, Key::Up) => self.inspect(None, "last"),
+            (View::Elements, Key::Down) => self.inspect(None, "next"),
+            (View::Elements, Key::Left) => self.inspect(None, "up"),
+            (View::Elements, Key::Right) => self.inspect(None, "in"),
+            (View::Elements, Key::Enter) => self.inspect(None, ""),
             (View::Network, Key::Up) => self.dev.fetch = (self.dev.fetch + 1).min(self.shared.client.watched().len().saturating_sub(1)),
             (View::Network, Key::Down) => self.dev.fetch = self.dev.fetch.saturating_sub(1),
             (View::Network, Key::Enter) => self.dev.open = !self.dev.open,
