@@ -318,12 +318,15 @@ request of the element. What the page plays goes to the browser when it changes 
 can have a small window above all others, one for the program, after a click and until its page is gone: the
 page sends one small picture at a time (`small.rs`), and the browser checks its size and whose it is.
 
-WebGL 1 is an experiment that is off (`--webgl`, or the box in the settings), and only on
-Apple silicon. It runs in `leanium-gpu`, see above, never in the process of the browser or of a page. `lean_sys/src/shader` makes text for Metal of shaders,
+WebGL 1 and 2 are an experiment that is off (`--webgl`, or the box in the settings), and only on
+Apple silicon. They run in `leanium-gpu`, see above, never in the process of the browser or of a page. `lean_sys/src/shader` makes text for Metal of shaders,
 with limits on its size, its variables and its loops; only what it made reaches `lean_sys::metal`, which
 counts memory and work and compiles on threads of its own. `lean_paint/src/webgl` has the rules of GL.
 A site whose work hung or failed loses its contexts and gets no other until the browser ends. After three crashes or hangs
 within ten minutes nobody gets one.
+
+Workers of a page have canvases of their own (`lean_js/src/worker_canvas.rs`, `lean_shell/src/worker_canvas.rs`), made on their
+thread with the first one. What they draw for a `<canvas>` of the page comes as messages between the preludes, a frame at a time.
 
 What a page may not do by itself goes through `PermissionAsk`: the page process passes a wish on, and the
 browser checks the origin and whether the tab is in front. The clipboard, notifications and the location need
