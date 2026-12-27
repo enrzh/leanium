@@ -398,15 +398,15 @@
     };
     if (typeof d.value === 'function') {
       const { value } = getOwnPropertyDescriptor({ [key]() { return apply(pick(this, 'value'), this, arguments); } }, key);
-      defineProperty(value, 'length', { value: d.value.length });
-      return { value, enumerable: true };
+      defineProperty(value, 'length', { __proto__: null, value: d.value.length });
+      return { __proto__: null, value, enumerable: true };
     }
-    if (d.get === undefined && d.set === undefined) return { enumerable: true };
+    if (d.get === undefined && d.set === undefined) return { __proto__: null, enumerable: true };
     const both = getOwnPropertyDescriptor({
       get [key]() { return apply(pick(this, 'get'), this, []); },
       set [key](v) { apply(pick(this, 'set'), this, [v]); },
     }, key);
-    return { get: d.get && both.get, set: d.set && both.set, enumerable: true };
+    return { __proto__: null, get: d.get && both.get, set: d.set && both.set, enumerable: true };
   };
   const tag = (cls, name = cls.name) => {
     platform.set(cls.prototype, name);
@@ -421,11 +421,11 @@
         const d = getOwnPropertyDescriptor(target, key);
         if (d.enumerable || !d.configurable) continue;
         const ofObjects = target === cls.prototype;
-        if (ofObjects) defineProperty(kept, key, d);
-        defineProperty(target, key, ofObjects && lends ? lent(target, name, key, d) : { enumerable: true });
+        if (ofObjects) defineProperty(kept, key, setPrototypeOf(d, null));
+        defineProperty(target, key, ofObjects && lends ? lent(target, name, key, d) : { __proto__: null, enumerable: true });
       }
     }
-    defineProperty(cls.prototype, Symbol.toStringTag, { value: name, configurable: true });
+    defineProperty(cls.prototype, Symbol.toStringTag, { __proto__: null, value: name, configurable: true });
   };
 
   // V8 connects the prototypes of native interfaces, but not the constructors.

@@ -1257,3 +1257,12 @@ fn functions_of_a_frame_work_for_the_objects_of_the_page() {
     );
     check_inside(&mut js, id, &[("history.replaceState(null, '', '?in'); location.search", "?in")]);
 }
+
+#[test]
+fn lent_methods_ignore_inherited_descriptor_fields() {
+    let (mut js, id, _) = framed(HOME, "");
+    let code = "Object.prototype.get = () => 42;
+        try { [History.prototype.go.length, typeof History.prototype.back].join() }
+        finally { delete Object.prototype.get }";
+    assert_eq!(inside(&mut js, id, code), "1,function");
+}

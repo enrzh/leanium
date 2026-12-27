@@ -246,6 +246,7 @@ fn frames_have_numbers_and_rights_of_their_own() {
     s.back(r#"{"do":"call","n":5,"name":"scripting.executeScript","args":[{"target":{"tabId":5,"allFrames":true},"code":"1","world":"MAIN"}]}"#);
     let sent = s.sent();
     assert_eq!(sent.iter().map(|m| m.0).collect::<Vec<_>>(), [50, at(50, 2)]);
+    assert_eq!(sent[1].1, lean_shell::session::World::for_frame("https://f.test/x", &sent[0].1));
     assert!(sent[0].1.contains(r#""main":true"#));
     let n = Json::parse(&sent[0].1).unwrap().get("n").unwrap().number().unwrap();
     let answer = format!(r#"{{"do":"answer","n":{n},"value":7}}"#);

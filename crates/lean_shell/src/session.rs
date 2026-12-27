@@ -2565,6 +2565,7 @@ impl<'a> PageSession<'a> {
                 self.updates.push(Update::Evaluated(result));
             }
             Command::Extension(text) => {
+                let Some(text) = World::delivered(text, self.security.url().as_str()) else { return };
                 // Something new for a page that had no extension so far.
                 let begins = text.starts_with("{\"worlds\":");
                 if self.options.world.is_none() && !begins {

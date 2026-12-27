@@ -130,20 +130,20 @@
       if (`${mode}` !== 'read' && `${mode}` !== 'readwrite') throw new TypeError(`'${mode}' is not a mode`);
       return `${mode}`;
     };
-    const now = async (handle) => (isOwn(handle) ? 'granted' : ask(`may\n${await idOf(handle)}`));
+    const now = async (handle) => (isOwn(handle) ? 'granted' : await ask(`may\n${await idOf(handle)}`));
     // Whether it may be read: only one from a database may not.
-    const seen = async (handle) => (factsOf(handle).token === undefined ? 'granted' : ask(`sees\n${await idOf(handle)}`));
+    const seen = async (handle) => (factsOf(handle).token === undefined ? 'granted' : await ask(`sees\n${await idOf(handle)}`));
     const mayRead = async (handle) => {
-      const before = await seen(handle);
-      return before === 'prompt' ? ask(`show\n${await idOf(handle)}`) : before;
+      const before = await ownPromise(seen(handle));
+      return before === 'prompt' ? await ask(`show\n${await idOf(handle)}`) : before;
     };
     // Asks the user if he has not said yes before.
     const mayWrite = async (handle) => {
-      const before = await now(handle);
-      return before === 'prompt' ? ask(`allow\n${await idOf(handle)}`) : before;
+      const before = await ownPromise(now(handle));
+      return before === 'prompt' ? await ask(`allow\n${await idOf(handle)}`) : before;
     };
     const needWrite = async (handle) => {
-      if (await mayWrite(handle) !== 'granted') throw new DOMException('the user does not allow it', 'NotAllowedError');
+      if (await ownPromise(mayWrite(handle)) !== 'granted') throw new DOMException('the user does not allow it', 'NotAllowedError');
     };
 
     const needOwn = (handle) => {
@@ -161,8 +161,8 @@
         if (isOwn(this) || isOwn(other)) return a.path === b.path && a.isFolder === b.isFolder;
         return a === b || await idOf(this) === await idOf(other);
       }
-      async queryPermission(options = undefined) { return modeOf(options) === 'read' ? seen(this) : now(this); }
-      async requestPermission(options = undefined) { return modeOf(options) === 'read' ? mayRead(this) : mayWrite(this); }
+      async queryPermission(options = undefined) { return modeOf(options) === 'read' ? await ownPromise(seen(this)) : await ownPromise(now(this)); }
+      async requestPermission(options = undefined) { return modeOf(options) === 'read' ? await ownPromise(mayRead(this)) : await ownPromise(mayWrite(this)); }
       async remove(options = undefined) {
         const { path } = needOwn(this);
         own(REMOVE, path, options?.recursive ? 1 : 0);
@@ -208,7 +208,7 @@
         const keep = !!options?.keepExistingData;
         const { path } = factsOf(this);
         if (path !== undefined) return new FileSystemWritableFileStream(only, { isOwn: true, swap: own(OPEN, path, keep ? 2 : 1), at: 0 });
-        await needWrite(this);
+        await ownPromise(needWrite(this));
         const swap = await ask(`start\n${await idOf(this)}\n${keep ? 1 : 0}`);
         return new FileSystemWritableFileStream(only, { swap, at: 0 });
       }
@@ -315,7 +315,7 @@
       } catch (e) {
         if (e.name !== 'NotFoundError') throw e;
       }
-      await needWrite(handle);
+      await ownPromise(needWrite(handle));
       return handleOf(await get(1));
     };
     class FileSystemDirectoryHandle extends FileSystemHandle {
@@ -333,7 +333,7 @@
         const { path } = factsOf(this);
         if (path !== undefined) return void own(REMOVE, below(path, name), options?.recursive ? 1 : 0);
         const id = await idOf(this);
-        await needWrite(this);
+        await ownPromise(needWrite(this));
         await ask(`remove\n${id}\n${options?.recursive ? 1 : 0}\n${name}`);
       }
       async resolve(other) {
@@ -434,19 +434,19 @@
     const pick = async (text) => handlesOf(heard(await permissions().ask(8, text)));
     const showOpenFilePicker = async (options = undefined) => {
       endingsOf(options);
-      return pick(`open\n${options?.multiple ? 1 : 0}`);
+      return await ownPromise(pick(`open\n${options?.multiple ? 1 : 0}`));
     };
     const showSaveFilePicker = async (options = undefined) => {
       const { 0: end = '' } = endingsOf(options);
       let { suggestedName: name } = options ?? {};
       name = name === undefined || name === null ? 'Untitled' : `${name}`;
       if (apply(indexOf, name, ['.']) < 0) name += end;
-      return (await pick(`save\n${apply(cut, name, [0, 500])}`))[0];
+      return (await ownPromise(pick(`save\n${apply(cut, name, [0, 500])}`)))[0];
     };
     const showDirectoryPicker = async (options = undefined) => {
       const mode = modeOf(options);
-      const { 0: folder } = await pick('folder');
-      if (mode === 'readwrite') await needWrite(folder);
+      const { 0: folder } = await ownPromise(pick('folder'));
+      if (mode === 'readwrite') await ownPromise(needWrite(folder));
       return folder;
     };
     return {
