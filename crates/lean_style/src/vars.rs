@@ -368,9 +368,41 @@ impl CustomProperties {
 
     /// This set with another one in the place of the inherited `from`, for an
     /// element that has nothing to do with the names that are different in
-    /// them. `None` if it is not made that way: equal sets are shared, so this
-    /// may be the one of an element with other declarations.
+    /// them.
     pub fn on_top_of(
+        this: Option<&Rc<Self>>,
+        from: Option<&Rc<Self>>,
+        to: Option<&Rc<Self>>,
+        different: &Names,
+    ) -> Option<Option<Rc<Self>>> {
+        Self::in_place_of(this, from, to, different).or_else(|| Self::with_changes(this?, from, to))
+    }
+
+    /// Equal sets are shared, so this may be the one of an element with other
+    /// declarations and not have `from` in it. Then what is different comes on
+    /// top.
+    fn with_changes(
+        this: &Rc<Self>,
+        from: Option<&Rc<Self>>,
+        to: Option<&Rc<Self>>,
+    ) -> Option<Option<Rc<Self>>> {
+        if this.local {
+            return None;
+        }
+        let value = |c: Option<&Rc<Self>>, name: &str| c.and_then(|c| c.get(name)).cloned();
+        let mut own: BTreeMap<Rc<str>, Option<Rc<str>>> = BTreeMap::new();
+        for set in [from, to] {
+            for (name, _) in std::iter::successors(set, |c| c.parent.as_ref()).flat_map(|c| c.own.iter()) {
+                let new = value(to, name);
+                if new != value(from, name) {
+                    own.insert(name.clone(), new);
+                }
+            }
+        }
+        Some(Some(Self::extend(Some(this), own.into_iter().collect(), Vec::new())))
+    }
+
+    fn in_place_of(
         this: Option<&Rc<Self>>,
         from: Option<&Rc<Self>>,
         to: Option<&Rc<Self>>,
@@ -391,7 +423,7 @@ impl CustomProperties {
         if this.own.iter().any(|(name, _)| different.may_have(name)) {
             return None;
         }
-        let parent = Self::on_top_of(this.parent.as_ref(), from, to, different)?;
+        let parent = Self::in_place_of(this.parent.as_ref(), from, to, different)?;
         if same(parent.as_ref(), this.parent.as_ref()) {
             return Some(Some(this.clone()));
         }
