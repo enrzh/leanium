@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use lean_sys::metal::{DepthState, Gpu, Kind, Pipeline, Program, Refused, Sampler, Setup, Stencil, Target, Texture, MAX_SIDE};
-use lean_sys::shader::{link, translate, Base, Stage, LIMITS};
+use lean_sys::shader::{link, translate, Base, Stage, Wanted, LIMITS};
 
 use super::names::*;
 use super::objects::*;
@@ -583,7 +583,7 @@ impl Context {
                 let stage = if shader.kind == VERTEX_SHADER { Stage::Vertex } else { Stage::Fragment };
                 let known: &[&str] = if derivatives { &["GL_OES_standard_derivatives"] } else { &[] };
                 // A page's thread may not have the stack for what is within each other in a shader.
-                let done = stacker::maybe_grow(STACK, STACK + (1 << 20), || translate(stage, &shader.source, known));
+                let done = stacker::maybe_grow(STACK, STACK + (1 << 20), || translate(stage, &shader.source, known, 100));
                 (shader.done, shader.log) = match done {
                     Ok(done) => (Some(Rc::new(done)), String::new()),
                     Err(log) => (None, log),
@@ -992,7 +992,7 @@ impl Context {
             own.find(|s| s.kind == kind).and_then(|s| s.done.clone())
         };
         let linked = match (of(VERTEX_SHADER), of(FRAGMENT_SHADER)) {
-            (Some(v), Some(f)) => link(&v, &f, &|name| program.wanted.get(name).map(|w| w.0)),
+            (Some(v), Some(f)) => link(&v, &f, &|name| program.wanted.get(name).map(|w| w.0), Wanted::default()),
             _ => Err("a vertex shader and a fragment shader have to be attached and compiled".into()),
         };
         let serial = self.links.wrapping_add(1);

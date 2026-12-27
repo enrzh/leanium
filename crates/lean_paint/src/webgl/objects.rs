@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use lean_sys::metal::{Blend, Buffer, Gpu, Kind, Pipeline, Program, Refused, Setup, Spot, Target, Texture};
-use lean_sys::shader::{Base, Linked, Shader, Type};
+use lean_sys::shader::{Base, Linked, Sampler, Shader, Type};
 
 use super::names::*;
 use super::pixels::has_alpha;
@@ -356,8 +356,8 @@ impl Objects {
 pub fn type_name(ty: Type) -> u32 {
     let rows = u32::from(ty.rows);
     match (ty.base, ty.is_matrix()) {
-        (Base::Flat, _) => SAMPLER_2D,
-        (Base::Cube, _) => SAMPLER_CUBE,
+        (Base::Sampler(Sampler::FLAT), _) => SAMPLER_2D,
+        (Base::Sampler(Sampler::CUBE), _) => SAMPLER_CUBE,
         (_, true) => FLOAT_MAT2 + rows - 2,
         (Base::Float, _) => if rows == 1 { FLOAT } else { FLOAT_VEC2 + rows - 2 },
         (Base::Int, _) => if rows == 1 { INT } else { INT_VEC2 + rows - 2 },

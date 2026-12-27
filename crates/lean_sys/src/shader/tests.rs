@@ -9,7 +9,7 @@ const FRAGMENT: &str = "precision mediump float; varying vec2 v; uniform sampler
 /// With the stack that the translator wants, which the threads of tests do not have.
 fn run(stage: Stage, source: &str) -> Result<Shader, String> {
     std::thread::scope(|s| {
-        let work = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, || translate(stage, source, &[]));
+        let work = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, || translate(stage, source, &[], 300));
         work.unwrap().join().unwrap()
     })
 }
@@ -31,13 +31,13 @@ fn refuses(code: &str, why: &str) {
 
 #[test]
 fn a_program_has_its_inputs() {
-    let linked = link(&vertex(VERTEX).unwrap(), &fragment(FRAGMENT).unwrap(), &|name| (name == "at").then_some(3)).unwrap();
+    let linked = link(&vertex(VERTEX).unwrap(), &fragment(FRAGMENT).unwrap(), &|name| (name == "at").then_some(3), Wanted::default()).unwrap();
     assert_eq!(linked.attributes.len(), 1);
     assert_eq!((&*linked.attributes[0].name, linked.attributes[0].location), ("at", 3));
     let names: Vec<_> = linked.uniforms.iter().map(|u| (u.name.as_str(), u.ty.array)).collect();
     assert_eq!(names, [("m", 2), ("t", 0)]);
     assert_eq!(linked.registers(), [8, 1]);
-    assert_eq!(*linked.samplers(), [vec![], vec![false]]);
+    assert_eq!(*linked.samplers(), [vec![], vec![Sampler::FLAT]]);
 }
 
 #[test]
@@ -65,13 +65,13 @@ fn what_is_no_glsl_is_refused() {
 #[test]
 fn varyings_must_fit() {
     let v = vertex("varying vec3 v; void main() { v = vec3(1.0); gl_Position = vec4(1.0); }").unwrap();
-    assert!(link(&v, &fragment(FRAGMENT).unwrap(), &|_| None).unwrap_err().contains("'v'"));
+    assert!(link(&v, &fragment(FRAGMENT).unwrap(), &|_| None, Wanted::default()).unwrap_err().contains("'v'"));
 }
 
 /// What a fragment shader becomes, linked with a vertex shader that has nothing.
 fn text(source: &str) -> String {
     let vertex = vertex("void main() { gl_Position = vec4(0.0); }").unwrap();
-    link(&vertex, &fragment(&format!("precision mediump float;\n{source}")).unwrap(), &|_| None).unwrap().source().to_owned()
+    link(&vertex, &fragment(&format!("precision mediump float;\n{source}")).unwrap(), &|_| None, Wanted::default()).unwrap().source().to_owned()
 }
 
 /// How often the function of the shader that was the `n`th is called, apart from where it is made.
@@ -247,7 +247,7 @@ fn whatever_is_in_an_argument_is_there_once() {
         let source = format!("#extension GL_OES_standard_derivatives : enable\nprecision highp float; uniform sampler2D s; uniform samplerCube c;
             float f() {{ return 1.0; }} vec2 p() {{ return vec2(1.0); }} float b() {{ return 1.0; }} void main() {{ {code}; }}");
         let text = std::thread::scope(|s| {
-            let work = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, || translate(Stage::Fragment, &source, &["GL_OES_standard_derivatives"]));
+            let work = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, || translate(Stage::Fragment, &source, &["GL_OES_standard_derivatives"], 100));
             work.unwrap().join().unwrap().unwrap().members
         });
         assert_eq!(own_calls(&text) - 4, code.matches("()").count(), "{code}: {text}");

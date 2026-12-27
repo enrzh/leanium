@@ -1,10 +1,12 @@
-//! Translates a shader from GLSL ES 1.00 to the language of Metal.
+//! Translates a shader from GLSL ES 1.00 or 3.00 to the language of Metal.
 //!
 //! One pass reads, checks and writes. The page's text never gets into the
 //! result: names are numbered, numbers are printed anew. What the result can
 //! do is bounded: no index leaves its array, every variable begins with zeros, and
 //! every loop has a number of rounds that is known here (the rules of appendix
-//! A of the language, which WebGL makes a must).
+//! A of the language, which WebGL makes a must). GLSL ES 3.00 has loops of any
+//! kind. Those whose rounds are not known here all count down one number together,
+//! [`TURNS`] for a call of the shader, and end when it is used up.
 //!
 //! Two rules hold the size of the result and the count of its work together:
 //! - Every expression of the shader is in the result once. Where its value is needed
@@ -20,8 +22,9 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::Arc;
 
-use super::builtins;
-use super::lex::{fault, read, show, Fault, Source, Tok, Word};
+use super::{blocks, builtins, builtins3};
+pub(super) use super::lex::fault;
+use super::lex::{read, show, Fault, Source, Tok, Word};
 
 /// Brackets, blocks and signs within each other.
 const MAX_DEPTH: usize = 240;
@@ -41,6 +44,10 @@ const MAX_MEMORY: u64 = 64 << 10;
 /// Signs of a sum after which what there is goes into a variable. Each is a bracket within another in the result, of
 /// which the compiler takes 256.
 const SIGNS: usize = 32;
+/// Rounds of all loops together whose end is not known before, for one call of the shader.
+pub(super) const TURNS: u32 = 1 << 16;
+/// So many of them are taken for the work of a shader. This is a guess: most have a few.
+const LIKELY_TURNS: u64 = 64;
 /// Clearing or copying so many bytes counts as a round.
 const ROUND: u64 = 256;
 /// Elements of an array.
@@ -55,9 +62,15 @@ pub struct Limits {
     pub varyings: u32,
     pub uniforms: u32,
     pub textures: u32,
+    /// Blocks of uniforms in one shader, and bytes of one.
+    pub blocks: u32,
+    pub block_size: u32,
+    /// Colors that a fragment shader writes.
+    pub outputs: u32,
 }
 
-pub const LIMITS: Limits = Limits { attributes: 16, varyings: 15, uniforms: 1024, textures: 16 };
+pub const LIMITS: Limits =
+    Limits { attributes: 16, varyings: 15, uniforms: 1024, textures: 16, blocks: 12, block_size: 64 << 10, outputs: 8 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -70,10 +83,94 @@ pub enum Base {
     Void,
     Bool,
     Int,
+    Uint,
     Float,
+    Sampler(Sampler),
+    Struct(u16),
+}
+
+/// The form of a picture that a program reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Form {
     Flat,
     Cube,
-    Struct(u16),
+    /// Many flat ones.
+    Layers,
+    Solid,
+}
+
+/// What reading it gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Reads {
+    Float,
+    Int,
+    Uint,
+    /// Whether a depth is in front of it.
+    Shadow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Sampler {
+    pub form: Form,
+    pub reads: Reads,
+}
+
+impl Sampler {
+    pub const FLAT: Sampler = Sampler { form: Form::Flat, reads: Reads::Float };
+    pub const CUBE: Sampler = Sampler { form: Form::Cube, reads: Reads::Float };
+
+    /// `sampler2D` and the like. Those after the first two are for the newer version only.
+    fn new(word: &str) -> Option<Sampler> {
+        let (reads, rest) = match word.as_bytes().first()? {
+            b'i' => (Reads::Int, word.get(1..)?),
+            b'u' => (Reads::Uint, word.get(1..)?),
+            _ => match word.strip_suffix("Shadow") {
+                Some(rest) => (Reads::Shadow, rest),
+                None => (Reads::Float, word),
+            },
+        };
+        let form = match rest {
+            "sampler2D" => Form::Flat,
+            "samplerCube" => Form::Cube,
+            "sampler2DArray" => Form::Layers,
+            "sampler3D" if reads != Reads::Shadow => Form::Solid,
+            _ => return None,
+        };
+        Some(Sampler { form, reads })
+    }
+
+    /// The name of its struct in the result.
+    fn name(self) -> String {
+        let form = match self.form {
+            Form::Flat => "Flat",
+            Form::Cube => "Cube",
+            Form::Layers => "Layers",
+            Form::Solid => "Solid",
+        };
+        let reads = match self.reads {
+            Reads::Float => "",
+            Reads::Int => "I",
+            Reads::Uint => "U",
+            Reads::Shadow => "S",
+        };
+        format!("{form}{reads}")
+    }
+
+    /// The type of the picture in Metal.
+    pub(super) fn texture(self) -> String {
+        let form = match self.form {
+            Form::Flat => "2d",
+            Form::Cube => "cube",
+            Form::Layers => "2d_array",
+            Form::Solid => "3d",
+        };
+        match self.reads {
+            Reads::Float => format!("texture{form}<float>"),
+            Reads::Int => format!("texture{form}<int>"),
+            Reads::Uint => format!("texture{form}<uint>"),
+            Reads::Shadow => format!("depth{form}<float>"),
+        }
+    }
 }
 
 /// `cols` is more than 1 for matrices only, `rows` is 1 for a single number,
@@ -97,19 +194,22 @@ impl Type {
         Type { array: 0, ..self }
     }
     pub fn is_sampler(self) -> bool {
-        matches!(self.base, Base::Flat | Base::Cube)
+        matches!(self.base, Base::Sampler(_))
     }
     pub fn is_matrix(self) -> bool {
         self.cols > 1
     }
     pub fn is_plain(self) -> bool {
-        self.array == 0 && matches!(self.base, Base::Bool | Base::Int | Base::Float)
+        self.array == 0 && matches!(self.base, Base::Bool | Base::Int | Base::Uint | Base::Float)
     }
     pub fn is_scalar(self) -> bool {
         self.is_plain() && self.rows == 1
     }
     pub fn is_numeric(self) -> bool {
         self.is_plain() && self.base != Base::Bool
+    }
+    pub fn is_whole(self) -> bool {
+        self.is_plain() && matches!(self.base, Base::Int | Base::Uint)
     }
     fn parts(self) -> u32 {
         u32::from(self.cols) * u32::from(self.rows)
@@ -119,14 +219,28 @@ impl Type {
 pub const VOID: Type = Type::one(Base::Void);
 pub const BOOL: Type = Type::one(Base::Bool);
 pub const INT: Type = Type::one(Base::Int);
+pub const UINT: Type = Type::one(Base::Uint);
 pub const FLOAT: Type = Type::one(Base::Float);
 pub const fn vec(rows: u8) -> Type {
     Type::new(Base::Float, 1, rows)
 }
 
 /// The words for types. `highp` and the like are not among them.
-fn type_word(word: &str) -> Option<Type> {
+fn type_word(word: &str, es3: bool) -> Option<Type> {
     Some(match word {
+        "uint" if es3 => UINT,
+        "uvec2" if es3 => Type::new(Base::Uint, 1, 2),
+        "uvec3" if es3 => Type::new(Base::Uint, 1, 3),
+        "uvec4" if es3 => Type::new(Base::Uint, 1, 4),
+        "mat2x2" if es3 => Type::new(Base::Float, 2, 2),
+        "mat2x3" if es3 => Type::new(Base::Float, 2, 3),
+        "mat2x4" if es3 => Type::new(Base::Float, 2, 4),
+        "mat3x2" if es3 => Type::new(Base::Float, 3, 2),
+        "mat3x3" if es3 => Type::new(Base::Float, 3, 3),
+        "mat3x4" if es3 => Type::new(Base::Float, 3, 4),
+        "mat4x2" if es3 => Type::new(Base::Float, 4, 2),
+        "mat4x3" if es3 => Type::new(Base::Float, 4, 3),
+        "mat4x4" if es3 => Type::new(Base::Float, 4, 4),
         "void" => VOID,
         "bool" => BOOL,
         "int" => INT,
@@ -143,8 +257,9 @@ fn type_word(word: &str) -> Option<Type> {
         "mat2" => Type::new(Base::Float, 2, 2),
         "mat3" => Type::new(Base::Float, 3, 3),
         "mat4" => Type::new(Base::Float, 4, 4),
-        "sampler2D" => Type::one(Base::Flat),
-        "samplerCube" => Type::one(Base::Cube),
+        "sampler2D" => Type::one(Base::Sampler(Sampler::FLAT)),
+        "samplerCube" => Type::one(Base::Sampler(Sampler::CUBE)),
+        _ if es3 => return Sampler::new(word).map(|s| Type::one(Base::Sampler(s))),
         _ => return None,
     })
 }
@@ -157,6 +272,9 @@ const WORDS: &[&str] = &[
     "hvec4", "dvec2", "dvec3", "dvec4", "fvec2", "fvec3", "fvec4", "sampler1D", "sampler3D", "sampler1DShadow", "sampler2DShadow",
     "sampler2DRect", "sampler3DRect", "sampler2DRectShadow", "sizeof", "cast", "namespace", "using",
 ];
+
+/// Words that only the newer version takes away from names.
+const WORDS_300: &[&str] = &["layout", "centroid", "smooth", "case"];
 
 /// A uniform with all that belongs to it, or a part of it.
 #[derive(Clone, Debug)]
@@ -177,12 +295,19 @@ pub struct Port {
     /// The member of `Shade`.
     pub member: String,
     pub used: bool,
+    /// What the shader says itself.
+    pub location: Option<u32>,
+    /// The same for the whole triangle, or taken where the triangle is.
+    pub flat: bool,
+    pub centroid: bool,
 }
 
 /// A shader that was translated. Only this module can make one, so its texts are what the head of `glsl.rs` says.
 #[derive(Clone, Debug)]
 pub struct Shader {
     pub stage: Stage,
+    /// 100 or 300.
+    pub version: u16,
     /// The structs of the page, and the members of `Shade`.
     pub(super) structs: String,
     pub(super) members: String,
@@ -191,17 +316,27 @@ pub struct Shader {
     pub(super) uniforms: Vec<Uniform>,
     /// Registers of four numbers.
     pub(super) registers: u32,
-    /// How many samplers of each kind there are, in the order of their units: `(is a cube, member)`.
-    pub(super) samplers: Vec<(bool, String)>,
+    /// The samplers in the order of their units, with their members.
+    pub(super) samplers: Vec<(Sampler, String)>,
+    pub(super) blocks: Vec<blocks::Block>,
     pub(super) attributes: Vec<Port>,
     pub(super) varyings: Vec<Port>,
+    /// The colors that a fragment shader of the newer version writes. The older one has `data` of them.
+    pub(super) outputs: Vec<Port>,
+    pub(super) data: u32,
+    /// It writes the depth.
+    pub(super) depth: bool,
+    /// It needs what goes with the newer version too.
+    pub(super) wants_more: bool,
+    /// It has loops that count down [`TURNS`].
+    pub(super) free: bool,
     /// Words that one call goes through at most.
     pub(super) work: u64,
 }
 
 /// What an expression may be assigned as.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Place {
+pub(super) enum Place {
     /// Not at all, as it is a value.
     None,
     /// Not at all, as it is something that shaders only read.
@@ -212,11 +347,32 @@ enum Place {
     Part,
 }
 
+/// The signs between two values, from those that bind least.
+const LEVELS: &[&[&str]] =
+    &[&["||"], &["^^"], &["&&"], &["|"], &["^"], &["&"], &["==", "!="], &["<", ">", "<=", ">="], &["<<", ">>"], &["+", "-"], &["*", "/", "%"]];
+const SUMS: usize = 9;
+
 /// Uniform registers, from `at` on, plus what `more` says when it runs.
 #[derive(Clone, Debug)]
-struct Regs {
-    at: u32,
-    more: String,
+pub(super) struct Regs {
+    pub at: u32,
+    pub more: String,
+    /// The first number in the register. Only blocks have it.
+    pub side: u32,
+    /// Where they are: `u`, or the member for a block.
+    pub base: String,
+    /// They lie as `std140` has it.
+    pub std: bool,
+    /// The rows of matrices are in registers, not their columns.
+    pub rows: bool,
+    /// For an array of blocks the place of its first one.
+    pub first: Option<u32>,
+}
+
+impl Regs {
+    pub fn plain(at: u32) -> Regs {
+        Regs { at, more: String::new(), side: 0, base: "u".into(), std: false, rows: false, first: None }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -235,27 +391,28 @@ struct Expr {
 }
 
 #[derive(Clone, Debug)]
-struct Var {
-    ty: Type,
-    code: String,
-    regs: Option<Regs>,
-    place: Place,
-    known: Option<f64>,
+pub(super) struct Var {
+    pub ty: Type,
+    pub code: String,
+    pub regs: Option<Regs>,
+    pub place: Place,
+    pub known: Option<f64>,
     /// To mark it as used.
-    link: Link,
+    pub link: Link,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Link {
+pub(super) enum Link {
     None,
     /// The first and the end in the list of uniforms.
     Uniform(usize, usize),
     Attribute(usize),
     Varying(usize),
+    Depth,
 }
 
 #[derive(Clone, Debug)]
-enum Sym {
+pub(super) enum Sym {
     Var(Var),
     Struct(u16),
     /// Goes by the name [`PRECISION`].
@@ -282,16 +439,22 @@ struct Function {
     words: u64,
     /// Words that run, those in loops as often as they do.
     work: u64,
-    calls: Vec<(usize, u64)>,
+    /// The same for one turn of the loops whose rounds are not known.
+    free_rounds: u64,
+    free_work: u64,
+    /// And whether that is in such a loop.
+    calls: Vec<(usize, u64, bool)>,
     line: u32,
 }
 
-struct Struct {
-    fields: Vec<(Arc<str>, Type)>,
+pub(super) struct Struct {
+    pub fields: Vec<(Arc<str>, Type)>,
+    /// Members of a block can say how their matrices lie.
+    pub rows: Vec<Option<bool>>,
     /// Registers as a uniform, and depth.
-    registers: u32,
-    depth: u32,
-    bytes: u64,
+    pub registers: u32,
+    pub depth: u32,
+    pub bytes: u64,
 }
 
 /// What was there while a function is written.
@@ -304,43 +467,71 @@ struct Body {
     /// Loops around this place, and how often it runs.
     loops: usize,
     rounds: u64,
+    /// Loops around it whose rounds are not known; `rounds` count within the last one.
+    free: usize,
+    switches: usize,
+    /// Variables made here are made at the start of the function.
+    hoists: bool,
 }
 
-struct Reader<'a> {
-    stage: Stage,
+pub(super) struct Reader<'a> {
+    pub(super) stage: Stage,
+    /// The newer version of the language.
+    pub(super) es3: bool,
+    /// Blocks have the rows of matrices in registers unless they say something else.
+    pub(super) rows: bool,
     source: &'a Source,
     at: usize,
     depth: usize,
     scopes: Vec<HashMap<Arc<str>, Sym>>,
     functions: Vec<Function>,
     by_name: HashMap<Arc<str>, Vec<usize>>,
-    structs: Vec<Struct>,
+    pub(super) structs: Vec<Struct>,
     numbers: u32,
     body: Option<Body>,
     /// The start of all variables of the shader.
     init: String,
     init_temps: String,
-    out: Shader,
+    pub(super) out: Shader,
     derivatives: bool,
+    /// `texture2DLodEXT` and the like.
+    levels: bool,
     /// Bytes that the result may have, and those of all variables so far.
     most: usize,
     memory: u64,
     /// Work of what is outside of functions.
     start: u64,
     /// The functions that read uniforms of a type with many registers.
-    loaders: HashMap<Type, u32>,
+    loaders: HashMap<(Type, bool, bool), u32>,
 }
 
-type Res<T> = Result<T, Fault>;
+pub(super) type Res<T> = Result<T, Fault>;
 
-/// Translates `source`. `extensions` are those of the context, as `GL_...`.
+/// The size of an array that its values tell.
+const OPEN: u32 = u32::MAX;
+
+/// What can stand before the type of something that goes in or out.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Marks {
+    pub location: Option<u32>,
+    pub flat: bool,
+    pub centroid: bool,
+    pub rows: Option<bool>,
+}
+
+/// Translates `source`. `extensions` are those of the context, as `GL_...`; `newest` is the highest version that it takes,
+/// 100 or 300.
 ///
 /// What is within each other in the shader is so on the stack: there must be 16 MB of it.
-pub fn translate(stage: Stage, source: &str, extensions: &[&str]) -> Result<Shader, String> {
+pub fn translate(stage: Stage, source: &str, extensions: &[&str], newest: u16) -> Result<Shader, String> {
     let run = || -> Res<Shader> {
-        let source = read(source, extensions)?;
+        let source = read(source, extensions, newest)?;
+        let has = |name: &str| source.extensions.iter().any(|e| &**e == name);
+        let es3 = source.version == 300;
         let mut reader = Reader {
             stage,
+            es3,
+            rows: false,
             source: &source,
             at: 0,
             depth: 0,
@@ -354,17 +545,25 @@ pub fn translate(stage: Stage, source: &str, extensions: &[&str]) -> Result<Shad
             init_temps: String::new(),
             out: Shader {
                 stage,
+                version: source.version,
                 structs: String::new(),
                 members: String::new(),
                 main: String::new(),
                 uniforms: Vec::new(),
                 registers: 0,
                 samplers: Vec::new(),
+                blocks: Vec::new(),
                 attributes: Vec::new(),
                 varyings: Vec::new(),
+                outputs: Vec::new(),
+                data: if has("GL_EXT_draw_buffers") { LIMITS.outputs } else { 1 },
+                depth: false,
+                wants_more: false,
+                free: false,
                 work: 0,
             },
-            derivatives: source.extensions.iter().any(|e| &**e == "GL_OES_standard_derivatives"),
+            derivatives: es3 || has("GL_OES_standard_derivatives"),
+            levels: has("GL_EXT_shader_texture_lod"),
             most: MAX_CODE.min(CODE_ANYWAY + CODE_PER_WORD * source.words.len()),
             memory: 0,
             start: 0,
@@ -402,12 +601,12 @@ pub fn name_of(ty: Type) -> String {
     let word = match ty.base {
         Base::Void => return "void".into(),
         Base::Struct(n) => format!("T{n}"),
-        Base::Flat => "Flat".into(),
-        Base::Cube => "Cube".into(),
+        Base::Sampler(s) => s.name(),
         base => {
             let word = match base {
                 Base::Bool => "bool",
                 Base::Int => "int",
+                Base::Uint => "uint",
                 _ => "float",
             };
             match (ty.cols, ty.rows) {
@@ -425,19 +624,21 @@ pub fn name_of(ty: Type) -> String {
 }
 
 /// How the page would call it.
-fn say(ty: Type) -> String {
+pub(super) fn say(ty: Type) -> String {
     let word = match (ty.base, ty.cols, ty.rows) {
         (Base::Void, ..) => "void".into(),
         (Base::Struct(_), ..) => "a structure".into(),
-        (Base::Flat, ..) => "sampler2D".into(),
-        (Base::Cube, ..) => "samplerCube".into(),
+        (Base::Sampler(s), ..) => format!("a sampler ({})", s.name()),
         (Base::Bool, 1, 1) => "bool".into(),
         (Base::Int, 1, 1) => "int".into(),
+        (Base::Uint, 1, 1) => "uint".into(),
         (Base::Float, 1, 1) => "float".into(),
         (Base::Bool, _, r) => format!("bvec{r}"),
         (Base::Int, _, r) => format!("ivec{r}"),
+        (Base::Uint, _, r) => format!("uvec{r}"),
         (_, 1, r) => format!("vec{r}"),
-        (_, c, _) => format!("mat{c}"),
+        (_, c, r) if c == r => format!("mat{c}"),
+        (_, c, r) => format!("mat{c}x{r}"),
     };
     if ty.array > 0 {
         format!("{word}[{}]", ty.array)
@@ -452,9 +653,11 @@ pub fn zero(ty: Type) -> String {
         _ if ty.array > 0 => format!("{}{{}}", name_of(ty)),
         Base::Bool if ty.rows == 1 => "false".into(),
         Base::Int if ty.rows == 1 => "0".into(),
+        Base::Uint if ty.rows == 1 => "0u".into(),
         Base::Float if ty.rows == 1 => "0.0f".into(),
         Base::Bool => format!("{}(false)", name_of(ty)),
         Base::Int => format!("{}(0)", name_of(ty)),
+        Base::Uint => format!("{}(0u)", name_of(ty)),
         Base::Float => format!("{}(0.0f)", name_of(ty)),
         _ => format!("{}{{}}", name_of(ty)),
     }
@@ -465,39 +668,44 @@ const SIDES: [&str; 5] = ["", ".x", ".xy", ".xyz", ""];
 impl Shader {
     /// Bytes of what it was translated to.
     pub fn size(&self) -> usize {
-        self.structs.len() + self.members.len() + self.uniforms.iter().map(|u| u.name.len() + 64).sum::<usize>()
+        let blocks = self.blocks.iter().flat_map(|b| &b.members).map(|m| m.name.len() + 64).sum::<usize>();
+        blocks + self.structs.len() + self.members.len() + self.uniforms.iter().map(|u| u.name.len() + 64).sum::<usize>()
     }
 }
 
 impl Reader<'_> {
     // ----- words -----
 
-    fn word(&self) -> &Word {
+    pub(super) fn word(&self) -> &Word {
         // The last one is the end.
         let words = &self.source.words;
         &words[self.at.min(words.len() - 1)]
     }
 
-    fn peek(&self) -> &Tok {
+    pub(super) fn peek(&self) -> &Tok {
         &self.word().tok
     }
 
-    fn peek_at(&self, n: usize) -> &Tok {
+    pub(super) fn peek_at(&self, n: usize) -> &Tok {
         let words = &self.source.words;
         &words[(self.at + n).min(words.len() - 1)].tok
     }
 
-    fn line(&self) -> u32 {
+    pub(super) fn line(&self) -> u32 {
         self.word().line
     }
 
-    fn next(&mut self) -> Tok {
+    pub(super) fn next(&mut self) -> Tok {
         let tok = self.peek().clone();
         self.at += 1;
         if let Some(body) = &mut self.body {
             if let Some(f) = self.functions.get_mut(body.function) {
                 f.words += 1;
-                f.work = f.work.saturating_add(body.rounds);
+                if body.free > 0 {
+                    f.free_work = f.free_work.saturating_add(body.rounds);
+                } else {
+                    f.work = f.work.saturating_add(body.rounds);
+                }
             }
         } else {
             self.start += 1;
@@ -505,19 +713,19 @@ impl Reader<'_> {
         tok
     }
 
-    fn fail<T>(&self, text: impl Into<String>) -> Res<T> {
+    pub(super) fn fail<T>(&self, text: impl Into<String>) -> Res<T> {
         fault(self.line(), text)
     }
 
-    fn is(&self, sign: &str) -> bool {
+    pub(super) fn is(&self, sign: &str) -> bool {
         matches!(self.peek(), Tok::Sign(s) if *s == sign)
     }
 
-    fn is_word(&self, word: &str) -> bool {
+    pub(super) fn is_word(&self, word: &str) -> bool {
         matches!(self.peek(), Tok::Name(n) if &**n == word)
     }
 
-    fn take(&mut self, sign: &str) -> bool {
+    pub(super) fn take(&mut self, sign: &str) -> bool {
         let is = self.is(sign);
         if is {
             self.next();
@@ -525,7 +733,7 @@ impl Reader<'_> {
         is
     }
 
-    fn take_word(&mut self, word: &str) -> bool {
+    pub(super) fn take_word(&mut self, word: &str) -> bool {
         let is = self.is_word(word);
         if is {
             self.next();
@@ -533,7 +741,7 @@ impl Reader<'_> {
         is
     }
 
-    fn want(&mut self, sign: &str) -> Res<()> {
+    pub(super) fn want(&mut self, sign: &str) -> Res<()> {
         if self.take(sign) {
             return Ok(());
         }
@@ -541,11 +749,11 @@ impl Reader<'_> {
     }
 
     /// A name for something new.
-    fn new_name(&mut self) -> Res<Arc<str>> {
+    pub(super) fn new_name(&mut self) -> Res<Arc<str>> {
         let Tok::Name(name) = self.peek().clone() else {
             return self.fail(format!("'{}' : syntax error, a name is missing", show(self.peek())));
         };
-        if WORDS.contains(&&*name) || type_word(&name).is_some() {
+        if WORDS.contains(&&*name) || type_word(&name, self.es3).is_some() || self.es3 && WORDS_300.contains(&&*name) {
             return self.fail(format!("'{name}' : a word of the language cannot be a name"));
         }
         if name.starts_with("gl_") || name.starts_with("webgl_") || name.starts_with("_webgl_") {
@@ -555,7 +763,7 @@ impl Reader<'_> {
         Ok(name)
     }
 
-    fn number(&mut self) -> u32 {
+    pub(super) fn number(&mut self) -> u32 {
         self.numbers += 1;
         self.numbers
     }
@@ -576,7 +784,7 @@ impl Reader<'_> {
         self.scopes.iter().rev().find_map(|s| s.get(name))
     }
 
-    fn declare(&mut self, name: Arc<str>, sym: Sym) -> Res<()> {
+    pub(super) fn declare(&mut self, name: Arc<str>, sym: Sym) -> Res<()> {
         let line = self.line();
         let is_top = self.scopes.len() <= 2;
         if is_top && self.by_name.contains_key(&name) {
@@ -603,18 +811,18 @@ impl Reader<'_> {
         let Tok::Name(name) = self.peek() else { return false };
         match &**name {
             "struct" | "highp" | "mediump" | "lowp" => true,
-            _ => type_word(name).is_some() || matches!(self.find(name), Some(Sym::Struct(_))),
+            _ => type_word(name, self.es3).is_some() || matches!(self.find(name), Some(Sym::Struct(_))),
         }
     }
 
-    fn read_type(&mut self) -> Res<Type> {
+    pub(super) fn read_type(&mut self) -> Res<Type> {
         let line = self.line();
         let given = self.skip_precision();
         let ty = self.type_itself()?;
         if ty.base == Base::Float && !given && self.stage == Stage::Fragment && self.find(PRECISION).is_none() {
             return fault(line, format!("'{}' : no precision specified for (float)", say(ty)));
         }
-        Ok(ty)
+        if self.es3 { self.read_array(ty, true) } else { Ok(ty) }
     }
 
     /// A type without a precision.
@@ -623,7 +831,7 @@ impl Reader<'_> {
             return self.read_struct();
         }
         if let Tok::Name(name) = self.peek().clone() {
-            let ty = match (type_word(&name), self.find(&name)) {
+            let ty = match (type_word(&name, self.es3), self.find(&name)) {
                 (Some(ty), _) => Some(ty),
                 (None, Some(Sym::Struct(n))) => Some(Type::one(Base::Struct(*n))),
                 _ => None,
@@ -648,7 +856,7 @@ impl Reader<'_> {
             let base = self.read_type()?;
             loop {
                 let field = self.new_name()?;
-                let ty = self.read_array(base)?;
+                let ty = self.read_array(base, false)?;
                 if ty.base == Base::Void || ty.is_sampler() {
                     return self.fail(format!("'{field}' : {} is not supported in a structure", say(ty)));
                 }
@@ -679,21 +887,29 @@ impl Reader<'_> {
         }
         let n = self.structs.len() as u16;
         let _ = write!(self.out.structs, "struct T{n} {{\n{code}}};\n");
-        self.structs.push(Struct { fields, registers, depth, bytes });
+        let rows = vec![None; fields.len()];
+        self.structs.push(Struct { fields, rows, registers, depth, bytes });
         if let Some(name) = name {
             self.declare(name, Sym::Struct(n))?;
         }
         Ok(Type::one(Base::Struct(n)))
     }
 
-    /// `[3]` after a name, or nothing.
-    fn read_array(&mut self, ty: Type) -> Res<Type> {
-        if !self.take("[") {
-            return Ok(ty);
+    /// `[3]` after a name, or nothing. With `open` there can be `[]`, for as many as there are values.
+    pub(super) fn read_array(&mut self, ty: Type, open: bool) -> Res<Type> {
+        if !self.is("[") {
+            return if ty.array == OPEN && !open { self.fail("the size of the array is missing") } else { Ok(ty) };
+        }
+        if ty.array > 0 {
+            return self.fail("there are no arrays of arrays");
+        }
+        self.next();
+        if self.es3 && open && self.take("]") {
+            return Ok(Type { array: OPEN, ..ty });
         }
         let size = self.expression()?;
         self.want("]")?;
-        let n = size.known.filter(|_| size.ty == INT).unwrap_or(0.0);
+        let n = size.known.filter(|_| size.ty == INT || size.ty == UINT).unwrap_or(0.0);
         if !(1.0..=f64::from(MAX_ARRAY)).contains(&n) {
             return fault(size.line, "the size of an array must be a constant number, more than 0 and not too large");
         }
@@ -704,21 +920,21 @@ impl Reader<'_> {
     }
 
     /// Registers of four numbers for a uniform.
-    fn registers(&self, ty: Type) -> u32 {
+    pub(super) fn registers(&self, ty: Type) -> u32 {
         let one = match ty.base {
             Base::Struct(n) => self.structs.get(usize::from(n)).map_or(0, |s| s.registers),
-            Base::Flat | Base::Cube | Base::Void => 0,
+            Base::Sampler(_) | Base::Void => 0,
             _ => ty.cols.into(),
         };
         one.saturating_mul(ty.array.max(1))
     }
 
     /// Bytes of a variable, or a few more.
-    fn bytes(&self, ty: Type) -> u64 {
+    pub(super) fn bytes(&self, ty: Type) -> u64 {
         let one = match ty.base {
             Base::Void => 0,
             Base::Struct(n) => self.structs.get(usize::from(n)).map_or(0, |s| s.bytes),
-            Base::Flat | Base::Cube => 16,
+            Base::Sampler(_) => 16,
             _ => u64::from(ty.cols) * [4, 8, 16, 16][usize::from(ty.rows.clamp(1, 4)) - 1],
         };
         one.saturating_mul(ty.array.max(1).into())
@@ -752,8 +968,9 @@ impl Reader<'_> {
         };
         let rounds = rounds.saturating_mul(body.rounds);
         if let Some(f) = self.functions.get_mut(body.function) {
-            f.rounds = f.rounds.saturating_add(rounds);
-            f.work = f.work.saturating_add(rounds.saturating_mul(16));
+            let (all, work) = if body.free > 0 { (&mut f.free_rounds, &mut f.free_work) } else { (&mut f.rounds, &mut f.work) };
+            *all = all.saturating_add(rounds);
+            *work = work.saturating_add(rounds.saturating_mul(16));
         }
     }
 
@@ -797,10 +1014,10 @@ impl Reader<'_> {
 
     /// Refuses recursion and what would run or grow too long. Returns the work of a function.
     fn judge(&self, main: usize) -> Res<u64> {
-        /// Rounds, words, work.
-        type Cost = (u64, u64, u64);
+        /// Rounds, words, work, and of one turn of the loops whose rounds are not known: rounds, work.
+        type Cost = (u64, u64, u64, u64, u64);
         fn cost(all: &[Function], f: usize, known: &mut [Option<Cost>], within: &mut Vec<usize>) -> Res<Cost> {
-            let Some(function) = all.get(f) else { return Ok((0, 0, 0)) };
+            let Some(function) = all.get(f) else { return Ok((0, 0, 0, 0, 0)) };
             if let Some(Some(cost)) = known.get(f) {
                 return Ok(*cost);
             }
@@ -812,27 +1029,32 @@ impl Reader<'_> {
             }
             within.push(f);
             let (mut rounds, mut words, mut work) = (function.rounds, function.words, function.work);
-            for &(callee, times) in &function.calls {
-                let (r, w, each) = cost(all, callee, known, within)?;
-                work = work.saturating_add(each.saturating_mul(times));
-                rounds = rounds.saturating_add(r.saturating_mul(times));
+            let (mut free_rounds, mut free_work) = (function.free_rounds, function.free_work);
+            for &(callee, times, is_free) in &function.calls {
+                let (r, w, each, turn, turn_work) = cost(all, callee, known, within)?;
+                let (to_work, to_rounds) = if is_free { (&mut free_work, &mut free_rounds) } else { (&mut work, &mut rounds) };
+                *to_work = to_work.saturating_add(each.saturating_mul(times));
+                *to_rounds = to_rounds.saturating_add(r.saturating_mul(times));
+                // However often it is called, its turns count down the same number.
+                free_rounds = free_rounds.saturating_add(turn);
+                free_work = free_work.saturating_add(turn_work);
                 words = words.saturating_add(w);
             }
             within.pop();
-            if rounds > MAX_ROUNDS || words > MAX_INLINE {
+            if rounds > MAX_ROUNDS || free_rounds > MAX_ROUNDS || words > MAX_INLINE {
                 return fault(function.line, format!("'{}' : the loops and calls are too much work", function.name));
             }
-            known[f] = Some((rounds, words, work));
-            Ok((rounds, words, work))
+            known[f] = Some((rounds, words, work, free_rounds, free_work));
+            Ok((rounds, words, work, free_rounds, free_work))
         }
         let mut known = vec![None; self.functions.len()];
-        let (.., work) = cost(&self.functions, main, &mut known, &mut Vec::new())?;
+        let (_, _, work, _, free_work) = cost(&self.functions, main, &mut known, &mut Vec::new())?;
         for (f, function) in self.functions.iter().enumerate() {
             if function.has_body {
                 cost(&self.functions, f, &mut known, &mut Vec::new())?;
             }
         }
-        Ok(work)
+        Ok(work.saturating_add(free_work.saturating_mul(LIKELY_TURNS)))
     }
 
     /// The variables and constants that every shader has.
@@ -844,10 +1066,23 @@ impl Reader<'_> {
                 ("gl_FragCoord", var(vec(4), "gl_FragCoord", Place::Fixed)),
                 ("gl_FrontFacing", var(BOOL, "gl_FrontFacing", Place::Fixed)),
                 ("gl_PointCoord", var(vec(2), "gl_PointCoord", Place::Fixed)),
-                ("gl_FragColor", var(vec(4), "gl_FragData[0]", Place::Whole)),
-                ("gl_FragData", var(Type { array: 1, ..vec(4) }, "gl_FragData", Place::Whole)),
             ],
         };
+        let depth = Sym::Var(Var { ty: FLOAT, code: "gl_FragDepth".into(), regs: None, place: Place::Whole, known: None, link: Link::Depth });
+        match (self.stage, self.es3) {
+            (Stage::Vertex, true) => {
+                list.extend([("gl_VertexID", var(INT, "gl_VertexID", Place::Fixed)), ("gl_InstanceID", var(INT, "gl_InstanceID", Place::Fixed))]);
+            }
+            (Stage::Fragment, true) => list.push(("gl_FragDepth", depth)),
+            (Stage::Fragment, false) => {
+                list.push(("gl_FragColor", var(vec(4), "gl_FragData[0]", Place::Whole)));
+                list.push(("gl_FragData", var(Type { array: self.out.data, ..vec(4) }, "gl_FragData", Place::Whole)));
+                if self.source.extensions.iter().any(|e| &**e == "GL_EXT_frag_depth") {
+                    list.push(("gl_FragDepthEXT", depth));
+                }
+            }
+            (Stage::Vertex, false) => {}
+        }
         let l = LIMITS;
         for (name, v) in [
             ("gl_MaxVertexAttribs", l.attributes),
@@ -857,11 +1092,16 @@ impl Reader<'_> {
             ("gl_MaxCombinedTextureImageUnits", l.textures * 2),
             ("gl_MaxTextureImageUnits", l.textures),
             ("gl_MaxFragmentUniformVectors", l.uniforms),
-            ("gl_MaxDrawBuffers", 1),
+            ("gl_MaxDrawBuffers", if self.es3 { l.outputs } else { self.out.data }),
+            ("gl_MaxVertexOutputVectors", l.varyings),
+            ("gl_MaxFragmentInputVectors", l.varyings),
+            ("gl_MaxProgramTexelOffset", 7),
         ] {
             let code = int(v as i32);
             list.push((name, Sym::Var(Var { ty: INT, code, regs: None, place: Place::Fixed, known: Some(v.into()), link: Link::None })));
         }
+        let least = Var { ty: INT, code: int(-8), regs: None, place: Place::Fixed, known: Some(-8.0), link: Link::None };
+        list.push(("gl_MinProgramTexelOffset", Sym::Var(least)));
         if let Some(outer) = self.scopes.first_mut() {
             outer.extend(list.into_iter().map(|(n, s)| (Arc::from(n), s)));
         }
@@ -878,7 +1118,7 @@ impl Reader<'_> {
                 return self.fail("a precision is missing");
             }
             let ty = self.type_itself()?;
-            if !(ty == INT || ty == FLOAT || ty.is_sampler()) {
+            if !(ty == INT || ty == UINT || ty == FLOAT || ty.is_sampler()) {
                 return self.fail(format!("'{}' : a precision is for numbers and samplers", say(ty)));
             }
             if let Some(scope) = self.scopes.last_mut().filter(|_| ty == FLOAT) {
@@ -887,7 +1127,7 @@ impl Reader<'_> {
             return self.want(";");
         }
         if self.take_word("invariant") {
-            if self.is_word("varying") {
+            if self.is_word("varying") || self.es3 && ["in", "out", "flat", "smooth", "centroid"].iter().any(|w| self.is_word(w)) {
                 return self.top();
             }
             // Every position is.
@@ -901,9 +1141,15 @@ impl Reader<'_> {
                 }
             }
         }
-        for word in ["attribute", "uniform", "varying"] {
-            if self.take_word(word) {
-                return self.port(word);
+        if self.es3 {
+            if ["layout", "flat", "smooth", "centroid", "in", "out", "uniform"].iter().any(|w| self.is_word(w)) {
+                return self.interface();
+            }
+        } else {
+            for word in ["attribute", "uniform", "varying"] {
+                if self.take_word(word) {
+                    return self.port(word, Marks::default());
+                }
             }
         }
         let constant = self.take_word("const");
@@ -917,12 +1163,50 @@ impl Reader<'_> {
         self.variables(ty, constant, None)
     }
 
-    /// Attributes, uniforms and varyings.
-    fn port(&mut self, kind: &str) -> Res<()> {
+    /// Something of the newer version that goes in or out: `layout(location = 1) in vec2 a;`.
+    fn interface(&mut self) -> Res<()> {
+        let mut marks = Marks::default();
+        loop {
+            if self.take_word("layout") {
+                self.layout(&mut marks)?;
+            } else if self.take_word("flat") {
+                marks.flat = true;
+            } else if self.take_word("centroid") {
+                marks.centroid = true;
+            } else if !(self.take_word("smooth") || self.take_word("invariant")) {
+                break;
+            }
+        }
+        if self.take_word("uniform") {
+            if self.take(";") {
+                self.rows = marks.rows.unwrap_or(self.rows);
+                return Ok(());
+            }
+            if matches!(self.peek_at(1), Tok::Sign("{")) {
+                return self.block(marks);
+            }
+            return self.port("uniform", marks);
+        }
+        let inwards = self.take_word("in");
+        if !inwards && !self.take_word("out") {
+            return self.fail("'in', 'out' or 'uniform' is missing");
+        }
+        self.port(
+            match (self.stage, inwards) {
+                (Stage::Vertex, true) => "attribute",
+                (Stage::Fragment, false) => "output",
+                _ => "varying",
+            },
+            marks,
+        )
+    }
+
+    /// Attributes, uniforms, varyings and outputs.
+    fn port(&mut self, kind: &str, marks: Marks) -> Res<()> {
         let base = self.read_type()?;
         loop {
             let name = self.new_name()?;
-            let ty = self.read_array(base)?;
+            let ty = self.read_array(base, false)?;
             let line = self.line();
             let no = |why: &str| fault(line, format!("'{name}' : {why}"));
             if ty.base == Base::Void {
@@ -939,7 +1223,9 @@ impl Reader<'_> {
                     let _ = writeln!(self.out.members, "  {} {member};", name_of(ty));
                     for i in 0..ty.array.max(1) {
                         let one = if ty.array > 0 { format!("{member}[{i}]") } else { member.clone() };
-                        self.out.samplers.push((ty.base == Base::Cube, one));
+                        if let Base::Sampler(sampler) = ty.base {
+                            self.out.samplers.push((sampler, one));
+                        }
                     }
                     self.out.uniforms.push(Uniform { name: name.to_string(), ty, at, used: false });
                     (member, None)
@@ -950,26 +1236,45 @@ impl Reader<'_> {
                         return no("too many uniforms");
                     }
                     self.name_uniforms(name.to_string(), ty, at)?;
-                    (String::new(), Some(Regs { at, more: String::new() }))
+                    (String::new(), Some(Regs::plain(at)))
                 };
                 let link = Link::Uniform(from, self.out.uniforms.len());
                 Var { ty, code, regs, place: Place::Fixed, known: None, link }
             } else {
-                let attribute = kind == "attribute";
-                if ty.base != Base::Float || (attribute && (ty.array > 0 || self.stage == Stage::Fragment)) {
+                let whole = matches!(ty.base, Base::Int | Base::Uint);
+                let fits = match kind {
+                    "attribute" => (ty.base == Base::Float || self.es3 && whole) && ty.array == 0 && self.stage == Stage::Vertex,
+                    "output" => (ty.base == Base::Float || whole) && !ty.is_matrix(),
+                    // What is no float cannot lie between two others.
+                    _ => ty.base == Base::Float || self.es3 && whole && (marks.flat || self.stage == Stage::Vertex),
+                };
+                if !fits {
                     return no("the type or the place is not allowed for this");
                 }
                 let member = format!("v{}", self.number());
                 let _ = writeln!(self.out.members, "  {} {member};", name_of(ty));
-                let list = if attribute { &mut self.out.attributes } else { &mut self.out.varyings };
-                list.push(Port { name: name.clone(), ty, member: member.clone(), used: false });
+                let list = match kind {
+                    "attribute" => &mut self.out.attributes,
+                    "output" => &mut self.out.outputs,
+                    _ => &mut self.out.varyings,
+                };
+                let Marks { location, flat, centroid, .. } = marks;
+                list.push(Port { name: name.clone(), ty, member: member.clone(), used: false, location, flat, centroid });
                 let size: u32 = list.iter().map(|p| u32::from(p.ty.cols) * p.ty.array.max(1)).sum();
                 let n = list.len() - 1;
-                if size > if attribute { LIMITS.attributes } else { LIMITS.varyings } {
-                    return no("too many attributes or varyings");
+                let most = match kind {
+                    "attribute" => LIMITS.attributes,
+                    "output" => LIMITS.outputs,
+                    _ => LIMITS.varyings,
+                };
+                if size > most {
+                    return no("too many attributes, varyings or outputs");
                 }
-                let link = if attribute { Link::Attribute(n) } else { Link::Varying(n) };
-                let place = if attribute || self.stage == Stage::Fragment { Place::Fixed } else { Place::Whole };
+                let (link, place) = match kind {
+                    "attribute" => (Link::Attribute(n), Place::Fixed),
+                    "output" => (Link::None, Place::Whole),
+                    _ => (Link::Varying(n), if self.stage == Stage::Fragment { Place::Fixed } else { Place::Whole }),
+                };
                 Var { ty, code: member, regs: None, place, known: None, link }
             };
             self.declare(name, Sym::Var(var))?;
@@ -1044,17 +1349,19 @@ impl Reader<'_> {
     fn variables(&mut self, base: Type, constant: bool, mut index: Option<&mut (String, f64)>) -> Res<()> {
         loop {
             let name = self.new_name()?;
-            let ty = self.read_array(base)?;
+            let mut ty = self.read_array(base, true)?;
             if ty.base == Base::Void || ty.is_sampler() {
                 return self.fail(format!("'{name}' : there are no variables of type {}", say(ty)));
             }
-            self.room(ty)?;
             let code = format!("l{}", self.number());
             let mut known = None;
-            let mut start = zero(ty);
+            let mut start = None;
             if self.take("=") {
                 let value = self.assignment()?;
-                if value.ty != ty || ty.array > 0 {
+                if ty.array == OPEN && value.ty.array > 0 {
+                    ty.array = value.ty.array;
+                }
+                if value.ty != ty || ty.array > 0 && !self.es3 {
                     return fault(value.line, format!("'{name}' : cannot convert from {} to {}", say(value.ty), say(ty)));
                 }
                 known = value.known.filter(|_| constant);
@@ -1062,11 +1369,17 @@ impl Reader<'_> {
                     let Some(v) = value.known else { return fault(value.line, "a loop must begin with a constant number") };
                     **index = (code.clone(), v);
                 }
-                start = self.value(&value)?;
-            } else if constant || index.is_some() {
+                start = Some(self.value(&value)?);
+            } else if constant || index.is_some() || ty.array == OPEN {
                 return self.fail(format!("'{name}' : a value is missing"));
             }
-            if self.body.is_some() {
+            self.room(ty)?;
+            let start = start.unwrap_or_else(|| zero(ty));
+            if let Some(body) = self.body.as_mut().filter(|b| b.hoists) {
+                // Another case of the switch may jump over this place.
+                let _ = writeln!(body.temps, "  {} {code} = {};", name_of(ty), zero(ty));
+                self.emit(&format!("{code} = {start};"))?;
+            } else if self.body.is_some() {
                 self.emit(&format!("{} {code} = {start};", name_of(ty)))?;
             } else {
                 let _ = writeln!(self.out.members, "  {} {code};", name_of(ty));
@@ -1088,8 +1401,8 @@ impl Reader<'_> {
     fn function(&mut self, result: Type) -> Res<()> {
         let line = self.line();
         let name = self.new_name()?;
-        if result.is_sampler() {
-            return self.fail(format!("'{name}' : a function cannot return a sampler"));
+        if result.is_sampler() || result.array == OPEN {
+            return self.fail(format!("'{name}' : a function cannot return this"));
         }
         self.want("(")?;
         let mut params: Vec<(Type, Way)> = Vec::new();
@@ -1109,7 +1422,7 @@ impl Reader<'_> {
             };
             let ty = self.read_type()?;
             let param = if matches!(self.peek(), Tok::Name(_)) { Some(self.new_name()?) } else { None };
-            let ty = self.read_array(ty)?;
+            let ty = self.read_array(ty, false)?;
             if ty.base == Base::Void || (ty.is_sampler() && (way != Way::In || ty.array > 0)) || params.len() >= 256 {
                 return self.fail("the parameter has a type that it cannot have");
             }
@@ -1141,7 +1454,7 @@ impl Reader<'_> {
                     return fault(line, "too many functions");
                 }
                 let function =
-                    Function { name: name.clone(), result, params: params.clone(), has_body: false, rounds: 1, words: 0, work: 0, calls: Vec::new(), line };
+                    Function { name: name.clone(), result, params: params.clone(), has_body: false, rounds: 1, words: 0, work: 0, free_rounds: 0, free_work: 0, calls: Vec::new(), line };
                 self.functions.push(function);
                 self.by_name.entry(name.clone()).or_default().push(self.functions.len() - 1);
                 self.functions.len() - 1
@@ -1166,7 +1479,7 @@ impl Reader<'_> {
             }
         }
         head.push_str(") {\n");
-        self.body = Some(Body { function: n, result, temps: String::new(), code: String::new(), loops: 0, rounds: 1 });
+        self.body = Some(Body { function: n, result, temps: String::new(), code: String::new(), loops: 0, rounds: 1, free: 0, switches: 0, hoists: false });
         for ty in params.iter().map(|p| p.0).chain([result]) {
             self.room(ty)?;
         }
@@ -1201,10 +1514,17 @@ impl Reader<'_> {
     fn inner(&mut self) -> Res<()> {
         self.scopes.push(HashMap::new());
         self.emit("{")?;
+        let hoisted = self.hoist(false);
         let done = if self.take("{") { self.statements() } else { self.deeper(|r| r.statement()) };
+        self.hoist(hoisted);
         self.scopes.pop();
         done?;
         self.emit("}")
+    }
+
+    /// Whether variables are made at the start of the function from here on. Returns what it was.
+    fn hoist(&mut self, on: bool) -> bool {
+        self.body.as_mut().is_some_and(|b| std::mem::replace(&mut b.hoists, on))
     }
 
     fn statement(&mut self) -> Res<()> {
@@ -1236,11 +1556,13 @@ impl Reader<'_> {
                 }
                 Ok(())
             }
-            "for" => self.a_loop(),
+            "for" if !self.es3 || self.is_counted() => self.a_loop(),
+            "for" | "while" | "do" if self.es3 => self.free_loop(&word),
+            "switch" if self.es3 => self.switch(),
             "while" | "do" => self.fail(format!("'{word}' : this kind of loop is not allowed")),
             "break" | "continue" => {
                 self.next();
-                if self.body.as_ref().is_none_or(|b| b.loops == 0) {
+                if self.body.as_ref().is_none_or(|b| b.loops == 0 && (b.switches == 0 || &*word == "continue")) {
                     return self.fail(format!("'{word}' : there is no loop"));
                 }
                 self.emit(if &*word == "break" { "break;" } else { "continue;" })?;
@@ -1328,7 +1650,7 @@ impl Reader<'_> {
         let Tok::Sign(sign @ ("<" | ">" | "<=" | ">=" | "==" | "!=")) = self.next() else {
             return fault(line, "the condition of a loop must compare its variable");
         };
-        let end = self.binary(5)?;
+        let end = self.binary(SUMS)?;
         let Some(limit) = end.known.filter(|_| end.ty == ty) else {
             return fault(end.line, "the end of a loop must be a constant number of the same type");
         };
@@ -1363,7 +1685,8 @@ impl Reader<'_> {
         let guard = format!("n{}", self.number());
         // Also after the last round it must not be left open what the sum is.
         let next = if ty == INT { format!("{code} = add({code}, {})", number(step)) } else { format!("{code} += {}", number(step)) };
-        let head = format!("for (int {guard} = 0; {guard} < {rounds} && {code} {sign} {}; {guard}++, {next})", number(limit));
+        let turn = if self.body.as_ref().is_some_and(|b| b.free > 0) { "turn() && " } else { "" };
+        let head = format!("for (int {guard} = 0; {turn}{guard} < {rounds} && {code} {sign} {}; {guard}++, {next})", number(limit));
         self.emit(&head)?;
         let Some(body) = &mut self.body else { return self.fail("a loop outside of a function") };
         let outer = body.rounds;
@@ -1371,9 +1694,11 @@ impl Reader<'_> {
         body.loops += 1;
         let f = body.function;
         let now = body.rounds;
+        let free = body.free > 0;
         if let Some(f) = self.functions.get_mut(f) {
-            f.rounds = f.rounds.saturating_add(now);
-            if f.rounds > MAX_ROUNDS {
+            let all = if free { &mut f.free_rounds } else { &mut f.rounds };
+            *all = all.saturating_add(now);
+            if *all > MAX_ROUNDS {
                 return fault(line, "the loops have too many rounds");
             }
         }
@@ -1386,6 +1711,220 @@ impl Reader<'_> {
         self.emit("}")
     }
 
+    /// Whether a loop of the newer version is one that [`Reader::a_loop`] takes: a variable that starts with, goes to
+    /// and changes by numbers that are known, and that nothing in the loop changes.
+    fn is_counted(&self) -> bool {
+        let mut i = 2;
+        let word = |i: usize, w: &str| matches!(self.peek_at(i), Tok::Name(n) if &**n == w);
+        i += usize::from(word(i, "const"));
+        i += usize::from(["lowp", "mediump", "highp"].iter().any(|w| word(i, w)));
+        let float = word(i, "float");
+        if !float && !word(i, "int") {
+            return false;
+        }
+        let Tok::Name(name) = self.peek_at(i + 1) else { return false };
+        // Numbers of the same type and constants, up to a sign.
+        let known = |from: usize, end: &str| {
+            (from..from + 32).find_map(|i| match self.peek_at(i) {
+                Tok::Sign(s) if *s == end => Some(Some(i).filter(|_| i > from)),
+                Tok::Sign("+" | "-" | "*" | "/" | "(" | ")") => None,
+                Tok::Int(_) if !float => None,
+                Tok::Float(_) if float => None,
+                Tok::Name(n) if matches!(self.find(n), Some(Sym::Var(v)) if v.known.is_some() && v.ty == if float { FLOAT } else { INT }) => None,
+                _ => Some(None),
+            })?
+        };
+        let is_own = |i: usize| matches!(self.peek_at(i), Tok::Name(n) if n == name);
+        if *self.peek_at(i + 2) != Tok::Sign("=") {
+            return false;
+        }
+        let Some(first) = known(i + 3, ";") else { return false };
+        if !is_own(first + 1) || !matches!(self.peek_at(first + 2), Tok::Sign("<" | ">" | "<=" | ">=" | "!=")) {
+            return false;
+        }
+        let Some(second) = known(first + 3, ";") else { return false };
+        let step = |i: usize| matches!(self.peek_at(i), Tok::Sign("++" | "--"));
+        let close = if is_own(second + 1) && step(second + 2) || step(second + 1) && is_own(second + 2) {
+            second + 3
+        } else if is_own(second + 1) && matches!(self.peek_at(second + 2), Tok::Sign("+=" | "-=")) {
+            match known(second + 3, ")") {
+                Some(end) => end,
+                None => return false,
+            }
+        } else {
+            return false;
+        };
+        if *self.peek_at(close) != Tok::Sign(")") {
+            return false;
+        }
+        let gives_back = self.functions.iter().any(|f| f.params.iter().any(|p| p.1 != Way::In));
+        let mut depth = 0u32;
+        for i in close + 1.. {
+            match self.peek_at(i) {
+                Tok::End => return false,
+                Tok::Sign("{" | "(") => depth += 1,
+                Tok::Sign("}" | ")") => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && *self.peek_at(i) == Tok::Sign("}") && *self.peek_at(close + 1) == Tok::Sign("{") {
+                        return true;
+                    }
+                }
+                Tok::Sign(";") if depth == 0 => return true,
+                Tok::Name(n) if n == name => {
+                    let changes = |i: usize| {
+                        matches!(self.peek_at(i), Tok::Sign("++" | "--" | "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="))
+                    };
+                    let is_argument = matches!(self.peek_at(i - 1), Tok::Sign("(" | ",")) && matches!(self.peek_at(i + 1), Tok::Sign(")" | ","));
+                    if changes(i + 1) || step(i - 1) || gives_back && is_argument {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// A condition in brackets or before a sign.
+    fn condition(&mut self) -> Res<String> {
+        let condition = self.expression()?;
+        if condition.ty != BOOL {
+            return fault(condition.line, "the condition is not a bool");
+        }
+        self.value(&condition)
+    }
+
+    /// A loop whose rounds are not known. All of these count down one number, so that they end.
+    fn free_loop(&mut self, kind: &str) -> Res<()> {
+        self.next();
+        self.out.free = true;
+        self.scopes.push(HashMap::new());
+        self.emit("{")?;
+        // The start runs once, everything else in each round.
+        let hoisted = self.hoist(false);
+        if kind == "for" {
+            self.want("(")?;
+            if self.at_type() || self.is_word("const") {
+                let constant = self.take_word("const");
+                let ty = self.read_type()?;
+                self.variables(ty, constant, None)?;
+            } else if !self.take(";") {
+                let value = self.expression()?;
+                self.want(";")?;
+                let code = self.value(&value)?;
+                self.emit(&format!("(void)({code});"))?;
+            }
+        }
+        let Some(body) = &mut self.body else { return self.fail("a loop outside of a function") };
+        let outer = std::mem::replace(&mut body.rounds, 1);
+        body.loops += 1;
+        body.free += 1;
+        let f = body.function;
+        if let Some(f) = self.functions.get_mut(f) {
+            f.free_rounds = f.free_rounds.saturating_add(1);
+        }
+        match kind {
+            "for" => {
+                let condition = if self.is(";") { "true".into() } else { self.condition()? };
+                self.want(";")?;
+                let step = if self.is(")") {
+                    String::new()
+                } else {
+                    let step = self.expression()?;
+                    format!("(void)({})", self.value(&step)?)
+                };
+                self.want(")")?;
+                self.emit(&format!("for (; turn() && {condition}; {step})"))?;
+                self.inner()?;
+            }
+            "while" => {
+                self.want("(")?;
+                let condition = self.condition()?;
+                self.want(")")?;
+                self.emit(&format!("while (turn() && {condition})"))?;
+                self.inner()?;
+            }
+            _ => {
+                self.emit("do")?;
+                self.inner()?;
+                if !self.take_word("while") {
+                    return self.fail("'while' is missing");
+                }
+                self.want("(")?;
+                let condition = self.condition()?;
+                self.want(")")?;
+                self.want(";")?;
+                self.emit(&format!("while (turn() && {condition});"))?;
+            }
+        }
+        if let Some(body) = &mut self.body {
+            body.rounds = outer;
+            body.loops -= 1;
+            body.free -= 1;
+        }
+        self.hoist(hoisted);
+        self.scopes.pop();
+        self.emit("}")
+    }
+
+    fn switch(&mut self) -> Res<()> {
+        self.next();
+        self.want("(")?;
+        let of = self.expression()?;
+        self.want(")")?;
+        if of.ty != INT && of.ty != UINT {
+            return fault(of.line, "'switch' : it needs an int");
+        }
+        let code = self.value(&of)?;
+        self.emit(&format!("switch ({code}) {{"))?;
+        self.want("{")?;
+        self.scopes.push(HashMap::new());
+        let hoisted = self.hoist(true);
+        if let Some(body) = &mut self.body {
+            body.switches += 1;
+        }
+        let mut seen: Vec<Option<i64>> = Vec::new();
+        while !self.take("}") {
+            let label = if self.take_word("default") {
+                Some(None)
+            } else if self.take_word("case") {
+                let value = self.deeper(|r| r.expression())?;
+                let Some(v) = value.known.filter(|_| value.ty == of.ty) else {
+                    return fault(value.line, "'case' : it needs a constant of the same type");
+                };
+                Some(Some(v as i64))
+            } else {
+                None
+            };
+            if let Some(label) = label {
+                self.want(":")?;
+                if seen.contains(&label) || seen.len() >= 1024 {
+                    return self.fail("'case' : the value is there already");
+                }
+                seen.push(label);
+                self.emit(&match label {
+                    None => "default: ;".to_owned(),
+                    Some(v) if of.ty == UINT => format!("case {v}u: ;"),
+                    Some(v) => format!("case {}: ;", int(v as i32)),
+                })?;
+                continue;
+            }
+            if seen.is_empty() {
+                return self.fail("'switch' : something stands before the first case");
+            }
+            if *self.peek() == Tok::End {
+                return self.fail("'}' is missing");
+            }
+            self.deeper(|r| r.statement())?;
+        }
+        if let Some(body) = &mut self.body {
+            body.switches -= 1;
+        }
+        self.hoist(hoisted);
+        self.scopes.pop();
+        self.emit("}")
+    }
+
     // ----- expressions -----
 
     fn make(&self, ty: Type, code: String) -> Expr {
@@ -1395,6 +1934,7 @@ impl Reader<'_> {
     fn constant(&self, ty: Type, v: f64) -> Expr {
         let code = match ty.base {
             Base::Int => int(v as i32),
+            Base::Uint => format!("{}u", v as u32),
             Base::Bool => (v != 0.0).to_string(),
             _ => float(v as f32),
         };
@@ -1428,13 +1968,33 @@ impl Reader<'_> {
 
     /// Reads a uniform from its registers.
     fn load(&mut self, ty: Type, regs: &Regs) -> Res<String> {
-        if ty.array > 0 || matches!(ty.base, Base::Struct(_)) {
-            let n = self.loader(ty)?;
-            self.unnamed(ty)?;
-            return Ok(format!("g{n}({}{})", regs.at, regs.more));
+        if regs.first.is_some() {
+            return self.fail("an array of blocks needs an index");
         }
-        let reg = |i: u32| format!("u[{}{}]", regs.at + i, regs.more);
+        if ty.array > 0 || matches!(ty.base, Base::Struct(_)) {
+            let n = self.loader(ty, regs)?;
+            self.unnamed(ty)?;
+            return Ok(format!("g{n}({}, {}{})", regs.base, regs.at, regs.more));
+        }
+        let reg = |i: u32| format!("{}[{}{}]", regs.base, regs.at + i, regs.more);
+        if regs.std && !ty.is_matrix() {
+            let (from, rows) = (regs.side as usize, usize::from(ty.rows));
+            let side = "xyzw".get(from..from + rows).unwrap_or("x");
+            let value = format!("{}.{side}", reg(0));
+            let name = name_of(Type::new(if ty.base == Base::Bool { Base::Uint } else { ty.base }, 1, ty.rows));
+            return Ok(match ty.base {
+                Base::Float => value,
+                Base::Bool => format!("(as_type<{name}>({value}) != {name}(0u))"),
+                _ => format!("as_type<{name}>({value})"),
+            });
+        }
         Ok(match ty.base {
+            _ if ty.is_matrix() && regs.rows => {
+                let rows = u32::from(ty.rows);
+                let column = |c: usize| (0..rows).map(|r| format!("{}.{}", reg(r), ["x", "y", "z", "w"][c])).collect::<Vec<_>>().join(", ");
+                let columns: Vec<String> = (0..usize::from(ty.cols)).map(|c| format!("float{rows}({})", column(c))).collect();
+                format!("{}({})", name_of(ty), columns.join(", "))
+            }
             _ if ty.is_matrix() => {
                 let side = SIDES[usize::from(ty.rows)];
                 let columns: Vec<String> = (0..ty.cols.into()).map(|i| format!("{}{side}", reg(i))).collect();
@@ -1444,7 +2004,7 @@ impl Reader<'_> {
                 let value = format!("{}{}", reg(0), SIDES[usize::from(ty.rows)]);
                 match base {
                     // The host puts their bits there.
-                    Base::Int => format!("as_type<{}>({value})", name_of(Type::new(Base::Int, 1, ty.rows))),
+                    Base::Int | Base::Uint => format!("as_type<{}>({value})", name_of(Type::new(base, 1, ty.rows))),
                     Base::Bool => format!("({value} != {})", zero(Type::new(Base::Float, 1, ty.rows))),
                     _ => value,
                 }
@@ -1454,30 +2014,37 @@ impl Reader<'_> {
 
     /// The function that reads all of an array or a structure, from the register `i` on. It is written once for a
     /// type, as the text would else be as long as the uniform wherever that is used.
-    fn loader(&mut self, ty: Type) -> Res<u32> {
-        if let Some(n) = self.loaders.get(&ty) {
+    fn loader(&mut self, ty: Type, of: &Regs) -> Res<u32> {
+        let (std, rows) = (of.std, of.std && of.rows);
+        if let Some(n) = self.loaders.get(&(ty, std, rows)) {
             return Ok(*n);
         }
         self.room(ty)?;
         let n = self.number();
         let name = name_of(ty);
-        let mut code = format!("  {name} g{n}(uint i) {{ {name} v = {{}};");
+        let mut code = format!("  {name} g{n}(constant float4* u, uint i) {{ {name} v = {{}};");
         if ty.array > 0 {
             let one = ty.element();
-            let from = Regs { at: 0, more: format!(" + i + k * {}u", self.registers(one)) };
+            let size = if std { self.lies(ty, rows).1 / 16 / ty.array } else { self.registers(one) };
+            let from = Regs { more: format!(" + i + k * {size}u"), std, rows, ..Regs::plain(0) };
             let _ = write!(code, " for (uint k = 0u; k < {}u; k++) v[k] = {};", ty.array, self.load(one, &from)?);
         } else if let Base::Struct(s) = ty.base {
             let fields: Vec<Type> = self.structs.get(usize::from(s)).map_or(Vec::new(), |s| s.fields.iter().map(|f| f.1).collect());
+            let places = self.structs.get(usize::from(s)).filter(|_| std).map(|s| self.places(s, rows).0);
             let mut at = 0;
             for (m, ty) in fields.into_iter().enumerate() {
-                let _ = write!(code, " v.m{m} = {};", self.load(ty, &Regs { at, more: " + i".into() })?);
+                let mut from = Regs { more: " + i".into(), ..Regs::plain(at) };
+                if let Some((byte, rows)) = places.as_ref().and_then(|p| p.get(m)) {
+                    from = Regs { at: byte / 16, side: byte % 16 / 4, std, rows: *rows, ..from };
+                }
+                let _ = write!(code, " v.m{m} = {};", self.load(ty, &from)?);
                 at += self.registers(ty);
             }
         }
         code.push_str(" return v; }\n");
         self.out.members.push_str(&code);
         self.check_size()?;
-        self.loaders.insert(ty, n);
+        self.loaders.insert((ty, std, rows), n);
         Ok(n)
     }
 
@@ -1496,11 +2063,11 @@ impl Reader<'_> {
     fn assignment(&mut self) -> Res<Expr> {
         self.deeper(|r| {
             let a = r.choice()?;
-            let Tok::Sign(sign @ ("=" | "+=" | "-=" | "*=" | "/=")) = *r.peek() else {
-                if let Tok::Sign(sign @ ("%=" | "&=" | "|=" | "^=" | "<<=" | ">>=")) = r.peek() {
-                    return r.fail(format!("'{sign}' : the language does not have it"));
-                }
-                return Ok(a);
+            let sign = match *r.peek() {
+                Tok::Sign(sign @ ("=" | "+=" | "-=" | "*=" | "/=")) => sign,
+                Tok::Sign(sign @ ("%=" | "&=" | "|=" | "^=" | "<<=" | ">>=")) if r.es3 => sign,
+                Tok::Sign(sign @ ("%=" | "&=" | "|=" | "^=" | "<<=" | ">>=")) => return r.fail(format!("'{sign}' : the language does not have it")),
+                _ => return Ok(a),
             };
             r.next();
             let b = r.assignment()?;
@@ -1512,14 +2079,14 @@ impl Reader<'_> {
         if matches!(a.place, Place::None | Place::Fixed) || a.regs.is_some() {
             return fault(a.line, format!("'{sign}' : what is on the left cannot be changed"));
         }
-        if a.ty.array > 0 || self.has_array(a.ty) {
+        if !self.es3 && (a.ty.array > 0 || self.has_array(a.ty)) {
             return fault(a.line, format!("'{sign}' : arrays cannot be assigned"));
         }
         let value = if sign == "=" {
             b.clone()
         } else {
             let left = Expr { place: Place::None, known: None, before: String::new(), ..a.clone() };
-            self.operate(&sign[..1], &left, b)?
+            self.operate(sign.strip_suffix('=').unwrap_or(sign), &left, b)?
         };
         if value.ty != a.ty {
             return fault(b.line, format!("'{sign}' : cannot convert from {} to {}", say(value.ty), say(a.ty)));
@@ -1556,19 +2123,16 @@ impl Reader<'_> {
         Ok(Expr { known, ..self.make(a.ty, code) })
     }
 
-    fn binary(&mut self, level: usize) -> Res<Expr> {
-        const LEVELS: &[&[&str]] = &[&["||"], &["^^"], &["&&"], &["==", "!="], &["<", ">", "<=", ">="], &["+", "-"], &["*", "/"]];
-        let Some(signs) = LEVELS.get(level) else { return self.unary() };
-        let mut a = self.binary(level + 1)?;
+    /// What signs from `least` on hold together. A sign with a higher number binds more.
+    fn binary(&mut self, least: usize) -> Res<Expr> {
+        let mut a = self.unary()?;
         // What was put into variables. It is on the left of everything, so it always runs, and first.
         let (mut early, mut count) = (String::new(), 0);
         loop {
             let Tok::Sign(sign) = *self.peek() else { break };
-            if !signs.contains(&sign) {
-                if level == LEVELS.len() - 1 && matches!(sign, "%" | "&" | "|" | "^" | "<<" | ">>") {
-                    return self.fail(format!("'{sign}' : the language does not have it"));
-                }
-                break;
+            let Some(level) = LEVELS.iter().position(|signs| signs.contains(&sign)).filter(|l| *l >= least) else { break };
+            if !self.es3 && matches!(sign, "%" | "&" | "|" | "^" | "<<" | ">>") {
+                return self.fail(format!("'{sign}' : the language does not have it"));
             }
             self.next();
             let b = self.binary(level + 1)?;
@@ -1613,6 +2177,24 @@ impl Reader<'_> {
             "==" | "!=" if s == t && matches!(s.base, Base::Struct(_)) => {
                 return fault(a.line, "comparing structures is not supported");
             }
+            "%" | "&" | "|" | "^" | "<<" | ">>" if s.is_whole() && t.is_whole() => {
+                let shifts = matches!(sign, "<<" | ">>");
+                if s.base != t.base && !shifts || s != t && !t.is_scalar() && (shifts || !s.is_scalar()) {
+                    return wrong();
+                }
+                if let Some(v) = known {
+                    return Ok(self.constant(s, v));
+                }
+                let wide = if s.is_scalar() { Type { base: s.base, ..t } } else { s };
+                let name = name_of(wide);
+                let bits = name_of(Type { base: Base::Uint, ..wide });
+                return Ok(self.make(wide, match sign {
+                    "%" => format!("rem({name}({x}), {name}({y}))"),
+                    "<<" => format!("shl({name}({x}), {bits}({y}))"),
+                    ">>" => format!("shr({name}({x}), {bits}({y}))"),
+                    _ => format!("({name}({x}) {sign} {name}({y}))"),
+                }));
+            }
             "+" | "-" | "*" | "/" => {}
             _ => return wrong(),
         }
@@ -1623,7 +2205,7 @@ impl Reader<'_> {
             return Ok(self.constant(s, v));
         }
         let wide = if s.is_scalar() { t } else { s };
-        if s.base == Base::Int {
+        if s.is_whole() {
             if !s.is_scalar() && !t.is_scalar() && s != t {
                 return wrong();
             }
@@ -1645,16 +2227,16 @@ impl Reader<'_> {
         // Matrices.
         if sign == "*" {
             let ty = match (s.is_matrix(), t.is_matrix()) {
-                (true, true) if s == t => s,
+                (true, true) if s.cols == t.rows => Type { rows: s.rows, ..t },
                 (true, false) if t.is_scalar() => s,
                 (false, true) if s.is_scalar() => t,
-                (true, false) if t.rows == s.cols => t,
-                (false, true) if s.rows == t.cols => s,
+                (true, false) if t.rows == s.cols => vec(s.rows),
+                (false, true) if s.rows == t.rows => vec(t.cols),
                 _ => return wrong(),
             };
             return Ok(self.make(ty, format!("({x} * {y})")));
         }
-        let fill = |ty: Type, code: String| if ty.is_scalar() { format!("fill{}({code})", wide.cols) } else { code };
+        let fill = |ty: Type, code: String| if ty.is_scalar() { format!("fill<{}>({code})", name_of(wide)) } else { code };
         if (!s.is_scalar() && s != wide) || (!t.is_scalar() && t != wide) {
             return wrong();
         }
@@ -1670,13 +2252,24 @@ impl Reader<'_> {
             let a = r.unary()?;
             let x = r.value(&a)?;
             match sign {
+                "~" if r.es3 && a.ty.is_whole() => {
+                    let known = a.known.map(|v| if a.ty == INT { f64::from(!(v as i32)) } else { f64::from(!(v as u32)) });
+                    Ok(match known {
+                        Some(v) => r.constant(a.ty, v),
+                        None => r.make(a.ty, format!("(~{x})")),
+                    })
+                }
                 "+" if a.ty.is_numeric() => Ok(Expr { place: Place::None, ..a }),
                 "-" if a.ty.is_numeric() => {
                     if let Some(v) = a.known {
-                        return Ok(r.constant(a.ty, if a.ty == INT { f64::from((v as i32).wrapping_neg()) } else { -v }));
+                        return Ok(r.constant(a.ty, match a.ty.base {
+                            Base::Int => f64::from((v as i32).wrapping_neg()),
+                            Base::Uint => f64::from((v as u32).wrapping_neg()),
+                            _ => -v,
+                        }));
                     }
                     let code = match (a.ty.base, a.ty.is_matrix()) {
-                        (Base::Int, _) => format!("sub({}, {x})", zero(a.ty)),
+                        (Base::Int | Base::Uint, _) => format!("sub({}, {x})", zero(a.ty)),
                         (_, true) => format!("({x} * -1.0f)"),
                         _ => format!("(-{x})"),
                     };
@@ -1700,6 +2293,11 @@ impl Reader<'_> {
         loop {
             if self.take(".") {
                 let Tok::Name(name) = self.next() else { return self.fail("a name is missing after '.'") };
+                if self.es3 && &*name == "length" && a.ty.array > 0 && self.take("(") {
+                    self.want(")")?;
+                    a = self.constant(INT, a.ty.array.into());
+                    continue;
+                }
                 a = self.member(a, &name)?;
             } else if self.take("[") {
                 let i = self.deeper(|r| r.expression())?;
@@ -1735,7 +2333,13 @@ impl Reader<'_> {
             let ty = fields[i].1;
             let before: u32 = fields[..i].iter().map(|f| self.registers(f.1)).sum();
             return Ok(match a.regs {
-                Some(regs) => Expr { ty, regs: Some(Regs { at: regs.at + before, more: regs.more }), ..a },
+                Some(regs) if regs.first.is_some() => return self.fail("an array of blocks needs an index"),
+                Some(regs) if regs.std => {
+                    let places = self.structs.get(usize::from(n)).map(|s| self.places(s, regs.rows).0).unwrap_or_default();
+                    let (byte, rows) = places.get(i).copied().unwrap_or_default();
+                    Expr { ty, regs: Some(Regs { at: regs.at + byte / 16, side: byte % 16 / 4, rows, ..regs }), ..a }
+                }
+                Some(regs) => Expr { ty, regs: Some(Regs { at: regs.at + before, ..regs }), ..a },
                 None => Expr { ty, code: format!("{}.m{i}", a.code), known: None, ..a },
             });
         }
@@ -1769,7 +2373,7 @@ impl Reader<'_> {
             t if t.is_plain() && t.rows > 1 => (Type::one(t.base), t.rows.into()),
             t => return fault(a.line, format!("'[]' : {} has no parts", say(t))),
         };
-        if i.ty != INT {
+        if i.ty != INT && i.ty != UINT {
             return fault(i.line, "'[]' : an index must be an int");
         }
         let at = match i.known {
@@ -1777,6 +2381,9 @@ impl Reader<'_> {
             Some(_) => return fault(i.line, "'[]' : the index is out of range"),
             None => {
                 let value = self.value(i)?;
+                if a.regs.as_ref().is_some_and(|r| r.first.is_some()) {
+                    return fault(i.line, "'[]' : the index of a block must be constant");
+                }
                 self.room(INT)?;
                 let name = self.temp_line("uint", "0u")?;
                 let _ = write!(a.before, "{name} = at({value}, {size}u), ");
@@ -1784,11 +2391,16 @@ impl Reader<'_> {
             }
         };
         let is_array = a.ty.array > 0;
-        if let Some(regs) = a.regs.clone().filter(|_| is_array || a.ty.is_matrix()) {
-            let one = if is_array { self.registers(ty) } else { 1 };
-            let regs = match i.known {
-                Some(v) => Regs { at: regs.at + v as u32 * one, more: regs.more },
-                None => Regs { at: regs.at, more: format!("{} + {at} * {one}u", regs.more) },
+        if let Some(regs) = a.regs.clone().filter(|r| is_array || a.ty.is_matrix() && !r.rows) {
+            let one = match (is_array, regs.std) {
+                (true, true) => self.lies(a.ty, regs.rows).1 / 16 / size,
+                (true, false) => self.registers(ty),
+                _ => 1,
+            };
+            let regs = match (i.known, regs.first) {
+                (Some(v), Some(first)) => Regs { base: format!("b{}", first + v as u32), first: None, ..regs },
+                (Some(v), None) => Regs { at: regs.at + v as u32 * one, ..regs },
+                (None, _) => Regs { more: format!("{} + {at} * {one}u", regs.more), ..regs },
             };
             return Ok(Expr { ty, regs: Some(regs), ..a });
         }
@@ -1806,6 +2418,10 @@ impl Reader<'_> {
             Tok::Int(v) => {
                 self.next();
                 Ok(self.constant(INT, v.into()))
+            }
+            Tok::Uint(v) => {
+                self.next();
+                Ok(self.constant(UINT, v.into()))
             }
             Tok::Float(v) => {
                 self.next();
@@ -1826,6 +2442,11 @@ impl Reader<'_> {
                     self.next();
                     return self.call(&name, line);
                 }
+                if self.es3 && self.at_type() && matches!(self.peek_at(1), Tok::Sign("[")) {
+                    let ty = self.read_type()?;
+                    let args = self.arguments()?;
+                    return self.construct(ty, &args, line);
+                }
                 self.next();
                 let Some(Sym::Var(var)) = self.find(&name).cloned() else {
                     return fault(line, format!("'{name}' : undeclared identifier"));
@@ -1838,6 +2459,7 @@ impl Reader<'_> {
                     }
                     Link::Attribute(n) => self.out.attributes[n].used = true,
                     Link::Varying(n) => self.out.varyings[n].used = true,
+                    Link::Depth => self.out.depth = true,
                     Link::None => {}
                 }
                 Ok(Expr { ty: var.ty, before: String::new(), code: var.code, regs: var.regs, place: var.place, known: var.known, line })
@@ -1846,7 +2468,7 @@ impl Reader<'_> {
         }
     }
 
-    fn call(&mut self, name: &Arc<str>, line: u32) -> Res<Expr> {
+    fn arguments(&mut self) -> Res<Vec<Expr>> {
         self.want("(")?;
         let mut args = Vec::new();
         if self.is_word("void") && matches!(self.peek_at(1), Tok::Sign(")")) {
@@ -1868,7 +2490,12 @@ impl Reader<'_> {
         if let Some(a) = args.iter().find(|a| a.ty == VOID) {
             return fault(a.line, "an argument has no value");
         }
-        let is_type = type_word(name).or(match self.find(name) {
+        Ok(args)
+    }
+
+    fn call(&mut self, name: &Arc<str>, line: u32) -> Res<Expr> {
+        let args = self.arguments()?;
+        let is_type = type_word(name, self.es3).or(match self.find(name) {
             Some(Sym::Struct(n)) => Some(Type::one(Base::Struct(*n))),
             Some(Sym::Var(_)) => return fault(line, format!("'{name}' : this is not a function")),
             Some(Sym::Precision) | None => None,
@@ -1881,6 +2508,9 @@ impl Reader<'_> {
         if let Some(f) = own.into_iter().find(fits) {
             return self.call_own(f, &args, line);
         }
+        if self.es3 && &**name == "modf" {
+            return self.modf(&args, line);
+        }
         let mut codes = Vec::new();
         for a in &args {
             codes.push(self.value(a)?);
@@ -1890,8 +2520,16 @@ impl Reader<'_> {
         if let Some(v) = known.and_then(|v| builtins::fold(name, &types, &v)) {
             return Ok(self.constant(FLOAT, v));
         }
-        let codes = codes.into_iter().map(builtins::Once::new).collect();
-        match builtins::call(name, &types, codes, self.stage, self.derivatives) {
+        let codes: Vec<_> = codes.into_iter().map(builtins::Once::new).collect();
+        let made = if self.es3 {
+            builtins3::call(name, &types, codes, self.stage)
+        } else if let Some(plain) = builtins3::plain_name(name, &types).filter(|_| self.levels && self.stage == Stage::Fragment) {
+            self.out.wants_more = true;
+            builtins3::texture(plain, &types, codes, self.stage)
+        } else {
+            builtins::call(name, &types, codes, self.stage, self.derivatives, false)
+        };
+        match made {
             Some((ty, code)) => {
                 let e = self.make(ty, code);
                 self.fits(&e)?;
@@ -1904,14 +2542,26 @@ impl Reader<'_> {
         }
     }
 
+    /// `modf(x, i)`: the only function of the language that changes an argument.
+    fn modf(&mut self, args: &[Expr], line: u32) -> Res<Expr> {
+        let [x, whole] = args else { return fault(line, "'modf' : it takes two values") };
+        if x.ty != whole.ty || !x.ty.is_plain() || x.ty.is_matrix() || x.ty.base != Base::Float || matches!(whole.place, Place::None | Place::Fixed) {
+            return fault(line, "'modf' : it takes a float and a variable of the same type");
+        }
+        let value = self.value(x)?;
+        let from = self.temp(x.ty)?;
+        let code = format!("({from} = {value}, {}{} = trunc({from}), {from} - trunc({from}))", whole.before, whole.code);
+        Ok(self.make(x.ty, code))
+    }
+
     fn call_own(&mut self, f: usize, args: &[Expr], line: u32) -> Res<Expr> {
         let Some(body) = &self.body else {
             return fault(line, "a function of the shader is not a constant");
         };
-        let (caller, times) = (body.function, body.rounds);
+        let (caller, times, free) = (body.function, body.rounds, body.free > 0);
         let (result, params) = (self.functions[f].result, self.functions[f].params.clone());
         if let Some(caller) = self.functions.get_mut(caller) {
-            caller.calls.push((f, times));
+            caller.calls.push((f, times, free));
         }
         let (mut before, mut after) = (String::new(), String::new());
         let mut codes = Vec::new();
@@ -1951,6 +2601,16 @@ impl Reader<'_> {
         for a in args {
             codes.push(self.value(a)?);
         }
+        if ty.array > 0 {
+            let ty = if ty.array == OPEN { Type { array: args.len().min(4096) as u32, ..ty } } else { ty };
+            if args.len() != ty.array as usize || args.iter().any(|a| a.ty != ty.element()) {
+                return fault(line, format!("'{}' : the values do not fit the array", say(ty)));
+            }
+            self.room(ty)?;
+            let e = self.make(ty, format!("{}{{{{{}}}}}", name_of(ty), codes.join(", ")));
+            self.fits(&e)?;
+            return Ok(e);
+        }
         let name = name_of(ty);
         if let Base::Struct(n) = ty.base {
             let fields = self.structs.get(usize::from(n)).map_or(&[][..], |s| &s.fields);
@@ -1968,7 +2628,10 @@ impl Reader<'_> {
             if let Some(v) = a.known {
                 let v = match ty.base {
                     Base::Bool => f64::from(v != 0.0),
+                    Base::Int if a.ty == UINT => f64::from(v as u32 as i32),
                     Base::Int => f64::from(v as i32),
+                    Base::Uint if a.ty == INT => f64::from(v as i32 as u32),
+                    Base::Uint => f64::from(v as u32),
                     _ => f64::from(v as f32),
                 };
                 return Ok(self.constant(ty, v));
@@ -1987,7 +2650,7 @@ impl Reader<'_> {
                 if m.ty.is_matrix() {
                     let mut before = String::new();
                     let from = self.once(m.ty, &codes[0], &mut before)?;
-                    return Ok(Expr { before, ..self.make(ty, resize(&from, m.ty.cols, ty.cols)) });
+                    return Ok(Expr { before, ..self.make(ty, resize(&from, m.ty, ty)) });
                 }
             }
             if args.iter().any(|a| a.ty.is_matrix()) {
@@ -2078,26 +2741,30 @@ fn convert(from: Base, to: Base, rows: u8, code: &str) -> String {
     match (from, to) {
         // What does not fit an int has no value in Metal, so it gets one.
         (Base::Float, Base::Int) => format!("whole({code})"),
+        (Base::Float, Base::Uint) => format!("uwhole({code})"),
         (_, Base::Bool) => format!("({code} != {})", zero(Type::new(from, 1, rows))),
         _ => format!("{name}({code})"),
     }
 }
 
 /// A matrix of another size, with ones on the diagonal where there was nothing.
-fn resize(code: &str, from: u8, to: u8) -> String {
-    let columns: Vec<String> = (0..to)
+fn resize(code: &str, from: Type, to: Type) -> String {
+    let rows = usize::from(to.rows);
+    let cell = |c: u8, r: u8| if r == c { "1.0f" } else { "0.0f" };
+    let columns: Vec<String> = (0..to.cols)
         .map(|c| {
-            if c >= from {
-                let cells: Vec<&str> = (0..to).map(|r| if r == c { "1.0f" } else { "0.0f" }).collect();
-                format!("float{to}({})", cells.join(", "))
-            } else if from >= to {
-                format!("({code})[{c}]{}", if from == to { "" } else { SIDES[usize::from(to)] })
+            if c >= from.cols {
+                let cells: Vec<&str> = (0..to.rows).map(|r| cell(c, r)).collect();
+                format!("float{rows}({})", cells.join(", "))
+            } else if from.rows >= to.rows {
+                format!("({code})[{c}]{}", if from.rows == to.rows { "" } else { SIDES[rows] })
             } else {
-                format!("float{to}(({code})[{c}]{})", ", 0.0f".repeat((to - from).into()))
+                let more: String = (from.rows..to.rows).map(|r| format!(", {}", cell(c, r))).collect();
+                format!("float{rows}(({code})[{c}]{more})")
             }
         })
         .collect();
-    format!("float{to}x{to}({})", columns.join(", "))
+    format!("{}({})", name_of(to), columns.join(", "))
 }
 
 /// Works out a sign between two known numbers.
@@ -2115,13 +2782,36 @@ fn fold(sign: &str, ty: Type, a: f64, b: f64) -> Option<f64> {
         ">=" => return truth(a >= b),
         _ => {}
     }
+    if ty == UINT {
+        // The number of a shift can be an int, which must not lose its sign before.
+        let (a, b) = (a as u32, b as i64 as u32);
+        return Some(f64::from(match sign {
+            "+" => a.wrapping_add(b),
+            "-" => a.wrapping_sub(b),
+            "*" => a.wrapping_mul(b),
+            "/" => a.checked_div(b)?,
+            "%" => a.checked_rem(b)?,
+            "&" => a & b,
+            "|" => a | b,
+            "^" => a ^ b,
+            "<<" => a.wrapping_shl(b),
+            ">>" => a.wrapping_shr(b),
+            _ => return None,
+        }));
+    }
     if ty == INT {
-        let (a, b) = (a as i32, b as i32);
+        let (a, b) = (a as i32, b as i64 as i32);
         return Some(f64::from(match sign {
             "+" => a.wrapping_add(b),
             "-" => a.wrapping_sub(b),
             "*" => a.wrapping_mul(b),
             "/" if b != 0 => a.wrapping_div(b),
+            "%" if b != 0 => a.wrapping_rem(b),
+            "&" => a & b,
+            "|" => a | b,
+            "^" => a ^ b,
+            "<<" => a.wrapping_shl(b as u32),
+            ">>" => a.wrapping_shr(b as u32),
             _ => return None,
         }));
     }

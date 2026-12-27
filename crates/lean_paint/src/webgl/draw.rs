@@ -6,6 +6,8 @@ use lean_sys::metal::{
     Buffer, Draw, Fetch, Format, Kind, Number, Setup, Shape, Shared, Source, Spot, Stencil, Target, Texture, Vertices,
 };
 
+use lean_sys::shader::Form;
+
 use super::context::{refused, Attrib, Context, Outcome, Side, PROGRAM};
 use super::names::*;
 use super::objects::{blend, Surface};
@@ -422,7 +424,8 @@ impl Context {
             let mut textures: [Vec<(&Texture, &lean_sys::metal::Sampler)>; 2] = [Vec::new(), Vec::new()];
             let mut kinds = [None; super::context::UNITS];
             for (stage, list) in textures.iter_mut().enumerate() {
-                for (unit, cube) in ready.units[stage].iter().zip(&ready.linked.samplers()[stage]) {
+                for (unit, sampler) in ready.units[stage].iter().zip(&ready.linked.samplers()[stage]) {
+                    let cube = &(sampler.form == Form::Cube);
                     let kind = kinds.get_mut(*unit as usize).ok_or(INVALID_OPERATION)?;
                     if kind.replace(*cube).is_some_and(|k| k != *cube) {
                         return Err(INVALID_OPERATION);
@@ -536,8 +539,9 @@ impl Context {
     /// Brings all that the program reads to the graphics processor.
     fn settle_textures(&mut self) -> Outcome<()> {
         let Some(ready) = self.objects.programs.get(&self.s.program).and_then(|p| p.ready.as_ref()) else { return Ok(()) };
-        for (units, cubes) in ready.units.iter().zip(ready.linked.samplers()) {
-            for (unit, cube) in units.iter().zip(cubes) {
+        for (units, samplers) in ready.units.iter().zip(ready.linked.samplers()) {
+            for (unit, sampler) in units.iter().zip(samplers) {
+                let cube = &(sampler.form == Form::Cube);
                 let place = usize::from(*cube);
                 let id = self.s.units.get(*unit as usize).ok_or(INVALID_OPERATION)?[place];
                 let mut key = BLACK;

@@ -34,7 +34,7 @@ use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyClass, AnyObject};
 
 use crate::mac_app::{string, text_of};
-use crate::shader::Linked;
+use crate::shader::{self, Form, Linked};
 use crate::sheet::{imp::Map, MAX_SHEET, SHEET_PAGE};
 use crate::Trouble;
 
@@ -432,7 +432,7 @@ pub struct Program {
     vertex: Object,
     fragment: Object,
     registers: [u32; 2],
-    cubes: [Vec<bool>; 2],
+    cubes: [Vec<shader::Sampler>; 2],
     work: [u64; 2],
 }
 
@@ -521,7 +521,7 @@ pub struct Pipeline {
     object: Object,
     setup: Setup,
     registers: [u32; 2],
-    cubes: [Vec<bool>; 2],
+    cubes: [Vec<shader::Sampler>; 2],
     work: [u64; 2],
 }
 
@@ -1388,7 +1388,7 @@ impl Gpu {
         }
         for stage in 0..2 {
             let (own, cubes) = (d.textures[stage], &d.pipeline.cubes[stage]);
-            let kinds = own.len() == cubes.len() && own.iter().zip(cubes).all(|(t, cube)| t.0.kind == if *cube { Kind::Cube } else { Kind::Flat });
+            let kinds = own.len() == cubes.len() && own.iter().zip(cubes).all(|(t, cube)| t.0.kind == if cube.form == Form::Cube { Kind::Cube } else { Kind::Flat });
             if !kinds || d.constants[stage].len() != d.pipeline.registers[stage] as usize * 4 {
                 return Err(Refused::Wrong);
             }
