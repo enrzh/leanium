@@ -241,7 +241,7 @@
   const kin = (id) => id !== undefined ? viewOf(id)
     : own ??= freeze({
       __proto__: null,
-      the, internals, registry, handlers, viewIds, stores,
+      the, internals, registry, handlers, viewIds, stores, originals,
       placeOf: (self) => internals.placeOf?.(self),
     });
   // Called when this document has its place.
@@ -249,6 +249,7 @@
     ownFrame = native.frameSelf();
     const other = native.kin();
     if (other !== undefined) ({ registry, handlers, viewIds, stores } = other);
+    lends = other !== undefined;
     viewIds.set(window, ownFrame);
   };
 

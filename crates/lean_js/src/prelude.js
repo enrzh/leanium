@@ -372,8 +372,38 @@
   // The prototypes of interfaces. Their objects are not plain ones to
   // `structuredClone`.
   const platform = new Map();
+  // Their members as they were made: name -> an object with the same ones. A
+  // page may have put something else in their place, which may well call the
+  // function of another document to get here.
+  const originals = create(null);
+  // Whether there was another document of this origin when this one came.
+  let lends = false;
+  const { isPrototypeOf } = objectPrototype;
+  // A member that also works for an object of another document of this origin.
+  // Pages take functions that nobody has changed from an empty frame, and use
+  // them for their own objects. What is private in a class is so per document,
+  // so that one's own function has to do it.
+  const lent = (proto, name, key, d) => {
+    const pick = (self, part) => {
+      if (self === null || (typeof self !== 'object' && typeof self !== 'function') || apply(isPrototypeOf, proto, [self])) return d[part];
+      const kept = native.kinOf(0, self)?.originals[name];
+      return kept && getOwnPropertyDescriptor(kept, key)?.[part] || d[part];
+    };
+    if (typeof d.value === 'function') {
+      const { value } = getOwnPropertyDescriptor({ [key]() { return apply(pick(this, 'value'), this, arguments); } }, key);
+      defineProperty(value, 'length', { value: d.value.length });
+      return { value, enumerable: true };
+    }
+    if (d.get === undefined && d.set === undefined) return { enumerable: true };
+    const both = getOwnPropertyDescriptor({
+      get [key]() { return apply(pick(this, 'get'), this, []); },
+      set [key](v) { apply(pick(this, 'set'), this, [v]); },
+    }, key);
+    return { get: d.get && both.get, set: d.set && both.set, enumerable: true };
+  };
   const tag = (cls, name = cls.name) => {
     platform.set(cls.prototype, name);
+    const kept = originals[name] = create(null);
     // The members of a class are not enumerable by themselves, unlike those
     // of an interface.
     for (const target of each([cls.prototype, cls])) {
@@ -383,7 +413,9 @@
         if (key === 'constructor' || key === 'prototype' || key === 'length' && target === cls || key === 'name' && target === cls) continue;
         const d = getOwnPropertyDescriptor(target, key);
         if (d.enumerable || !d.configurable) continue;
-        defineProperty(target, key, { enumerable: true });
+        const ofObjects = target === cls.prototype;
+        if (ofObjects) defineProperty(kept, key, d);
+        defineProperty(target, key, ofObjects && lends ? lent(target, name, key, d) : { enumerable: true });
       }
     }
     defineProperty(cls.prototype, Symbol.toStringTag, { value: name, configurable: true });

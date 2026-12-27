@@ -1219,3 +1219,41 @@ fn a_page_with_frames_may_end_in_the_middle_of_a_collection() {
         assert_eq!(run(&mut js, &fill), "true");
     }
 }
+
+/// Pages take functions that no script has changed from an empty frame, and
+/// call them with their own objects.
+#[test]
+fn functions_of_a_frame_work_for_the_objects_of_the_page() {
+    let (mut js, id, _) = framed(HOME, "<p id=q>inside</p>");
+    run(
+        &mut js,
+        "var get = (o, k) => { for (; o; o = Object.getPrototypeOf(o)) { const d = Object.getOwnPropertyDescriptor(o, k); if (d) return d; } };
+         // The page's own functions lead to those of the frame, as in a wrapper.
+         History.prototype.replaceState = function () { return inner.history.replaceState.apply(this, arguments); };",
+    );
+    check(
+        &mut js,
+        &[
+            ("history.replaceState({ a: 1 }, '', '?y=1'); location.search + history.state.a + inner.location.search", "?y=11"),
+            ("inner.Storage.prototype.setItem.call(localStorage, 'k', 'v'); localStorage.getItem('k')", "v"),
+            ("get(inner.URL.prototype, 'href').get.call(new URL('http://a/b'))", "http://a/b"),
+            ("var u = new URL('http://a/'); get(inner.URL.prototype, 'hash').set.call(u, 'x'); u.href", "http://a/#x"),
+            ("inner.URLSearchParams.prototype.get.call(new URLSearchParams('a=1'), 'a')", "1"),
+            ("inner.Headers.prototype.get.call(new Headers({ a: 'b' }), 'a')", "b"),
+            ("inner.DOMTokenList.prototype.add.call(p.classList, 'z'); p.className", "z"),
+            ("inner.CSSStyleDeclaration.prototype.setProperty.call(p.style, 'color', 'red'); p.style.color", "red"),
+            ("var r = document.createRange(); inner.Range.prototype.selectNode.call(r, p); r.toString()", "outside"),
+            ("inner.MutationObserver.prototype.observe.call(new MutationObserver(() => {}), p, { childList: true })", "undefined"),
+            ("get(inner.AbortSignal.prototype, 'aborted').get.call(new AbortController().signal)", "false"),
+            ("inner.performance.mark.call(performance, 'm'); performance.getEntriesByName('m').length", "1"),
+            // They look like any other.
+            ("inner.History.prototype.go.name + inner.History.prototype.go.length + get(inner.History.prototype, 'state').get.name", "go1get state"),
+            // Their own objects as before, and nothing else.
+            ("new inner.URL('http://c/').href", "http://c/"),
+            ("try { inner.URL.prototype.toString.call({}) } catch (e) { 'no' }", "no"),
+            ("try { inner.URL.prototype.toString.call(Object.create(URL.prototype)) } catch (e) { 'no' }", "no"),
+            ("try { inner.URL.prototype.toString.call(null) } catch (e) { 'no' }", "no"),
+        ],
+    );
+    check_inside(&mut js, id, &[("history.replaceState(null, '', '?in'); location.search", "?in")]);
+}
