@@ -33,8 +33,10 @@ struct Piece {
     column: u32,
     /// Lower end of its row of columns, once placed.
     floor: f32,
-    /// A new column starts with it.
+    /// A new column starts with it,
     forced: bool,
+    /// and this much of its upper margin stays there.
+    lead: f32,
     /// It should stay with the one before.
     glued: bool,
     /// It goes across all columns.
@@ -80,6 +82,8 @@ struct Cutter {
     /// For the next piece.
     forced: bool,
     glued: bool,
+    /// The highest margin above it that vanishes in no other column, and where that ends.
+    lead: Option<(f32, f32)>,
 }
 
 impl Cutter {
@@ -88,6 +92,7 @@ impl Cutter {
             top,
             bottom,
             forced: std::mem::take(&mut self.forced),
+            lead: self.lead.take().map_or(0.0, |l| l.0),
             glued: std::mem::take(&mut self.glued) || together,
             ..Default::default()
         });
@@ -96,6 +101,19 @@ impl Cutter {
     fn between(&mut self, b: BreakBetween) {
         self.forced |= b == BreakBetween::Column;
         self.glued |= b == BreakBetween::Avoid;
+    }
+
+    /// A box with this margin begins at `y`. After a forced break it stays, together with
+    /// those of the first boxes in it, if nothing is between them.
+    fn margin(&mut self, y: f32, margin: f32) {
+        if !self.forced {
+            return;
+        }
+        match &mut self.lead {
+            Some((lead, at)) if (*at - y).abs() < 0.01 => *lead = lead.max(margin),
+            Some(_) => {}
+            None => self.lead = Some((margin.max(0.0), y)),
+        }
     }
 }
 
@@ -141,7 +159,8 @@ fn fill(pieces: &mut [Piece], from: f32, h: f32, step: f32, starts: &mut Vec<f32
                 }
             }
             column += 1;
-            (first, start, i) = (at, pieces[at].top, at);
+            let lead = if pieces[at].forced { pieces[at].lead } else { 0.0 };
+            (first, start, i) = (at, pieces[at].top - lead, at);
             starts.push(start);
         }
         let p = &mut pieces[i];
@@ -177,7 +196,7 @@ fn balance(
     let (mut tallest, mut top) = (0.0f32, from);
     for (i, p) in pieces.iter().enumerate() {
         if i > 0 && (!p.glued || p.forced) {
-            top = p.top;
+            top = p.top - if p.forced { p.lead } else { 0.0 };
         }
         if !p.slice {
             tallest = tallest.max(p.bottom - top);
@@ -473,6 +492,9 @@ impl Engine<'_> {
                     p.span = true;
                 }
                 continue;
+            }
+            if block && b.in_flow() && out.forced {
+                out.margin(y + b.y, self.margins(k, 0.0)[0]);
             }
             out.glued |= stay;
             stay = together;

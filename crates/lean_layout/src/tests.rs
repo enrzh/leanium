@@ -2147,6 +2147,19 @@ fn columns_break_where_told() {
     assert_eq!(p.rect("h").x, p.rect("n").x);
 }
 
+/// What a forced break leaves above a box, also if it is of the first one in that.
+#[test]
+fn a_margin_stays_after_a_column_break() {
+    for (inside, y) in [
+        ("<div class=h id=a style='break-before:column;margin-top:10px'>x</div>", 10.0),
+        ("<div style='break-before:column;margin-top:5px'><div class=h id=a style='margin-top:12px'>x</div></div>", 12.0),
+        ("<div class=h id=a style='break-before:column;margin-top:-5px'>x</div>", 0.0),
+    ] {
+        let p = page(&format!("{COLUMNS}<div class=c><div class=h>x</div>{inside}</div>"));
+        p.at("a", [100.0, y, 100.0, 30.0]);
+    }
+}
+
 #[test]
 fn column_fill_and_height() {
     let kids = "<div class=h>x</div><div id=b class=h>x</div><div id=c class=h>x</div>";
