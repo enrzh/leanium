@@ -1228,7 +1228,7 @@ fn bare_key(event: &winit::event::KeyEvent) -> Option<Key> {
 }
 
 /// What the key at this place writes on an American keyboard, if that is a letter or a digit.
-fn place_of(key: PhysicalKey) -> Option<char> {
+fn physical_key_char(key: PhysicalKey) -> Option<char> {
     let PhysicalKey::Code(code) = key else { return None };
     // `KeyA` and `Digit1`.
     let name = format!("{code:?}");
@@ -1385,7 +1385,7 @@ impl ApplicationHandler<Wake> for App {
                         // With Option it writes another space.
                         _ => (event.physical_key == PhysicalKey::Code(KeyCode::Space)).then(|| " ".to_owned()),
                     };
-                    b.name_key(bare, place_of(event.physical_key));
+                    b.name_key(bare, physical_key_char(event.physical_key));
                 }
                 match (key, event.state) {
                     (Some(k), ElementState::Pressed) if event.repeat || is_synthetic => keep = b.key_again(&k, self.mods, now),
