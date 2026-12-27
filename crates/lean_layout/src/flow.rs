@@ -393,6 +393,16 @@ impl Flow {
         }
     }
 
+    /// Where a line without height would be here, between the floats.
+    pub fn line_room(&self, l: f32, r: f32) -> (f32, f32) {
+        if self.floats.is_empty() {
+            return (l, r);
+        }
+        let (a, z) = self.floats.space(self.here(), 0.0);
+        let l = l.max(a);
+        (l, r.min(z).max(l))
+    }
+
     pub fn baseline(&mut self, y: f32) {
         self.first = self.first.or(Some(y));
         self.last = Some(y);
@@ -556,7 +566,11 @@ impl Engine<'_> {
                     true => around.text_align,
                     false => TextAlign::Start,
                 };
-                let x = crate::inline::alone(align, rtl, cx, cx + cw);
+                let (l, r) = match self.st(c).layout.from_line {
+                    true => fl.line_room(cx, cx + cw),
+                    false => (cx, cx + cw),
+                };
+                let x = crate::inline::alone(align, rtl, l, r);
                 let k = self.t.m(c);
                 (k.x, k.y) = (x - px, y);
             } else if b.has(FLOAT) {

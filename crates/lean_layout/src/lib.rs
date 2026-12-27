@@ -70,6 +70,9 @@ mod overflow;
 mod overflow_tests;
 mod paint;
 mod paint_box;
+mod pieces;
+#[cfg(test)]
+mod pieces_tests;
 mod places;
 #[cfg(test)]
 mod random;

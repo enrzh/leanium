@@ -316,13 +316,12 @@ impl Engine<'_> {
         let b = self.t.b(c);
         if b.kind == Kind::Inline {
             let (x, y) = self.t.offset_to(frame, self.t.frame_of(c));
-            // The padding box of it, as for blocks.
-            let e = self.edges(c, 0.0).border;
+            let r = self.inline_area(c);
             return Area {
-                x: b.x + e[3] - x,
-                y: b.y + e[0] - y,
-                w: (b.w - e[1] - e[3]).max(0.0),
-                h: (b.h - e[0] - e[2]).max(0.0),
+                x: r.x - x,
+                y: r.y - y,
+                w: r.width,
+                h: r.height,
                 rtl,
                 grid,
                 child,
@@ -420,8 +419,7 @@ impl Engine<'_> {
                 (NONE, Rect::new(0.0, 0.0, v.width, v.height))
             }
             _ if self.t.b(c).kind == Kind::Inline => {
-                let b = self.t.b(c);
-                (self.t.frame_of(c), Rect::new(b.x, b.y, b.w, b.h))
+                (self.t.frame_of(c), self.inline_area(c))
             }
             _ => {
                 let (b, e) = (self.t.b(c), self.edges(c, 0.0).border);

@@ -29,6 +29,27 @@ struct Cell {
     cols: u32,
 }
 
+impl Grid {
+    fn is_gone(&self, column: usize) -> bool {
+        self.gone.get(column).is_some_and(|w| *w >= 0.0)
+    }
+
+    /// How many columns have room and a gap.
+    fn shown(&self) -> usize {
+        let gone = self.gone.iter().filter(|w| **w >= 0.0).count();
+        self.columns.len() - gone.min(self.columns.len())
+    }
+
+    /// The width that a cell would have, if all of its columns are taken away.
+    fn natural(&self, c: &Cell) -> Option<f32> {
+        if self.gone.is_empty() {
+            return None;
+        }
+        let all = self.gone.get(c.col as usize..(c.col + c.cols) as usize)?;
+        (!all.is_empty() && all.iter().all(|w| *w >= 0.0)).then(|| all.iter().sum())
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Row {
     id: u32,
@@ -55,6 +76,9 @@ pub struct Grid {
     /// In row order.
     cells: PageVec<Cell>,
     columns: Vec<Column>,
+    /// The widths of the columns that `visibility: collapse` takes away, as
+    /// they would be; negative for all others. Empty if there are none.
+    gone: Vec<f32>,
     captions: Vec<u32>,
     /// Boxes of `<col>`, with their first column and span.
     cols: Vec<(u32, u32, u32)>,
@@ -284,12 +308,35 @@ impl Engine<'_> {
             }
             k.max = k.max.max(k.min);
         }
+        self.take_columns(&mut g);
         let g = Rc::new(g);
         if self.stopped {
             return g;
         }
         self.grids.insert(id, g.clone());
         g
+    }
+
+    /// Leaves columns with `visibility: collapse` without width.
+    fn take_columns(&self, g: &mut Grid) {
+        let Grid { columns, gone, cols, col_groups, .. } = g;
+        for &(c, at, span) in cols.iter().chain(col_groups.iter()) {
+            if self.st(c).text.visibility != Visibility::Collapse {
+                continue;
+            }
+            gone.resize(columns.len(), -1.0);
+            let end = (at.saturating_add(span) as usize).min(columns.len());
+            let all = columns.get_mut(at as usize..end).unwrap_or_default();
+            for (k, gone) in all.iter_mut().zip(gone.iter_mut().skip(at as usize)) {
+                if *gone < 0.0 {
+                    *gone = k.max;
+                    *k = Column {
+                        fixed: true,
+                        ..Column::default()
+                    };
+                }
+            }
+        }
     }
 
     fn is_fixed(&self, id: u32) -> bool {
@@ -338,7 +385,7 @@ impl Engine<'_> {
         let g = self.grid(id);
         let (e, gap, _) = self.frame(id);
         // A table without columns has no spacing either.
-        let gaps = match g.columns.len() {
+        let gaps = match g.shown() {
             0 => 0.0,
             n => gap * (n + 1) as f32,
         };
@@ -414,7 +461,10 @@ impl Engine<'_> {
         let g = self.grid(id);
         let (gx, gy) = self.spacing(id);
         let n = g.columns.len();
-        let gaps = if n == 0 { 0.0 } else { gx * (n + 1) as f32 };
+        let gaps = match g.shown() {
+            0 => 0.0,
+            n => gx * (n + 1) as f32,
+        };
         let inner = (w - e.x() - gaps).max(0.0);
         let mut widths = distribute(&g.columns, inner, self.is_fixed(id));
         if self.is_fixed(id) && self.collapses(id) {
@@ -423,9 +473,9 @@ impl Engine<'_> {
         // Left edge of every column, and one more.
         let mut xs = Vec::with_capacity(n + 1);
         let mut x = e.left() + gx;
-        for v in &widths {
+        for (i, v) in widths.iter().enumerate() {
             xs.push(x);
-            x += v + gx;
+            x += if g.is_gone(i) { 0.0 } else { v + gx };
         }
         xs.push(x);
         let rtl = self.st(id).text.direction == Direction::Rtl;
@@ -453,6 +503,7 @@ impl Engine<'_> {
                 let b = this.t.m(c);
                 (b.x, b.y) = (m[3], *y + m[0]);
                 *y += ch + m[0] + m[2];
+                this.offset_relative(c, Cb { w, h: None });
             }
         };
         caption(CaptionSide::Top, &mut y, self);
@@ -485,7 +536,8 @@ impl Engine<'_> {
         }
         let mut laid = Vec::with_capacity(g.cells.len());
         for c in &g.cells {
-            let cw = span_x(c).1;
+            let cw = g.natural(c).unwrap_or_else(|| span_x(c).1);
+            self.show(c.id);
             let l = self.layout_root(c.id, cw, None, Cb { w: cw, h: None }, full);
             let r = c.row as usize;
             // Cells without a line are not aligned with others.
@@ -631,6 +683,14 @@ impl Engine<'_> {
             let (x, cw) = span_x(c);
             let r = c.row as usize;
             let ch = (ys[r + c.rows as usize] - gy - ys[r]).max(0.0);
+            if g.natural(c).is_some() {
+                // It only counts for the height of its row.
+                self.hide(c.id);
+                self.set_size(c.id, 0.0, ch);
+                let b = self.t.m(c.id);
+                (b.x, b.y) = (x - row_x, 0.0);
+                continue;
+            }
             let dy = match self.st(c.id).layout.vertical_align {
                 VerticalAlign::Top => 0.0,
                 VerticalAlign::Middle => (ch - l.content) / 2.0,
@@ -657,8 +717,15 @@ impl Engine<'_> {
             (b.x, b.y) = (x - row_x, 0.0);
             self.offset_relative(c.id, Cb { w, h: None });
         }
+        let mut group = NONE;
         for r in &g.rows {
             self.offset_relative(r.id, Cb { w, h: None });
+            if r.group != group {
+                group = r.group;
+                if group != NONE {
+                    self.offset_relative(group, Cb { w, h: None });
+                }
+            }
         }
 
         let mut bottom = y + e.bottom();

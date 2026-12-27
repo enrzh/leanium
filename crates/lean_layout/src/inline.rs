@@ -1374,7 +1374,9 @@ impl Engine<'_> {
                             // Where the line would have it, were there more.
                             true => {
                                 let st = self.st(id);
-                                crate::inline::alone(align_last(st), st.text.direction == Direction::Rtl, cx, cx + cw)
+                                let rtl = st.text.direction == Direction::Rtl;
+                                let (l, r) = fl.line_room(cx, cx + cw);
+                                alone(align_last(st), rtl, l, r)
                             }
                             false => cx,
                         };
@@ -2553,7 +2555,8 @@ impl Engine<'_> {
             (k.w, k.h) = (right - k.x, bottom - k.y);
         }
         let st = self.st(e.id);
-        if !plain(st) {
+        // Those that hold absolutely positioned boxes are asked for their ends.
+        if !plain(st) || st.layout.position != Position::Static {
             let flags = if starts { 0 } else { NO_START } | if ends { 0 } else { NO_END };
             frags.push(Frag {
                 id: e.id,
