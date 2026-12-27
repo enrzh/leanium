@@ -125,7 +125,6 @@ fn config() -> str0m::RtcConfig {
         .enable_opus(true, false)
         .enable_vp8(true)
         .enable_h264(true)
-        .enable_vp9(true)
         .enable_bwe(Some(Bitrate::kbps(800)))
         // A voice cannot wait for what is lost: the browser puts packets in order itself.
         .set_reordering_size_audio(3)
@@ -565,7 +564,12 @@ impl Peer {
             Order::WantKey(mid) => {
                 let Some(mid) = self.mids.inner(&mid).map(Mid::from) else { return };
                 if let Some(mut writer) = self.rtc.writer(mid) {
-                    let _ = writer.request_keyframe(None, KeyframeRequestKind::Pli);
+                    if writer.request_keyframe(None, KeyframeRequestKind::Pli).is_err() {
+                        // It comes in several qualities.
+                        for s in self.received.iter().filter(|s| s.mid == mid && s.rid.is_some()) {
+                            let _ = writer.request_keyframe(s.rid, KeyframeRequestKind::Pli);
+                        }
+                    }
                 }
                 self.settle(true);
             }

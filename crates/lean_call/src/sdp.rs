@@ -1,6 +1,6 @@
 //! Session descriptions between script and `str0m`, which writes and reads them properly.
 //!
-//! What it does not do: it calls its media by random names of 16 letters and digits at most, it
+//! What it does not do: it calls its media by names of 16 letters and digits at most, it
 //! answers with the direction that the other side would like and not with the one that
 //! script wants, and it writes addresses of this machine down. Here lines are changed, one by one;
 //! what is not known stays as it is.
@@ -43,8 +43,13 @@ impl Mids {
         if let Some(known) = self.inner(outer) {
             return known.to_owned();
         }
-        self.made += 1;
-        let inner = format!("r{}", self.made);
+        // The name is in front of packets too, so it stays the same if it can.
+        let fits = (1..=16).contains(&outer.len()) && outer.bytes().all(|b| b.is_ascii_graphic()) && self.outer(outer).is_none();
+        let mut inner = outer.to_owned();
+        while !fits && (inner == outer || self.outer(&inner).is_some()) {
+            self.made += 1;
+            inner = format!("r{}", self.made);
+        }
         self.pairs.push((outer.to_owned(), inner.clone()));
         inner
     }
@@ -53,8 +58,8 @@ impl Mids {
         if let Some(known) = self.outer(inner) {
             return known.to_owned();
         }
-        // There are as many as media: one of the first numbers is free.
-        let outer = (0..=self.pairs.len()).map(|n| n.to_string()).find(|n| self.inner(n).is_none()).unwrap_or_default();
+        // They are random, so that no other one has the same.
+        let outer = inner.to_owned();
         self.pairs.push((outer.clone(), inner.to_owned()));
         outer
     }
@@ -255,11 +260,13 @@ mod tests {
     fn names_of_media_go_in_and_come_out_again() {
         let mut mids = Mids::default();
         let inner = mids.read(OFFER).unwrap();
-        assert!(inner.contains("a=group:BUNDLE r1 r2\r\n") && inner.contains("a=mid:r1\r\n") && !inner.contains("audio-1"));
+        assert!(inner.contains("a=group:BUNDLE audio-1 data\r\n") && inner.contains("a=mid:audio-1\r\n"));
         assert_eq!(mids.write(&inner), OFFER);
-        // One of ours gets the first free number.
-        assert_eq!(mids.write("a=mid:Xy7\r\n"), "a=mid:0\r\n");
-        assert_eq!((mids.inner("0"), mids.outer("Xy7"), mids.inner("7")), (Some("Xy7"), Some("0"), None));
+        assert_eq!((mids.inner("data"), mids.outer("data"), mids.inner("7")), (Some("data"), Some("data"), None));
+        // What `str0m` cannot name gets another name there.
+        let long = "a=mid:a-name-of-more-than-16-letters\r\n";
+        assert_eq!(mids.read(long).unwrap(), "a=mid:r1\r\n");
+        assert_eq!(mids.write("a=mid:r1\r\n"), long);
         assert!(Mids::default().read(&"a=mid:1\n".repeat(MAX_LINES + 1)).is_none());
     }
 

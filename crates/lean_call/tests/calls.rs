@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lean_call::client::{Call, Calls};
-use lean_call::words::{Channel, News, Order, State};
+use lean_call::words::{Channel, Codec, Frame, Kind, Line, News, Order, State};
 
 struct Side {
     // Before the process: it ends with the last connection.
@@ -68,19 +68,30 @@ fn chat(number: u32) -> Channel {
 }
 
 fn connected(shown: bool) -> (Side, Side) {
+    with_lines(shown, Vec::new())
+}
+
+fn with_lines(shown: bool, lines: Vec<Line>) -> (Side, Side) {
+    let has_lines = !lines.is_empty();
     let (mut a, mut b) = (side(shown), side(shown));
     a.call.send(Order::Channel(chat(2)));
-    a.call.send(Order::Offer { restart: false, data: true, lines: Vec::new() });
+    a.call.send(Order::Offer { restart: false, data: true, lines });
     let offer = a.text();
-    assert!(offer.contains("m=application") && offer.contains("a=mid:0\r\n") && !offer.contains("candidate:"), "{offer}");
+    assert!(offer.contains("m=application") && offer.contains("a=mid:") && !offer.contains("candidate:"), "{offer}");
     b.call.send(Order::Remote { is_offer: true, text: offer });
     let told = b.until("what was read", |n| match n {
         News::Told(all) => Some(all.clone()),
         News::Failed(why) => panic!("{why}"),
         _ => None,
     });
-    assert_eq!((told.len(), told[0].kind.as_str(), told[0].mid.as_str()), (1, "application", "0"));
-    b.call.send(Order::Answer(Vec::new()));
+    if !has_lines {
+        assert_eq!((told.len(), told[0].kind.as_str()), (1, "application"));
+    }
+    let back = told.iter().filter(|t| t.kind != "application").map(|t| {
+        let kind = if t.kind == "video" { Kind::Video } else { Kind::Audio };
+        Line { mid: t.mid.clone(), kind, sends: false, receives: true, stream: String::new(), track: String::new(), layers: Vec::new() }
+    });
+    b.call.send(Order::Answer(back.collect()));
     let answer = b.text();
     a.call.send(Order::Remote { is_offer: false, text: answer });
     let (to_b, to_a) = (a.ways(), b.ways());
@@ -134,6 +145,40 @@ fn two_pages_send_each_other_messages() {
     a.call.send(Order::Stats);
     let stats = a.until("numbers", |n| if let News::Stats(s) = n { Some(s.clone()) } else { None });
     assert!(stats.starts_with('{') && !stats.contains("127.0.0.1"), "{stats}");
+}
+
+/// Pictures of a camera, in one quality and in two.
+#[test]
+fn frames_arrive_whole() {
+    for layers in [vec![], vec!["l".to_owned(), "h".to_owned()]] {
+        let line = Line { mid: String::new(), kind: Kind::Video, sends: true, receives: false, stream: "s".into(), track: "t".into(), layers: layers.clone() };
+        let (a, mut b) = with_lines(true, vec![line]);
+        let names = if layers.is_empty() { vec![String::new()] } else { layers };
+        let mid = |side: &Side| side.kept.iter().find_map(|n| if let News::Told(all) = n { all.iter().find(|t| t.kind == "video").map(|t| t.mid.clone()) } else { None });
+        let mid = mid(&a).expect("a medium");
+        // A picture that needs no other one, cut into several packets.
+        let mut bytes = vec![0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 1, 0, 0, 0, 1, 0x68, 1, 2, 3, 0, 0, 0, 1, 0x65];
+        bytes.extend((0..5000u32).map(|i| (i % 250) as u8 + 1));
+        let mut left = names.clone();
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut time = 0;
+        while !left.is_empty() {
+            assert!(Instant::now() < end, "nothing of {left:?}");
+            for name in &names {
+                a.call.send(Order::Frame(Frame { mid: mid.clone(), layer: name.clone(), codec: Codec::H264, time, follows: true, bytes: bytes.clone() }));
+            }
+            time += 3000;
+            std::thread::sleep(Duration::from_millis(33));
+            for news in b.news.try_iter() {
+                if let News::Frame(f) = news {
+                    assert!(f.codec == Codec::H264 && f.bytes.ends_with(&bytes[22..]), "{} bytes", f.bytes.len());
+                    left.retain(|n| *n != f.layer);
+                }
+            }
+        }
+        b.call.send(Order::Stats);
+        assert!(b.until("numbers", |n| if let News::Stats(s) = n { Some(s.clone()) } else { None }).starts_with('{'));
+    }
 }
 
 #[test]
