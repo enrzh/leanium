@@ -352,7 +352,11 @@ pub(crate) fn find(doc: &Document, styles: &StyleMap, base: &Url, cx: &StyleCont
         if left.is_empty() {
             return;
         }
-        for style in [style, styles.before(node), styles.after(node)].into_iter().flatten() {
+        for style in [style, styles.before(node), styles.after(node)]
+            .into_iter()
+            .chain(styles.control_parts(node))
+            .flatten()
+        {
             if left.remove(&Rc::as_ptr(style)) {
                 let urls = style_urls(style).filter_map(|u| resolve_url(Some(base), u));
                 found.styles.extend(urls.map(|u| SubresourceRequest::new(u, Destination::Image)));
@@ -724,9 +728,9 @@ mod tests {
 
     #[test]
     fn all_kinds_of_pictures_are_found() {
-        let html = "<!doctype html><style>.m{mask-image:url(m.svg)} li{list-style-image:url(l.png)} .c::before{content:url(c.png)}\
+        let html = "<!doctype html><style>::-webkit-slider-thumb{background:url(knob.png)} .m{mask-image:url(m.svg)} li{list-style-image:url(l.png)} .c::before{content:url(c.png)}\
              .s{background-image:image-set('s.png' 1x,'s2.png' 2x)} .gone{background-image:url(gone.png)} .no{display:none}</style>\
-             <video poster=v.png></video><input type=image src=i.png><object data=o.svg></object><object data=o.pdf></object>\
+             <input type=range><video poster=v.png></video><input type=image src=i.png><object data=o.svg></object><object data=o.pdf></object>\
              <embed src=e type=image/png><embed src=f.swf><img src=a.png loading=lazy><img srcset='w.png 2x'>\
              <ul><li class=m></ul><p class=c></p><p class=s></p><div class='gone no'><img src=x.png></div>";
         let doc = lean_dom::parse_html(html.as_bytes(), None);
@@ -741,7 +745,7 @@ mod tests {
         assert_eq!(found.elements[2].request.as_ref().unwrap().destination, Destination::Object);
         let mut styles: Vec<_> = found.styles.iter().map(name).collect();
         styles.sort();
-        assert_eq!(styles, ["c.png", "l.png", "m.svg", "s.png"]);
+        assert_eq!(styles, ["c.png", "knob.png", "l.png", "m.svg", "s.png"]);
     }
 
     #[test]

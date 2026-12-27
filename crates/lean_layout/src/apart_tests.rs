@@ -174,8 +174,11 @@ fn apart(html: &str, ids: &[&str]) -> Vec<bool> {
 fn what_can_be_apart() {
     let one = |html: &str| apart(html, &["a"])[0];
     assert!(one("<div class=m id=a>x</div><div>below</div>"));
+    assert!(one(
+        "<div class=m id=a style='backface-visibility:hidden;transform:translateX(2px)'>x</div>"
+    ));
     assert!(!one(
-        "<div class=m id=a style='backface-visibility:hidden'>x</div>"
+        "<div class=m id=a style='backface-visibility:hidden;transform:rotateY(30deg)'>x</div>"
     ));
     assert!(!one(
         "<div class=m id=a style='transform-style:preserve-3d'>x</div>"

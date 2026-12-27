@@ -6,9 +6,6 @@ use lean_dom::{atoms as a, Document, NodeId};
 use super::super::forms;
 use super::super::{connected, Key, Mods, PageSession};
 
-/// Half of the knob of a slider, as `lean_layout` draws it (CSS px).
-const KNOB: f32 = 8.0;
-
 /// A slider that the pointer moves.
 pub(super) struct Sliding {
     node: NodeId,
@@ -157,7 +154,12 @@ impl PageSession<'_> {
         }
         let (Some((scale, _)), Some((r, fixed))) = (self.slider(node), self.rect_of(node)) else { return true };
         let scroll = if fixed { 0.0 } else { self.scroll().0 };
-        let part = (self.input.point.0 + scroll - r.x - KNOB) / (r.width - 2.0 * KNOB).max(1.0);
+        let width = {
+            let view = self.view.borrow();
+            let thumb = view.styles.as_ref().and_then(|s| s.control_parts(node)[1]);
+            lean_layout::slider_thumb_width(thumb.map(|s| &**s), r.width)
+        };
+        let part = (self.input.point.0 + scroll - r.x - width / 2.0) / (r.width - width).max(1.0);
         let part = f64::from(part.clamp(0.0, 1.0));
         self.slide(node, scale.least * (1.0 - part) + scale.most * part);
         true

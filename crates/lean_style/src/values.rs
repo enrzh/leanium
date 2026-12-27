@@ -76,6 +76,44 @@ impl Field for ThinStr {
     }
 }
 
+/// The chosen list marker URL and its pixel density, shared by descendants.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListImage(Rc<MarkerImage>);
+
+#[derive(Debug, PartialEq)]
+struct MarkerImage {
+    url: Rc<str>,
+    density: f32,
+}
+
+impl ListImage {
+    pub(crate) fn new(url: Rc<str>, density: f32) -> Self {
+        Self(Rc::new(MarkerImage { url, density }))
+    }
+
+    /// Image pixels per CSS pixel.
+    pub fn density(&self) -> f32 {
+        self.0.density
+    }
+}
+
+impl std::ops::Deref for ListImage {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0.url
+    }
+}
+
+impl Field for ListImage {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        self.0.url.feed(h);
+        self.density().feed(h);
+    }
+    fn heap(&self) -> usize {
+        self.0.url.heap() + 16 + size_of::<MarkerImage>()
+    }
+}
+
 impl Field for Rc<Box<str>> {
     fn feed<H: Hasher>(&self, h: &mut H) {
         self.hash(h)

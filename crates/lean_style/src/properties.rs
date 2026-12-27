@@ -246,7 +246,7 @@ longhands! {
         /// Marker position.
         "list-style-position" list_style_position: ListStylePosition = ListStylePosition::Outside, ListStylePosition, p::list_style_position;
         /// Marker image URL.
-        "list-style-image" list_style_image: Option<ThinStr> = None, ListStyleImage, p::list_image;
+        "list-style-image" list_style_image: Option<ListImage> = None, ListStyleImage, p::list_image;
         /// Table border model.
         "border-collapse" border_collapse: BorderCollapse = BorderCollapse::Separate, BorderCollapse, p::border_collapse;
         /// Gaps between table cells in the separate model.
