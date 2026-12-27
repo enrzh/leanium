@@ -37,17 +37,19 @@ fn picture((width, height): (u32, u32), count: u32) -> Picture {
 
 impl Device {
     pub fn start(wish: &Wish, tell: Tell) -> Result<Device, Fault> {
-        let own = if wish.kind == Kind::Camera { CAMERA } else { MICROPHONE };
-        if wish.device.as_ref().is_some_and(|d| d != own) {
+        let own = if wish.kind == Kind::Microphone { MICROPHONE } else { CAMERA };
+        if wish.kind != Kind::Screen && wish.device.as_ref().is_some_and(|d| d != own) {
             return Err(Fault::Missing);
         }
         let over = Arc::<AtomicBool>::default();
         let (ends, kind) = (over.clone(), wish.kind);
-        let size = (wish.size.0.clamp(16, 1920), wish.size.1.clamp(16, 1080));
+        // A screen that nobody wants smaller.
+        let whole = if kind == Kind::Screen && (wish.size.0 == 0 || wish.size.1 == 0) { (800, 500) } else { wish.size };
+        let size = (whole.0.clamp(16, 1920), whole.1.clamp(16, 1080));
         let run = move || {
             let (begun, mut count) = (Instant::now(), 0u32);
             while !ends.load(Ordering::Acquire) {
-                let each = if kind == Kind::Camera {
+                let each = if kind != Kind::Microphone {
                     tell.tell(Caught::Picture(Arc::new(picture(size, count))));
                     PICTURE
                 } else {

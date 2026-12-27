@@ -1,4 +1,4 @@
-//! Cameras and microphones, and whose they are. As with [`sound`](crate::sound), what is on belongs to
+//! Cameras, microphones and what is shared of the screen, and whose they are. As with [`sound`](crate::sound), what is on belongs to
 //! the job of the thread that has turned it on (see [`current_job`]), and so to a page: the browser
 //! knows which page sees or hears the user by what runs here, not by what the page says.
 //!
@@ -22,6 +22,8 @@ mod camera;
 mod line;
 mod made_up;
 #[cfg(target_os = "macos")]
+mod screen;
+#[cfg(target_os = "macos")]
 mod voice;
 
 pub use line::Line;
@@ -35,6 +37,8 @@ const MAX_OF_ALL: usize = 64;
 const WAITING: usize = 32;
 /// A device that says nothing for so long is gone.
 const SILENCE: Duration = Duration::from_secs(8);
+/// A screen often stands still: its last picture is given again after so long, for those who came later.
+const STILL: Duration = Duration::from_secs(1);
 
 /// What is turned on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +47,8 @@ pub enum Kind {
     Camera,
     /// Sound of a microphone.
     Microphone,
+    /// What the user chooses of the screen, each time anew: a [`Wish::device`] is only a name for it.
+    Screen,
 }
 
 /// One that can be turned on.
@@ -112,18 +118,21 @@ pub struct Live {
     pub camera: bool,
     /// A microphone.
     pub microphone: bool,
+    /// Something of the screen. Allowed for one time.
+    pub screen: bool,
 }
 
 impl Live {
     /// Whether anything is.
     pub fn any(self) -> bool {
-        self.camera || self.microphone
+        self.camera || self.microphone || self.screen
     }
 
     fn add(&mut self, kind: Kind) {
         match kind {
             Kind::Camera => self.camera = true,
             Kind::Microphone => self.microphone = true,
+            Kind::Screen => self.screen = true,
         }
     }
 
@@ -131,6 +140,7 @@ impl Live {
         match kind {
             Kind::Camera => self.camera,
             Kind::Microphone => self.microphone,
+            Kind::Screen => self.screen,
         }
     }
 }
@@ -153,6 +163,13 @@ impl Tell {
     fn tell(&self, piece: Caught) {
         // Whoever is too slow loses some.
         let _ = self.0.try_send(Word::Piece(piece));
+    }
+
+    /// Nothing more comes.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn end(&self) {
+        // Its thread empties the queue until it has gone.
+        let _ = self.0.send(Word::Piece(Caught::Ended));
     }
 }
 
@@ -252,6 +269,7 @@ pub fn allow(job: u64, what: Live) {
     let allowed = state.allowed.entry(job).or_default();
     allowed.camera |= what.camera;
     allowed.microphone |= what.microphone;
+    allowed.screen |= what.screen;
 }
 
 /// What a job may turn on.
@@ -347,8 +365,12 @@ pub fn open(wish: &Wish, ear: Ear) -> Result<Running, Fault> {
     let number = entry.number;
     let (hub, words) = {
         let mut state = lock(&STATE);
-        if !state.allowed.get(&job).is_some_and(|a| a.has(wish.kind)) {
-            return Err(Fault::Denied);
+        // More of what a job sees already needs no other answer.
+        let has = wish.kind == Kind::Screen
+            && state.hubs.iter().any(|h| (h.wish.kind, &h.wish.device) == (wish.kind, &wish.device) && lock(&h.entries).iter().any(|e| e.job == job));
+        if !has {
+            let Some(allowed) = state.allowed.get_mut(&job).filter(|a| a.has(wish.kind)) else { return Err(Fault::Denied) };
+            allowed.screen &= wish.kind != Kind::Screen;
         }
         let counts: Vec<usize> = state.hubs.iter().map(|h| lock(&h.entries).iter().filter(|e| e.job == job).count()).collect();
         let all: usize = state.hubs.iter().map(|h| lock(&h.entries).len()).sum();
@@ -356,7 +378,7 @@ pub fn open(wish: &Wish, ear: Ear) -> Result<Running, Fault> {
             return Err(Fault::Busy);
         }
         let same = |h: &&Arc<Hub>| {
-            (h.wish.kind, &h.wish.device) == (wish.kind, &wish.device) && (wish.kind == Kind::Camera || h.wish.clean == wish.clean)
+            (h.wish.kind, &h.wish.device) == (wish.kind, &wish.device) && (wish.kind != Kind::Microphone || h.wish.clean == wish.clean)
         };
         match state.hubs.iter().find(same).cloned() {
             Some(hub) => {
@@ -398,11 +420,11 @@ pub fn open(wish: &Wish, ear: Ear) -> Result<Running, Fault> {
 
 /// The thread of a device: it turns it on, hands on what comes, and turns it off.
 fn run(hub: &Arc<Hub>, words: &Receiver<Word>) {
-    let machine = may(hub.wish.kind).and_then(|()| {
+    let machine = may(hub).and_then(|chosen| {
         // The sign is there before the device is on.
         hub.lit.store(true, Ordering::Release);
         changed();
-        if hub.stop.load(Ordering::Acquire) { Err(Fault::Denied) } else { Machine::start(&hub.wish, Tell(hub.words.clone())) }
+        if hub.stop.load(Ordering::Acquire) { Err(Fault::Denied) } else { Machine::start(&hub.wish, chosen, Tell(hub.words.clone())) }
     });
     hub.set(match &machine {
         Ok(_) => Start::On,
@@ -410,11 +432,17 @@ fn run(hub: &Arc<Hub>, words: &Receiver<Word>) {
     });
     if machine.is_ok() {
         line::settle();
+        let is_screen = hub.wish.kind == Kind::Screen;
+        let mut last: Option<Caught> = None;
         while !hub.stop.load(Ordering::Acquire) {
-            match words.recv_timeout(SILENCE) {
-                Ok(Word::Piece(piece)) => hub.deliver(&piece),
+            match words.recv_timeout(if is_screen { STILL } else { SILENCE }) {
                 Ok(Word::Stop) => break,
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                Err(RecvTimeoutError::Timeout) if is_screen => last.iter().for_each(|piece| hub.deliver(piece)),
+                Ok(Word::Piece(piece)) if !matches!(piece, Caught::Ended) => {
+                    hub.deliver(&piece);
+                    last = is_screen.then_some(piece);
+                }
+                Ok(Word::Piece(_)) | Err(_) => {
                     let gone: Vec<(u64, Arc<Ear>)> = lock(&hub.entries).iter().map(|e| (e.number, e.ear.clone())).collect();
                     for (number, ear) in gone {
                         leave(hub, number);
@@ -439,16 +467,26 @@ fn run(hub: &Arc<Hub>, words: &Receiver<Word>) {
     changed();
 }
 
-/// Whether the system lets this program have such a device. Asks the user the first time.
-fn may(kind: Kind) -> Result<(), Fault> {
+/// What the user has chosen of the screen.
+#[cfg(target_os = "macos")]
+type Chosen = Option<screen::Filter>;
+#[cfg(not(target_os = "macos"))]
+type Chosen = ();
+
+/// Whether the system lets this program have such a device. Asks the user the first time, and what of the
+/// screen he wants to share each time.
+fn may(hub: &Hub) -> Result<Chosen, Fault> {
     if is_made_up() {
-        return Ok(());
+        return Ok(Chosen::default());
     }
     #[cfg(target_os = "macos")]
-    return camera::may(kind);
+    return match hub.wish.kind {
+        Kind::Screen => screen::choose(&hub.stop).map(Some),
+        kind => camera::may(kind).map(|()| None),
+    };
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = kind;
+        let _ = hub;
         Err(Fault::Missing)
     }
 }
@@ -461,10 +499,12 @@ enum Machine {
     Camera(camera::Camera),
     #[cfg(target_os = "macos")]
     Voice(voice::Unit),
+    #[cfg(target_os = "macos")]
+    Screen(screen::Screen),
 }
 
 impl Machine {
-    fn start(wish: &Wish, tell: Tell) -> Result<Machine, Fault> {
+    fn start(wish: &Wish, chosen: Chosen, tell: Tell) -> Result<Machine, Fault> {
         if is_made_up() {
             return made_up::Device::start(wish, tell).map(Machine::MadeUp);
         }
@@ -472,10 +512,11 @@ impl Machine {
         return match wish.kind {
             Kind::Camera => camera::Camera::start(wish, tell).map(Machine::Camera),
             Kind::Microphone => voice::Unit::start(wish, tell).map(Machine::Voice),
+            Kind::Screen => screen::Screen::start(wish, &chosen.ok_or(Fault::Denied)?, tell).map(Machine::Screen),
         };
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = tell;
+            let _ = (chosen, tell);
             Err(Fault::Missing)
         }
     }
@@ -532,5 +573,16 @@ mod tests {
         assert!(off() && !allowed(JOB).any());
         drop(sound);
         assert!(open(&wish(Kind::Microphone), Box::new(|_| {})).is_err());
+        // The screen is for one time, but for more of the same.
+        allow(JOB, Live { screen: true, ..Live::default() });
+        let named = |name: &str| Wish { device: Some(name.into()), size: (0, 0), ..wish(Kind::Screen) };
+        let first = open(&named("1"), Box::new(|_| {})).unwrap();
+        assert_eq!(open(&named("2"), Box::new(|_| {})).err(), Some(Fault::Denied));
+        let same = open(&named("1"), Box::new(|_| {})).unwrap();
+        drop(first);
+        assert!(live(JOB).screen);
+        drop(same);
+        assert!(off());
+        assert_eq!(open(&named("1"), Box::new(|_| {})).err(), Some(Fault::Denied));
     }
 }

@@ -89,7 +89,7 @@ fn text(string: Option<Retained<AnyObject>>) -> String {
 /// `AVMediaTypeVideo` and `AVMediaTypeAudio`.
 fn media(kind: Kind) -> &'static str {
     match kind {
-        Kind::Camera => "vide",
+        Kind::Camera | Kind::Screen => "vide",
         Kind::Microphone => "soun",
     }
 }
@@ -98,7 +98,7 @@ fn media(kind: Kind) -> &'static str {
 /// not ask: it ends the program.
 fn is_explained(kind: Kind) -> bool {
     let key = CFString::from_str(match kind {
-        Kind::Camera => "NSCameraUsageDescription",
+        Kind::Camera | Kind::Screen => "NSCameraUsageDescription",
         Kind::Microphone => "NSMicrophoneUsageDescription",
     });
     let Some(class) = AnyClass::get(c"NSBundle") else { return false };
@@ -176,12 +176,17 @@ static TELLS: Mutex<BTreeMap<usize, Tell>> = Mutex::new(BTreeMap::new());
 /// `captureOutput:didOutputSampleBuffer:fromConnection:`
 extern "C-unwind" fn caught(this: *mut AnyObject, _: Sel, _: *mut AnyObject, sample: *mut c_void, _: *mut AnyObject) {
     let Some(tell) = lock(&TELLS).get(&(this as usize)).cloned() else { return };
-    if let Some(picture) = api().and_then(|api| read(api, sample)) {
+    if let Some(picture) = picture_of(sample) {
         tell.tell(Caught::Picture(Arc::new(picture)));
     }
 }
 
-/// The picture of a `CMSampleBuffer`.
+/// The picture of a `CMSampleBuffer`, if there is one in it.
+pub(super) fn picture_of(sample: *mut c_void) -> Option<Picture> {
+    api().and_then(|api| read(api, sample))
+}
+
+/// The same.
 fn read(api: &Api, sample: *mut c_void) -> Option<Picture> {
     if sample.is_null() {
         return None;
