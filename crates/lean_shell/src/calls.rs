@@ -86,8 +86,10 @@ impl CallHost for Calls {
         }
         let ear = Arc::new(ear);
         let hears = ear.clone();
-        // Script sees no address of this machine: no page has a camera or a microphone yet.
-        let call = self.net.open(relayed, false, Arc::new(move |news| {
+        // Script sees the addresses of this machine only if the user lets it hear or see him: calls
+        // in one network need them then, and it knows more of him anyway.
+        let shown = lean_sys::capture::allowed(lean_sys::current_job()).any();
+        let call = self.net.open(relayed, shown, Arc::new(move |news| {
             if is_for_script(&news) {
                 hears(given(news.word()));
             }
