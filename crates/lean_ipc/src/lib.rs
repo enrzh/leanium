@@ -28,6 +28,7 @@
 //! - [`cast`]: their `BroadcastChannel`s.
 //! - [`devices`]: its decoders and loudspeakers.
 //! - [`media`]: files and pictures for the decoders of the system.
+//! - [`studio`]: its cameras, microphones and video calls.
 //! - [`call`]: video calls, for the process that has their network.
 //! - [`gl`]: WebGL, for the process that has the graphics processor.
 //! - [`helper`]: starts and ends the process.
@@ -68,6 +69,7 @@ pub mod serve;
 pub mod socket;
 pub mod stage;
 pub mod still;
+pub mod studio;
 pub mod turn;
 pub mod store;
 pub mod table;

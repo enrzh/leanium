@@ -46,6 +46,7 @@ use crate::images::{self, body_of, font_job, Asset, Tried};
 use crate::incremental::Look;
 use crate::media::MediaOrder;
 use crate::calls::Calls;
+use crate::tracks::Tracks;
 use crate::web_audio::{Tap, WebAudio};
 use crate::mse::Stock;
 use crate::page::ResourceError;
@@ -225,6 +226,7 @@ pub(crate) struct Services {
     pub media: Vec<MediaOrder>,
     pub web_audio: Arc<WebAudio>,
     pub calls: Arc<Calls>,
+    pub tracks: Arc<Tracks>,
     /// What it feeds those of a `MediaSource` with.
     pub stocks: HashMap<MediaId, Arc<Stock>>,
     /// Scripts that workers need.
@@ -609,6 +611,7 @@ impl Services {
             media: Vec::new(),
             web_audio: Arc::default(),
             calls: Arc::default(),
+            tracks: Arc::default(),
             stocks: HashMap::new(),
             worker_scripts: Vec::new(),
             worker_pages: HashMap::new(),
@@ -1423,6 +1426,11 @@ impl JsHost for ShellHost {
     fn media_open(&mut self, view: &DomView, request: MediaRequest) -> bool {
         let film = view.document.tag(request.element) == Some(lean_dom::atoms::VIDEO);
         let services = &mut *self.services.borrow_mut();
+        if request.live {
+            let live = services.tracks.player(request.id);
+            services.media.push(MediaOrder::Live(request, film, live));
+            return true;
+        }
         let stock = request.feeds.then(Arc::<Stock>::default);
         if let Some(stock) = &stock {
             if services.stocks.len() >= MAX_STOCKS {
@@ -1475,6 +1483,7 @@ impl JsHost for ShellHost {
     fn media_close(&mut self, id: MediaId) {
         let services = &mut *self.services.borrow_mut();
         services.stocks.remove(&id);
+        services.tracks.close(id);
         services.media.push(MediaOrder::Close(id));
     }
 
@@ -1482,8 +1491,22 @@ impl JsHost for ShellHost {
         Some(self.services.borrow().web_audio.clone())
     }
 
+    fn track_host(&mut self) -> Option<Arc<dyn lean_js::TrackHost>> {
+        let services = self.services.borrow();
+        if crate::far::line().is_some() {
+            return crate::far::studio::host(&services.tracks, &services.calls, &services.page.security).map(|host| host as Arc<dyn lean_js::TrackHost>);
+        }
+        services.tracks.settle(&services.page.security.origin().to_string());
+        Some(services.tracks.clone())
+    }
+
     fn call_host(&mut self) -> Option<Arc<dyn lean_js::CallHost>> {
-        Some(self.services.borrow().calls.clone())
+        let services = self.services.borrow();
+        if crate::far::line().is_some() {
+            return crate::far::studio::host(&services.tracks, &services.calls, &services.page.security).map(|host| host as Arc<dyn lean_js::CallHost>);
+        }
+        services.tracks.settle(&services.page.security.origin().to_string());
+        Some(Arc::new(crate::calls::Host { calls: services.calls.clone(), tracks: services.tracks.clone() }))
     }
 
     fn media_tap(&mut self, id: MediaId) -> Option<Arc<dyn lean_js::AudioTap>> {

@@ -25,19 +25,26 @@ pub(crate) enum Kind {
     Clipboard,
     Notifications,
     Place,
+    Camera,
+    Microphone,
+    /// One question; the answer is kept for each of them.
+    CameraAndMicrophone,
     /// To change a file or a folder that he has chosen. The answer is not kept.
     Files,
 }
 
 impl Kind {
     /// Those whose answers are kept.
-    const ALL: [Kind; 3] = [Kind::Clipboard, Kind::Notifications, Kind::Place];
+    const ALL: [Kind; 5] = [Kind::Clipboard, Kind::Notifications, Kind::Place, Kind::Camera, Kind::Microphone];
 
     fn name(self) -> &'static str {
         match self {
             Kind::Clipboard => "clipboard",
             Kind::Notifications => "notifications",
             Kind::Place => "location",
+            Kind::Camera => "camera",
+            Kind::Microphone => "microphone",
+            Kind::CameraAndMicrophone => "camera and microphone",
             Kind::Files => "files",
         }
     }
@@ -52,6 +59,9 @@ impl Kind {
             Kind::Clipboard => " wants to read the clipboard",
             Kind::Notifications => " wants to show notifications",
             Kind::Place => " wants to know where you are",
+            Kind::Camera => " wants to use your camera",
+            Kind::Microphone => " wants to use your microphone",
+            Kind::CameraAndMicrophone => " wants to use your camera and microphone",
             Kind::Files => " wants to change",
         }
     }
@@ -62,6 +72,9 @@ impl Kind {
             Kind::Clipboard => ": read clipboard?",
             Kind::Notifications => ": notifications?",
             Kind::Place => ": your location?",
+            Kind::Camera => ": camera?",
+            Kind::Microphone => ": microphone?",
+            Kind::CameraAndMicrophone => ": camera and microphone?",
             Kind::Files => ": change file?",
         }
     }
@@ -227,7 +240,7 @@ mod tests {
         }
         assert_eq!((p.0.len(), p.of("https://h1.test", Kind::Clipboard)), (MAX_ANSWERS, Permission::Ask));
         assert_eq!(Permissions::parse(&p.to_bytes()), p);
-        let odd = format!("{HEAD}\nallow clipboard null\nallow camera https://a.test\nmaybe clipboard https://a.test\nallow clipboard https://a.test/x\nallow\nblock clipboard https://a.test\n");
+        let odd = format!("{HEAD}\nallow clipboard null\nallow scent https://a.test\nmaybe clipboard https://a.test\nallow clipboard https://a.test/x\nallow\nblock clipboard https://a.test\n");
         assert_eq!(Permissions::parse(odd.as_bytes()).0, [("https://a.test".to_owned(), Kind::Clipboard, false)]);
         assert_eq!(Permissions::parse(b"else\nallow clipboard https://a.test\n"), Permissions::default());
     }

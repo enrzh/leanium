@@ -44,11 +44,20 @@ pub enum Codec {
 
 const CODECS: [Codec; 4] = [Codec::Opus, Codec::Vp8, Codec::H264, Codec::Vp9];
 
+/// How a server is reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// By UDP, at this address.
+    Udp(SocketAddr),
+    /// By a connection of the browser with this number, see [`Order::Stream`].
+    Stream(u32),
+}
+
 /// A server that says how this machine looks from outside, or passes packets on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Server {
     /// Where it is.
-    pub at: SocketAddr,
+    pub at: Reach,
     /// With name and password it is one that passes on (TURN).
     pub login: Option<(String, String)>,
 }
@@ -169,6 +178,10 @@ pub enum Order {
     Rate(u32),
     /// Say how it goes. Answered by [`News::Stats`].
     Stats,
+    /// Bytes from a server that is reached by a stream.
+    Stream(u32, Vec<u8>),
+    /// That is over, or never was.
+    StreamOver(u32),
     /// The end.
     Close,
 }
@@ -251,6 +264,8 @@ pub enum News {
     Name(String, SocketAddr),
     /// The process is gone. Only from the browser.
     Lost,
+    /// A packet for a server that is reached by a stream. Only for the browser.
+    Stream(u32, Vec<u8>),
 }
 
 /// Takes a word apart, in order.
@@ -345,6 +360,10 @@ impl Parts {
         ((last || !bytes.is_empty()) && bytes.len() <= MAX_PART).then_some((channel, binary, last, bytes))
     }
 
+    fn stream(&mut self) -> Option<Vec<u8>> {
+        Some(std::mem::take(&mut self.bytes)).filter(|b| !b.is_empty() && b.len() <= MAX_PART)
+    }
+
     fn frame(&mut self) -> Option<Frame> {
         let codec = *CODECS.get(self.small()? as usize)?;
         let (time, follows) = (self.numbers.next()?, self.flag()?);
@@ -418,7 +437,7 @@ impl Order {
             1 => Order::Open { relayed: p.flag()?, shown: p.flag()? },
             2 => Order::Servers(p.list(MAX_SERVERS, |p| {
                 let has_login = p.flag()?;
-                let at = p.address()?;
+                let at = if p.flag()? { Reach::Stream(p.small()?) } else { Reach::Udp(p.address()?) };
                 Some(Server { at, login: if has_login { Some((p.name()?, p.name()?)) } else { None } })
             })?),
             3 => Order::Named(p.list(MAX_SERVERS, |p| Some([p.name()?, p.name()?, p.name()?]))?),
@@ -439,6 +458,8 @@ impl Order {
             14 => Order::Rate(p.small()?),
             15 => Order::Stats,
             16 => Order::Close,
+            17 => Order::Stream(p.small()?, p.stream()?),
+            18 => Order::StreamOver(p.small()?),
             _ => return None,
         };
         Some(order)
@@ -449,7 +470,11 @@ impl Order {
         match self {
             Order::Open { relayed, shown } => Make::of(1).n(relayed).n(shown),
             Order::Servers(all) => Make::of(2).list(all, |m, s| {
-                let m = m.n(s.login.is_some()).t(s.at.to_string());
+                let m = m.n(s.login.is_some());
+                let m = match s.at {
+                    Reach::Udp(at) => m.n(false).t(at.to_string()),
+                    Reach::Stream(number) => m.n(true).n(number),
+                };
                 match s.login {
                     Some((user, password)) => m.t(user).t(password),
                     None => m,
@@ -469,13 +494,15 @@ impl Order {
             Order::Rate(rate) => Make::of(14).n(rate),
             Order::Stats => Make::of(15),
             Order::Close => Make::of(16),
+            Order::Stream(number, bytes) => Make::of(17).n(number).b(bytes),
+            Order::StreamOver(number) => Make::of(18).n(number),
         }
         .0
     }
 
     /// Whether script may say this itself. The rest is made by the browser.
     pub fn is_for_script(&self) -> bool {
-        !matches!(self, Order::Servers(_) | Order::Frame(_) | Order::WantKey(_) | Order::Rate(_))
+        !matches!(self, Order::Servers(_) | Order::Frame(_) | Order::WantKey(_) | Order::Rate(_) | Order::Stream(..) | Order::StreamOver(_))
     }
 }
 
@@ -503,6 +530,7 @@ impl News {
             14 => News::Stats(p.texts.next()?),
             15 => News::Name(p.token()?, p.address()?),
             16 => News::Lost,
+            17 => News::Stream(p.small()?, p.stream()?),
             _ => return None,
         };
         Some(news)
@@ -530,6 +558,7 @@ impl News {
             News::Stats(text) => Make::of(14).t(text),
             News::Name(name, at) => Make::of(15).t(name).t(at.to_string()),
             News::Lost => Make::of(16),
+            News::Stream(number, bytes) => Make::of(17).n(number).b(bytes),
         }
         .0
     }
@@ -550,7 +579,9 @@ mod tests {
         let frame = Frame { mid: "1".into(), layer: String::new(), codec: Codec::H264, time: 90, follows: true, bytes: vec![1] };
         let orders = [
             Order::Open { relayed: true, shown: false },
-            Order::Servers(vec![Server { at, login: Some(("u".into(), "p".into())) }, Server { at, login: None }]),
+            Order::Servers(vec![Server { at: Reach::Stream(7), login: Some(("u".into(), "p".into())) }, Server { at: Reach::Udp(at), login: None }]),
+            Order::Stream(7, vec![1, 2]),
+            Order::StreamOver(7),
             Order::Named(vec![["stun:a".into(), String::new(), String::new()]]),
             Order::Offer { restart: false, data: true, lines: vec![line(), Line { layers: vec![], ..line() }] },
             Order::Remote { is_offer: true, text: "v=0\r\n".into() },
@@ -572,6 +603,7 @@ mod tests {
             News::Frame(frame),
             News::Name("x.local".into(), at),
             News::Left(2, 10),
+            News::Stream(3, vec![1]),
         ];
         for one in news {
             assert_eq!(News::of(one.clone().word()), Some(one));

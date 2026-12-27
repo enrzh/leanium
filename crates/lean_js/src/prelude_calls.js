@@ -2,7 +2,7 @@
   // ===== prelude_calls.js: RTCPeerConnection, see calls.rs =====
 
   section('RTCPeerConnection webkitRTCPeerConnection RTCDataChannel RTCSessionDescription RTCIceCandidate RTCPeerConnectionIceEvent '
-    + 'RTCDataChannelEvent RTCStatsReport', () => {
+    + 'RTCDataChannelEvent RTCStatsReport RTCRtpSender RTCRtpReceiver RTCRtpTransceiver RTCTrackEvent', () => {
     const lent = native.part(11);
     const fail = (name, why) => { throw new DOMException(why, name); };
     const broken = (why) => new DOMException(why, 'OperationError');
@@ -165,6 +165,15 @@
           messagesSent: c.sent, bytesSent: c.sentBytes, messagesReceived: c.received, bytesReceived: c.receivedBytes,
         });
       }
+      for (const way of each(['O', 'I'])) {
+        const list = way === 'O' ? seen.sent : seen.received;
+        for (const { mid, rid, ...numbers } of each(list ?? [])) {
+          const l = byMid(p, mid);
+          if (l === undefined) continue;
+          const track = way === 'O' ? l.track : l.given;
+          add(`${way}${mid}${rid}`, way === 'O' ? 'outbound-rtp' : 'inbound-rtp', { kind: l.kind, mediaType: l.kind, mid, rid: rid === '' ? undefined : rid, trackIdentifier: track?.name, transportId: 'T', ...numbers });
+        }
+      }
       const report = new RTCStatsReport(only);
       reports.set(report, all);
       return report;
@@ -243,6 +252,283 @@
       fire(c.object, 'close');
     };
     const shutAll = (p, error) => { for (const number of each([...each(p.channels.keys())])) shut(p, number, error); };
+
+    // ----- tracks -----
+
+    // What this browser sends and takes: sound, and pictures in what `lean_shell::call_pictures` makes and takes.
+    const KINDS = { __proto__: null, audio: 0, video: 0 };
+    const CODECS = { __proto__: null, audio: [{ mimeType: 'audio/opus', clockRate: 48000, channels: 2, sdpFmtpLine: 'minptime=10;useinbandfec=1' }], video: [
+      { mimeType: 'video/H264', clockRate: 90000, sdpFmtpLine: 'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f' },
+      { mimeType: 'video/VP8', clockRate: 90000 },
+    ] };
+    const MAX_LINES = 100;
+    const senders = new WeakMap(), receivers = new WeakMap(), transceivers = new WeakMap();
+    const media = () => (the('MediaStream'), internals.tracks);
+    const DIRECTIONS = { __proto__: null, sendrecv: [true, true], sendonly: [true, false], recvonly: [false, true], inactive: [false, false], stopped: [false, false] };
+    const sends = (d) => d !== null && DIRECTIONS[d][0], receives = (d) => d !== null && DIRECTIONS[d][1];
+    const directionOf = (out, back) => (out ? back ? 'sendrecv' : 'sendonly' : back ? 'recvonly' : 'inactive');
+    const wayFor = (v) => {
+      v = `${v}`;
+      if (!(v in DIRECTIONS) || v === 'stopped') throw new TypeError(`'${v}' is no direction`);
+      return v;
+    };
+    const kindOf = (v) => {
+      if (!(v in KINDS)) fail('NotSupportedError', `there are no calls with '${v}' here`);
+      return v;
+    };
+    const trackFor = (v) => {
+      const t = media().of(v);
+      if (t === undefined) throw new TypeError('this is no MediaStreamTrack');
+      return t;
+    };
+    const capabilitiesOf = (kind) => {
+      const known = CODECS[`${kind}`];
+      return known === undefined ? null : { codecs: listMap(known, (c) => ({ ...c })), headerExtensions: [] };
+    };
+    const limitsOf = (given) => {
+      const list = [];
+      for (const one of each(pageSequence(given))) {
+        const { active = true, maxBitrate, scaleResolutionDownBy, maxFramerate, rid } = dictionary(one, 'an encoding');
+        const limit = { active: !!active };
+        const number = (name, v, least) => {
+          if (v === undefined) return;
+          v = +v;
+          if (!(v >= least && v < 1e12)) throw new RangeError(`${name} is too small or no number`);
+          limit[name] = v;
+        };
+        number('maxBitrate', maxBitrate, 0);
+        number('scaleResolutionDownBy', scaleResolutionDownBy, 1);
+        number('maxFramerate', maxFramerate, 0);
+        if (rid !== undefined) {
+          limit.rid = `${rid}`;
+          if (!wordIs(limit.rid)) throw new TypeError('a rid has letters and digits, 16 at most');
+        }
+        listPush(list, limit);
+      }
+      return list;
+    };
+    const wordIs = (text) => {
+      if (text.length === 0 || text.length > 16) return false;
+      for (let i = 0; i < text.length; i++) {
+        const c = text.charCodeAt(i) | 32;
+        if (!(c >= 97 && c <= 122 || c >= 48 && c <= 57)) return false;
+      }
+      return true;
+    };
+
+    class RTCRtpSender {
+      constructor(key) { guard(key); }
+      get track() { return need(senders, this).track?.object ?? null; }
+      get transport() { return need(senders, this) && null; }
+      get dtmf() { return need(senders, this) && null; }
+      replaceTrack(track) {
+        return attempt(() => {
+          const l = need(senders, this);
+          const t = track === null ? null : trackFor(track);
+          if (t !== null && t.sound !== (l.kind === 'audio')) throw new TypeError('the track is of the other kind');
+          if (l.stopped) fail('InvalidStateError', 'the transceiver is stopped');
+          return chain(l.peer, (done) => {
+            l.track = t;
+            wire(l);
+            done();
+          });
+        });
+      }
+      getParameters() {
+        const l = need(senders, this);
+        l.transaction = the('crypto').randomUUID();
+        return {
+          transactionId: l.transaction, encodings: listMap(l.limits, (e) => ({ ...e })), codecs: capabilitiesOf(l.kind).codecs, headerExtensions: [],
+          rtcp: { cname: '', reducedSize: true }, degradationPreference: 'balanced',
+        };
+      }
+      setParameters(parameters) {
+        return attempt(() => {
+          const l = need(senders, this);
+          const { encodings, transactionId } = dictionary(parameters, 'the parameters');
+          const limits = limitsOf(encodings);
+          if (l.stopped || l.transaction === null) fail('InvalidStateError', 'getParameters comes first');
+          let isSame = limits.length === l.limits.length && `${transactionId}` === l.transaction;
+          for (let i = 0; isSame && i < limits.length; i++) isSame = limits[i].rid === l.limits[i].rid;
+          if (!isSame) fail('InvalidModificationError', 'the encodings are others');
+          l.transaction = null;
+          l.limits = limits;
+          wire(l);
+          return Promise.resolve();
+        });
+      }
+      setStreams(...streams) {
+        const l = need(senders, this);
+        l.streams = namesOf(streams);
+        if (l.peer.chain.length === 0) look(l.peer);
+      }
+      getStats() { return statsOf(need(senders, this).peer); }
+      static getCapabilities(kind) { return capabilitiesOf(kind); }
+    }
+    tag(RTCRtpSender);
+    class RTCRtpReceiver {
+      constructor(key) { guard(key); }
+      get track() { return need(receivers, this).given.object; }
+      get transport() { return need(receivers, this) && null; }
+      getParameters() { return { codecs: capabilitiesOf(need(receivers, this).kind).codecs, headerExtensions: [], rtcp: { cname: '', reducedSize: true } }; }
+      getContributingSources() { return need(receivers, this) && []; }
+      getSynchronizationSources() { return need(receivers, this) && []; }
+      getStats() { return statsOf(need(receivers, this).peer); }
+      static getCapabilities(kind) { return capabilitiesOf(kind); }
+    }
+    tag(RTCRtpReceiver);
+    class RTCRtpTransceiver {
+      constructor(key) { guard(key); }
+      get mid() { return need(transceivers, this).mid; }
+      get sender() { return need(transceivers, this).sender; }
+      get receiver() { return need(transceivers, this).receiver; }
+      get direction() { return need(transceivers, this).direction; }
+      set direction(v) {
+        const l = need(transceivers, this);
+        v = wayFor(v);
+        if (l.stopped) fail('InvalidStateError', 'the transceiver is stopped');
+        l.direction = v;
+        if (l.peer.chain.length === 0) look(l.peer);
+      }
+      get currentDirection() { return need(transceivers, this).current; }
+      stop() {
+        const l = need(transceivers, this);
+        if (l.peer.signaling === 'closed') fail('InvalidStateError', 'the connection is closed');
+        if (l.stopped) return;
+        stopLine(l, true);
+        if (l.peer.chain.length === 0) look(l.peer);
+      }
+      setCodecPreferences(codecs) {
+        need(transceivers, this);
+        for (const codec of each(pageSequence(codecs))) dictionary(codec, 'a codec');
+      }
+    }
+    tag(RTCRtpTransceiver);
+    const RTCTrackEvent = eventClass('RTCTrackEvent', Event, { receiver: null, track: null, streams: null, transceiver: null });
+    const namesOf = (streams) => {
+      const names = [];
+      for (const stream of each(streams)) {
+        const name = media().nameOf(stream);
+        if (name === undefined) throw new TypeError('this is no MediaStream');
+        listPush(names, name);
+      }
+      return names;
+    };
+    // A medium of a connection, with one object for each of its three sides.
+    const newLine = (p, kind, direction, track, streams, limits, byTrack) => {
+      if (p.lines.length >= MAX_LINES) fail('OperationError', 'there are too many media');
+      const number = ++p.lineCount;
+      line(p);
+      const id = p.id === 0 ? 0 : lent.callReceive(p.id, number, kind === 'audio');
+      const given = media().make(id, kind === 'audio', '');
+      // Until something comes.
+      given.muted = true;
+      const l = {
+        peer: p, number, kind, mid: null, direction, current: null, stopped: false, track, streams, limits, byTrack, sent: false, said: null, saidStreams: null,
+        given, from: [], fired: false, name: track?.name ?? the('crypto').randomUUID(), transaction: null,
+        object: new RTCRtpTransceiver(only), sender: new RTCRtpSender(only), receiver: new RTCRtpReceiver(only),
+      };
+      transceivers.set(l.object, l);
+      senders.set(l.sender, l);
+      receivers.set(l.receiver, l);
+      listPush(p.lines, l);
+      return l;
+    };
+    // Has the host send and take what was agreed on.
+    const wire = (l) => {
+      if (l.mid === null || l.peer.id === 0) return;
+      const out = !l.stopped && sends(l.current) && l.track !== null, numbers = [], names = [];
+      l.sent ||= out;
+      for (const e of each(l.limits)) {
+        listAdd(numbers, e.active ? 1 : 0, Math.min(e.maxBitrate ?? 0, 4e9), Math.min((e.scaleResolutionDownBy ?? 1) * 1000, 1e6), Math.min((e.maxFramerate ?? 0) * 1000, 1e6));
+        listPush(names, e.rid ?? '');
+      }
+      lent.callWire(l.peer.id, l.number, l.mid, out ? l.track.id : 0, !l.stopped && receives(l.current), numbers, names);
+    };
+    const stopLine = (l, told) => {
+      if (l.stopped) return;
+      l.stopped = true;
+      l.direction = 'stopped';
+      wire(l);
+      leaveStreams(l);
+      if (told) native.task(() => media().finish(l.given, true));
+      else media().finish(l.given, false);
+    };
+    const leaveStreams = (l) => {
+      for (const name of each(l.from)) {
+        const stream = l.peer.streams.get(name);
+        if (stream !== undefined) media().take(stream, l.given);
+      }
+      l.from = [];
+    };
+    const byMid = (p, mid) => {
+      for (const l of each(p.lines)) if (l.mid === mid) return l;
+      return undefined;
+    };
+    // What the other side says of a medium. Returns the event for the page, if there is one.
+    const heed = (l, medium) => {
+      const p = l.peer, names = medium.sends ? listFilter(medium.streams.split(' '), (s) => s !== '') : [];
+      for (const name of each(l.from)) {
+        if (!names.includes(name) && p.streams.has(name)) media().take(p.streams.get(name), l.given);
+      }
+      const streams = [];
+      for (const name of each(names)) {
+        let stream = p.streams.get(name);
+        if (stream === undefined) p.streams.set(name, stream = media().stream(name, [l.given]));
+        else media().put(stream, l.given);
+        listPush(streams, stream);
+      }
+      l.from = names;
+      const isNew = medium.sends && !l.fired;
+      l.fired = medium.sends;
+      if (!medium.sends) media().mute(l.given, true);
+      return isNew ? new RTCTrackEvent('track', { receiver: l.receiver, track: l.given.object, streams, transceiver: l.object }) : null;
+    };
+    const isOpen = (medium) => !medium.off && medium.kind in KINDS;
+    // The media of an offer or an answer of the other side.
+    const heedAll = (p, isOffer) => {
+      const events = [];
+      for (const medium of each(p.told)) {
+        let l = byMid(p, medium.mid);
+        if (!isOpen(medium)) {
+          if (l !== undefined && !isOffer) {
+            stopLine(l, true);
+            l.said = 'stopped';
+          }
+          continue;
+        }
+        if (l === undefined && isOffer) {
+          for (const one of each(p.lines)) {
+            if (one.mid === null && !one.stopped && one.byTrack && one.kind === medium.kind) {
+              l = one;
+              break;
+            }
+          }
+          l ??= newLine(p, medium.kind, 'recvonly', null, [], [{ active: true }], false);
+          l.mid = medium.mid;
+        }
+        if (l === undefined || l.stopped) continue;
+        const event = heed(l, medium);
+        if (event !== null) listPush(events, event);
+        if (!isOffer) {
+          l.current = directionOf(sends(l.direction) && medium.receives, receives(l.direction) && medium.sends);
+          wire(l);
+        }
+      }
+      for (const event of each(events)) dispatch(p.object, event, true);
+    };
+    // The lines of an offer, as `lean_call::words` has them.
+    const addLine = (numbers, texts, l, mid, out, back) => {
+      const layers = l.kind === 'video' && l.limits.length > 1 ? l.limits : [];
+      listAdd(numbers, l.kind === 'video' ? 1 : 0, out, back, layers.length);
+      listAdd(texts, mid, l.streams[0] ?? '', l.name);
+      for (const e of each(layers)) listPush(texts, e.rid);
+    };
+    const forget = (p) => {
+      // Names from an offer that nobody has answered.
+      for (const l of each(p.fresh)) l.mid = null;
+      p.fresh.clear();
+    };
 
     // ----- connections -----
 
@@ -331,7 +617,13 @@
     const begin = (p) => { p.chain[0](); };
     const wrongState = (p) => fail('InvalidStateError', `not in the state '${p.signaling}'`);
     // Whether the other side has to hear something new.
-    const isNeeded = (p) => p.restarts || p.wantsData && !p.hasData;
+    const isNeeded = (p) => {
+      if (p.restarts || p.wantsData && !p.hasData) return true;
+      for (const l of each(p.lines)) {
+        if (l.stopped ? l.said !== null && l.said !== 'stopped' : l.said !== l.direction || l.saidStreams !== l.streams[0]) return true;
+      }
+      return false;
+    };
     const look = (p) => {
       if (p.looking || !isNeeded(p) || p.signaling !== 'stable') return;
       p.looking = true;
@@ -340,16 +632,25 @@
         if (p.signaling === 'stable' && p.chain.length === 0 && isNeeded(p)) fire(p.object, 'negotiationneeded');
       });
     };
-    const makeOffer = (p, restart, done, failed) => ask(p, OFFER, [restart || p.restarts, p.wantsData || p.hasData, 0], [], (texts) => {
-      p.offer = { type: 'offer', sdp: texts[0] };
-      done({ type: 'offer', sdp: texts[0] });
-    }, failed);
+    const makeOffer = (p, restart, done, failed) => {
+      const lines = listFilter(p.lines, (l) => l.mid !== null || !l.stopped), numbers = [restart || p.restarts, p.wantsData || p.hasData, lines.length], texts = [];
+      for (const l of each(lines)) addLine(numbers, texts, l, p.fresh.has(l) ? '' : l.mid ?? '', sends(l.direction), receives(l.direction));
+      ask(p, OFFER, numbers, texts, (made) => {
+        p.offer = { type: 'offer', sdp: made[0], lines: listMap(lines, (l, i) => ({ l, mid: made[i + 1], direction: l.direction, stream: l.streams[0] })) };
+        done({ type: 'offer', sdp: made[0] });
+      }, failed);
+    };
     const makeAnswer = (p, done, failed) => {
-      // Sound and pictures are refused: there are no tracks yet.
+      // What is not taken is refused.
       const numbers = [0], texts = [];
       for (const medium of each(p.told)) {
         if (medium.off || medium.kind !== 'audio' && medium.kind !== 'video') continue;
         numbers[0]++;
+        const l = byMid(p, medium.mid);
+        if (l !== undefined && !l.stopped) {
+          addLine(numbers, texts, l, medium.mid, sends(l.direction) && medium.receives, receives(l.direction) && medium.sends);
+          continue;
+        }
         listAdd(numbers, medium.kind === 'video' ? 1 : 0, 0, 0, 0);
         listAdd(texts, medium.mid, '', '');
       }
@@ -367,6 +668,7 @@
       p.local = local;
       p.remote = remote;
       p.pendingLocal = p.pendingRemote = p.offer = p.answer = null;
+      p.fresh.clear();
       p.hasData ||= lineOf(remote.sdp, 'm=application') !== null;
       p.restarts = false;
       turn(p, 'stable');
@@ -389,7 +691,8 @@
       const isOffer = type === 'offer';
       if (type === 'rollback') {
         if (p.signaling !== 'have-local-offer') wrongState(p);
-        p.pendingLocal = null;
+        forget(p);
+        p.pendingLocal = p.offer = null;
         turn(p, 'stable');
         return done();
       }
@@ -400,8 +703,24 @@
         const d = { type, sdp: sdp === '' ? (isOffer ? p.offer : p.answer).sdp : sdp };
         if (isOffer) {
           p.pendingLocal = d;
+          for (const { l, mid, direction, stream } of each(p.offer.lines)) {
+            if (l.mid === null || p.fresh.has(l)) {
+              l.mid = mid;
+              p.fresh.add(l);
+            }
+            l.said = direction;
+            l.saidStreams = stream;
+          }
           turn(p, 'have-local-offer');
         } else {
+          for (const medium of each(p.told)) {
+            const l = isOpen(medium) ? byMid(p, medium.mid) : undefined;
+            if (l === undefined || l.stopped) continue;
+            l.said = l.direction;
+            l.saidStreams = l.streams[0];
+            l.current = directionOf(sends(l.direction) && medium.receives, receives(l.direction) && medium.sends);
+            wire(l);
+          }
           agree(p, d, p.pendingRemote);
         }
         if (p.signaling !== 'closed') gather(p, d.sdp);
@@ -412,6 +731,19 @@
       else if (isOffer) makeOffer(p, false, set, failed);
       else makeAnswer(p, set, failed);
     };
+    // Whether a description takes several qualities of a medium.
+    const takesLayers = (sdp, mid) => {
+      let isIt = false, takes = false;
+      for (const line of each(sdp.split('\n'))) {
+        const text = line.trim();
+        if (text.startsWith('m=')) {
+          if (isIt) return takes;
+          takes = false;
+        } else if (text === `a=mid:${mid}`) isIt = true;
+        else if (text.startsWith('a=simulcast:') && text.includes('recv')) takes = true;
+      }
+      return isIt && takes;
+    };
     const setRemote = (p, type, sdp, done, failed) => {
       const isOffer = type === 'offer';
       if (type === 'rollback' || type === 'pranswer') fail('NotSupportedError', `there is no ${type} of the other side`);
@@ -419,17 +751,29 @@
       ask(p, REMOTE, [isOffer], [sdp], (texts, numbers) => {
         p.told = [];
         for (let i = 0; i < numbers[0]; i++) {
-          listPush(p.told, { off: numbers[3 * i + 3] === 1, mid: texts[4 * i], kind: texts[4 * i + 1] });
+          listPush(p.told, {
+            sends: numbers[3 * i + 1] === 1, receives: numbers[3 * i + 2] === 1, off: numbers[3 * i + 3] === 1,
+            mid: texts[4 * i], kind: texts[4 * i + 1], streams: texts[4 * i + 2],
+          });
         }
         const d = { type, sdp };
         if (isOffer) {
           // An offer of this side gives way.
+          forget(p);
           p.pendingLocal = p.offer = p.answer = null;
           p.pendingRemote = d;
           turn(p, 'have-remote-offer');
         } else {
+          for (const l of each(p.lines)) if (l.limits.length > 1 && l.mid !== null && !takesLayers(sdp, l.mid)) {
+            // Only one quality is taken: the best.
+            let best = l.limits[0];
+            for (const e of each(l.limits)) if ((e.scaleResolutionDownBy ?? 1) < (best.scaleResolutionDownBy ?? 1)) best = e;
+            const { rid, ...one } = best;
+            l.limits = [one];
+          }
           agree(p, p.pendingLocal, d);
         }
+        if (p.signaling !== 'closed') heedAll(p, isOffer);
         done();
       }, failed);
     };
@@ -455,7 +799,7 @@
           object: this, id: 0, lost: false, settings: settingsOf(configuration), signaling: 'stable', ice: 'new', state: 'new', gathering: 'new',
           local: null, remote: null, pendingLocal: null, pendingRemote: null, offer: null, answer: null, told: [], ways: [], fragment: null, mid: null,
           chain: [], asked: null, looking: false, restarts: false, wantsData: false, hasData: false, channels: new Map(), number: 0, opened: 0, ended: 0,
-          counts: [],
+          counts: [], lines: [], lineCount: 0, streams: new Map(), fresh: new Set(),
         });
       }
       get signalingState() { return need(peers, this).signaling; }
@@ -473,9 +817,15 @@
         return attempt(() => {
           const p = need(peers, this);
           const isOld = typeof options === 'function';
-          const restart = !!dictionary(isOld ? more : options, 'the options').iceRestart;
+          const { iceRestart, offerToReceiveAudio, offerToReceiveVideo } = dictionary(isOld ? more : options, 'the options'), restart = !!iceRestart;
           const promise = chain(p, (done, no) => {
             if (p.signaling !== 'stable' && p.signaling !== 'have-local-offer') wrongState(p);
+            // As older pages ask for it.
+            const ask = (kind) => {
+              if (listFilter(p.lines, (l) => l.kind === kind && !l.stopped).length === 0) newLine(p, kind, 'recvonly', null, [], [{ active: true }], false);
+            };
+            if (offerToReceiveAudio) ask('audio');
+            if (offerToReceiveVideo) ask('video');
             makeOffer(p, restart, done, no);
           });
           return isOld ? orCalls(promise, options, failed) : promise;
@@ -566,22 +916,60 @@
         if (p.chain.length === 0) look(p);
         return c.object;
       }
-      getStats() {
-        return attempt(() => {
-          const p = need(peers, this);
-          const { promise, resolve } = Promise.withResolvers();
-          if (p.counts.length < 100 && p.id !== 0 && lent.callSay(p.id, STATS)) listPush(p.counts, resolve);
-          else resolve(reportOf(p, {}));
-          return promise;
-        });
+      getStats() { return attempt(() => statsOf(need(peers, this))); }
+      addTrack(track, ...streams) {
+        const p = need(peers, this), t = trackFor(track), names = namesOf(streams), kind = kindOf(t.sound ? 'audio' : 'video');
+        if (p.signaling === 'closed') wrongState(p);
+        let l;
+        for (const one of each(p.lines)) {
+          if (one.track === t && !one.stopped) fail('InvalidAccessError', 'the track is there already');
+          if (l === undefined && one.track === null && one.kind === kind && !one.stopped && !one.sent) l = one;
+        }
+        if (l === undefined) l = newLine(p, kind, 'sendrecv', t, names, [{ active: true }], true);
+        else {
+          l.track = t;
+          l.name = t.name;
+          l.streams = names;
+          l.direction = directionOf(true, receives(l.direction));
+          wire(l);
+        }
+        if (p.chain.length === 0) look(p);
+        return l.sender;
       }
-      getSenders() { need(peers, this); return []; }
-      getReceivers() { need(peers, this); return []; }
-      getTransceivers() { need(peers, this); return []; }
+      removeTrack(sender) {
+        const p = need(peers, this), l = senders.get(sender);
+        if (l === undefined) throw new TypeError('this is no RTCRtpSender');
+        if (p.signaling === 'closed') wrongState(p);
+        if (l.peer !== p) fail('InvalidAccessError', 'the sender is of another connection');
+        if (l.track === null || l.stopped) return;
+        l.track = null;
+        l.direction = directionOf(false, receives(l.direction));
+        wire(l);
+        if (p.chain.length === 0) look(p);
+      }
+      addTransceiver(what, init) {
+        const p = need(peers, this);
+        const t = typeof what === 'string' ? null : trackFor(what), kind = kindOf(t === null ? what : t.sound ? 'audio' : 'video');
+        const { direction = 'sendrecv', streams, sendEncodings } = dictionary(init, 'the settings');
+        const names = streams === undefined ? [] : namesOf(pageSequence(streams)), way = wayFor(direction);
+        let limits = sendEncodings === undefined ? [] : limitsOf(sendEncodings);
+        if (limits.length === 0 || kind === 'audio') limits = [limits[0] ?? { active: true }];
+        if (limits.length > 1) for (const e of each(limits)) if (e.rid === undefined) throw new TypeError('each encoding needs a rid');
+        // The best are the last ones.
+        if (limits.length > 3) limits.length = 3;
+        if (p.signaling === 'closed') wrongState(p);
+        const l = newLine(p, kind, way, t, names, limits, false);
+        if (p.chain.length === 0) look(p);
+        return l.object;
+      }
+      getSenders() { return listMap(listFilter(need(peers, this).lines, (l) => !l.stopped), (l) => l.sender); }
+      getReceivers() { return listMap(listFilter(need(peers, this).lines, (l) => !l.stopped), (l) => l.receiver); }
+      getTransceivers() { return listMap(listFilter(need(peers, this).lines, (l) => !l.stopped), (l) => l.object); }
       close() {
         const p = need(peers, this);
         if (p.signaling === 'closed') return;
         p.signaling = p.ice = p.state = 'closed';
+        for (const l of each(p.lines)) stopLine(l, false);
         end(p);
         // No event but those of the channels.
         native.task(() => shutAll(p));
@@ -590,6 +978,12 @@
     tag(RTCPeerConnection);
     defineHandlers([RTCPeerConnection.prototype], ['negotiationneeded', 'icecandidate', 'icecandidateerror', 'signalingstatechange', 'iceconnectionstatechange',
       'icegatheringstatechange', 'connectionstatechange', 'datachannel', 'track']);
+    const statsOf = (p) => {
+      const { promise, resolve } = Promise.withResolvers();
+      if (p.counts.length < 100 && p.id !== 0 && lent.callSay(p.id, STATS)) listPush(p.counts, resolve);
+      else resolve(reportOf(p, {}));
+      return promise;
+    };
     // Gives the line back. Whoever waits for numbers gets the last ones.
     const end = (p) => {
       if (p.id !== 0) {
@@ -697,6 +1091,6 @@
     };
     return {
       RTCPeerConnection, webkitRTCPeerConnection: RTCPeerConnection, RTCDataChannel, RTCSessionDescription, RTCIceCandidate, RTCPeerConnectionIceEvent,
-      RTCDataChannelEvent, RTCStatsReport,
+      RTCDataChannelEvent, RTCStatsReport, RTCRtpSender, RTCRtpReceiver, RTCRtpTransceiver, RTCTrackEvent,
     };
   });

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::bindings::{add_native, Args, Natives, Ret, Scope};
+use crate::capture::{self, TrackEar};
 use crate::ffi;
 use crate::messages::{self, Event, Mail};
 use crate::state::Shared;
@@ -54,8 +55,47 @@ pub trait CallHost: Send + Sync {
     fn open(&self, relayed: bool, ear: CallEar) -> Option<Box<dyn CallLine>>;
 }
 
+/// How a medium of a connection is sent.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CallLimit {
+    /// Its name, if there are several.
+    pub name: String,
+    /// It is sent.
+    pub active: bool,
+    /// Most bits in a second; 0 is as many as there are.
+    pub bits: u32,
+    /// A picture is made smaller by this.
+    pub scale: f64,
+    /// Most pictures in a second; 0 is as many as there are.
+    pub rate: f64,
+}
+
+/// What becomes of a medium that both sides have agreed on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CallWire {
+    /// The number that the prelude has given it.
+    pub line: u32,
+    /// Its name in the descriptions.
+    pub mid: String,
+    /// The track that is sent, 0 for none.
+    pub track: u32,
+    /// What the other side sends is wanted.
+    pub receives: bool,
+    /// One for each quality of it.
+    pub limits: Vec<CallLimit>,
+}
+
 /// A connection.
 pub trait CallLine {
+    /// Makes a track of what the other side will send for a medium, see [`TrackHost`](crate::TrackHost). `false` if there can be none.
+    fn receive(&self, line: u32, sound: bool, track: u32, ear: TrackEar) -> bool {
+        let _ = (line, sound, track, ear);
+        false
+    }
+    /// Sends and takes a medium like this from now on.
+    fn wire(&self, wire: CallWire) {
+        let _ = wire;
+    }
     /// Script says something. `false` if that is nothing that may be said, or it is lost.
     fn send(&self, word: CallWord) -> bool;
 }
@@ -212,6 +252,41 @@ fn send(scope: Scope, args: Args, mut rv: Ret) {
     }
 }
 
+/// `callReceive(connection, line, sound)`: the number of a track with what comes, 0 if there is none.
+fn receive(scope: Scope, args: Args, mut rv: Ret) {
+    let (id, line) = (args.get(0).uint32_value(scope).unwrap_or(0), args.get(1).uint32_value(scope).unwrap_or(0));
+    let sound = args.get(2).is_true();
+    let shared = ffi::shared(scope);
+    let track = capture::make(shared, |_, track, ear| {
+        let players = shared.players.borrow();
+        let known = players.calls.as_ref().and_then(|calls| calls.lines.get(&id));
+        known.is_some_and(|l| l.line.receive(line, sound, track, ear))
+    });
+    rv.set_uint32(track);
+}
+
+/// `callWire(connection, line, mid, track, receives, numbers, names)`: four numbers and a name for each quality.
+fn wire(scope: Scope, args: Args, _: Ret) {
+    let number = |at| args.get(at).uint32_value(scope).unwrap_or(0);
+    let (id, line, track) = (number(0), number(1), number(3));
+    let Some(mid) = to_text(scope, args.get(2)) else { return };
+    let numbers = items(scope, args.get(5), |scope, v| v.number_value(scope).filter(|n| n.is_finite()));
+    let names = items(scope, args.get(6), |scope, v| to_text(scope, v));
+    let (Some(numbers), Some(names)) = (numbers, names) else { return };
+    let limits = numbers.as_chunks::<4>().0.iter().zip(names).map(|([active, bits, scale, rate], name)| CallLimit {
+        name,
+        active: *active != 0.0,
+        bits: *bits as u32,
+        scale: (scale / 1000.0).max(1.0),
+        rate: (rate / 1000.0).max(0.0),
+    });
+    let wire = CallWire { line, mid, track, receives: args.get(4).is_true(), limits: limits.collect() };
+    let players = ffi::shared(scope).players.borrow();
+    if let Some(l) = players.calls.as_ref().and_then(|calls| calls.lines.get(&id)) {
+        l.line.wire(wire);
+    }
+}
+
 /// `callEnd(connection)`.
 fn end(scope: Scope, args: Args, _: Ret) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
@@ -262,5 +337,7 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add_native(s, natives, "callOpen", open);
     add_native(s, natives, "callSay", tell);
     add_native(s, natives, "callSend", send);
+    add_native(s, natives, "callReceive", receive);
+    add_native(s, natives, "callWire", wire);
     add_native(s, natives, "callEnd", end);
 }

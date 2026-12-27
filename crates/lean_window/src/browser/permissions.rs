@@ -189,7 +189,7 @@ impl Browser {
     /// A page wants something. It gets an answer in any case.
     pub(super) fn heed_wish(&mut self, index: usize, from_loading: bool, wish: WantsPermission, now: Instant) {
         // What needs no click is looked at when the page is there: many ask as they load.
-        if from_loading && matches!(wish.ask, PermissionAsk::Place | PermissionAsk::StayAwake(_)) {
+        if from_loading && matches!(wish.ask, PermissionAsk::Place | PermissionAsk::StayAwake(_) | PermissionAsk::Capture { .. }) {
             let loading = self.tabs.get_mut(index).and_then(|t| t.loading.as_mut());
             if let Some(l) = loading.filter(|l| l.wishes.len() < SEARCHES) {
                 return l.wishes.push(wish);
@@ -219,6 +219,11 @@ impl Browser {
             PermissionAsk::Pointer(element) => return self.heed_pointer(index, from_loading, number, element.is_some(), now),
             PermissionAsk::Share(words) => return self.heed_share(index, from_loading, number, &words, now),
             PermissionAsk::Small(film) => return self.heed_small(index, from_loading, number, &origin, film.is_some(), now),
+            PermissionAsk::Capture { .. } | PermissionAsk::Screen if from_loading => return self.answer_wish(index, true, number, None),
+            PermissionAsk::Capture { sound, pictures } => {
+                return self.heed_capture(index, number, origin, lean_sys::capture::Live { camera: pictures, microphone: sound, screen: false }, now);
+            }
+            PermissionAsk::Screen => return self.heed_sharing(index, number, origin, now),
             PermissionAsk::StayAwake(on) => return self.stay_awake(index, from_loading, number, on),
             PermissionAsk::Notify { title, body } => {
                 let shown = self.notify(&origin, &title, &body, now);
@@ -395,7 +400,7 @@ impl Browser {
             (Kind::Notifications, true) => Some("granted".into()),
             (Kind::Notifications, false) => Some("denied".into()),
             // See `locate`.
-            (Kind::Clipboard, false) | (Kind::Place | Kind::Files, _) => None,
+            (Kind::Clipboard, false) | (Kind::Place | Kind::Files | Kind::Camera | Kind::Microphone | Kind::CameraAndMicrophone, _) => None,
             (Kind::Clipboard, true) => {
                 let mut text = (self.options.pasteboard.as_ref()?.text)();
                 text.truncate(text.floor_char_boundary(MAX_PASTE));
@@ -473,6 +478,10 @@ impl Browser {
             q.numbers.iter().for_each(|number| self.answer_wish(self.active, false, *number, Some(answer.clone())));
             return true;
         }
+        if matches!(q.kind, Kind::Camera | Kind::Microphone | Kind::CameraAndMicrophone) {
+            self.answer_capture(&q, allowed);
+            return true;
+        }
         {
             let mut store = self.store();
             store.permissions.set(&q.origin, q.kind, allowed);
@@ -497,6 +506,7 @@ impl Browser {
     /// Drops questions of pages that are gone, and those that have waited too long.
     pub(super) fn tend_wishes(&mut self, now: Instant) {
         self.tend_screen();
+        self.tend_captures();
         self.tend_searches(now);
         self.tend_handles(now);
         for index in 0..self.tabs.len() {

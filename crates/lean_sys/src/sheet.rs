@@ -56,6 +56,29 @@ impl Sheet {
     }
 }
 
+/// The same memory for who writes, see [`Sheet::new`].
+#[derive(Debug)]
+pub struct SheetPen {
+    memory: imp::Map,
+}
+
+impl SheetPen {
+    /// The memory behind the file that writes, `len` bytes of it.
+    pub fn new(file: &OwnedFd, len: usize) -> io::Result<SheetPen> {
+        let len = round(len).ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(SheetPen { memory: imp::Map::new(file, len, true)? })
+    }
+
+    /// Copies this there, from byte `at` on. False if it does not reach so far.
+    pub fn write(&self, at: usize, bytes: &[u8]) -> bool {
+        let fits = at.checked_add(bytes.len()).is_some_and(|end| end <= self.memory.len);
+        if fits {
+            self.memory.write(at, bytes);
+        }
+        fits
+    }
+}
+
 /// The length of memory for so many bytes.
 fn round(len: usize) -> Option<usize> {
     (1..=MAX_SHEET).contains(&len).then(|| len.next_multiple_of(SHEET_PAGE))
@@ -74,6 +97,7 @@ pub(crate) mod imp {
     pub(crate) struct Map {
         pub at: NonNull<c_void>,
         pub len: usize,
+        writes: bool,
     }
 
     // SAFETY: the memory is there for the whole process, and all access here is atomic.
@@ -99,7 +123,7 @@ pub(crate) mod imp {
             if at == libc::MAP_FAILED {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Map { at: NonNull::new(at).ok_or(io::ErrorKind::OutOfMemory)?, len })
+            Ok(Map { at: NonNull::new(at).ok_or(io::ErrorKind::OutOfMemory)?, len, writes })
         }
 
         /// Copies from byte `at` on. The caller has seen to it that it is all there.
@@ -118,6 +142,23 @@ pub(crate) mod imp {
             for (i, to) in rest.iter_mut().enumerate() {
                 // SAFETY: as above.
                 *to = unsafe { &*from.cast::<AtomicU8>().add(words * 4 + i) }.load(Ordering::Relaxed);
+            }
+        }
+
+        /// The other way. The caller has seen to it that there is room.
+        pub fn write(&self, at: usize, bytes: &[u8]) {
+            assert!(self.writes && at.checked_add(bytes.len()).is_some_and(|end| end <= self.len));
+            let to = self.at.as_ptr().cast::<u8>().wrapping_add(at);
+            let words = if to.cast::<u32>().is_aligned() { bytes.len() / 4 } else { 0 };
+            let (four, rest) = bytes.split_at(words * 4);
+            for (i, from) in four.as_chunks::<4>().0.iter().enumerate() {
+                // SAFETY: inside of memory that can be written, as was checked, and aligned; others only see it
+                // through atomic loads.
+                unsafe { &*to.cast::<AtomicU32>().add(i) }.store(u32::from_ne_bytes(*from), Ordering::Relaxed);
+            }
+            for (i, from) in rest.iter().enumerate() {
+                // SAFETY: as above.
+                unsafe { &*to.cast::<AtomicU8>().add(words * 4 + i) }.store(*from, Ordering::Relaxed);
             }
         }
     }
@@ -187,6 +228,7 @@ pub(crate) mod imp {
             Err(io::ErrorKind::Unsupported.into())
         }
         pub fn read(&self, _: usize, _: &mut [u8]) {}
+        pub fn write(&self, _: usize, _: &[u8]) {}
     }
 
     pub fn make(_: usize) -> io::Result<(OwnedFd, OwnedFd)> {
@@ -216,6 +258,19 @@ mod tests {
             assert_eq!(got, (at as u8..(at + len) as u8).collect::<Vec<_>>());
         }
         assert!(sheet.read(sheet.len(), &mut []) && !sheet.read(sheet.len() - 3, &mut [0; 4]) && !sheet.read(usize::MAX, &mut [0; 2]));
+    }
+
+    #[test]
+    fn a_pen_writes_what_is_read_and_not_beyond() {
+        let (sheet, writes, reads) = Sheet::new(100).unwrap();
+        let pen = SheetPen::new(&writes, 100).unwrap();
+        assert!(SheetPen::new(&reads, 100).is_err());
+        for (at, bytes) in [(0, &b"abcdefg"[..]), (9, b"hijkl"), (SHEET_PAGE - 2, b"mn")] {
+            let mut got = vec![0; bytes.len()];
+            assert!(pen.write(at, bytes) && sheet.read(at, &mut got));
+            assert_eq!(got, bytes);
+        }
+        assert!(!pen.write(SHEET_PAGE - 1, b"xy") && !pen.write(usize::MAX, b"x"));
     }
 
     #[test]

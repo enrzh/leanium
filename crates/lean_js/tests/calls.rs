@@ -7,13 +7,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{check, run};
-use lean_js::{CallEar, CallHost, CallLine, CallWord, JsConfig, JsError, JsHost, JsRuntime, LogLevel};
+use lean_js::{
+    AudioTap, CallEar, CallHost, CallLine, CallWire, CallWord, JsConfig, JsError, JsHost, JsRuntime, LogLevel, MediaId, PermissionAsk, TrackDevice, TrackEar,
+    TrackHost, TrackNews, TrackWish,
+};
 
 /// All that was said, and who hears the answers.
 #[derive(Default)]
 struct Net {
     said: Mutex<Vec<CallWord>>,
     ears: Mutex<Vec<Arc<CallEar>>>,
+    wires: Mutex<Vec<CallWire>>,
+    /// The tracks of the other side.
+    tracks: Mutex<Vec<(u32, TrackEar)>>,
 }
 
 struct Line {
@@ -28,10 +34,26 @@ fn word(what: u8, numbers: &[u64], texts: &[&str]) -> CallWord {
 }
 
 impl CallLine for Line {
+    fn receive(&self, _: u32, _: bool, track: u32, ear: TrackEar) -> bool {
+        self.net.tracks.lock().unwrap().push((track, ear));
+        true
+    }
+    fn wire(&self, wire: CallWire) {
+        self.net.wires.lock().unwrap().push(wire);
+    }
     fn send(&self, said: CallWord) -> bool {
         let what = said.what;
-        self.net.said.lock().unwrap().push(said);
+        self.net.said.lock().unwrap().push(said.clone());
         match what {
+            // The names of the media, of which only the new ones are made up.
+            4 if said.numbers[2] > 0 => {
+                let mids = (0..said.numbers[2]).map(|i| if said.texts[i as usize * 3].is_empty() { format!("m{i}") } else { said.texts[i as usize * 3].clone() });
+                (self.ear)(CallWord { texts: std::iter::once(OFFER.to_owned()).chain(mids).collect(), ..word(1, &[], &[]) });
+            }
+            // One that sends sound, and one that does not.
+            5 if said.texts[0].contains("m=audio") => (self.ear)(word(2, &[1, 1, 1, 0], &["m0", "audio", "their-stream", "t"])),
+            5 if said.texts[0].contains("m=video") => (self.ear)(word(2, &[1, 0, 1, 0], &["m0", "video", "", ""])),
+            5 if said.texts[0].contains("quiet") => (self.ear)(word(2, &[1, 0, 1, 0], &["m0", "audio", "", ""])),
             // An offer, or an answer.
             4 | 6 => (self.ear)(word(1, &[0], &[OFFER])),
             5 => (self.ear)(word(2, &[1, 1, 1, 0], &["0", "application", "", ""])),
@@ -56,6 +78,29 @@ impl CallHost for Way {
     }
 }
 
+/// One microphone.
+struct Mic;
+
+impl TrackHost for Mic {
+    fn devices(&self, done: Box<dyn FnOnce(Vec<TrackDevice>) + Send>) {
+        done(Vec::new());
+    }
+    fn open(&self, _: u32, wish: TrackWish, ear: TrackEar) -> bool {
+        ear(TrackNews::Open(TrackDevice { sound: wish.sound, ..TrackDevice::default() }));
+        true
+    }
+    fn copy(&self, _: u32, _: u32, _: TrackEar) -> bool {
+        false
+    }
+    fn enable(&self, _: u32, _: bool) {}
+    fn shape(&self, _: u32, _: (u32, u32, f64)) {}
+    fn stop(&self, _: u32) {}
+    fn play(&self, _: MediaId, _: Vec<u32>) {}
+    fn tap(&self, _: u32) -> Option<Arc<dyn AudioTap>> {
+        None
+    }
+}
+
 struct Host(Arc<Net>);
 
 impl JsHost for Host {
@@ -67,6 +112,12 @@ impl JsHost for Host {
     fn now(&mut self) -> f64 {
         0.0
     }
+    fn track_host(&mut self) -> Option<Arc<dyn TrackHost>> {
+        Some(Arc::new(Mic))
+    }
+    fn ask_permission(&mut self, _: u32, _: PermissionAsk) -> bool {
+        true
+    }
     fn call_host(&mut self) -> Option<Arc<dyn CallHost>> {
         Some(Arc::new(Way(self.0.clone())))
     }
@@ -76,7 +127,7 @@ fn open() -> (JsRuntime, Arc<Net>) {
     let net = Arc::<Net>::default();
     let doc = lean_dom::parse_html(b"<p>", None);
     let mut js = JsRuntime::new(JsConfig::default(), Box::new(Host(net.clone())), doc, "https://example.com/").unwrap();
-    run(&mut js, "var got = [], note = (v) => { got.push(v) }, sorry = (e) => { got.push(e.name) }, take = () => { const all = got.join(); got = []; return all };");
+    run(&mut js, "var got = [], note = (v) => { got[got.length] = v }, sorry = (e) => { note(e.name) }, take = () => { const all = got.join(); got = []; return all };");
     (js, net)
 }
 
@@ -158,6 +209,104 @@ fn a_page_connects_and_sends() {
     assert_eq!(run(&mut js, "take() + p.connectionState"), "closed");
 }
 
+/// With the track `t` of a microphone in the stream `s`.
+fn with_sound(js: &mut JsRuntime) {
+    run(js, "var s, t; navigator.mediaDevices.getUserMedia({ audio: true }).then((v) => { s = v; [t] = v.getTracks() })");
+    rest(js);
+    js.permission_answered(1, Some(""));
+    rest(js);
+    run(js, "var p = new RTCPeerConnection(); p.onnegotiationneeded = () => note('needed');
+        p.ontrack = (e) => note([e.track.kind, e.track.muted, e.streams.length, e.streams[0].id, e.transceiver.mid, e.receiver.track === e.track].join('|'));");
+}
+
+#[test]
+fn sound_goes_both_ways() {
+    let (mut js, net) = open();
+    with_sound(&mut js);
+    run(&mut js, "var sender = p.addTrack(t, s); p.setLocalDescription().catch(sorry); note(p.getTransceivers()[0].mid)");
+    rest(&mut js);
+    assert_eq!(run(&mut js, "take() + p.getTransceivers()[0].mid + (sender.track === t)"), "m0true");
+    {
+        let said = net.said.lock().unwrap();
+        let offer = said.iter().find(|w| w.what == 4).unwrap();
+        assert_eq!(offer.numbers, [0, 0, 1, 0, 1, 1, 0]);
+        assert_eq!((offer.texts.len(), offer.texts[0].as_str(), offer.texts[1].len(), offer.texts[2].len()), (3, "", 36, 36));
+    }
+    run(&mut js, "p.setRemoteDescription({ type: 'answer', sdp: 'm=audio' }).then(() => note(p.getTransceivers()[0].currentDirection), sorry)");
+    rest(&mut js);
+    assert_eq!(run(&mut js, "take()"), "audio|true|1|their-stream|m0|true,sendrecv");
+    let wire = net.wires.lock().unwrap().pop().unwrap();
+    assert_eq!((wire.mid.as_str(), wire.track, wire.receives, wire.limits.len(), wire.limits[0].active), ("m0", 1, true, 1, true));
+    run(&mut js, "p.getReceivers()[0].track.onunmute = () => note('heard')");
+    let (_, ear) = net.tracks.lock().unwrap().pop().unwrap();
+    ear(TrackNews::Muted(false));
+    rest(&mut js);
+    assert_eq!(run(&mut js, "take()"), "heard");
+
+    // Less of it, nothing, and something else.
+    run(&mut js, "var q = sender.getParameters(); q.encodings[0].maxBitrate = 9000; sender.setParameters(q).then(() => note('set'), sorry); sender.setParameters(q).catch(sorry)");
+    rest(&mut js);
+    assert_eq!((run(&mut js, "take()"), net.wires.lock().unwrap().pop().unwrap().limits[0].bits), ("set,InvalidStateError".into(), 9000));
+    run(&mut js, "sender.replaceTrack(null).then(() => note(sender.track), sorry)");
+    rest(&mut js);
+    assert_eq!((run(&mut js, "take()"), net.wires.lock().unwrap().pop().unwrap().track), (String::new(), 0));
+    run(&mut js, "sender.replaceTrack(t).then(() => { p.removeTrack(sender); note(p.getTransceivers()[0].direction) }, sorry)");
+    rest(&mut js);
+    assert_eq!(run(&mut js, "take()"), "recvonly,needed");
+    run(&mut js, "var theirs = p.getReceivers()[0].track; p.close(); [theirs.readyState, t.readyState, p.getSenders().length].join()");
+    assert_eq!(run(&mut js, "[theirs.readyState, t.readyState, p.getSenders().length].join()"), "ended,live,0");
+}
+
+#[test]
+fn pictures_in_several_qualities() {
+    let (mut js, net) = open();
+    let wire = |js: &mut JsRuntime, answer: &str| {
+        run(js, "var p = new RTCPeerConnection(); p.addTransceiver('video', { sendEncodings: [{ rid: 'l', scaleResolutionDownBy: 4 }, { rid: 'h', maxBitrate: 9e5 }] });
+            p.setLocalDescription().catch(sorry)");
+        rest(js);
+        run(js, &format!("p.setRemoteDescription({{ type: 'answer', sdp: '{answer}' }}).catch(sorry)"));
+        rest(js);
+        assert_eq!(run(js, "take()"), "");
+        net.wires.lock().unwrap().pop().unwrap()
+    };
+    let limits = |w: &lean_js::CallWire| w.limits.iter().map(|l| (l.name.clone(), l.scale, l.bits)).collect::<Vec<_>>();
+    let both = wire(&mut js, "m=video 9\\r\\na=mid:m0\\r\\na=simulcast:recv l;h\\r\\n");
+    assert_eq!(limits(&both), [("l".into(), 4.0, 0), ("h".into(), 1.0, 900_000)]);
+    // The other side does not know what that is.
+    let one = wire(&mut js, "m=video 9\\r\\na=mid:m0\\r\\n");
+    assert_eq!(limits(&one), [(String::new(), 1.0, 900_000)]);
+    assert_eq!(run(&mut js, "RTCRtpSender.getCapabilities('video').codecs.map((c) => c.mimeType).join()"), "video/H264,video/VP8");
+}
+
+#[test]
+fn sound_of_who_calls() {
+    let (mut js, net) = open();
+    with_sound(&mut js);
+    run(&mut js, "p.setRemoteDescription({ type: 'offer', sdp: 'm=audio' }).then(() => { p.addTrack(t); return p.setLocalDescription() }).then(() => note(p.getTransceivers().length + p.getTransceivers()[0].currentDirection), sorry)");
+    rest(&mut js);
+    assert_eq!(run(&mut js, "take()"), "audio|true|1|their-stream|m0|true,1sendrecv");
+    {
+        let said = net.said.lock().unwrap();
+        assert_eq!(said.iter().find(|w| w.what == 6).unwrap().numbers, [1, 0, 1, 1, 0]);
+        let wires = net.wires.lock().unwrap();
+        assert_eq!((wires.last().unwrap().track, wires.last().unwrap().receives), (1, true));
+    }
+    // They say no more.
+    ear_unmutes(&net);
+    rest(&mut js);
+    run(&mut js, "var theirs = p.getReceivers()[0].track; theirs.onmute = () => note('mute'); p.setRemoteDescription({ type: 'offer', sdp: 'quiet' }).then(() => p.setLocalDescription()).then(() => note(p.getTransceivers()[0].currentDirection), sorry)");
+    rest(&mut js);
+    assert_eq!(run(&mut js, "take()"), "mute,sendonly");
+    run(&mut js, "p.getTransceivers()[0].stop(); note(p.getTransceivers().length)");
+    rest(&mut js);
+    assert_eq!(run(&mut js, "take()"), "0,needed");
+    assert_eq!(net.wires.lock().unwrap().last().unwrap().track, 0);
+}
+
+fn ear_unmutes(net: &Net) {
+    net.tracks.lock().unwrap().iter().for_each(|t| (t.1)(TrackNews::Muted(false)));
+}
+
 #[test]
 fn a_lost_process_is_a_failed_connection() {
     let (mut js, _, ear) = connected();
@@ -187,18 +336,22 @@ fn one_who_answers() {
 fn nonsense_is_refused_and_costs_nothing() {
     let (mut js, net) = open();
     check(&mut js, &[
-        ("var name = (f) => { try { f(); return 'ok' } catch (e) { return e.name } }; name(() => RTCPeerConnection())", "TypeError"),
-        ("name(() => new RTCPeerConnection({ iceServers: [{ urls: 'http://a' }] }))", "SyntaxError"),
-        ("name(() => new RTCPeerConnection({ iceServers: [{ urls: 'turn:a' }] }))", "InvalidAccessError"),
-        ("name(() => new RTCPeerConnection({ iceTransportPolicy: 'none' }))", "TypeError"),
-        ("name(() => new RTCDataChannel())", "TypeError"),
-        ("name(() => new RTCIceCandidate({ candidate: '' }))", "TypeError"),
-        ("name(() => new RTCSessionDescription({ type: 'x' }))", "TypeError"),
+        ("var named = (f) => { try { f(); return 'ok' } catch (e) { return e.name } }; named(() => RTCPeerConnection())", "TypeError"),
+        ("named(() => new RTCPeerConnection({ iceServers: [{ urls: 'http://a' }] }))", "SyntaxError"),
+        ("named(() => new RTCPeerConnection({ iceServers: [{ urls: 'turn:a' }] }))", "InvalidAccessError"),
+        ("named(() => new RTCPeerConnection({ iceTransportPolicy: 'none' }))", "TypeError"),
+        ("named(() => new RTCDataChannel())", "TypeError"),
+        ("named(() => new RTCIceCandidate({ candidate: '' }))", "TypeError"),
+        ("named(() => new RTCSessionDescription({ type: 'x' }))", "TypeError"),
         ("new RTCIceCandidate({ candidate: 'candidate:7 1 UDP 5 1.2.3.4 9 typ srflx raddr 0.0.0.0 rport 0', sdpMid: 'a' }).relatedAddress", "0.0.0.0"),
-        ("name(() => new RTCPeerConnection().createDataChannel('a', { negotiated: true }))", "TypeError"),
-        ("name(() => new RTCPeerConnection().createDataChannel('a', { maxRetransmits: 1, maxPacketLifeTime: 1 }))", "TypeError"),
-        ("name(() => RTCPeerConnection.prototype.close.call({}))", "TypeError"),
-        ("'addTrack' in RTCPeerConnection.prototype", "false"),
+        ("named(() => new RTCPeerConnection().createDataChannel('a', { negotiated: true }))", "TypeError"),
+        ("named(() => new RTCPeerConnection().createDataChannel('a', { maxRetransmits: 1, maxPacketLifeTime: 1 }))", "TypeError"),
+        ("named(() => RTCPeerConnection.prototype.close.call({}))", "TypeError"),
+        ("named(() => new RTCRtpSender())", "TypeError"),
+        ("named(() => new RTCPeerConnection().addTrack({}))", "TypeError"),
+        ("named(() => new RTCPeerConnection().addTransceiver('smell'))", "NotSupportedError"),
+        ("named(() => new RTCPeerConnection().addTransceiver('audio', { direction: 'up' }))", "TypeError"),
+        ("RTCRtpSender.getCapabilities('audio').codecs[0].mimeType + RTCRtpReceiver.getCapabilities('x')", "audio/opusnull"),
         ("[new RTCPeerConnection().localDescription, new RTCPeerConnection().getSenders().length].join()", ",0"),
     ]);
     // No process was asked for.

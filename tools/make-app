@@ -114,6 +114,9 @@ def info(number):
         # What the system says when it asks whether Leanium may know the place.
         "NSLocationUsageDescription": "Websites that you allow to know your location get it from Leanium.",
         "NSLocationWhenInUseUsageDescription": "Websites that you allow to know your location get it from Leanium.",
+        # The same for the camera and the microphone. Without these the system ends a program that asks.
+        "NSCameraUsageDescription": "Websites that you allow to use your camera get its pictures from Leanium.",
+        "NSMicrophoneUsageDescription": "Websites that you allow to use your microphone hear it through Leanium.",
         "NSPrincipalClass": "NSApplication",
         "NSSupportsAutomaticGraphicsSwitching": True,
         # What makes the system offer it as a browser. It asks the user before

@@ -10,8 +10,9 @@ use std::time::Duration;
 use lean_ipc::call::{Word, BUILD, MAX_CALLS};
 use lean_ipc::control::{greet, FromBrowser, FromHelper, Role, Sent, Welcome, PROTOCOL};
 use lean_ipc::helper::Helper;
-use lean_ipc::Port;
+use lean_ipc::{Port, SendError};
 
+use crate::streams::{Dial, Streams};
 use crate::words::{News, Order};
 use crate::{names, sdp};
 
@@ -35,20 +36,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Who hears what becomes of a connection; called from other threads.
 pub type Ear = Arc<dyn Fn(News) + Send + Sync>;
-
-/// How the process of a page, which cannot start another one, gets the words of a connection to
-/// the browser. The ear is called with what comes back.
-pub trait Route: Send + Sync {
-    /// Opens a connection there; `None` if that cannot be.
-    fn open(&self, ear: Ear) -> Option<Box<dyn Fn(Word) -> bool + Send + Sync>>;
-}
-
-static ROUTE: OnceLock<Box<dyn Route>> = OnceLock::new();
-
-/// All connections of this process go this way from now on.
-pub fn set_route(route: Box<dyn Route>) {
-    let _ = ROUTE.set(route);
-}
 
 fn program() -> Option<PathBuf> {
     let own = std::env::current_exe().ok()?.canonicalize().ok()?;
@@ -91,7 +78,7 @@ enum Way {
 /// The process of a document.
 struct Process {
     way: Mutex<Way>,
-    ears: Mutex<HashMap<u64, (Ear, Vec<String>)>>,
+    ears: Mutex<HashMap<u64, (Ear, Vec<String>, Arc<Streams>)>>,
     last: AtomicU32,
     /// Its number, for whoever counts memory; 0 while there is none.
     id: AtomicU32,
@@ -155,23 +142,28 @@ impl Process {
         Ok(())
     }
 
-    fn hear(&self, about: u64, news: News) {
+    fn hear(self: &Arc<Self>, about: u64, news: News) {
         let ear = {
             let mut ears = lock(&self.ears);
             // It may speak of one that has just been closed.
-            let Some((ear, kept)) = ears.get_mut(&about) else { return };
-            match &news {
+            let Some((ear, kept, streams)) = ears.get_mut(&about) else { return };
+            match news {
+                News::Stream(number, bytes) => {
+                    let process = Arc::downgrade(self);
+                    let back = || Box::new(move |order| process.upgrade().is_some_and(|p| p.send_patiently(about, order))) as Box<dyn Fn(Order) -> bool + Send>;
+                    return streams.send(number, bytes, back);
+                }
                 News::Name(name, at) => {
-                    if kept.len() < MAX_NAMES && names::keep(name, at.ip()) {
-                        kept.push(name.clone());
+                    if kept.len() < MAX_NAMES && names::keep(&name, at.ip()) {
+                        kept.push(name);
                     }
                     return;
                 }
                 News::Lost => return,
-                _ => ear.clone(),
+                news => (ear.clone(), news),
             }
         };
-        ear(news);
+        (ear.0)(ear.1);
     }
 
     fn send(&self, about: u64, order: Order) -> bool {
@@ -189,10 +181,25 @@ impl Process {
         }
     }
 
+    /// The same, and waits for room.
+    fn send_patiently(&self, about: u64, order: Order) -> bool {
+        let port = match &*lock(&self.way) {
+            Way::Open(port) => port.clone(),
+            _ => return false,
+        };
+        let word: FromBrowser<Word> = Sent::Own(order.word());
+        loop {
+            match port.send(about, &word) {
+                Err(SendError::Full) if port.flush(GREETING) => {}
+                sent => return sent.is_ok(),
+            }
+        }
+    }
+
     fn over(&self) {
         *lock(&self.way) = Way::Gone;
         let ears = std::mem::take(&mut *lock(&self.ears));
-        for (ear, kept) in ears.into_values() {
+        for (ear, kept, _) in ears.into_values() {
             names::forget(&kept);
             ear(News::Lost);
         }
@@ -207,30 +214,26 @@ impl Process {
 #[derive(Default)]
 pub struct Calls {
     process: Mutex<Weak<Process>>,
+    dial: OnceLock<Dial>,
 }
 
-enum End {
-    Own { process: Arc<Process>, about: u64 },
-    Far(Box<dyn Fn(Word) -> bool + Send + Sync>),
+struct End {
+    process: Arc<Process>,
+    about: u64,
 }
 
 impl End {
     fn send(&self, order: Order) -> bool {
-        match self {
-            End::Own { process, about } => process.send(*about, order),
-            End::Far(send) => send(order.word()),
-        }
+        self.process.send(self.about, order)
     }
 }
 
 impl Drop for End {
     fn drop(&mut self) {
         self.send(Order::Close);
-        if let End::Own { process, about } = self {
-            let ear = lock(&process.ears).remove(about);
-            if let Some((_, kept)) = ear {
-                names::forget(&kept);
-            }
+        let ear = lock(&self.process.ears).remove(&self.about);
+        if let Some((_, kept, _)) = ear {
+            names::forget(&kept);
         }
     }
 }
@@ -240,34 +243,42 @@ pub struct Call {
     end: Arc<End>,
     /// Lookups under way.
     lookups: Arc<AtomicUsize>,
+    streams: Arc<Streams>,
 }
 
 impl Calls {
+    /// Servers that are reached by TCP or TLS are dialled with this, those of connections that are opened from now on. Without it
+    /// there are none.
+    pub fn dial_with(&self, dial: Dial) {
+        let _ = self.dial.set(dial);
+    }
+
     /// Opens a connection. `None` if there are too many, or no process.
     pub fn open(&self, relayed: bool, shown: bool, ear: Ear) -> Option<Call> {
-        let end = if let Some(route) = ROUTE.get() {
-            End::Far(route.open(ear)?)
-        } else {
-            let mut slot = lock(&self.process);
-            let process = match slot.upgrade().filter(|p| !p.is_gone()) {
-                Some(process) => process,
-                None => {
-                    let process = Process::start()?;
-                    *slot = Arc::downgrade(&process);
-                    process
-                }
-            };
-            let about = u64::from(process.last.fetch_add(1, Ordering::Relaxed)) + 1;
-            {
-                let mut ears = lock(&process.ears);
-                if ears.len() >= MAX_CALLS {
-                    return None;
-                }
-                ears.insert(about, (ear, Vec::new()));
+        let mut slot = lock(&self.process);
+        let process = match slot.upgrade().filter(|p| !p.is_gone()) {
+            Some(process) => process,
+            None => {
+                let process = Process::start()?;
+                *slot = Arc::downgrade(&process);
+                process
             }
-            End::Own { process, about }
         };
-        let call = Call { end: Arc::new(end), lookups: Arc::default() };
+        drop(slot);
+        let streams = Arc::<Streams>::default();
+        if let Some(dial) = self.dial.get() {
+            let _ = streams.dial.set(dial.clone());
+        }
+        let about = u64::from(process.last.fetch_add(1, Ordering::Relaxed)) + 1;
+        {
+            let mut ears = lock(&process.ears);
+            if ears.len() >= MAX_CALLS {
+                return None;
+            }
+            ears.insert(about, (ear, Vec::new(), streams.clone()));
+        }
+        let end = End { process, about };
+        let call = Call { end: Arc::new(end), lookups: Arc::default(), streams };
         call.end.send(Order::Open { relayed, shown }).then_some(call)
     }
 
@@ -281,15 +292,15 @@ impl Call {
     /// Passes an order on. Names of hosts in it are looked up first, on a thread of their own.
     /// `false` if that cannot be: too much waits, or the process is gone.
     pub fn send(&self, order: Order) -> bool {
-        // The browser looks up.
-        if matches!(*self.end, End::Far(_)) {
-            return self.end.send(order);
-        }
         match order {
             Order::Named(all) if all.is_empty() => self.end.send(Order::Servers(Vec::new())),
-            Order::Named(all) => self.later(move |end| {
-                end.send(Order::Servers(names::servers(all)));
-            }),
+            Order::Named(all) => {
+                let streams = self.streams.clone();
+                self.later(move |end| {
+                    streams.renew();
+                    end.send(Order::Servers(names::servers(all, |place| streams.name(place))));
+                })
+            }
             Order::Candidate(text) => self.candidates(vec![text]),
             Order::Remote { is_offer, text } => {
                 let (text, ways) = sdp::without_candidates(&text);

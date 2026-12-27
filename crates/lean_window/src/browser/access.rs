@@ -80,6 +80,11 @@ impl Default for TabNumber {
 }
 
 impl TabNumber {
+    /// The number itself, for extensions.
+    pub(super) fn number(&self) -> u64 {
+        self.0
+    }
+
     /// The number of its button; those of its cross and its sign of sound are the next ones.
     /// Below [`PAGE`].
     fn part(&self) -> u64 {
@@ -310,13 +315,18 @@ impl Browser {
                 ui::Sound::None => "",
                 ui::Sound::On => ", plays sound",
                 ui::Sound::Muted => ", muted",
+                ui::Sound::Camera => ", uses the camera",
+                ui::Sound::Microphone => ", uses the microphone",
+                ui::Sound::Both => ", uses the camera and the microphone",
+                ui::Sound::Screen => ", sees the screen",
             });
             p.add(strip, id, Role::Tab, &says, place(Zone::Tab(i)));
             p.set(true, state::PRESSABLE | state::SELECTABLE);
             p.set(i == self.active, state::SELECTED);
             p.button(strip, id + 1, &format!("Close {title}"), place(Zone::CloseTab(i)), true);
             if t.sound != ui::Sound::None {
-                let what = if t.muted { "Unmute" } else { "Mute" };
+                let is_on = super::capture::is_capture(t.sound);
+                let what = if is_on { "Turn off camera, microphone and sharing of" } else if t.muted { "Unmute" } else { "Mute" };
                 p.button(strip, id + 2, &format!("{what} {title}"), place(Zone::Sound(i)), true);
             }
         }

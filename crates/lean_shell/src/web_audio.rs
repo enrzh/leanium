@@ -23,6 +23,8 @@ const PIECE: usize = 1 << 14;
 /// Seconds that wait in a [`Tap`], and after which it goes on although nobody takes them.
 const AHEAD: f64 = 0.5;
 const ALONE: Duration = Duration::from_millis(300);
+/// The same for a track, whose sound shall not come late.
+const LIVE: f64 = 0.2;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -186,6 +188,35 @@ impl Tap {
     /// The player is gone.
     pub fn end(&self) {
         self.is_over.store(true, Ordering::Release);
+        if let Some(wake) = self.wake.get() {
+            wake();
+        }
+    }
+
+    /// Adds samples of a track: one channel, 48000 a second.
+    pub fn put(&self, samples: &[f32]) {
+        self.put_at(samples, 1.0);
+    }
+
+    /// The same at a volume.
+    pub fn put_at(&self, samples: &[f32], volume: f32) {
+        {
+            let flow = &mut *lock(&self.flow);
+            (flow.rate, flow.volume) = (48_000.0, volume);
+            if flow.frames.len() as f64 > LIVE * flow.rate {
+                // Nobody takes them, or not all: what is new counts.
+                flow.frames.clear();
+                flow.place = 1.0;
+            }
+            if flow.frames.is_empty() {
+                // A little to begin with, as pieces do not come on time.
+                flow.frames.extend([[0.0; 2]; 960]);
+            }
+            flow.frames.extend(samples.iter().map(|s| [*s; 2]));
+        }
+        if let Some(wake) = self.wake.get() {
+            wake();
+        }
     }
 }
 

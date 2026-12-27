@@ -167,6 +167,8 @@ pub(crate) struct Heap {
     /// The types of events that script has listened to, and whether it could
     /// prevent something.
     pub listened: RefCell<HashMap<String, bool>>,
+    /// Whether there is a world of an extension, see `frames::in_world`.
+    pub worlds: Cell<bool>,
     /// Modules of WebAssembly that are being read.
     pub compiles: crate::compiles::Compiles,
 }

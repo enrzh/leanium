@@ -139,9 +139,10 @@ impl PageSecurity {
     }
 
     /// The same document, for one request whose time is for its own process.
-    pub(super) fn watched(self) -> (PageSecurity, Watch) {
+    pub(super) fn watched(mut self) -> (PageSecurity, Watch) {
         let watch = Watch::default();
-        (PageSecurity { watch: Some(watch.clone()), ..self }, watch)
+        self.watch = Some(watch.clone());
+        (self, watch)
     }
 
     /// In a page process: notes a request that the browser has made, all of which is here now.

@@ -38,6 +38,7 @@ use crate::far::speaker::Speaker;
 use crate::film::{Film, Frame};
 use crate::held::Held;
 use crate::hls;
+use crate::live_play::Live;
 use crate::mse::Stock;
 use crate::mse_play::Left;
 use crate::playlists::{Place, MARK, MAX_LIST};
@@ -134,6 +135,8 @@ pub(crate) fn can_play_type(mime: &str) -> MediaSupport {
 pub(crate) enum MediaOrder {
     /// And whether it is a `<video>`, and what script feeds it with, if it does.
     Open(MediaRequest, bool, Option<Arc<Stock>>),
+    /// The same for the tracks of a stream.
+    Live(MediaRequest, bool, Arc<Live>),
     /// Script has changed what it feeds it with.
     Fed(MediaId),
     Play(MediaId),
@@ -218,6 +221,7 @@ struct Own {
     /// Set if a part of the file is of another origin without CORS.
     opaque: Arc<AtomicBool>,
     tap: Option<Arc<Tap>>,
+    live: Option<Arc<Live>>,
 }
 
 impl Own {
@@ -233,6 +237,9 @@ impl Drop for Own {
         self.stream.close();
         if let Some(tap) = &self.tap {
             tap.end();
+        }
+        if let Some(live) = &self.live {
+            live.end();
         }
     }
 }
@@ -258,8 +265,9 @@ impl PageMedia {
     ) {
         match order {
             MediaOrder::Open(request, film, stock) => {
-                self.open(request, film, stock, client, page, bell);
+                self.open(request, film, stock, None, client, page, bell);
             }
+            MediaOrder::Live(request, film, live) => self.open(request, film, None, Some(live), client, page, bell),
             MediaOrder::Fed(id) => {
                 if let Some(own) = self.players.get(&id) {
                     own.send(Command::Fed);
@@ -312,11 +320,13 @@ impl PageMedia {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open(
         &mut self,
         request: MediaRequest,
         film: bool,
         stock: Option<Arc<Stock>>,
+        live: Option<Arc<Live>>,
         client: &Arc<Client>,
         page: &Arc<PageSecurity>,
         bell: &Bell,
@@ -337,7 +347,7 @@ impl PageMedia {
             let why = "the source is not allowed".to_owned();
             return link.tell(id, MediaUpdate::Failed(MediaFailure::NotSupported, why));
         }
-        let fed = stock.is_some();
+        let fed = stock.is_some() || live.is_some();
         let source = match (request.blob, url) {
             // Nothing is loaded.
             _ if fed => Source::Refused,
@@ -375,12 +385,17 @@ impl PageMedia {
         let (thread, commands) = channel();
         let (frame, stream) = (link.frame.clone(), Stream::new());
         let failed = link.clone();
+        if let Some(live) = &live {
+            live.attach(thread.clone());
+        }
+        let own_live = live.clone();
         let spawned = std::thread::Builder::new()
             .name("media".into())
             // Its decoders are those of the page.
-            .spawn(lean_sys::same_job(move || match stock {
-                Some(stock) => crate::mse_play::play(&commands, link, stock, film, id),
-                None => play(&commands, Player::new(link, film), id),
+            .spawn(lean_sys::same_job(move || match (stock, live) {
+                (Some(stock), _) => crate::mse_play::play(&commands, link, stock, film, id),
+                (_, Some(live)) => crate::live_play::play(&commands, &link, &live, film, id),
+                _ => play(&commands, Player::new(link, film), id),
             }));
         if spawned.is_err() {
             return failed.tell(
@@ -405,6 +420,7 @@ impl PageMedia {
             shown: 0,
             opaque: Arc::default(),
             tap: None,
+            live: own_live,
         };
         if request.preload == MediaPreload::Auto {
             own.stream.set_eager();

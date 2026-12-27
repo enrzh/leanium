@@ -1,0 +1,399 @@
+//! The extensions of a profile: which there are, whether they are on, and their files for pages.
+//!
+//! The list is the file `extensions` of the profile. Nothing is fetched: an extension is a folder
+//! that the user has chosen, or a `.zip` or `.crx` file of which the profile keeps a copy.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use lean_net::{OwnAnswer, Profile};
+use lean_shell::session::World;
+use lean_update::package;
+
+use super::installed::{is_id, joined, owner, Extension, ZONE};
+use super::json::Json;
+use super::manifest::Manifest;
+use crate::pages::escape;
+use crate::settings::FORM;
+
+/// The name of the list in the profile.
+const LIST: &str = "extensions";
+const MAX_LIST: usize = 1 << 20;
+/// Longest file with what an extension has stored.
+const MAX_STORED: usize = 160 << 20;
+/// Most extensions.
+const MOST: usize = 50;
+/// The folder in the profile for the copies.
+const COPIES: &str = "extensions";
+
+#[derive(Default)]
+struct Inner {
+    all: Vec<Arc<Extension>>,
+    /// Those that cannot be read now: the line of the list, and why.
+    broken: Vec<(Json, String)>,
+    /// Where a page with something of an extension is, by its number.
+    pages: BTreeMap<u64, String>,
+}
+
+/// See the module.
+#[derive(Default)]
+pub struct Extensions {
+    inner: Mutex<Inner>,
+    /// Changes with the list.
+    version: AtomicU64,
+    /// How many are on.
+    on: AtomicU64,
+    languages: Vec<String>,
+}
+
+/// Has a page in the list as long as it is there.
+pub struct Noted(Arc<Extensions>, u64);
+
+impl Drop for Noted {
+    fn drop(&mut self) {
+        self.0.lock().pages.remove(&self.1);
+    }
+}
+
+fn is_on(e: &Extension, private: bool) -> bool {
+    e.on && (e.private || !private)
+}
+
+/// A name that no page can guess.
+fn random_id() -> Option<String> {
+    let mut bytes = [0; 16];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom").ok()?, &mut bytes).ok()?;
+    Some(bytes.iter().flat_map(|b| [b >> 4, b & 15]).map(|n| char::from(b'a' + n)).collect())
+}
+
+/// Deletes a folder that this has made, and nothing else.
+fn remove_copy(profile: &Profile, dir: &Path) {
+    let ours = profile.path().and_then(|p| p.join(COPIES).canonicalize().ok());
+    if ours.is_some_and(|ours| dir.parent() == Some(&ours)) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+impl Extensions {
+    /// What the profile has.
+    pub fn load(profile: &Profile, languages: &[String]) -> Extensions {
+        let mut inner = Inner::default();
+        let list = profile.read_own(LIST, MAX_LIST).and_then(|b| Json::parse(&String::from_utf8(b).ok()?));
+        for line in list.iter().flat_map(Json::items).take(MOST) {
+            let of = |name: &str| line.get(name).and_then(Json::text).unwrap_or_default();
+            let is = |name: &str| line.get(name).is_some_and(Json::is_true);
+            if !is_id(of("id")) {
+                continue;
+            }
+            match Extension::read(of("id").to_owned(), Path::new(of("dir")), languages) {
+                Ok(e) => {
+                    let sites = line.get("sites").filter(|s| matches!(s, Json::List(_))).map(|_| line.texts("sites"));
+                    let mut e = Extension { copied: is("copied"), private: is("private"), sites, allowed: line.texts("allowed"), ..e };
+                    // A new version in the folder that wants more has to be allowed again.
+                    e.on = is("on") && e.is_as_allowed();
+                    inner.all.push(Arc::new(e));
+                }
+                Err(why) => inner.broken.push((line.clone(), why)),
+            }
+        }
+        let out = Extensions { languages: languages.to_vec(), inner: Mutex::new(inner), ..Extensions::default() };
+        out.changed();
+        out
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn changed(&self) {
+        let on = self.lock().all.iter().filter(|e| e.on).count();
+        self.on.store(on as u64, Ordering::Release);
+        self.version.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Whether any is on. Looks at one number, as it is asked for every page.
+    pub fn is_used(&self) -> bool {
+        self.on.load(Ordering::Acquire) > 0
+    }
+
+    /// Another number after each change.
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    /// Those that are on, in private windows or the others.
+    pub fn in_use(&self, private: bool) -> Vec<Arc<Extension>> {
+        self.lock().all.iter().filter(|e| is_on(e, private)).cloned().collect()
+    }
+
+    fn find(&self, id: &str, private: bool) -> Option<Arc<Extension>> {
+        self.lock().all.iter().find(|e| e.id == id && is_on(e, private)).cloned()
+    }
+
+    // ----- for pages -----
+
+    /// The answer to a request, if it is for a host of extensions. It never gets to the network.
+    pub fn answer(&self, url: &str, private: bool) -> Option<OwnAnswer> {
+        let host = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+        let host = host.split(['/', '?', '#']).next()?;
+        if !host.split(':').next()?.ends_with(ZONE) {
+            return None;
+        }
+        let found = owner(url).and_then(|id| self.find(id, private)).and_then(|e| {
+            let path = url.splitn(4, '/').nth(3).unwrap_or_default();
+            e.answer(&format!("/{}", path.split(['?', '#']).next()?))
+        });
+        Some(found.map(|(kind, body)| (kind.to_owned(), body)))
+    }
+
+    /// What a page at this address gets of the extensions. Reads their files, so this is for the
+    /// thread of the page. It is noted under its number until the second value is dropped.
+    pub fn world(self: &Arc<Self>, page: u64, url: &str, private: bool) -> Option<(World, Noted)> {
+        if !self.is_used() {
+            return None;
+        }
+        let world = match owner(url) {
+            Some(id) => {
+                let url = url.split(['?', '#']).next()?;
+                World { own: true, text: self.find(id, private)?.for_own(url, private) }
+            }
+            None => {
+                let all = self.in_use(private).into_iter().filter(|e| e.is_for(url));
+                let (text, left_out) = joined(all.map(|e| (e.manifest.name.clone(), e.for_page(url, private))).collect());
+                for name in left_out {
+                    eprintln!("leanium: the scripts of the extension {name} are too long for a page");
+                }
+                World { own: false, text: text? }
+            }
+        };
+        self.lock().pages.insert(page, url.to_owned());
+        Some((world, Noted(self.clone(), page)))
+    }
+
+    /// Where that page is, as the browser has loaded it.
+    pub fn address_of(&self, page: u64) -> Option<String> {
+        self.lock().pages.get(&page).cloned()
+    }
+
+    // ----- changes -----
+
+    fn save(&self, profile: &Profile) {
+        let text = |t: &str| Json::Text(t.to_owned());
+        let list = |all: &[String]| Json::List(all.iter().map(|t| text(t)).collect());
+        let inner = self.lock();
+        let lines = inner.all.iter().map(|e| {
+            Json::Object(vec![
+                ("id".into(), text(&e.id)),
+                ("dir".into(), text(&e.dir.to_string_lossy())),
+                ("copied".into(), Json::Bool(e.copied)),
+                ("on".into(), Json::Bool(e.on)),
+                ("private".into(), Json::Bool(e.private)),
+                ("sites".into(), e.sites.as_deref().map_or(Json::Null, list)),
+                ("allowed".into(), list(&e.allowed)),
+            ])
+        });
+        let lines = lines.chain(inner.broken.iter().map(|b| b.0.clone())).collect();
+        drop(inner);
+        let _ = profile.write_own(LIST, Json::List(lines).write().as_bytes());
+        self.changed();
+    }
+
+    /// Adds what the user has chosen: a folder, or a file that is unpacked into the profile. It is
+    /// off until it is allowed.
+    ///
+    /// # Errors
+    ///
+    /// Says to the user why it cannot be used.
+    pub fn add(&self, profile: &Profile, path: &Path) -> Result<String, String> {
+        if self.lock().all.len() >= MOST {
+            return Err("There are too many extensions".into());
+        }
+        let no_id = || "No name could be made for the extension".to_owned();
+        let (dir, mut id, copied) = if path.is_dir() {
+            (path.to_owned(), None, false)
+        } else {
+            let length = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+            if length > package::MAX_PACKED as u64 {
+                return Err("The file is too large for an extension".into());
+            }
+            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            let copies = profile.path().ok_or("This window keeps no extensions")?.join(COPIES);
+            let dir: PathBuf = copies.join(random_id().ok_or_else(no_id)?);
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let dir = dir.canonicalize().map_err(|e| e.to_string())?;
+            match package::unpack(&bytes, &dir) {
+                Ok(id) => (dir, id, true),
+                Err(e) => {
+                    remove_copy(profile, &dir);
+                    return Err(format!("The file cannot be used: {e}"));
+                }
+            }
+        };
+        let read = |id: String| Extension::read(id, &dir, &self.languages);
+        let added = read(String::new()).and_then(|e| {
+            // The key in the manifest names it, as elsewhere.
+            id = id.take().or_else(|| key_of(&e.manifest).map(|k| package::id_of_key(&k)));
+            let id = id.take().or_else(random_id).filter(|id| is_id(id)).ok_or_else(no_id)?;
+            Ok(Extension { id, copied, ..e })
+        });
+        let e = added.inspect_err(|_| if copied { remove_copy(profile, &dir) }).map_err(|why| format!("Not added: {why}"))?;
+        let name = e.manifest.name.clone();
+        let old = {
+            let mut inner = self.lock();
+            let same = |o: &Arc<Extension>| o.id == e.id || o.dir == e.dir;
+            let old: Vec<_> = inner.all.iter().filter(|o| same(o)).cloned().collect();
+            inner.all.retain(|o| !same(o));
+            inner.all.push(Arc::new(e));
+            old
+        };
+        old.iter().filter(|o| o.copied && o.dir != dir).for_each(|o| remove_copy(profile, &o.dir));
+        self.save(profile);
+        Ok(format!("{name} is there, and off. Allow it below to turn it on"))
+    }
+
+    /// Takes a form of `about:settings`: what to do, for which one, and more words. `None` if there
+    /// is no such one, else what to say.
+    pub fn change(&self, profile: &Profile, what: &str, id: &str, more: &str) -> Option<String> {
+        let mut inner = self.lock();
+        if what == "remove" {
+            let gone = inner.all.iter().position(|e| e.id == id).map(|at| inner.all.remove(at));
+            let is_it = |b: &(Json, String)| b.0.get("id").and_then(Json::text) == Some(id);
+            let broken = inner.broken.iter().any(is_it);
+            inner.broken.retain(|b| !is_it(b));
+            drop(inner);
+            if gone.is_none() && !broken {
+                return None;
+            }
+            if let Some(e) = gone.filter(|e| e.copied) {
+                remove_copy(profile, &e.dir);
+            }
+            let _ = profile.remove_own(id);
+            self.save(profile);
+            return Some("Extension removed, with what it had stored".into());
+        }
+        let e = Arc::make_mut(inner.all.iter_mut().find(|e| e.id == id)?);
+        let name = e.manifest.name.clone();
+        let says = match what {
+            "allow" => {
+                (e.on, e.allowed) = (true, e.wants());
+                format!("{name} is on. Pages that are open get it when they are loaded again")
+            }
+            "off" => {
+                e.on = false;
+                format!("{name} is off")
+            }
+            "private" => {
+                e.private = !e.private;
+                format!("{name} is {} private windows", if e.private { "on in" } else { "off in" })
+            }
+            "sites" => {
+                let clean = |s: &str| {
+                    let s = s.trim().trim_start_matches("https://").trim_start_matches("http://");
+                    s.split(['/', ':']).next().unwrap_or_default().trim_start_matches("*.").to_ascii_lowercase()
+                };
+                let sites: Vec<String> = more.split([' ', ',']).map(clean).filter(|s| !s.is_empty() && s.len() < 254).take(200).collect();
+                e.sites = (!sites.is_empty()).then_some(sites);
+                format!("{name} is on {}", e.sites.as_ref().map_or("all sites that it wants".into(), |s| s.join(", ")))
+            }
+            _ => return None,
+        };
+        drop(inner);
+        self.save(profile);
+        Some(says)
+    }
+
+    /// What an extension has stored.
+    pub fn stored(profile: &Profile, id: &str) -> Option<String> {
+        String::from_utf8(profile.read_own(id, MAX_STORED)?).ok()
+    }
+
+    /// The part of `about:settings`.
+    pub fn section(&self) -> String {
+        let button = |what: &str, id: &str, label: &str| {
+            format!("<form method=get action=\"{FORM}\" style=\"display:inline\"><input type=hidden name=extension value={what}><input type=hidden name=extension-id value={id}><button>{label}</button></form> ")
+        };
+        let mut out = format!("<h2>Extensions</h2><p>They can be tried from a folder or from a .zip or .crx file. Not everything that other browsers have for them is there.</p>{}{}", button("folder", "new", "Choose a folder"), button("file", "new", "Choose a file"));
+        let inner = self.lock();
+        for e in &inner.all {
+            let m = &e.manifest;
+            out.push_str(&format!("<h3>{} {}</h3><p>{}</p>", escape(&m.name), escape(&m.version), escape(&m.description)));
+            let does: String = means(m).iter().map(|w| format!("<li>{}", escape(w))).collect();
+            if e.on {
+                out.push_str(&format!("<p>It is on. It may:</p><ul>{does}</ul>{}", button("off", &e.id, "Turn off")));
+            } else {
+                out.push_str(&format!("<p><b>May {} do this?</b></p><ul>{does}</ul>{}", escape(&m.name), button("allow", &e.id, "Allow, and turn on")));
+            }
+            out.push_str(&button("private", &e.id, if e.private { "Turn off in private windows" } else { "Allow in private windows" }));
+            out.push_str(&button("remove", &e.id, "Remove"));
+            if e.on {
+                for (page, label) in [(&m.popup, "popup"), (&m.options, "options")] {
+                    if page.is_some() {
+                        out.push_str(&button(label, &e.id, &format!("Open its {label}")));
+                    }
+                }
+            }
+            out.push_str(&format!(
+                "<form method=get action=\"{FORM}\"><input type=hidden name=extension value=sites><input type=hidden name=extension-id value={}><p><label>Only on these sites (empty: all that it wants)<br><input name=extension-sites size=48 value=\"{}\"></label> <button>Save</button></p></form>",
+                e.id,
+                escape(&e.sites.as_ref().map(|s| s.join(", ")).unwrap_or_default())
+            ));
+            if !m.missing.is_empty() {
+                out.push_str(&format!("<p><small>It also wants what is not there, so parts of it will not work: {}.</small></p>", escape(&m.missing.join(", "))));
+            }
+        }
+        for (line, why) in &inner.broken {
+            let of = |name: &str| line.get(name).and_then(Json::text).unwrap_or_default();
+            out.push_str(&format!("<p>The one in {} cannot be used: {}. {}</p>", escape(of("dir")), escape(why), button("remove", of("id"), "Remove")));
+        }
+        out
+    }
+}
+
+/// The public key in a manifest.
+fn key_of(manifest: &Manifest) -> Option<Vec<u8>> {
+    let text = manifest.whole.get("key")?.text()?;
+    let (mut out, mut bits, mut have) = (Vec::new(), 0u32, 0);
+    for b in text.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'=') {
+        let value = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        bits = bits << 6 | u32::from(value);
+        have += 6;
+        if have >= 8 {
+            have -= 8;
+            out.push((bits >> have) as u8);
+            bits &= (1 << have) - 1;
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// What the user allows, in plain words.
+fn means(m: &Manifest) -> Vec<String> {
+    let mut out = Vec::new();
+    match m.sites() {
+        None => out.push("read and change everything on every site you visit, also what you type there".into()),
+        Some(sites) if !sites.is_empty() => out.push(format!("read and change everything on {}, also what you type there", sites.join(", "))),
+        Some(_) => {}
+    }
+    for p in &m.permissions {
+        out.extend(match p.as_str() {
+            "tabs" => Some("see the address and the title of all tabs".into()),
+            "activeTab" => Some("read and change the page in front when you choose the extension in the menu".into()),
+            "contextMenus" => Some("add entries to the menu of the secondary button".into()),
+            "storage" => Some("keep data of its own in the profile".into()),
+            _ => None,
+        });
+    }
+    if m.background.is_some() {
+        out.push("run in the background when something happens that it waits for".into());
+    }
+    out
+}

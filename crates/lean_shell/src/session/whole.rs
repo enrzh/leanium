@@ -148,6 +148,16 @@ impl Arrived {
         self.options.notifications
     }
 
+    /// The same, as it was said.
+    pub fn world(&self) -> Option<&Arc<super::World>> {
+        self.options.world.as_ref()
+    }
+
+    /// What extensions have to do with the page.
+    pub fn set_world(&mut self, world: Option<Arc<super::World>>) {
+        self.options.world = world;
+    }
+
     /// Waits for all of the body, up to `max` bytes. For a thread that may
     /// wait.
     pub fn into_whole(mut self, max: usize) -> Result<Whole, String> {

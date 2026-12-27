@@ -61,7 +61,12 @@ fn messages_arrive_as_sent() {
         freeze_after: 30_000,
         hides: true,
         came: Came { referrer: "http://a.test/".into(), status: 404, waited: 17, passage: Some("text=a%20b".into()) },
+        world: Some((true, "{}".into())),
     }));
+    there_and_back(Down::Act(Act::Extension("{}".into())));
+    there_and_back(Up::Tell(Tell::Extension("{}".into())));
+    there_and_back(Down::Act(Act::Watch(true)));
+    there_and_back(Up::Tell(Tell::Console("Log: a".into())));
     there_and_back(Down::Data(vec![1, 2, 3]));
     there_and_back(Down::All(None));
     there_and_back(Down::All(Some("cut off".into())));
@@ -136,7 +141,7 @@ fn what_is_under_the_pointer() {
     for answer in [None, Some("granted".to_owned())] {
         there_and_back(Down::Act(lean_ipc::act::Act::Permission { number: 7, answer }));
     }
-    let (bytes, _) = frame::encode(7, &Up::Tell(Tell::Permission { number: 7, what: 10, title: String::new(), body: String::new() }), 0).expect("fits");
+    let (bytes, _) = frame::encode(7, &Up::Tell(Tell::Permission { number: 7, what: 99, title: String::new(), body: String::new() }), 0).expect("fits");
     let mut frames = Frames::default();
     frames.push(&bytes, &mut Vec::new());
     assert!(frames.next::<Up>().is_err());

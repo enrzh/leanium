@@ -10,9 +10,9 @@
 //! [`confine_decoder`](crate::confine_decoder), all others use `lean_decode`.
 
 #[cfg(target_os = "macos")]
-pub use mac::Decoder;
+pub use mac::{Decoder, OpusEncoder};
 #[cfg(not(target_os = "macos"))]
-pub use none::Decoder;
+pub use none::{Decoder, OpusEncoder};
 
 /// The longest description of AAC that is looked at.
 const MAX_AAC: usize = 64;
@@ -381,6 +381,26 @@ mod none {
             match self.0 {}
         }
     }
+
+    /// No encoder either.
+    pub struct OpusEncoder(std::convert::Infallible);
+
+    impl OpusEncoder {
+        /// Samples that make a packet.
+        pub const FRAMES: usize = 960;
+        /// Always `None`.
+        pub fn open() -> Option<OpusEncoder> {
+            None
+        }
+        /// Bits in a second.
+        pub fn set_rate(&mut self, _bits: u32) -> bool {
+            match self.0 {}
+        }
+        /// The next packet.
+        pub fn encode(&mut self, _samples: &[f32]) -> Option<Vec<u8>> {
+            match self.0 {}
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -701,6 +721,113 @@ mod mac {
         }
     }
 
+    /// Makes packets of Opus of 20 ms: one channel, 48000 samples a second, for speech and what else a
+    /// microphone hears.
+    pub struct OpusEncoder {
+        api: &'static Api,
+        converter: Handle,
+        /// Of the last two calls, as for the decoder.
+        samples: [Vec<f32>; 2],
+        scratch: Vec<u8>,
+    }
+
+    // SAFETY: a converter belongs to no thread, and is used by one at a time as all here takes `&mut`.
+    unsafe impl Send for OpusEncoder {}
+
+    unsafe extern "C" fn sound(
+        _converter: Handle,
+        count: *mut u32,
+        list: *mut BufferList,
+        _packets: *mut *mut Packet,
+        user: *mut c_void,
+    ) -> Status {
+        // SAFETY: as for `input`; a packet of plain samples is one frame, and all of them are given.
+        unsafe {
+            let feed = &mut *user.cast::<Feed>();
+            let buffer = &mut (*list).buffers[0];
+            if feed.given {
+                *count = 0;
+                (buffer.size, buffer.data) = (0, null_mut());
+                return NO_MORE;
+            }
+            feed.given = true;
+            *count = feed.size / 4;
+            (*list).count = 1;
+            (buffer.channels, buffer.size, buffer.data) = (1, feed.size, feed.data.cast_mut().cast());
+        }
+        0
+    }
+
+    impl OpusEncoder {
+        /// Samples that make a packet.
+        pub const FRAMES: usize = 960;
+
+        /// `None` if the system has none.
+        pub fn open() -> Option<OpusEncoder> {
+            let api = api()?;
+            // Native floats, packed.
+            let from = Format {
+                rate: 48000.0,
+                id: code(b"lpcm"),
+                flags: 1 | 8,
+                bytes_per_packet: 4,
+                frames_per_packet: 1,
+                bytes_per_frame: 4,
+                channels: 1,
+                bits: 32,
+                reserved: 0,
+            };
+            let to = Format { rate: 48000.0, id: code(b"opus"), frames_per_packet: Self::FRAMES as u32, channels: 1, ..Format::default() };
+            let mut converter = null_mut();
+            // SAFETY: both formats are alive; the result is ours.
+            let status = unsafe { (api.new)(&from, &to, &mut converter) };
+            (status == 0 && !converter.is_null()).then(|| OpusEncoder { api, converter, samples: Default::default(), scratch: vec![0; 1500] })
+        }
+
+        /// Bits in a second from now on. `false` if the system does not take that.
+        pub fn set_rate(&mut self, bits: u32) -> bool {
+            // SAFETY: the property is a number of 32 bits, which is copied.
+            unsafe { (self.api.set)(self.converter, code(b"brat"), 4, (&bits as *const u32).cast()) == 0 }
+        }
+
+        /// The next packet, of [`OpusEncoder::FRAMES`] samples. `None` if there is none yet, as at the beginning.
+        pub fn encode(&mut self, samples: &[f32]) -> Option<Vec<u8>> {
+            if samples.len() != Self::FRAMES {
+                return None;
+            }
+            self.samples.swap(0, 1);
+            let [held, _] = &mut self.samples;
+            held.clear();
+            held.extend_from_slice(samples);
+            let size = (held.len() * 4) as u32;
+            let mut feed = Feed { data: held.as_ptr().cast(), size, channels: 1, given: false, packet: Packet { start: 0, frames: 0, size: 0 } };
+            let mut list = BufferList {
+                count: 1,
+                buffers: [Buffer { channels: 1, size: self.scratch.len() as u32, data: self.scratch.as_mut_ptr().cast() }],
+            };
+            let mut packets = 1u32;
+            let mut packet = Packet { start: 0, frames: 0, size: 0 };
+            // SAFETY: the list names bytes within `scratch`; there is room for one description, as `packets`
+            // says; the feed lives until this returns and its samples until the call after the next one.
+            let status = unsafe {
+                (self.api.fill)(self.converter, sound, (&mut feed as *mut Feed).cast(), &mut packets, &mut list, &mut packet)
+            };
+            if status != 0 && status != NO_MORE || packets == 0 {
+                return None;
+            }
+            let start = usize::try_from(packet.start).ok()?;
+            let made = self.scratch.get(start..start.checked_add(packet.size as usize)?)?;
+            (!made.is_empty()).then(|| made.to_vec())
+        }
+    }
+
+    impl Drop for OpusEncoder {
+        fn drop(&mut self) {
+            // SAFETY: open since `open`, and gone after this.
+            unsafe { (self.api.dispose)(self.converter) };
+        }
+    }
+
     #[cfg(test)]
     mod layouts {
         use super::*;
@@ -715,6 +842,29 @@ mod mac {
             assert_eq!(size_of::<Packet>(), 16);
             assert_eq!(offset_of!(Packet, frames), 8);
             assert_eq!(offset_of!(Packet, size), 12);
+        }
+
+        /// A tone goes in, and comes out as loud.
+        #[test]
+        fn opus_there_and_back() {
+            let mut encoder = OpusEncoder::open().unwrap();
+            assert!(encoder.set_rate(32000));
+            let mut decoder = Decoder::open(&Config::of(super::super::Codec::Opus, b"OpusHead\x01\x01\0\0\x80\xbb\0\0\0\0\0").unwrap()).unwrap();
+            let (mut out, mut bytes, mut packets) = (Vec::new(), 0, 0);
+            for i in 0..50 {
+                let samples: Vec<f32> = (0..960).map(|n| ((i * 960 + n) as f32 * 440.0 * std::f32::consts::TAU / 48000.0).sin() * 0.5).collect();
+                if let Some(packet) = encoder.encode(&samples) {
+                    assert_eq!(super::super::opus_frames(&packet), Some(960));
+                    (bytes, packets) = (bytes + packet.len(), packets + 1);
+                    decoder.decode(&packet, &mut out);
+                }
+            }
+            assert!(packets >= 48 && bytes < 8000, "{packets} {bytes}");
+            assert_eq!(out.len(), packets * 960);
+            let last = &out[out.len() - 9600..];
+            let power = (last.iter().map(|s| (f64::from(*s) / 32768.0).powi(2)).sum::<f64>() / last.len() as f64).sqrt();
+            assert!((0.25..0.45).contains(&power), "{power}");
+            assert!(encoder.encode(&[0.0; 3]).is_none());
         }
 
         /// The sound of a sine is not checked, only that packets give what

@@ -476,9 +476,9 @@ impl Live {
         &mut self.d.media
     }
 
-    /// Whether a player or an `AudioContext` is to be heard.
+    /// Whether a player or an `AudioContext` is to be heard, or the page hears or sees the user.
     pub fn is_heard(&self) -> bool {
-        self.d.media.is_heard() || self.d.services.borrow().web_audio.is_heard()
+        self.d.media.is_heard() || self.d.services.borrow().web_audio.is_heard() || self.d.services.borrow().tracks.is_live()
     }
 
     /// Requests under way for scripts and style sheets.

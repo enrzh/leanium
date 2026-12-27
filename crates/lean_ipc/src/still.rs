@@ -36,18 +36,21 @@ use crate::scene::News;
 use crate::serve::{Piece, Serve};
 use crate::socket::{SocketAct, SocketNews};
 use crate::store::{Keep, Kept, Note, Query};
+use crate::studio::{StudioAct, StudioNews};
 use crate::want::{Flow, Got, Meta, Want, MAX_GOT, MAX_META, MAX_PART, MAX_PIECE, MAX_REASON, MAX_WANT};
 use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 90;
+pub const BUILD: u64 = 100;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document of a page, as long as one that is shown in the browser itself.
 pub const MAX_PAGE: usize = 32 << 20;
 /// Longest one of a frame, which comes in one answer.
 pub const MAX_DOCUMENT: usize = 8 << 20;
+/// Longest text about the extensions of a page.
+pub const MAX_WORLD: usize = 3 << 20;
 /// Longest PDF file.
 pub const MAX_PAPER: usize = media::MAX_PAPER;
 /// Widest page that is painted, in device pixels.
@@ -124,6 +127,9 @@ const SHARP: u16 = FIRST_OWN + 74;
 const SOCKET: u16 = FIRST_OWN + 64;
 const DECODER: u16 = FIRST_OWN + 65;
 const SPEAKER: u16 = FIRST_OWN + 66;
+const STUDIO: u16 = FIRST_OWN + 76;
+/// With an open file, from the browser only.
+const STUDIO_SHEET: u16 = FIRST_OWN + 77;
 const MEDIA: std::ops::RangeInclusive<u16> = FIRST_OWN + 96..=FIRST_OWN + 127;
 
 fn text(from: &mut Reader<'_>, max: usize, what: &'static str) -> Result<String, Fault> {
@@ -235,6 +241,8 @@ pub struct Open {
     /// The blocker of the user may hide something in the page. If not, it does not ask.
     pub hides: bool,
     pub came: Came,
+    /// What extensions have to do with it: whether it is a page of one, and the JSON for it.
+    pub world: Option<(bool, String)>,
 }
 
 /// From the browser.
@@ -294,6 +302,8 @@ pub enum Down {
     Decoded(media::News),
     /// Of a loudspeaker.
     Speaker(SpeakerNews),
+    /// Of cameras, microphones and calls; `about` is the studio.
+    Studio(StudioNews),
     /// Of a WebGL context; `about` has its number.
     Gl(gl::News),
 
@@ -345,6 +355,7 @@ impl Message for Down {
             Down::Decoded(news) => news.kind(),
             Down::Gl(news) => news.kind(),
             Down::Speaker(_) => SPEAKER,
+            Down::Studio(news) => if news.has_file() { STUDIO_SHEET } else { STUDIO },
             Down::Far(word) => if word.is_bulk() { FAR_BULK } else { FAR },
             Down::Rest(_) => REST,
             Down::Kept(_) => KEPT,
@@ -384,6 +395,10 @@ impl Message for Down {
                 to.u16(o.came.status);
                 to.u32(o.came.waited);
                 to.option(o.came.passage.as_deref().filter(short), Writer::text);
+                to.option(o.world.as_ref().filter(|(_, text)| text.len() <= MAX_WORLD), |to, (own, text)| {
+                    to.bool(*own);
+                    to.text(text);
+                });
             }
             Down::Data(bytes) => to.bytes(bytes),
             Down::Send { from, length } => {
@@ -412,6 +427,7 @@ impl Message for Down {
             Down::Decoded(news) => news.write(to),
             Down::Gl(news) => news.write(to),
             Down::Speaker(news) => news.write(to),
+            Down::Studio(news) => news.write(to),
             Down::Far(word) => word.write(to),
             Down::Rest(order) => order.write(to),
             Down::Kept(kept) => kept.write(to),
@@ -423,7 +439,7 @@ impl Message for Down {
 
     fn rule(kind: u16) -> Option<Rule> {
         match kind {
-            OPEN => Some(Rule::urgent(2 * MAX_URL + MAX_HEADERS * 2 * (MAX_HEADER + 4) + MAX_SANDBOXES * (MAX_TEXT + 4) + 2 * MAX_TEXT + 256)),
+            OPEN => Some(Rule::urgent(2 * MAX_URL + MAX_HEADERS * 2 * (MAX_HEADER + 4) + MAX_SANDBOXES * (MAX_TEXT + 4) + 2 * MAX_TEXT + MAX_WORLD + 262)),
             // In one lane, so that the end comes last.
             DATA => Some(Rule::bulk(MAX_DATA + 4)),
             ALL => Some(Rule::bulk(MAX_REASON + 5)),
@@ -446,6 +462,8 @@ impl Message for Down {
             SOCKET => Some(Rule::bulk(SocketNews::MAX)),
             DECODER => Some(Rule::bulk(DecoderNews::MAX)),
             SPEAKER => Some(Rule::bulk(SpeakerNews::MAX)),
+            STUDIO => Some(Rule::bulk(StudioNews::MAX)),
+            STUDIO_SHEET => Some(Rule { handles: 1, ..Rule::bulk(8) }),
             FAR => Some(Word::URGENT),
             FAR_BULK => Some(Word::BULK),
             REST => Some(Rule::urgent(rest::MAX)),
@@ -484,6 +502,7 @@ impl Message for Down {
                     waited: from.u32()?,
                     passage: from.option(|from| text(from, MAX_TEXT, "passage"))?,
                 },
+                world: from.option(|from| Ok((from.bool()?, text(from, MAX_WORLD, "extensions")?)))?,
             })),
             DATA => from.bytes(MAX_DATA, "document").map(|b| Down::Data(b.to_vec())),
             SEND => Ok(Down::Send { from: from.u32()?, length: from.u32()? }),
@@ -505,6 +524,8 @@ impl Message for Down {
             SOCKET => SocketNews::read(from).map(Down::Socket),
             DECODER => DecoderNews::read(from).map(Down::Decoder),
             SPEAKER => SpeakerNews::read(from).map(Down::Speaker),
+            STUDIO => StudioNews::read(from).map(Down::Studio),
+            STUDIO_SHEET => StudioNews::read_sheet(from).map(Down::Studio),
             FAR => Word::read(from).map(Down::Far),
             FAR_BULK => Word::read_bulk(from).map(Down::Far),
             REST => rest::Order::read(from).map(Down::Rest),
@@ -586,6 +607,8 @@ pub enum Up {
     Decode(media::Order),
     /// Of a loudspeaker; `about` is a number of the page process.
     Speaker(SpeakerAct),
+    /// Of cameras, microphones and calls; `about` is a number of the page process.
+    Studio(StudioAct),
     /// Of a WebGL context, see [`crate::gl`]; `about` has a number of the page process.
     Gl(gl::Order),
 
@@ -632,6 +655,7 @@ impl Message for Up {
             Up::Decode(order) => order.kind(),
             Up::Gl(order) => order.kind(),
             Up::Speaker(_) => SPEAKER,
+            Up::Studio(_) => STUDIO,
             Up::Far(word) => if word.is_bulk() { FAR_BULK } else { FAR },
             Up::Rest(_) => REST,
             Up::Keep(_) => KEEP,
@@ -678,6 +702,7 @@ impl Message for Up {
             Up::Decode(order) => order.write(to),
             Up::Gl(order) => order.write(to),
             Up::Speaker(act) => act.write(to),
+            Up::Studio(act) => act.write(to),
             Up::Far(word) => word.write(to),
             Up::Rest(reply) => reply.write(to),
             Up::Keep(keep) => keep.write(to),
@@ -710,6 +735,7 @@ impl Message for Up {
             SOCKET => Some(Rule::bulk(SocketAct::MAX)),
             DECODER => Some(Rule::bulk(DecoderAct::MAX)),
             SPEAKER => Some(Rule::bulk(SpeakerAct::MAX)),
+            STUDIO => Some(Rule::bulk(StudioAct::MAX)),
             FAR => Some(Word::URGENT),
             FAR_BULK => Some(Word::BULK),
             REST => Some(Rule::urgent(rest::MAX)),
@@ -757,6 +783,7 @@ impl Message for Up {
             SOCKET => SocketAct::read(from).map(Up::Socket),
             DECODER => DecoderAct::read(from).map(Up::Decoder),
             SPEAKER => SpeakerAct::read(from).map(Up::Speaker),
+            STUDIO => StudioAct::read(from).map(Up::Studio),
             FAR => Word::read(from).map(Up::Far),
             FAR_BULK => Word::read_bulk(from).map(Up::Far),
             REST => rest::Reply::read(from).map(Up::Rest),

@@ -75,7 +75,7 @@
           paused: true, plays: false, autoplaying: true, ended: false, seeking: false, selecting: false, position: 0,
           startAt: 0, duration: NaN, rate: 1, defaultRate: 1, pitch: true, volume: 1,
           muted: ownAttr(el, 'muted') !== null, width: 0, height: 0, buffered: [], seekable: null, played: [],
-          promises: [], due: new Set(), hasData: false, feed: null, source: null, ticked: -Infinity, inside: false,
+          promises: [], due: new Set(), hasData: false, feed: null, stream: null, source: null, ticked: -Infinity, inside: false,
         };
         states.set(el, s);
         if (untouched && (ownAttr(el, 'src') !== null || firstSource(el.firstElementChild) !== null)) select(el, s);
@@ -85,6 +85,8 @@
     const tell = (s, what, ...args) => { if (s.id !== 0) rare(8).player(what, s.id, ...each(args)); };
     const close = (s) => {
       const { feed } = s;
+      s.stream?.detach();
+      s.stream = null;
       tell(s, CLOSE);
       s.id = 0;
       s.feed = null;
@@ -159,7 +161,11 @@
       const preload = ownAttr(el, 'autoplay') !== null || !s.paused ? 2 : ['none', 'metadata', 'auto'].indexOf(el.preload);
       // Only a page that has made a `MediaSource` has `feedOf`.
       const feed = internals.feedOf?.(s.object ?? objectUrls.get(beforeHash(url)));
-      if (feed !== undefined) {
+      // Nor `streamOf` one without a `MediaStream`.
+      const stream = s.object === null ? undefined : internals.streamOf?.(s.object);
+      if (stream !== undefined) {
+        s.id = rare(8).player(1, el, '', '', 2, undefined, false, true);
+      } else if (feed !== undefined) {
         if (!feed.isFree()) return false;
         s.id = rare(8).player(1, el, url, type, 2, undefined, true);
       } else {
@@ -167,7 +173,8 @@
         s.id = rare(8).player(1, el, url, type || (s.object?.type ?? ''), preload, blob);
       }
       if (s.id === 0) return false;
-      if (feed !== undefined) {
+      if (stream !== undefined) s.stream = stream.attach(s.id);
+      else if (feed !== undefined) {
         s.feed = feed;
         feed.attach(el, s);
       }
@@ -468,7 +475,7 @@
       get currentSrc() { return stateOf(this).src; },
       get srcObject() { return stateOf(this).object; },
       set srcObject(v) {
-        if (v !== null && v !== undefined && !internals.isBlob(v) && internals.feedOf?.(v) === undefined) throw new TypeError('the object cannot be played');
+        if (v !== null && v !== undefined && !internals.isBlob(v) && internals.feedOf?.(v) === undefined && internals.streamOf?.(v) === undefined) throw new TypeError('the object cannot be played');
         const s = stateOf(this, false);
         s.object = v ?? null;
         load(this, s);

@@ -44,6 +44,7 @@ use lean_shell::security::{Permission, PermissionAsk};
 use lean_shell::{relieve, PageError, TabStorage, Viewport};
 
 use crate::browser::Network;
+use crate::ext::{installed, store::Extensions};
 use crate::fixed;
 use crate::pages;
 use crate::moving;
@@ -113,6 +114,8 @@ fn next_id() -> u64 {
 pub struct Shared {
     /// Network client: connections, cookies, cache.
     pub client: Arc<Client>,
+    /// Extensions: those of the ordinary windows, also in private ones.
+    pub(crate) extensions: Arc<Extensions>,
     /// The threads that run pages.
     pub threads: Threads,
     /// How pages behave; the viewport is that of the window at the time.
@@ -602,7 +605,9 @@ fn run(
     post: Post,
     fonts: &mut Fonts,
 ) {
-    let ahead = (shared.page_processes && remote::wants(&to.url))
+    // A page of an extension has a process of its own in any case.
+    let own = installed::owner(&to.url).is_some();
+    let ahead = ((shared.page_processes || own) && remote::wants(&to.url))
         .then(|| ahead::Ahead::start(shared.page_program.clone(), post.id as u32, mailbox.clone(), shared.pages.clone()))
         .flatten();
     let Some((mut arrived, mut failed)) = fetch(shared, to, storage.clone(), viewport, dialogs, &post) else { return };
@@ -613,9 +618,14 @@ fn run(
     }
     let asks_as = arrived.judge().asks_as(&PermissionAsk::Notifications);
     arrived.set_notifications(asks_as.map_or(Permission::Denied, |origin| shared.notifications(&origin)));
+    let world = Some(arrived.url().to_owned()).filter(|_| !failed).and_then(|url| shared.extensions.world(post.id, &url, shared.home.is_some()));
+    let _noted = world.map(|(world, noted)| {
+        arrived.set_world(Some(Arc::new(world)));
+        noted
+    });
     // A page that script has made goes where that of its maker would.
     let address = if to.url.starts_with("blob:") { arrived.judge().url().to_owned() } else { to.url.clone() };
-    if shared.page_processes && !failed && remote::wants(&address) {
+    if (shared.page_processes || own) && !failed && remote::wants(&address) {
         match remote::show(shared, arrived, to, viewport, visible, forms.clone(), mailbox, cancel, dialogs, &post, fonts, storage.clone(), ahead) {
             Ok(()) => return,
             Err(why) => {

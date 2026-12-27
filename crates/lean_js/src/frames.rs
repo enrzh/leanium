@@ -1413,6 +1413,65 @@ pub(crate) fn is_shown(frames: &Frames, shared: &Shared) -> bool {
     })
 }
 
+/// The mark on the global object of a world.
+fn world_key<'s>(scope: &v8::PinScope<'s, '_, ()>) -> v8::Local<'s, v8::Private> {
+    v8::Private::for_api(scope, Some(js_name(scope, "leanium world")))
+}
+
+/// Whether the current context is a world, see [`world`]. What goes wrong there is nothing
+/// for the page: an event about it would lead the page to an object of the world.
+pub(crate) fn in_world(scope: &v8::PinScope) -> bool {
+    if !ffi::shared(scope).heap.worlds.get() {
+        return false;
+    }
+    let global = scope.get_current_context().global(scope);
+    global.has_private(scope, world_key(scope)) == Some(true)
+}
+
+/// The same for the context that an object was made in.
+pub(crate) fn from_world(scope: &mut v8::PinScope, object: v8::Local<v8::Object>) -> bool {
+    if !ffi::shared(scope).heap.worlds.get() {
+        return false;
+    }
+    let Some(context) = object.get_creation_context(scope) else { return false };
+    let scope = &mut v8::ContextScope::new(scope, context);
+    in_world(scope)
+}
+
+/// `world(source)`: runs a script in a new context that has nothing but the language, and
+/// returns its value. Nothing leads there from the page but what the caller lets out. With
+/// an object of such a world as well, the script runs in the global scope of that one.
+fn world(scope: Scope, args: Args, mut rv: Ret) {
+    let Ok(source) = v8::Local::<v8::String>::try_from(args.get(0)) else { return };
+    let shared = ffi::shared(scope);
+    let context = match v8::Local::<v8::Object>::try_from(args.get(1)) {
+        Ok(inside) => inside.get_creation_context(scope),
+        Err(_) => {
+            let context = v8::Context::new(scope, v8::ContextOptions::default());
+            if shared.place.frames.get().is_some() {
+                set_number(scope, context, shared.place.id as i32);
+            }
+            shared.heap.worlds.set(true);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let yes = v8::Boolean::new(scope, true).into();
+            context.global(scope).set_private(scope, world_key(scope), yes);
+            Some(context)
+        }
+    };
+    let Some(context) = context else { return };
+    let value = {
+        let scope = &mut v8::ContextScope::new(scope, context);
+        if !in_world(scope) {
+            return;
+        }
+        let value = v8::Script::compile(scope, source, None).and_then(|script| script.run(scope));
+        value.map(|v| v8::Global::new(scope, v))
+    };
+    if let Some(value) = value {
+        rv.set(v8::Local::new(scope, value));
+    }
+}
+
 /// `peer(id)`: the global object of a frame of the same origin, `null` for
 /// that of another one, `undefined` if there is no such frame any more.
 fn peer(scope: Scope, args: Args, mut rv: Ret) {
@@ -2052,6 +2111,7 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add_native(s, natives, "post", post);
     add_native(s, natives, "posted", posted);
     add_native(s, natives, "peer", peer);
+    add_native(s, natives, "world", world);
     add_native(s, natives, "frameDocument", frame_document);
     add_native(s, natives, "frameAt", frame_at);
     add_native(s, natives, "frameCount", frame_count);

@@ -11,7 +11,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them and with `lean_call::words`.
-pub const BUILD: u64 = 0x6361_6c6c_0001;
+pub const BUILD: u64 = 0x6361_6c6c_0002;
 /// Most numbers of a word.
 pub const MAX_NUMBERS: usize = 512;
 /// Most texts of a word.

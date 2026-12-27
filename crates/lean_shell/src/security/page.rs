@@ -52,6 +52,10 @@ pub struct PageSecurity {
     pub(super) rights: Rights,
     /// Its headers let it read the clipboard, if the user does, and write to it.
     clipboard: (bool, bool),
+    /// The same for hearing and seeing him.
+    capture: (bool, bool),
+    /// Whether it may ask for the screen.
+    shares: bool,
     /// `content` of the `<meta>` policies already in `policies`.
     pub(super) seen_meta: Vec<String>,
     /// In the process of a page: the number by which the browser knows the
@@ -136,6 +140,8 @@ impl PageSecurity {
             url: url.clone(),
             rights: Rights::new(&origin, headers),
             clipboard: (keeps("clipboard-read", &origin, headers), keeps("clipboard-write", &origin, headers)),
+            shares: keeps("display-capture", &origin, headers),
+            capture: (keeps("microphone", &origin, headers), keeps("camera", &origin, headers)),
             origin,
             policies,
             referrer_policy,
@@ -190,6 +196,16 @@ impl PageSecurity {
     /// Whether the headers of the document let it read the clipboard, and write to it.
     pub(super) fn allows_clipboard(&self) -> (bool, bool) {
         self.clipboard
+    }
+
+    /// Whether the headers of the document let it hear the user, and see him.
+    pub(super) fn allows_capture(&self) -> (bool, bool) {
+        self.capture
+    }
+
+    /// Whether they let it see what the user chooses of the screen.
+    pub(super) fn allows_sharing(&self) -> bool {
+        self.shares
     }
 
     /// Whether it may keep the screen on.

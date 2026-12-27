@@ -337,6 +337,10 @@ pub(crate) unsafe extern "C" fn promise_rejected(message: v8::PromiseRejectMessa
     // SAFETY: V8 passes a message that is valid for the whole callback.
     v8::callback_scope!(unsafe scope, &message);
     v8::scope!(let scope, scope);
+    // An event about it would lead the page to an object of the world.
+    if crate::frames::in_world(scope) || crate::frames::from_world(scope, message.get_promise().into()) {
+        return;
+    }
     crate::frames::at_home(scope, |scope| {
         crate::event_loop::on_promise_rejected(scope, &message);
     });

@@ -1097,6 +1097,10 @@ impl JsHost for LiveHost {
         self.shell.audio_host()
     }
 
+    fn track_host(&mut self) -> Option<std::sync::Arc<dyn lean_js::TrackHost>> {
+        self.shell.track_host()
+    }
+
     fn call_host(&mut self) -> Option<std::sync::Arc<dyn lean_js::CallHost>> {
         self.shell.call_host()
     }

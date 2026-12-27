@@ -1363,6 +1363,12 @@ pub trait JsHost {
         None
     }
 
+    /// The cameras and microphones, asked for once by each document that uses them. Without, there are
+    /// none.
+    fn track_host(&mut self) -> Option<std::sync::Arc<dyn crate::TrackHost>> {
+        None
+    }
+
     /// The network for `RTCPeerConnection`, asked for once by each document that uses it.
     /// Without, no connection can be made.
     fn call_host(&mut self) -> Option<std::sync::Arc<dyn crate::CallHost>> {
@@ -1863,6 +1869,17 @@ pub enum PermissionAsk {
     /// To show notifications. The answer is `granted`, `denied`, or `default` if the user
     /// has not decided.
     Notifications,
+    /// To hear and to see the user, by one device each or more. Any answer says that he allows it. That holds
+    /// as long as the page is there, but for him.
+    Capture {
+        /// A microphone.
+        sound: bool,
+        /// A camera.
+        pictures: bool,
+    },
+    /// To see what the user chooses of his screen, one time. Any answer says that he may be asked for that by the
+    /// system.
+    Screen,
     /// To show this one now. Any answer says that it is shown.
     Notify {
         /// Its title.
@@ -1884,7 +1901,7 @@ impl PermissionAsk {
     /// Whether it may be asked for although the user has not just done something.
     pub fn is_free(&self) -> bool {
         match self {
-            PermissionAsk::Notify { .. } | PermissionAsk::StayAwake(_) | PermissionAsk::Place | PermissionAsk::Small(None) | PermissionAsk::Pointer(None) => true,
+            PermissionAsk::Capture { .. } | PermissionAsk::Notify { .. } | PermissionAsk::StayAwake(_) | PermissionAsk::Place | PermissionAsk::Small(None) | PermissionAsk::Pointer(None) => true,
             // Only the dialogs need a click.
             PermissionAsk::Files(text) => !matches!(text.split('\n').next(), Some("open" | "save" | "folder")),
             _ => false,

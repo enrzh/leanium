@@ -38,7 +38,7 @@ use lean_shell::dialogs::{Answer, Dialogs};
 use lean_shell::far;
 use lean_shell::security::{Judge, Permission, Pieces};
 use lean_shell::session::{
-    screen_told, supply, Arrived, Cancel, Command, FullscreenAnswer, Moved, PageSession, SessionOptions, Sheets, Supplied, Supply, Update, Whole,
+    screen_told, supply, Arrived, Cancel, Command, FullscreenAnswer, Moved, PageSession, SessionOptions, Sheets, Supplied, Supply, Update, Whole, World,
 };
 use lean_shell::Viewport;
 use lean_window::brush::Brush;
@@ -140,6 +140,7 @@ fn read(mut from: Receiver, to: mpsc::Sender<Heard>, dialogs: Dialogs, requests:
                 }
             }
             Sent::Own(Down::Gl(news)) => far::hear_webgl(envelope.about, news, envelope.handles.into_iter().next()),
+            Sent::Own(Down::Studio(news)) => far::hear_studio(envelope.about, news, envelope.handles.into_iter().next()),
             Sent::Own(message) => {
                 let Some(message) = far::hear(envelope.about, message) else { continue };
                 if to.send(Heard::Browser(envelope.about, message)).is_err() {
@@ -469,6 +470,7 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
         _ => Permission::Denied,
     };
     options.load.dialogs = dialogs;
+    options.world = open.world.map(|(own, text)| Arc::new(World { own, text }));
     let client = Arc::new(client());
     let fragment = open.made.as_ref().unwrap_or(&open.url).split_once('#').map(|(_, f)| f.to_owned());
     let whole = Whole { url: open.url, made: open.made, kind: open.kind, charset: open.charset, headers: open.headers, sandbox: open.sandbox, bytes: Vec::new() };
@@ -509,6 +511,7 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
         unsent: true,
         awaiting: false,
         visible: true,
+        watched: false,
         command: 0,
         answered: None,
         frame_at: Instant::now(),
@@ -581,6 +584,9 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
                     Act::Visible(on) => *on,
                     _ => page.visible,
                 };
+                if let Act::Watch(on) = act {
+                    page.watched = on;
+                }
                 let hides = matches!(act, Act::Visible(false));
                 // The browser has dropped the pictures.
                 page.unsent |= matches!(act, Act::Visible(true));
@@ -631,7 +637,7 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
             }
             // About a frame that is gone.
             Some((_, Down::Far(_))) => {}
-            Some((_, Down::Socket(_) | Down::Decoder(_) | Down::Decoded(_) | Down::Speaker(_) | Down::Gl(_) | Down::Kept(_) | Down::Note(_) | Down::Cast(_) | Down::Serve(_) | Down::Work(_) | Down::Done | Down::Bye)) => {}
+            Some((_, Down::Socket(_) | Down::Decoder(_) | Down::Decoded(_) | Down::Speaker(_) | Down::Studio(_) | Down::Gl(_) | Down::Kept(_) | Down::Note(_) | Down::Cast(_) | Down::Serve(_) | Down::Work(_) | Down::Done | Down::Bye)) => {}
             None => {}
         }
         page.run(Instant::now());
@@ -677,6 +683,8 @@ struct Page<'a, 'p> {
     awaiting: bool,
     /// The tab is in front. Else nothing is sent to be shown.
     visible: bool,
+    /// Somebody reads its console.
+    watched: bool,
     /// The number of the last command.
     command: u64,
     /// Whether the last answer to it said the page is quiet; `None` if there
@@ -766,6 +774,7 @@ impl Page<'_, '_> {
                     let icon = file.and_then(|file| self.session.paint(|_, fonts, _| small(self.brush.take(), fonts, file)).flatten());
                     send(self.port, self.command, Up::Icon(icon))?;
                 }
+                Outgoing::Other(Update::Console(_)) if !self.watched => {}
                 Outgoing::Other(Update::WheelBack { turn: 0, .. }) => {}
                 Outgoing::Other(Update::WheelBack { turn, .. }) => send(self.port, 0, Up::Far(Word::Unused(turn)))?,
                 Outgoing::Lost { name, by, large } => send(self.port, self.command, Up::Saved(Saved::Lost { name, by, large }))?,

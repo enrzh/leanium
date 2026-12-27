@@ -8,7 +8,7 @@
 // controls), prelude_html.js (interfaces per tag), prelude_net.js (URL, fetch,
 // encodings), prelude_more.js, prelude_work.js
 // (messages, workers), prelude_canvas.js, prelude_webgl.js, prelude_idb.js, prelude_events.js,
-// prelude_media.js, prelude_mse.js, prelude_frames.js, prelude_service.js, prelude_locks.js, prelude_audio.js, prelude_calls.js, prelude_url_pattern.js, prelude_user.js, prelude_handles.js, prelude_sites.js, what `bootstrap.list` names, and
+// prelude_media.js, prelude_mse.js, prelude_frames.js, prelude_service.js, prelude_locks.js, prelude_audio.js, prelude_capture.js, prelude_calls.js, prelude_url_pattern.js, prelude_user.js, prelude_handles.js, prelude_sites.js, what `bootstrap.list` names, and
 // prelude_end.js. Classes that not every page uses sit
 // behind `lazy` or `section`, so that a page pays only for those it touches.
 (function (native, window) {
@@ -53,6 +53,8 @@
   const { iterator } = Symbol;
   const { stringify } = JSON;
   const asText = String;
+  // The source of a function, for `world.js`.
+  const { toString: functionText } = window.Function.prototype;
   const begins = (text, start) => apply(startsWith, text, [start]);
   const beforeHash = (url) => {
     const at = apply(indexOf, url, ['#']);
@@ -1588,6 +1590,7 @@
       get mediaSession() { the('MediaSession'); return values.mediaSession; }
       get mediaCapabilities() { the('MediaCapabilities'); return values.mediaCapabilities; }
       get locks() { the('LockManager'); return values.lockManager; }
+      get mediaDevices() { the('MediaDevices'); return values.mediaDevices; }
       get geolocation() { the('Geolocation'); return values.geolocation; }
       get wakeLock() { the('WakeLock'); return values.wakeLock; }
       get permissions() { the('Permissions'); return values.permissions; }

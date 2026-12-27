@@ -25,6 +25,7 @@ use std::fmt;
 pub mod archive;
 pub mod list;
 pub mod look;
+pub mod package;
 pub mod part;
 pub mod place;
 pub mod signature;

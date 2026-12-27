@@ -86,6 +86,9 @@ pub fn act(command: &Command) -> Option<Act> {
         Command::ReduceMotion(on) => Act::ReduceMotion(*on),
         Command::Covered(on) => Act::Covered(*on),
         Command::Eval(source) => Act::Eval(source.clone()),
+        Command::Watch(on) => Act::Watch(*on),
+        // A part of it would be of no use.
+        Command::Extension(text) if text.len() <= MAX_PASTE => Act::Extension(text.clone()),
         Command::Contains(what) => Act::Contains(what.clone()),
         Command::Leave => Act::Leave,
         Command::Travel { url, state } => Act::Travel { url: url.clone(), state: *state },
@@ -148,6 +151,8 @@ pub fn command(act: Act) -> Command {
         Act::ReduceMotion(on) => Command::ReduceMotion(on),
         Act::Covered(on) => Command::Covered(on),
         Act::Eval(source) => Command::Eval(source),
+        Act::Extension(text) => Command::Extension(text),
+        Act::Watch(on) => Command::Watch(on),
         Act::Contains(what) => Command::Contains(what),
         Act::Leave => Command::Leave,
         Act::Travel { url, state } => Command::Travel { url, state },
@@ -186,6 +191,8 @@ pub(crate) fn asked(what: u8, title: String, body: String) -> PermissionAsk {
         10 => PermissionAsk::Share(body),
         11 => PermissionAsk::Pointer(Some(NodeId::DOCUMENT)),
         12 => PermissionAsk::Pointer(None),
+        17 => PermissionAsk::Screen,
+        13..=16 => PermissionAsk::Capture { sound: (what - 13) & 1 != 0, pictures: what >= 15 },
         _ => PermissionAsk::Notify { title, body },
     }
 }
@@ -226,6 +233,8 @@ pub fn tell(update: Update) -> Option<Tell> {
             Tell::Menu { link: url(menu.link), image: url(menu.image), selected: menu.selected, field: menu.field, by }
         }
         Update::Evaluated(result) => Tell::Evaluated(result),
+        Update::Console(line) => Tell::Console(line),
+        Update::Extension(text) if text.len() <= MAX_PASTE => Tell::Extension(text),
         Update::Contains(yes) => Tell::Contains(yes),
         Update::Block(area) => Tell::Block(area.map(|r| [r.x, r.y, r.width, r.height])),
         Update::Leave(yes) => Tell::Leave(yes),
@@ -241,6 +250,8 @@ pub fn tell(update: Update) -> Option<Tell> {
                 PermissionAsk::Share(text) => (10, String::new(), text),
                 PermissionAsk::Pointer(element) => (if element.is_some() { 11 } else { 12 }, String::new(), String::new()),
                 PermissionAsk::StayAwake(on) => (if on { 4 } else { 5 }, String::new(), String::new()),
+                PermissionAsk::Capture { sound, pictures } => (13 + u8::from(sound) + 2 * u8::from(pictures), String::new(), String::new()),
+                PermissionAsk::Screen => (17, String::new(), String::new()),
             };
             Tell::Permission { number: wish.number, what, title, body }
         }
@@ -276,4 +287,20 @@ pub fn tell(update: Update) -> Option<Tell> {
         Update::SameDocument { url, state, push } if url.len() <= MAX_URL => Tell::SameDocument { url, state, push },
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lean_shell::security::WantsPermission;
+
+    #[test]
+    fn wishes_to_see_and_hear_come_back_as_they_were() {
+        let all = [(true, false), (false, true), (true, true)].map(|(sound, pictures)| PermissionAsk::Capture { sound, pictures });
+        for ask in all.into_iter().chain([PermissionAsk::Screen]) {
+            let wish = WantsPermission { number: 1, origin: String::new(), ask: ask.clone() };
+            let Some(Tell::Permission { what, title, body, .. }) = tell(Update::Permission(Box::new(wish))) else { panic!("no word") };
+            assert_eq!(asked(what, title, body), ask);
+        }
+    }
 }

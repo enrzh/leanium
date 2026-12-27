@@ -188,6 +188,18 @@ pub struct SessionOptions {
     /// Whether the page may show notifications. Set with the document, as it goes by the
     /// origin; frames may not in any case.
     pub notifications: lean_js::Permission,
+    /// What extensions have to do with the page. Set with the document; frames have none.
+    pub world: Option<Arc<World>>,
+}
+
+/// What extensions have to do with a page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct World {
+    /// It is a page of the extension itself, and `text` says of which. Otherwise that has the
+    /// scripts that run in a page, each extension in a world of its own.
+    pub own: bool,
+    /// JSON for `world.js`.
+    pub text: String,
 }
 
 impl Default for SessionOptions {
@@ -207,6 +219,7 @@ impl Default for SessionOptions {
             dark: false,
             painted_is_told: false,
             notifications: lean_js::Permission::Denied,
+            world: None,
         }
     }
 }
@@ -401,6 +414,11 @@ pub enum Command {
     Fragment(String),
     /// Runs a script and answers with [`Update::Evaluated`].
     Eval(String),
+    /// JSON for an extension in the page, see `world.js`.
+    Extension(String),
+    /// Somebody reads [`Update::Console`], or not any more. A page in a process of its own
+    /// sends that only then; the session does the same in any case.
+    Watch(bool),
     /// The user looks for a text: [`Update::Found`]. With an empty one the
     /// search ends. The page learns nothing of it.
     Find(String),
@@ -574,6 +592,9 @@ pub enum Update {
     Listens(Listens),
     /// Output of `console` and uncaught errors.
     Console(String),
+    /// JSON from an extension in the page, see `world.js`. Whoever controls the page's process
+    /// can send any.
+    Extension(String),
     /// The answer to [`Command::Eval`]: the value, or the error.
     Evaluated(Result<String, String>),
     /// How the search of the user stands, also when the page has changed.
@@ -1425,6 +1446,7 @@ impl<'a> PageSession<'a> {
             None => SiteCode::open(client.profile(), security.origin()).map(PageCode::Own),
         };
         services.profile = Some(client.profile().clone());
+        services.calls.reach(client, security.space());
         services.hiding = crate::blocker::Hiding::new(client.profile());
         services.frames.seat = seat.clone();
         services.frames.launch = Some(Launch { client: client.clone(), options: (*options).clone() });
@@ -1772,14 +1794,15 @@ impl<'a> PageSession<'a> {
         Some(Advance::Moved)
     }
 
-    /// Whether a document without scripts needs an engine for its players.
+    /// Whether a document without scripts needs an engine for its players, or for an extension.
     fn has_players(&self) -> bool {
         !self.no_engine
             && self.loading.as_ref().is_some_and(|l| l.runs_scripts())
-            && self.engine.doc(|d| {
-                d.descendants(d.root())
-                    .any(|n| crate::controls::is_wanted(d, n))
-            })
+            && (self.options.world.is_some() && !self.framed
+                || self.engine.doc(|d| {
+                    d.descendants(d.root())
+                        .any(|n| crate::controls::is_wanted(d, n))
+                }))
     }
 
     /// Starts a script engine around the document.
@@ -1812,6 +1835,10 @@ impl<'a> PageSession<'a> {
         let mut hooks = vec![("bridge", vec![text(&bridge.name), text(&bridge.probe), text(seen)])];
         if self.inputs.is_some() {
             hooks.push(("test_input", Vec::new()));
+        }
+        if let Some(world) = self.options.world.as_ref().filter(|_| !self.framed && around.is_none()) {
+            let what = if world.own { "own" } else { "begin" };
+            hooks.push(("world", vec![text(what), text(&world.text)]));
         }
         services.borrow_mut().referrer = Some(self.referrer.clone());
         let around_js = around.cloned();
@@ -2438,7 +2465,7 @@ impl<'a> PageSession<'a> {
         }
         self.before_login(&command, now);
         match command {
-            Command::ReduceMotion(_) | Command::Covered(_) | Command::DarkMode(_) => {}
+            Command::ReduceMotion(_) | Command::Covered(_) | Command::DarkMode(_) | Command::Watch(_) => {}
             Command::Mouse { kind, point, mods } => self.mouse(kind, point, mods, now),
             Command::Wheel { point, delta, mods, notched } => self.wheel(point, delta, mods, notched, now),
             Command::Key { key, mods, down, paste } => self.key(key, mods, down, paste),
@@ -2477,6 +2504,24 @@ impl<'a> PageSession<'a> {
                 };
                 self.after_script();
                 self.updates.push(Update::Evaluated(result));
+            }
+            Command::Extension(text) => {
+                // Something new for a page that had no extension so far.
+                let begins = text.starts_with("{\"worlds\":");
+                if self.options.world.is_none() && !begins {
+                    return;
+                }
+                if begins {
+                    Rc::make_mut(&mut self.options).world.get_or_insert_with(Arc::default);
+                }
+                let what = if begins { "begin" } else { "hear" };
+                if let Engine::Live(l) = &mut self.engine {
+                    if l.is_primed() {
+                        let args = [what.to_owned(), text].map(lean_js::JsValue::String);
+                        l.run(|js| js.bootstrap("world", &args).map(drop));
+                    }
+                }
+                self.after_script();
             }
             Command::Find(what) => self.find(&what),
             Command::FindNext { back } => self.find_next(back),
@@ -2722,6 +2767,7 @@ impl<'a> PageSession<'a> {
                     self.print(touched, true);
                 }
             }
+            "world" => self.updates.push(Update::Extension(arg(0))),
             "focus" => self.focus_told(node),
             "activate" => {
                 if let Some(n) = node {

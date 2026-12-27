@@ -18,6 +18,7 @@ use crate::page::PageId;
 pub(super) struct Luggage {
     drawer: Option<Drawer>,
     search: Option<Search>,
+    capture: Option<super::capture::Allowed>,
     prints: Option<(PageId, Instant)>,
     staged: Option<OnStage>,
 }
@@ -32,6 +33,7 @@ impl Browser {
         let luggage = Luggage {
             drawer: self.take_drawer(page),
             search: self.take_search(page),
+            capture: self.take_capture(page),
             prints: self.print.take_asked(page),
             staged: self.staged.take(page),
         };
@@ -48,12 +50,15 @@ impl Browser {
 
     /// A tab has come from another window, or is about to.
     pub(super) fn unpack(&mut self, tab: &mut Tab) {
-        let Some(Luggage { drawer, search, prints, staged }) = tab.luggage.take() else { return };
+        let Some(Luggage { drawer, search, capture, prints, staged }) = tab.luggage.take() else { return };
         if let Some(drawer) = drawer {
             self.put_drawer(drawer);
         }
         if let Some(search) = search {
             self.put_search(search);
+        }
+        if let Some(capture) = capture {
+            self.put_capture(capture);
         }
         if let Some(asked) = prints {
             self.print.put_asked(asked);

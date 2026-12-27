@@ -400,6 +400,10 @@ impl JsHost for Relay {
         self.0.borrow_mut().audio_host()
     }
 
+    fn track_host(&mut self) -> Option<std::sync::Arc<dyn lean_js::TrackHost>> {
+        self.0.borrow_mut().track_host()
+    }
+
     fn call_host(&mut self) -> Option<std::sync::Arc<dyn lean_js::CallHost>> {
         self.0.borrow_mut().call_host()
     }

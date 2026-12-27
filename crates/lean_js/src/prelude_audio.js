@@ -4,7 +4,7 @@
   section('BaseAudioContext AudioContext webkitAudioContext OfflineAudioContext webkitOfflineAudioContext AudioBuffer AudioNode AudioParam '
     + 'AudioDestinationNode AudioListener AudioScheduledSourceNode AudioBufferSourceNode OscillatorNode ConstantSourceNode PeriodicWave GainNode '
     + 'BiquadFilterNode IIRFilterNode AnalyserNode StereoPannerNode PannerNode DynamicsCompressorNode DelayNode ConvolverNode WaveShaperNode '
-    + 'ChannelSplitterNode ChannelMergerNode MediaElementAudioSourceNode OfflineAudioCompletionEvent', () => {
+    + 'ChannelSplitterNode ChannelMergerNode MediaElementAudioSourceNode MediaStreamAudioSourceNode MediaStreamTrackAudioSourceNode OfflineAudioCompletionEvent', () => {
     const lent = native.part(10);
     const fail = (name, why) => { throw new DOMException(why, name); };
     const noRoom = () => fail('NotSupportedError', 'there is no memory for so much sound');
@@ -380,6 +380,37 @@
       get mediaElement() { return need(nodes, this).element; }
     }
     tag(MediaElementAudioSourceNode);
+    // The sound of a track, from a device or from another side.
+    const hear = (node, context, t) => {
+      const n = setUp(node, context, 17, { inputs: 0 });
+      n.track = t;
+      if (t.state === 'live') tellNode(node, 12, t.id);
+      run(n.context);
+      return n;
+    };
+    class MediaStreamAudioSourceNode extends AudioNode {
+      constructor(context, options) {
+        super(heir);
+        const stream = options.mediaStream;
+        the('MediaStream');
+        const t = internals.tracks.firstSound(stream);
+        if (t === undefined) fail('InvalidStateError', 'the stream has no sound');
+        hear(this, context, t).stream = stream;
+      }
+      get mediaStream() { return need(nodes, this).stream; }
+    }
+    tag(MediaStreamAudioSourceNode);
+    class MediaStreamTrackAudioSourceNode extends AudioNode {
+      constructor(context, options) {
+        super(heir);
+        the('MediaStream');
+        const t = internals.tracks.of(options.mediaStreamTrack);
+        if (t === undefined) throw new TypeError('this is no track');
+        if (!t.sound) fail('InvalidStateError', 'the track has no sound');
+        hear(this, context, t);
+      }
+    }
+    tag(MediaStreamTrackAudioSourceNode);
 
     // ----- the others -----
 
@@ -678,6 +709,8 @@
         return { contextTime, performanceTime: native.now() };
       }
       createMediaElementSource(mediaElement) { return new MediaElementAudioSourceNode(this, { mediaElement }); }
+      createMediaStreamSource(mediaStream) { return new MediaStreamAudioSourceNode(this, { mediaStream }); }
+      createMediaStreamTrackSource(mediaStreamTrack) { return new MediaStreamTrackAudioSourceNode(this, { mediaStreamTrack }); }
       async resume() {
         const c = live(this);
         c.paused = false;
@@ -776,6 +809,7 @@
       BaseAudioContext, AudioContext, webkitAudioContext: AudioContext, OfflineAudioContext, webkitOfflineAudioContext: OfflineAudioContext, AudioBuffer,
       AudioNode, AudioParam, AudioDestinationNode, AudioListener, AudioScheduledSourceNode, AudioBufferSourceNode, OscillatorNode, ConstantSourceNode,
       PeriodicWave, GainNode, BiquadFilterNode, IIRFilterNode, AnalyserNode, StereoPannerNode, PannerNode, DynamicsCompressorNode, DelayNode, ConvolverNode,
-      WaveShaperNode, ChannelSplitterNode, ChannelMergerNode, MediaElementAudioSourceNode, OfflineAudioCompletionEvent,
+      WaveShaperNode, ChannelSplitterNode, ChannelMergerNode, MediaElementAudioSourceNode,
+      MediaStreamAudioSourceNode, MediaStreamTrackAudioSourceNode, OfflineAudioCompletionEvent,
     };
   });

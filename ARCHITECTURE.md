@@ -183,10 +183,24 @@ anything (`lean_sys::fence`). What they send is checked and bounded by `lean_ipc
   wave37, not built yet*: in the last built state (0b04684b) these decoders run in
   the process that shows the page.
 - `leanium-call` (`lean_call`, only with `RTCPeerConnection`): one for a document, from its first connection to its last. Its fence
-  leaves it UDP and nothing else (`lean_sys::confine_call`): no TCP, no file, no name server, no other process. The browser looks up
+  leaves it UDP and nothing else (`lean_sys::confine_call`): no TCP, no file, no name server, no other process. Servers (TURN) by TCP and TLS are
+  dialled by the browser, which carries bytes without a look (`lean_call::streams`, `lean_net::ByteStream`). The browser looks up
   the names of servers and checks every word of script on the way there (`lean_call::words`). What script sees of an address
   of this machine is a random name ending in `.local`. In the browser, script reaches it by `lean_js::calls` and `lean_shell/src/calls.rs`;
-  a page process cannot start it yet, so pages there have no connections. *Not built yet.*
+  for a page process it is the browser that has it, see below. Sound does not touch script: `lean_shell/src/call_media.rs` makes
+  packets of Opus of a track with the encoder of the system (`lean_sys::aac::OpusEncoder`, only our own sound), and what comes goes through
+  `jitter.rs` to the fenced decoder and on to tracks. Pictures (`call_pictures.rs`) go out in H.264 of VideoToolbox (`lean_sys::encode`),
+  in up to three qualities as the network allows, and come in H.264 or VP8 through the same fenced decoder. *Not built yet.*
+- **The screen** (`lean_sys/src/capture/screen.rs`): a page may ask after a click, and the picker of macOS is the question. What the user
+  chooses there is all that can be seen, for one time; the program never asks for the right to see all. Its sign is on the tab.
+- Camera and microphone (not a process): `lean_sys::capture` has the devices, one thread for each that is on, and turns on nothing
+  for a page (its `Job`) that the window has not allowed (`lean_window/src/browser/capture.rs`: the question, the sign on the tab,
+  the end). `lean_shell/src/tracks.rs` carries what they give to players (`live_play.rs`) and Web Audio; script sees numbers
+  (`lean_js::capture`). Tests make devices up (`capture::make_up`). *Not built yet.*
+- **Media in page processes** (`lean_ipc::studio`, `lean_shell/src/far/studios.rs` in the browser, `far/studio.rs` in the page): tracks,
+  connections, encoders and lines of sound are at the browser, the same as those of a page in its process, and what the page process says is what script
+  would say to them. The page has only tracks that the browser feeds, while a player or Web Audio wants them; pictures come in memory that only the
+  browser writes (`lean_sys::SheetPen`), two places for a track, and a page that is slow gets fewer. Only the document of the tab may use devices.
 - `leanium-gpu` (`lean_gpu`, only with WebGL): one for all pages, from the first context until some seconds after the last. It translates
   shaders, keeps the state of all contexts and draws, each on a thread of its own. The device is opened before the fence, which
   then leaves only the compiler service of the system (`lean_sys::confine_gpu`): no file, no network, no other process. Pages
