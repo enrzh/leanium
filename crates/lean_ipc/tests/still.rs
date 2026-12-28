@@ -730,3 +730,20 @@ fn what_plays() {
         assert!(is_refused(&bad));
     }
 }
+
+#[test]
+fn address_messages_are_bounded_and_secret() {
+    use lean_ipc::address::{Address, Part, LIMIT};
+    let mut a = Box::new(Address::default());
+    assert!(a.set(Part::Street, "Teststraße 42"));
+    assert!(!a.set(Part::City, &"x".repeat(LIMIT + 1)));
+    assert!(!a.set(Part::City, "a\nb"));
+    let fill = Down::Act(Act::FillAddress(7, a.clone()));
+    let sent = Up::Tell(Tell::Address(a));
+    assert!(fill.is_secret() && sent.is_secret());
+    assert!(!format!("{fill:?} {sent:?}").contains("Teststraße"));
+    there_and_back(fill);
+    there_and_back(sent);
+    there_and_back(Up::Tell(Tell::AddressField(Some(Field { number: 7, area: [1.0; 4], fixed: false, led: true }))));
+    there_and_back(Up::Tell(Tell::AddressField(None)));
+}

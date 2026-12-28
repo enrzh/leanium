@@ -40,7 +40,7 @@ impl Browser {
         if let Some(t) = self.tabs.get_mut(index) {
             t.luggage = Some(luggage);
             // A question comes up anew in the other window: nobody has read it there.
-            for which in [Which::Password, Which::Permission, Which::Outside] {
+            for which in [Which::Address, Which::Password, Which::Permission, Which::Outside] {
                 if let Some(since) = t.since(which) {
                     *since = None;
                 }

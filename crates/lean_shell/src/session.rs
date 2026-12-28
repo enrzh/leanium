@@ -461,6 +461,8 @@ pub enum Command {
         /// What the page gets.
         answer: Option<String>,
     },
+    /// A postal address chosen for this focus.
+    FillAddress(u32, Box<lean_ipc::address::Address>),
     /// The user has released a saved login for [`Update::LoginField`].
     Fill {
         /// The number of the field.
@@ -629,6 +631,10 @@ pub enum Update {
     /// something in it, or, with [`lean_js::PermissionAsk::Notify`], what he has agreed to.
     /// The answer is [`Command::Permission`].
     Permission(Box<crate::security::WantsPermission>),
+    /// Origin and address from a submitted form.
+    Address(String, Box<lean_ipc::address::Address>),
+    /// An address field has focus, moved or lost focus.
+    AddressField(Option<LoginField>),
     /// The user has sent a name and a password.
     Login(Login),
     /// The user is in a field of a login form, it has moved, or that is over.
@@ -2635,6 +2641,7 @@ impl<'a> PageSession<'a> {
                 self.stir(|js| js.permission_answered(number, answer.as_deref()));
             }
             Command::Print { keep } => self.print(Some(now), keep),
+            Command::FillAddress(field, address) => self.fill_address(field, &address),
             Command::Fill { field, name, password } => self.fill_login(field, &name, &password),
             Command::FillNew { field, password } => self.fill_new(field, &password),
             Command::Access(on) => self.read_aloud(on),

@@ -8,6 +8,7 @@ use lean_ipc::secret::{Secret, MAX_NAME, MAX_PASSWORD};
 
 use super::*;
 
+mod addresses;
 mod buttons;
 mod fresh;
 
@@ -52,6 +53,9 @@ pub(in crate::session) struct Logins {
     fits: bool,
     number: u32,
     told: Option<LoginField>,
+    address: Option<addresses::Target>,
+    told_address: Option<LoginField>,
+    edited: Vec<NodeId>,
     /// The field that was looked at last is for a new password, also in others with it.
     fresh: Option<fresh::Fresh>,
     told_new: Option<NewPassword>,
@@ -158,6 +162,10 @@ impl PageSession<'_> {
 
     /// The user has changed the text of a field.
     pub(super) fn login_typed(&mut self, field: NodeId, kind: TextKind) {
+        let edited = &mut self.input.logins.edited;
+        if kind != TextKind::Password && edited.len() < MOST_FIELDS && !edited.contains(&field) {
+            edited.push(field);
+        }
         if kind == TextKind::Password {
             // What was sent before was not taken.
             self.input.logins.sent = None;
@@ -239,6 +247,11 @@ impl PageSession<'_> {
             self.input.logins.told.clone_from(&field);
             self.updates.push(Update::LoginField(field));
         }
+        let address = self.input.logins.address.as_ref().and_then(|a| self.place_of_login(a.node));
+        if address != self.input.logins.told_address {
+            self.input.logins.told_address.clone_from(&address);
+            self.updates.push(Update::AddressField(address));
+        }
         let new = self.new_field();
         if new != self.input.logins.told_new {
             self.input.logins.told_new.clone_from(&new);
@@ -262,14 +275,15 @@ impl PageSession<'_> {
 
     /// The field of a login form that has the keyboard.
     fn login_field(&mut self) -> Option<LoginField> {
-        let focus = self.input.edit.as_ref().filter(|e| e.kind != TextKind::Area).map(|e| e.node);
+        let focus = self.input.edit.as_ref().map(|e| e.node);
         let l = &mut self.input.logins;
         if focus != l.looked {
             l.looked = focus;
             // The whole form is only looked at once.
-            l.fits = focus.is_some_and(|n| self.engine.doc(|d| login_of(d, n)).is_some());
+            l.fits = focus.is_some_and(|n| self.engine.doc(|d| forms::text_kind(d, n) != Some(TextKind::Area) && login_of(d, n).is_some()));
             l.fresh = focus.and_then(|n| self.engine.doc(|d| fresh::fresh_in(d, n)));
-            l.number = l.number.wrapping_add(u32::from(l.fits || l.fresh.is_some()));
+            l.address = focus.filter(|_| !l.fits && l.fresh.is_none()).and_then(|n| self.engine.doc(|d| addresses::target(d, n)));
+            l.number = l.number.wrapping_add(u32::from(l.fits || l.fresh.is_some() || l.address.is_some()));
         }
         let field = focus.filter(|_| l.fits)?;
         self.place_of_login(field)

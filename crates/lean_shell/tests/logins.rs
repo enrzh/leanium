@@ -398,3 +398,77 @@ fn a_new_password_goes_into_both_fields_and_is_sent() {
         assert_eq!(p.logins(), pair("me", "made up 1"));
     });
 }
+
+fn address_focus(p: &Page<'_>) -> u32 {
+    p.updates.iter().rev().find_map(|u| match u {
+        Update::AddressField(f) => Some(f.as_ref().map(|f| f.number)),
+        _ => None,
+    }).flatten().unwrap()
+}
+
+#[test]
+fn address_submission_uses_german_and_english_names_and_skips_cards() {
+    use lean_ipc::address::Part::*;
+    let html = "<form action='https://a.test/'>
+        <input name=Vorname><input name=last_name value=Test><input name=Straße value=Weg><input name=Hausnummer value=8>
+        <input name=postalCode value=12345><input name=Ort value=Bonn><input name=Telefon value=123><input name=e_mail value=a@example.test>
+        <input name=name autocomplete=cc-name value=ignored><input name=company autocomplete=off value=ignored><button>Send</button></form>";
+    with(html, |p| {
+        p.typed(0, "Ada");
+        assert!(!p.updates.iter().any(|u| matches!(u, Update::Address(..))));
+        p.click(10);
+        let a = p.updates.iter().find_map(|u| match u { Update::Address(_, a) => Some(a), _ => None }).unwrap();
+        for (part, expected) in [(Given,"Ada"), (Family,"Test"), (Street,"Weg"), (House,"8"), (Zip,"12345"), (City,"Bonn"),
+            (Phone,"123"), (Email,"a@example.test"), (Name,""), (Company,"")] {
+            assert_eq!(a.get(part), expected);
+        }
+    });
+}
+
+#[test]
+fn address_fill_is_once_for_the_same_focus_and_section_only() {
+    use lean_ipc::address::{Address, Part::*};
+    let html = "<form><input id=u autocomplete='section-one shipping name'><input id=v autocomplete='SECTION-ONE SHIPPING street-address'>
+        <input id=w autocomplete='section-one billing name'><input id=x autocomplete='section-two shipping email'>
+        <input id=y autocomplete='section-one shipping tel' style='display:none'><input id=z readonly autocomplete='section-one shipping email'></form>";
+    with(html, |p| {
+        let mut a = Box::new(Address::default());
+        for (part, value) in [(Name,"Ada Test"), (Street,"Oak Road"), (City,"Bonn"), (Phone,"123"), (Email,"a@example.test")] {
+            assert!(a.set(part, value));
+        }
+        p.click(0);
+        let old = address_focus(p);
+        p.click(1);
+        let current = address_focus(p);
+        assert_ne!(old, current);
+        p.send(Command::FillAddress(old, a.clone()));
+        assert_eq!(p.eval("u.value+v.value"), "");
+        p.send(Command::FillAddress(current, a.clone()));
+        assert_eq!(p.eval("[u.value,v.value,w.value,x.value,y.value,z.value].join('|')"), "Ada Test|Oak Road||||");
+        p.eval("u.value=''");
+        p.send(Command::FillAddress(current, a));
+        assert_eq!(p.eval("u.value"), "");
+    });
+}
+
+#[test]
+fn address_capture_requires_submission_and_separates_shipping_and_billing() {
+    use lean_ipc::address::Part::*;
+    let html = "<form action='https://a.test/'>
+        <input name=s autocomplete='shipping address-line1'><input name=t autocomplete='shipping address-level2' value=Bonn>
+        <input name=b autocomplete='billing address-line1'><input name=c autocomplete='billing address-level2' value=Berlin>
+        <button>Send</button></form>
+        <script>document.forms[0].addEventListener('submit',e=>e.preventDefault(),{once:true})</script>";
+    with(html, |p| {
+        p.typed(0, "One");
+        p.typed(2, "Two");
+        p.click(4);
+        assert!(!p.updates.iter().any(|u| matches!(u, Update::Address(..))));
+        p.click(4);
+        let sent: Vec<_> = p.updates.iter().filter_map(|u| match u {
+            Update::Address(_, a) => Some((a.get(Street), a.get(City))),
+            _ => None,
+        }).collect();
+        assert_eq!(sent, [("One", "Bonn"), ("Two", "Berlin")]);
+    });
+}

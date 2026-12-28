@@ -293,6 +293,12 @@ impl Browser {
             }
             return true;
         }
+        if pairs.iter().any(|p| p.0 == "addresses" && p.1 == "open") {
+            if !self.is_private() {
+                self.load(index, Navigation::to(crate::settings::ADDRESSES), Kind::New, now);
+            }
+            return true;
+        }
         if pairs.iter().any(|p| p.0 == "passwords" && p.1 == "open") {
             self.load(index, Navigation::to(PASSWORDS), Kind::New, now);
             return true;

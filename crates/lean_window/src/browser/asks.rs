@@ -23,6 +23,7 @@ pub(super) fn has_settled(since: Instant, now: Instant) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Which {
     Password,
+    Address,
     Permission,
     /// Whether to open another program.
     Outside,
@@ -37,12 +38,14 @@ impl Tab {
         let password = self.question.as_ref().map(|q| (q.until, Which::Password));
         let wish = self.wish.as_ref().filter(|q| Some(q.page) == page).map(|q| (q.until, Which::Permission));
         let outside = self.outside.question.as_ref().filter(|q| Some(q.page) == page).map(|q| (q.until, Which::Outside));
-        password.into_iter().chain(wish).chain(outside).min_by_key(|q| q.0).map(|q| q.1)
+        let address = self.addresses.front().map(|q| (q.until, Which::Address));
+        password.into_iter().chain(address).chain(wish).chain(outside).min_by_key(|q| q.0).map(|q| q.1)
     }
 
     /// Since when a question is in sight.
     pub(super) fn since(&mut self, which: Which) -> Option<&mut Option<Instant>> {
         match which {
+            Which::Address => self.addresses.front_mut().map(|q| &mut q.since),
             Which::Password => self.question.as_mut().map(|q| &mut q.since),
             Which::Permission => self.wish.as_mut().map(|q| &mut q.since),
             Which::Outside => self.outside.question.as_mut().map(|q| &mut q.since),
@@ -61,6 +64,7 @@ impl Browser {
     /// The same for the bar.
     pub(super) fn question_state(&self) -> Option<ui::Asks> {
         match self.bar_question()? {
+            Which::Address => Some(ui::Asks::Address(self.address_question()?, self.home_store().german)),
             Which::Password => self.password_state().map(ui::Asks::Password),
             Which::Permission => self.wish_state().map(ui::Asks::Permission),
             Which::Outside => self.outside_state().map(ui::Asks::Permission),
@@ -73,13 +77,18 @@ impl Browser {
         let password = self.password_question().map(|(origin, name, update)| {
             format!("{} the password of {name} for {origin}", if update { "update" } else { "save" })
         });
-        password.or_else(|| self.permission_question()).or_else(|| self.outside_question())
+        password.or_else(|| self.address_question()).or_else(|| self.permission_question()).or_else(|| self.outside_question())
     }
 
     /// Where the button with this label is in the window, for scripts: they click it as the
     /// user does.
     pub fn question_place(&self, label: &str) -> Option<(f32, f32)> {
         let update = match self.bar_question()? {
+            Which::Address => {
+                let (yes, no) = ui::address_labels(self.home_store().german);
+                let name = if label == yes { "Allow" } else if label == no { "Block" } else { return None };
+                return ui::answer_place(self.question_width(), None, name);
+            }
             Which::Password => Some(self.password_question()?.2),
             Which::Permission | Which::Outside | Which::Updates => None,
         };
@@ -113,6 +122,11 @@ impl Browser {
             }
         } else {
             match which {
+                Which::Address => {
+                    if let Some(yes) = ui::wish_answer_at(width, x) {
+                        if !yes || ui::address_room(width) >= 100.0 { self.answer_address(yes); }
+                    }
+                }
                 Which::Password => {
                     if let Some(answer) = ui::answer_at(width, x) {
                         self.answer_password(answer);
@@ -139,7 +153,7 @@ impl Browser {
         let (active, seen) = (self.active, self.bar_question());
         self.tend_updates_question(seen, now);
         for (i, t) in self.tabs.iter_mut().enumerate() {
-            for which in [Which::Password, Which::Permission, Which::Outside] {
+            for which in [Which::Address, Which::Password, Which::Permission, Which::Outside] {
                 let is_seen = i == active && seen == Some(which);
                 if let Some(since) = t.since(which).filter(|s| s.is_some() != is_seen) {
                     *since = is_seen.then_some(now);

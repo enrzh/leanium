@@ -505,6 +505,13 @@ impl Browser {
                         p.button(group, ANSWERS + i as u64, label, answer(from, to), true);
                     }
                 }
+                ui::Asks::Address(text, german) => {
+                    let group = p.add(bar, QUESTION, Role::Alert, &text, area);
+                    let labels = ui::address_labels(german);
+                    for (i, (yes, _, from, to)) in ui::wish_answers(width).into_iter().enumerate() {
+                        p.button(group, ANSWERS + i as u64, if yes { labels.0 } else { labels.1 }, answer(from, to), !yes || ui::address_room(width) >= 100.0);
+                    }
+                }
                 ui::Asks::Permission(q) => {
                     let group = p.add(bar, QUESTION, Role::Alert, &format!("{}{}", q.origin, q.wants), area);
                     for (i, (_, label, from, to)) in ui::wish_answers(width).into_iter().enumerate() {
@@ -598,6 +605,9 @@ impl Browser {
             List::Menu => (Role::Menu, Role::MenuItem, "Context menu"),
             List::Popup => (Role::ListBox, Role::Option, "Options"),
             List::Suggestions => (Role::ListBox, Role::Option, "Suggestions"),
+            List::Logins if self.shown().is_some_and(|s| s.live.address_field.is_some()) => {
+                (Role::ListBox, Role::Option, if self.home_store().german { "Adressen" } else { "Addresses" })
+            }
             _ => (Role::ListBox, Role::Option, "Saved passwords"),
         };
         let group = p.add(0, LIST, role, name, area);

@@ -242,6 +242,8 @@ pub struct State<'a> {
 pub enum Asks {
     /// Whether to save a password.
     Password(AskState),
+    /// Save this submitted address, in the language of the window.
+    Address(String, bool),
     /// Whether a page may do something.
     Permission(WishState),
 }
@@ -282,6 +284,14 @@ pub struct WishState {
     pub wants: String,
     /// The same where there is little room.
     pub short: String,
+}
+
+pub(crate) fn address_labels(german: bool) -> (&'static str, &'static str) {
+    if german { ("Ja", "Nein") } else { ("Yes", "No") }
+}
+
+pub(crate) fn address_room(width: f32) -> f32 {
+    (wish_answers(width)[0].2 - question_x(width) - 18.0).max(0.0)
 }
 
 /// The answers to that, from where to where they are.
@@ -926,6 +936,18 @@ impl Toolbar {
             let rest = Rect::new(from, field.y, field.right() - from, field.height);
             match asks {
                 Asks::Password(asks) => self.question(&mut l, asks, rest),
+                Asks::Address(text, german) => {
+                    let width = rest.right() + 8.0;
+                    let room = address_room(width);
+                    let labels = address_labels(*german);
+                    self.text(&mut l, &self.start_of(text, room), TEXT, rest.x + 8.0, rest.y + 15.0, self.colors.ink);
+                    for (yes, _, from, to) in wish_answers(width) {
+                        if yes && room < 100.0 { continue; }
+                        let r = Rect::new(from, rest.y + 4.0, to - from, 22.0);
+                        l.fill_rounded_rect(r, CornerRadii::uniform(11.0), self.colors.field);
+                        self.centered(&mut l, if yes { labels.0 } else { labels.1 }, 12.0, r, self.colors.ink);
+                    }
+                }
                 Asks::Permission(wish) => self.wish(&mut l, wish, rest),
             }
             l.fill_rect(Rect::new(0.0, high - 1.0, w, 1.0), c.strip);

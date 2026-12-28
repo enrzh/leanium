@@ -1061,6 +1061,8 @@ impl Remote<'_> {
             }
             // For the site that the browser has loaded, whatever the page says, and only if
             // the user has done anything there.
+            Tell::Address(address) => self.process.used.then(|| Update::Address(self.process.documents.first().origin(), address))?,
+            Tell::AddressField(field) => Update::AddressField(field.map(|f| self.login_field(&f))),
             Tell::Login { name, password } => {
                 let origin = self.process.documents.first().origin();
                 self.process.used.then_some(Update::Login(Login { origin, name, password }))?

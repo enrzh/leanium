@@ -83,6 +83,7 @@ mod menu;
 mod notices;
 mod outside;
 mod panes;
+mod addresses;
 mod passwords;
 mod luggage;
 mod permissions;
@@ -341,6 +342,7 @@ struct Live {
     popup: Option<Popup>,
     /// The keyboard is in this field of a login form.
     login: Option<LoginField>,
+    address_field: Option<LoginField>,
     /// It is in one for a new password.
     new_password: Option<Box<NewPassword>>,
     /// The script waits for an answer to this.
@@ -483,6 +485,7 @@ struct Tab {
     sound: ui::Sound,
     /// Whether to save the password that was sent here.
     question: Option<passwords::Question>,
+    addresses: std::collections::VecDeque<addresses::Question>,
     /// The password that was made for its page and is not sent yet.
     made: Option<passwords::Made>,
 }
@@ -948,6 +951,7 @@ pub struct Browser {
     handles: handles::State,
     staged: stage::State,
     passwords: passwords::State,
+    address_editor: Option<Box<addresses::Editor>>,
     /// What someone reads who does not see the window.
     access: access::State,
     /// Words that are written wrong.
@@ -1186,6 +1190,7 @@ impl Browser {
             handles: handles::State::default(),
             staged: stage::State::default(),
             passwords: passwords::State::default(),
+            address_editor: None,
             access: access::State::default(),
             spelling: spelling::State::default(),
             dragging: drag::State::default(),
@@ -2874,6 +2879,8 @@ impl Browser {
                 }
                 self.show_update(active);
             }
+            Update::AddressField(field) => live.address_field = field,
+            Update::Address(origin, address) if !from_loading => self.heed_address(index, origin, address, now),
             Update::LoginField(field) => live.login = field,
             Update::NewPassword(field) => live.new_password = field,
             Update::Access(tree) => {
@@ -4795,6 +4802,7 @@ impl Browser {
             && !self.has_menu()
             && !self.dragging.is_going()
             && !self.row.is_out()
+            && self.address_editor.is_none()
             && !self.passwords.is_drawn()
             && !self.toolbar_dirty
             && gpu.has_toolbar()

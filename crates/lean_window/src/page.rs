@@ -576,7 +576,8 @@ fn fetch(shared: &Shared, to: &Navigation, storage: TabStorage, viewport: Viewpo
     options.load.dialogs = dialogs.clone();
     // Extensions that look at requests hear of this one, too.
     options.load.page = post.id;
-    let own = shared.home().store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).page(to);
+    let addresses = shared.home.is_none() && shared.client.profile().keeps_secrets();
+    let own = shared.home().store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).page(to, addresses);
     let special = own.or_else(|| pages::builtin(&to.url)).map(Navigation::to);
     match Arrived::ask(&shared.client, special.as_ref().unwrap_or(to), options.clone(), CancelHandle::new()) {
         Ok(Reply::Page(page)) => Some((*page, false)),

@@ -1123,11 +1123,15 @@ impl PageSession<'_> {
                 let new_tab = match self.goal(&name) {
                     Goal::Window(id) => {
                         let to = self.navigation(url, post, None, true);
+                        self.address_sent(form);
                         return self.lead(id, to);
                     }
                     goal => goal == Goal::NewTab,
                 };
                 if new_tab || self.may_leave_for(&url, by.unwrap_or(form)) {
+                    if !new_tab || !self.security.policies().iter().any(|p| p.sandboxes("allow-popups")) {
+                        self.address_sent(form);
+                    }
                     self.navigate(url, post, new_tab, false, None, true);
                 }
             }

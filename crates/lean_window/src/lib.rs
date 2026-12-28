@@ -54,6 +54,7 @@ mod look;
 mod pull;
 pub mod outbox;
 pub mod pads;
+mod addresses;
 mod passwords;
 pub mod offscreen;
 pub mod moving;
