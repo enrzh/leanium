@@ -124,7 +124,7 @@ fn ua_sheets() -> [Rc<Stylesheet>; 2] {
     UA_SHEETS.with(|s| {
         s.borrow_mut()
             .get_or_insert_with(|| {
-                [include_str!("ua.css"), include_str!("ua_quirks.css")].map(|css| {
+                [concat!(include_str!("mathml.css"), "\n", include_str!("ua.css")), include_str!("ua_quirks.css")].map(|css| {
                     Rc::new(Stylesheet::parse_env(
                         css,
                         Env {

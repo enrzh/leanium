@@ -60,11 +60,7 @@
     };
     const missing = (e, type, value) => {
       if (type === 'radio') {
-        const name = ownAttr(e, 'name');
-        if (!name) return ownAttr(e, 'required') !== null && !e.checked;
-        const { form } = e;
-        const group = listFilter([...each(e.getRootNode().querySelectorAll('input[type="radio" i]'))], (x) => ownAttr(x, 'name') === name && x.form === form);
-        if (listIndexOf(group, e) < 0) listPush(group, e);
+        const group = radioGroup(e);
         return listSome(group, (x) => ownAttr(x, 'required') !== null) && !listSome(group, (x) => x.checked);
       }
       if (ownAttr(e, 'required') === null) return false;
@@ -173,13 +169,11 @@
       message = `${message}`.replace(/\r\n?/g, '\n');
       if (message === '') validation().complaints.delete(this);
       else validation().complaints.set(this, message);
+      native.setCurrentValue(this, null, message !== '');
     },
   };
   const formOf = {
-    get form() {
-      const id = ownAttr(this, 'form');
-      return id ? this.getRootNode().getElementById?.(id) ?? null : this.closest('form');
-    },
+    get form() { return formOwner(this); },
   };
   const labelled = {
     get labels() {
@@ -192,15 +186,17 @@
   // The controls of a form in the order of the tree, also those that are
   // elsewhere and name it.
   // By the functions of the browser: what a page has put in their place is not asked.
-  const { querySelectorAll: within, matches: isOne } = Element.prototype;
+  const { querySelectorAll: within, matches: isOne, closest: closestAncestor } = Element.prototype;
   const controlsOf = (form) => {
     const kinds = ['button, fieldset, input:not([type=image i]), object, output, select, textarea', ...each(formNames)];
     const id = form.id;
+    const named = id !== '' && form.isConnected && form.getRootNode().getElementById(id) === form;
     const all = [];
     for (const e of each(apply(within, form, [kinds.join()]))) {
-      if (ownAttr(e, 'form') === null || ownAttr(e, 'form') === id) listPush(all, e);
+      const owner = ownAttr(e, 'form');
+      if (owner === null ? formOwner(e) === form : named && owner === id) listPush(all, e);
     }
-    if (id === '' || !form.isConnected) return all;
+    if (!named) return all;
     const others = listFilter([...each(form.getRootNode().querySelectorAll(`[form="${CSS.escape(id)}"]`))], (e) => !form.contains(e) && apply(isOne, e, [kinds.join()]));
     if (others.length === 0) return all;
     return listSort([...each(all), ...each(others)], (a, b) => (a.compareDocumentPosition(b) & 4 ? -1 : 1));
@@ -266,6 +262,51 @@
     let all = initial.get(element);
     if (all === undefined) initial.set(element, (all = { __proto__: null }));
     if (!(key in all)) all[key] = value;
+  };
+  // Radios can belong to a form outside their ancestors. Both the tree
+  // and the form owner must agree, including for radios without an owner.
+  // The cache must not keep detached subtrees alive after a removal.
+  const radioTrees = new WeakMap(), RadioRef = window.WeakRef;
+  const radioDeref = RadioRef.prototype.deref;
+  const radioGroup = (e) => {
+    const name = ownAttr(e, 'name');
+    if (!name) return [e];
+    const root = e.getRootNode(), version = native.radioVersion(root);
+    const cached = radioTrees.get(root);
+    let groups = cached && apply(radioDeref, cached, []);
+    if (!groups || groups.version !== version) {
+      groups = { version, owners: new WeakMap() };
+      const add = (radio) => {
+        const key = ownAttr(radio, 'name');
+        if (!key) return;
+        const owner = formOwner(radio) ?? groups;
+        let names = groups.owners.get(owner);
+        if (!names) groups.owners.set(owner, names = new Map());
+        let group = names.get(key);
+        if (!group) names.set(key, group = []);
+        listPush(group, radio);
+      };
+      const selector = 'input[type=radio i]';
+      if (root instanceof Element && apply(isOne, root, [selector])) add(root);
+      for (const radio of each(root.querySelectorAll(selector))) add(radio);
+      radioTrees.set(root, new RadioRef(groups));
+    }
+    return groups.owners.get(formOwner(e) ?? groups)?.get(name) ?? [e];
+  };
+  const setChecked = (e, checked) => {
+    const was = ownAttr(e, 'checked') !== null;
+    keep(e, 'checked', was);
+    let previous;
+    if (checked && e.type === 'radio') {
+      for (const other of each(radioGroup(e))) {
+        if (other === e || ownAttr(other, 'checked') === null) continue;
+        previous = other;
+        keep(other, 'checked', true);
+        dropAttr(other, 'checked');
+      }
+    }
+    if (was !== checked) flipAttr(e, 'checked', checked);
+    return previous;
   };
   const urlPart = (proto, names) => {
     for (const name of each(names)) {
@@ -374,6 +415,8 @@
     return select;
   };
   internals.optionsMembers = {
+    get length() { return optionsOf(selectOf(this)).length; },
+    set length(v) { resizeOptions(selectOf(this), v >>> 0); },
     add(option, before = null) { addOption(selectOf(this), option, before); },
     remove(i) { optionsOf(selectOf(this))[i | 0]?.remove(); },
     namedItem(name) {
@@ -410,9 +453,7 @@
     if (type === 'checkbox') keep(e, 'checked', ownAttr(e, 'checked') === null);
     else if (type === 'radio') {
       keep(e, 'checked', false);
-      if (!e.name) return;
-      const group = (e.form ?? document).querySelectorAll(`input[type=radio i][name="${CSS.escape(e.name)}"]`);
-      for (const other of each(group)) keep(other, 'checked', false);
+      for (const other of each(radioGroup(e))) keep(other, 'checked', false);
     }
   };
   // What a form with `method=dialog` does instead of sending something. Whether it is one.
@@ -450,7 +491,7 @@
     __proto__: null,
     HTMLAnchorElement(p) {
       links(p, 'href');
-      string(p, 'target rel download type hreflang name ping coords charset rev shape');
+      string(p, 'target rel download type hreflang name ping coords charset rev shape hrefTranslate');
       keyword(p, 'referrerPolicy', policies);
       tokenProperty(p, 'relList', 'rel');
       urlPart(p, listSlice(URL_PARTS, 1));
@@ -464,6 +505,7 @@
       links(p, 'href');
       string(p, 'target alt coords shape rel download ping hreflang type');
       bool(p, 'noHref');
+      define(p, { toString() { return this.href; } });
       keyword(p, 'referrerPolicy', policies);
       tokenProperty(p, 'relList', 'rel');
       urlPart(p, listSlice(URL_PARTS, 1));
@@ -477,7 +519,7 @@
       keyword(p, 'fetchPriority', 'high low auto', 'auto');
       keyword(p, 'crossOrigin', shares, null, 'anonymous');
       bool(p, 'disabled');
-      tokenProperty(p, 'relList', 'rel', ['stylesheet', 'preload', 'modulepreload', 'icon', 'alternate']);
+      tokenProperty(p, 'relList', 'rel', ['stylesheet', 'preload', 'modulepreload', 'icon', 'alternate', 'preconnect', 'prefetch', 'dns-prefetch']);
       tokenProperty(p, 'sizes', 'sizes');
       accessor(p, 'sheet', function get() { return /\bstylesheet\b/i.test(this.rel) ? sheetOf(this) : null; });
     },
@@ -612,7 +654,7 @@
         get videoHeight() { return media().stateOf(this).height; },
       });
     },
-    HTMLSourceElement(p) { links(p, 'src'); string(p, 'srcset sizes media type'); },
+    HTMLSourceElement(p) { links(p, 'src'); string(p, 'srcset sizes media type'); number(p, 'width height'); },
     HTMLTrackElement(p) {
       links(p, 'src');
       string(p, 'label srclang');
@@ -680,6 +722,7 @@
           return asList('HTMLFormControlsCollection', all);
         },
         get length() { return controlsOf(this).length; },
+        [Symbol.iterator]() { return apply(A.values, controlsOf(this), []); },
         submit() { if (!internals.closesDialog(this, null) && !native.submitForm(this, null)) native.log(3, 'form submission is not supported yet'); },
         requestSubmit(submitter = null) {
           if (submitter !== null && submitter !== undefined) {
@@ -725,6 +768,7 @@
       });
     },
     HTMLInputElement(p) {
+      bool(p, 'incremental');
       string(p, 'autocomplete name placeholder pattern min max step accept alt dirName align useMap formTarget');
       links(p, 'src');
       actionOf(p, 'formAction');
@@ -781,14 +825,7 @@
         get defaultValue() { return initialText(this); },
         set defaultValue(v) { putAttr(this, 'value', v); },
         get checked() { return ownAttr(this, 'checked') !== null; },
-        set checked(v) {
-          keep(this, 'checked', ownAttr(this, 'checked') !== null);
-          if (v && this.type === 'radio' && this.name) {
-            const group = (this.form ?? document).querySelectorAll(`input[type=radio i][name="${CSS.escape(this.name)}"][checked]`);
-            for (const other of each(group)) if (other !== this) dropAttr(other, 'checked');
-          }
-          if ((ownAttr(this, 'checked') !== null) !== !!v) flipAttr(this, 'checked', !!v);
-        },
+        set checked(v) { setChecked(this, !!v); },
         get defaultChecked() { return initial.get(this)?.checked ?? ownAttr(this, 'checked') !== null; },
         set defaultChecked(v) {
           const was = initial.get(this);

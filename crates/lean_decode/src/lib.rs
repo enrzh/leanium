@@ -43,6 +43,7 @@ pub mod audio;
 mod client;
 pub mod far;
 pub mod papers;
+mod ogg_flac;
 mod picture;
 pub mod relay;
 mod seats;

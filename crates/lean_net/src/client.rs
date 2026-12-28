@@ -1026,6 +1026,11 @@ impl Client {
         self.warm(url, 1, None, addresses);
     }
 
+    /// Whether speculative link requests are enabled for this client.
+    pub fn allows_hints(&self) -> bool {
+        self.config.max_preconnect_origins != 0
+    }
+
     /// Preconnects for a page: like [`preconnect_within`](Self::preconnect_within), with a budget.
     /// `partition` is the page's [`Request::cache_partition`] (`None`: one shared budget); one page
     /// may have at most [`ClientConfig::max_preconnect_origins`] distinct origins preconnected
@@ -1040,7 +1045,7 @@ impl Client {
     }
 
     /// [`preconnect_for`](Self::preconnect_for) that keeps up to `connections` connections warm,
-    /// as [`preconnect_many`](Self::preconnect_many) does. The budget counts origins, and the
+    /// as [`preconnect_many`](Self::preconnect_many) does. Zero requests DNS only. The budget counts origins, and the
     /// connections to one origin are limited by [`ClientConfig::max_connections_per_host`].
     pub fn preconnect_many_for(&self, url: &str, connections: usize, partition: Option<&str>, addresses: AddressPolicy) -> bool {
         let Ok(u) = Url::parse(url) else { return false };
@@ -1069,7 +1074,13 @@ impl Client {
                 list.push((origin, now));
             }
         }
-        self.warm(url, connections, partition, addresses);
+        if connections == 0 {
+            if let Ok(uri) = u.origin().ascii_serialization().parse() {
+                self.net.prefetch_dns(uri);
+            }
+        } else {
+            self.warm(url, connections, partition, addresses);
+        }
         true
     }
 

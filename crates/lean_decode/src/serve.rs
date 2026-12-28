@@ -395,7 +395,7 @@ fn sound(link: Link, length: u64) -> Result<(), String> {
     let file = File { link: link.clone(), length, blocks: Mutex::default() };
     // While the decoder is at work it asks for bytes, so nobody may hold the
     // link then.
-    let opened = audio::Decoder::open(Arc::new(file));
+    let opened = crate::ogg_flac::unwrap_file(Arc::new(file)).and_then(audio::Decoder::open);
     let Some(mut decoder) = opened else { return finish(&lock(&link)) };
     let (rate, channels, frames) = (decoder.rate(), decoder.channels(), decoder.frames());
     lock(&link).say(News::Opened { rate, channels, frames })?;

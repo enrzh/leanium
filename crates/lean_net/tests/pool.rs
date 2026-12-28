@@ -636,3 +636,20 @@ fn dns_ttl_is_bounded() {
     }
     assert_eq!((c.stats().dns_lookups, c.stats().dns_cache_hits), (1, 2));
 }
+
+#[test]
+fn dns_hint_never_opens_a_connection() {
+    let srv = serve(|_| http(200, &[], b"ok"));
+    let c = Client::new(no_cache());
+    let url = srv.url("/hint");
+    assert!(c.preconnect_many_for(&url, 0, Some("page"), lean_net::AddressPolicy::Any));
+    wait_until("the resolver", || c.stats().dns_lookups > 0);
+    assert_eq!(c.stats().preconnects_started, 0);
+    assert_eq!(srv.conns(), 0);
+    let private = Client::new(ClientConfig { max_preconnect_origins: 0, ..no_cache() });
+    assert!(!private.allows_hints());
+    for count in [0, 1] {
+        assert!(!private.preconnect_many_for(&url, count, Some("page"), lean_net::AddressPolicy::Any));
+    }
+    assert_eq!(private.stats().dns_lookups, 0);
+}

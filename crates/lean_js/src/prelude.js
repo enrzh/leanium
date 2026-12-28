@@ -520,11 +520,14 @@
   class DOMException extends Error {
     constructor(message = '', name = 'Error') {
       super(message);
-      // An own property, unlike in the standard, so that V8 shows it in
-      // messages.
-      defineProperty(this, 'name', { value: `${name}`, configurable: true });
+      // V8's uncaught exception formatter only reads data properties.
+      const text = `${name}`;
+      saveRecord(this, 'DOMException', { message: this.message, name: text });
+      defineProperty(this, 'name', { __proto__: null, value: text, configurable: true });
     }
-    get code() { return codes[this.name] ?? 0; }
+    get name() { return recordOf(this, 'DOMException').name; }
+    get message() { return recordOf(this, 'DOMException').message; }
+    get code() { return codes[recordOf(this, 'DOMException').name] ?? 0; }
   }
   constants(DOMException, '- INDEX_SIZE_ERR DOMSTRING_SIZE_ERR HIERARCHY_REQUEST_ERR WRONG_DOCUMENT_ERR INVALID_CHARACTER_ERR '
     + 'NO_DATA_ALLOWED_ERR NO_MODIFICATION_ALLOWED_ERR NOT_FOUND_ERR NOT_SUPPORTED_ERR INUSE_ATTRIBUTE_ERR INVALID_STATE_ERR '
@@ -622,6 +625,11 @@
         busy: (e) => e.#busy(),
         recordData: (object) => recordsByObject?.get(object),
         eventTarget: (e) => e.#target,
+        toggleSource(e) {
+          const source = e.#init?.source;
+          if (source == null) return null;
+          return native.retarget(source, e.#current != null && isNode(e.#current) ? e.#current : document) ?? null;
+        },
         eventType: (e) => e.#type,
         field: (e, name) => e.#init?.[name],
         setFields(e, fields) { e.#init = fields; },
@@ -661,7 +669,25 @@
   const eventClass = (name, parent, fields) => {
     const mouse = name === 'MouseEvent' || name === 'PointerEvent' || name === 'WheelEvent';
     let check;
-    const cls = mouse ? { [name]: class extends parent {
+    const cls = name === 'TouchEvent' ? class TouchEvent extends parent {
+      constructor(type, init = undefined) {
+        need(arguments, 1);
+        super(type, init);
+        const touches = (list) => {
+          const items = [];
+          if (list !== undefined) for (const t of each(pageSequence(list))) {
+            recordOf(t, 'Touch');
+            listPush(items, t);
+          }
+          return freeze(asList('TouchList', items));
+        };
+        internals.setFields(this, {
+          touches: touches(init?.touches), targetTouches: touches(init?.targetTouches),
+          changedTouches: touches(init?.changedTouches), view: init?.view ?? null, detail: init?.detail | 0,
+          ctrlKey: !!init?.ctrlKey, shiftKey: !!init?.shiftKey, altKey: !!init?.altKey, metaKey: !!init?.metaKey,
+        });
+      }
+    } : mouse ? { [name]: class extends parent {
       #brand;
       static {
         check = (e) => {
@@ -742,7 +768,45 @@
         internals.setFields(this, { data, origin, lastEventId, source, ports });
       },
     },
-    KeyboardEvent: modifierState,
+    KeyboardEvent: {
+      ...modifierState,
+      initKeyboardEvent(type, bubbles = false, cancelable = false, view = null, key = '', location = 0,
+        ctrlKey = false, altKey = false, shiftKey = false, metaKey = false) {
+        need(arguments, 1);
+        if (internals.busy(this)) return;
+        this.initEvent(type, bubbles, cancelable);
+        internals.setFields(this, { view, key: `${key}`, location: location >>> 0,
+          ctrlKey: !!ctrlKey, altKey: !!altKey, shiftKey: !!shiftKey, metaKey: !!metaKey });
+      },
+    },
+    ToggleEvent: { get source() { return internals.toggleSource(this); } },
+    CompositionEvent: {
+      initCompositionEvent(type, bubbles = false, cancelable = false, view = null, data = '') {
+        need(arguments, 1);
+        if (internals.busy(this)) return;
+        this.initEvent(type, bubbles, cancelable);
+        internals.setFields(this, { view, data: `${data}` });
+      },
+    },
+    TextEvent: {
+      initTextEvent(type, bubbles = false, cancelable = false, view = null, data = '') {
+        need(arguments, 1);
+        if (internals.busy(this)) return;
+        this.initEvent(type, bubbles, cancelable);
+        internals.setFields(this, { view, data: `${data}` });
+      },
+    },
+    StorageEvent: {
+      initStorageEvent(type, bubbles = false, cancelable = false, key = null, oldValue = null,
+        newValue = null, url = '', storageArea = null) {
+        need(arguments, 1);
+        if (internals.busy(this)) return;
+        const nullable = (v) => v == null ? null : `${v}`;
+        this.initEvent(type, bubbles, cancelable);
+        internals.setFields(this, { key: nullable(key), oldValue: nullable(oldValue), newValue: nullable(newValue),
+          url: `${url}`, storageArea });
+      },
+    },
     PointerEvent: { getCoalescedEvents() { return []; }, getPredictedEvents() { return []; } },
     InputEvent: { getTargetRanges() { return internals.targetRanges?.(this) ?? []; } },
   };
@@ -831,6 +895,8 @@
   const hear = (type, passive) => {
     heard[type] = passive ? 1 : 2;
     native.listened(0, type, !passive);
+    if (type === 'deviceorientation' || type === 'deviceorientationabsolute' || type === 'devicemotion') internals.noSensor?.(type);
+    if (type === 'gamepadconnected' || type === 'gamepaddisconnected') internals.watchPads?.();
   };
   // Listeners for these are passive at the root unless they say otherwise.
   const passiveTypes = { __proto__: null, wheel: true, mousewheel: true, touchstart: true, touchmove: true };
@@ -1146,7 +1212,7 @@
       I.at(event, path[i], i ? 3 : 2);
       if (i === 0) {
         invoke(event, target, type, true, I, on);
-        if (I.stoppedNow(event)) break;
+        if (I.stopped(event)) break;
       }
       invoke(event, path[i], type, false, I, on);
     }
@@ -1699,15 +1765,15 @@
     // The host has the entries. Without one that does, there is only that of
     // the page itself.
     class History {
-      #length = 1;
       constructor(key) { guard(key); }
-      get length() { return rare(8).historyLength() ?? this.#length; }
+      get length() { return rare(8).historyLength() ?? steps.list.length; }
       get state() { return historyState; }
       scrollRestoration = 'auto';
       #change(state, url, replace) {
         const { clone } = work();
         const copy = clone(state, []).data;
-        const given = url === undefined || url === null ? href : native.resolve(`${url}`);
+        const text = url == null ? '' : `${url}`;
+        const given = text === '' ? href : native.resolve(text);
         const to = given === null ? null : withoutDirective(given);
         const type = replace ? 'replace' : 'push';
         const asked = internals.navigation;
@@ -1725,8 +1791,8 @@
         enter(to, replace, copy, asked?.state());
         asked?.entered(type, from);
       }
-      pushState(state, title, url) { this.#change(state, url, false); this.#length++; }
-      replaceState(state, title, url) { this.#change(state, url, true); }
+      pushState(state, title, url) { need(arguments, 2); this.#change(state, url, false); }
+      replaceState(state, title, url) { need(arguments, 2); this.#change(state, url, true); }
       back() { rare(8).historyGo(-1); }
       forward() { rare(8).historyGo(1); }
       go(delta) {

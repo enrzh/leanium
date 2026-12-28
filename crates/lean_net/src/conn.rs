@@ -1790,6 +1790,23 @@ impl Shared {
         background_timeout(self.connect_timeout)
     }
 
+    pub(crate) fn prefetch_dns(self: &Arc<Self>, uri: Uri) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static BUSY: AtomicUsize = AtomicUsize::new(0);
+        if BUSY.fetch_add(1, Ordering::Relaxed) >= 6 {
+            BUSY.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
+        let net = self.clone();
+        let work = lean_sys::same_job(move || {
+            let _ = net.resolve_for(&uri);
+            BUSY.fetch_sub(1, Ordering::Relaxed);
+        });
+        if thread::Builder::new().name("lean-dns-hint".into()).spawn(work).is_err() {
+            BUSY.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
     fn resolve_for(&self, uri: &Uri) -> Result<ResolvedSocketAddrs, UError> {
         let via = self.route(uri).map_err(through_ureq)?;
         resolve_route(&self.resolver, uri, via.map(|p| &**p), &self.config, self.background_timeout())

@@ -13,6 +13,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use lean_dom::constraints::Constraint;
 use lean_dom::{Atom, Document, Namespace, NodeId, QuirksMode};
 
 use crate::events::Live;
@@ -119,8 +120,7 @@ enum Simple {
 /// Pseudo-classes that are known, but that nothing here has.
 const NEVER: &[&str] = &[
     "visited", "target-within", "indeterminate",
-    "default", "valid", "invalid", "in-range", "out-of-range",
-    "read-only", "read-write", "autofill", "-webkit-autofill", "picture-in-picture", "local-link", "blank", "active-view-transition",
+    "default", "autofill", "-webkit-autofill", "picture-in-picture", "local-link", "blank", "active-view-transition",
     "seeking", "buffering", "stalled", "muted", "volume-locked", "host",
 ];
 
@@ -152,8 +152,7 @@ enum State {
     Checked,
     Disabled,
     Enabled,
-    Required,
-    Optional,
+    Constraint(Constraint, bool),
     Link,
     PlaceholderShown,
 }
@@ -530,8 +529,14 @@ impl Parser<'_, '_> {
             "checked" => Simple::State(State::Checked),
             "disabled" => Simple::State(State::Disabled),
             "enabled" => Simple::State(State::Enabled),
-            "required" => Simple::State(State::Required),
-            "optional" => Simple::State(State::Optional),
+            "required" => Simple::State(State::Constraint(Constraint::Required, true)),
+            "optional" => Simple::State(State::Constraint(Constraint::Required, false)),
+            "read-write" => Simple::State(State::Constraint(Constraint::Writable, true)),
+            "read-only" => Simple::State(State::Constraint(Constraint::Writable, false)),
+            "in-range" => Simple::State(State::Constraint(Constraint::InRange, true)),
+            "out-of-range" => Simple::State(State::Constraint(Constraint::InRange, false)),
+            "valid" => Simple::State(State::Constraint(Constraint::Valid, true)),
+            "invalid" => Simple::State(State::Constraint(Constraint::Valid, false)),
             "link" | "any-link" | "-webkit-any-link" => Simple::State(State::Link),
             "defined" => Simple::Defined(Rc::new(self.custom.clone())),
             "placeholder-shown" => Simple::State(State::PlaceholderShown),
@@ -988,8 +993,10 @@ impl State {
             },
             State::Disabled => control && is_disabled(doc, el),
             State::Enabled => control && !is_disabled(doc, el),
-            State::Required => field && has(a::REQUIRED),
-            State::Optional => field && !has(a::REQUIRED),
+            State::Constraint(c, on) => c.test(
+                doc, el, control && is_disabled(doc, el),
+                |n| State::Checked.matches(doc, n), |v| url::Url::parse(v).is_ok(),
+            ) == Some(on),
             State::Link => matches!(tag, Some(a::A | a::AREA)) && has(a::HREF),
             State::PlaceholderShown => {
                 has(a::PLACEHOLDER)
@@ -1005,11 +1012,20 @@ impl State {
 /// Disabled itself or by a `fieldset` around it.
 fn is_disabled(doc: &Document, el: NodeId) -> bool {
     use lean_dom::atoms as a;
-    doc.attr(el, a::DISABLED).is_some()
-        || (doc.tag(el) != Some(a::OPTION)
-            && doc
-                .ancestors(el)
-                .any(|n| doc.tag(n) == Some(a::FIELDSET) && doc.attr(n, a::DISABLED).is_some()))
+    let disabled = |n| doc.attr(n, a::DISABLED).is_some();
+    if disabled(el) {
+        return true;
+    }
+    match doc.tag(el) {
+        Some(a::OPTION) => {
+            return doc
+                .parent(el)
+                .is_some_and(|p| doc.tag(p) == Some(a::OPTGROUP) && disabled(p))
+        }
+        Some(a::OPTGROUP) => return false,
+        _ => {}
+    }
+    doc.disabled_by_fieldset(el)
 }
 
 const NO: u32 = 0;

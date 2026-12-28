@@ -87,7 +87,7 @@ impl Decoder {
     pub fn open(source: Arc<dyn Source>) -> Result<Decoder, Denied> {
         let mut head = [0; 12];
         let n = source.read_at(0, &mut head).min(head.len());
-        if !lean_sys::audio::is_known(&head[..n]) {
+        if !head[..n].starts_with(b"OggS") && !lean_sys::audio::is_known(&head[..n]) {
             return Err(Denied::Unfit);
         }
         let (live, facts) = open(&*source)?;

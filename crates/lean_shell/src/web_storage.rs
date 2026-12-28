@@ -228,7 +228,7 @@ impl Area {
 /// The `sessionStorage` of a tab, by origin. A copy is the same one: give all
 /// pages of a tab one of it, and each tab another.
 #[derive(Clone, Debug, Default)]
-pub struct TabStorage(Arc<Mutex<HashMap<String, Arc<Area>>>>);
+pub struct TabStorage(Arc<Mutex<HashMap<String, Arc<Area>>>>, Arc<Mutex<HashMap<String, String>>>);
 
 impl TabStorage {
     fn area(&self, origin: &str, site: &str) -> Arc<Area> {
@@ -239,6 +239,7 @@ impl TabStorage {
     /// Forgets all, as when the user removes what pages have kept.
     pub fn clear(&self) {
         lock(&self.0).clear();
+        lock(&self.1).clear();
     }
 }
 
@@ -262,6 +263,31 @@ pub(crate) struct Whose {
 }
 
 impl WebStorage {
+    pub(crate) fn handler(&self, scheme: &str, template: &str, remove: bool) {
+        let mut map = lock(&self.tab.1);
+        if remove {
+            if map.get(scheme).is_some_and(|v| v == template) { map.remove(scheme); }
+        } else if map.len() < 32 || map.contains_key(scheme) {
+            map.insert(scheme.to_owned(), template.to_owned());
+        }
+    }
+
+    pub(crate) fn handled(&self, link: &lean_style::Url) -> Option<lean_style::Url> {
+        use std::fmt::Write;
+        let template = lock(&self.tab.1).get(link.scheme())?.clone();
+        if link.as_str().len() > 65536 { return None; }
+        let mut encoded = String::new();
+        for b in link.as_str().bytes() {
+            if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
+                encoded.push(char::from(b));
+            } else {
+                let _ = write!(encoded, "%{b:02X}");
+            }
+        }
+        let url = lean_style::Url::parse(&template.replacen("%s", &encoded, 1)).ok()?;
+        (url.origin() == lean_style::Url::parse(&template).ok()?.origin()).then_some(url)
+    }
+
     /// `engine` tells the engines of a process apart.
     pub fn new(engine: usize, bell: Bell, tab: TabStorage) -> WebStorage {
         WebStorage::make(engine, bell, tab, None)
@@ -423,4 +449,16 @@ mod tests {
         (0..100).for_each(|engine| area.listen(0, &ear(engine, None)));
         assert!(lock(&area.0).ears.len() <= 1);
     }
+}
+
+#[test]
+fn handlers_are_scoped_to_a_tab_and_escape_the_whole_address() {
+    let web = WebStorage::default();
+    let link = lean_style::Url::parse("web+map:a?b&c#d").unwrap();
+    let template = "https://example.org/open?q=%s";
+    web.handler("web+map", template, false);
+    assert_eq!(web.handled(&link).unwrap().query(), Some("q=web%2Bmap%3Aa%3Fb%26c%23d"));
+    assert!(WebStorage::default().handled(&link).is_none());
+    web.handler("web+map", template, true);
+    assert!(web.handled(&link).is_none());
 }

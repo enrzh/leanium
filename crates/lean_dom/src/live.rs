@@ -723,8 +723,12 @@ impl Document {
         let part = |id: NodeId, from: usize, to: usize| {
             self.substring_data(id, from, to.saturating_sub(from)).unwrap_or_default()
         };
-        if start.node == end.node && self.is_text(start.node) {
-            return part(start.node, start.offset, end.offset);
+        if start.node == end.node && self.text(start.node).is_some() {
+            if self.is_text(start.node) {
+                return part(start.node, start.offset, end.offset);
+            }
+            // Comments and processing instructions contribute no text.
+            return out;
         }
         // The first node behind the start, and that behind the end.
         let after = |p: Boundary| match self.children(p.node).nth(p.offset) {

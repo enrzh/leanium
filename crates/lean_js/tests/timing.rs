@@ -151,6 +151,15 @@ fn hosts_that_report_nothing() {
 }
 
 #[test]
+fn overdue_idle_callback_even_with_time_available() {
+    let (mut js, host) = start();
+    run(&mut js, "var result; requestIdleCallback(d => result = [d.didTimeout, d.timeRemaining()], {timeout: 2})");
+    host.now.set(host.now.get() + 10.0);
+    js.run_until_idle(Duration::from_millis(1));
+    assert_eq!(run(&mut js, "result.join()"), "true,0");
+}
+
+#[test]
 fn idle_callbacks() {
     let (mut js, host) = start();
     run(&mut js, "var log = []; const f = (name) => (d) => log.push(name + d.didTimeout + d.timeRemaining()); requestIdleCallback(f('a')); requestIdleCallback((d) => { f('b')(d); requestIdleCallback(f('late')) }, { timeout: 100 }); cancelIdleCallback(requestIdleCallback(f('c'))); 0");

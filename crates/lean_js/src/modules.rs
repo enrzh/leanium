@@ -112,7 +112,7 @@ pub(crate) struct ModuleMap {
     /// the next task, or each module could take as long.
     pub held: bool,
     /// `imports` of the import map: specifier or prefix ending in `/`.
-    imports: Vec<(String, String)>,
+    imports: HashMap<String, Option<String>>,
     /// `integrity` of the import map, by URL.
     integrity: HashMap<String, String>,
     /// How each module was fetched, which is how its imports are.
@@ -186,15 +186,35 @@ impl ModuleMap {
             Url::parse(specifier).ok()
         };
         let key = direct.as_ref().map_or(specifier, |u| u.as_str());
+        let prefix_allowed = direct.as_ref().is_none_or(|url| {
+            matches!(
+                url.scheme(),
+                "ftp" | "file" | "http" | "https" | "ws" | "wss"
+            )
+        });
         let mapped = self
             .imports
             .iter()
             .filter(|(from, _)| {
-                from == key || (from.ends_with('/') && key.starts_with(from.as_str()))
+                from.as_str() == key
+                    || (prefix_allowed && from.ends_with('/') && key.starts_with(from.as_str()))
             })
             .max_by_key(|(from, _)| from.len());
         if let Some((from, to)) = mapped {
-            return Ok(format!("{to}{}", &key[from.len()..]));
+            let blocked = || format!("Import map blocked module specifier \"{specifier}\"");
+            let to = to.as_ref().ok_or_else(blocked)?;
+            if from == key {
+                return Ok(to.clone());
+            }
+            // Resolve the suffix as a URL and reject backtracking above the
+            // package, including percent-encoded dot segments.
+            let url = Url::parse(to)
+                .and_then(|base| base.join(&key[from.len()..]))
+                .map_err(|_| blocked())?;
+            if !url.as_str().starts_with(to.as_str()) {
+                return Err(blocked());
+            }
+            return Ok(url.into());
         }
         direct
             .map(String::from)
@@ -797,14 +817,18 @@ pub(crate) fn set_import_map(
         _ => Url::parse(s).ok().map(String::from),
     };
     for (from, target) in string_entries(tc, map, "imports") {
-        if let Some(target) = absolute(&target) {
-            let from = absolute(&from).unwrap_or(from);
-            let map = &mut *ffi::shared(tc).modules.borrow_mut();
-            map.imports.push((from, target));
+        if from.is_empty() {
+            continue;
         }
+        let from = absolute(&from).unwrap_or(from);
+        let target = target
+            .and_then(|s| absolute(&s))
+            .filter(|s| !from.ends_with('/') || s.ends_with('/'));
+        let map = &mut *ffi::shared(tc).modules.borrow_mut();
+        map.imports.entry(from).or_insert(target);
     }
     for (url, integrity) in string_entries(tc, map, "integrity") {
-        if let Some(url) = absolute(&url) {
+        if let (Some(url), Some(integrity)) = (absolute(&url), integrity) {
             let map = &mut *ffi::shared(tc).modules.borrow_mut();
             // The first map that names a module counts.
             map.integrity.entry(url).or_insert(integrity);
@@ -813,12 +837,12 @@ pub(crate) fn set_import_map(
     Ok(())
 }
 
-/// The strings in the object `map[key]`, by name.
+/// Non-string import targets block the corresponding specifier.
 fn string_entries(
     scope: &mut v8::PinScope,
     map: v8::Local<v8::Object>,
     key: &str,
-) -> Vec<(String, String)> {
+) -> Vec<(String, Option<String>)> {
     let mut found = Vec::new();
     let key = js_name(scope, key);
     let object = map
@@ -832,12 +856,12 @@ fn string_entries(
         let Some(name) = names.get_index(scope, i) else {
             continue;
         };
-        let Some(value) = object.get(scope, name).filter(|v| v.is_string()) else {
+        let Some(value) = object.get(scope, name) else {
             continue;
         };
         found.push((
             name.to_rust_string_lossy(scope),
-            value.to_rust_string_lossy(scope),
+            value.is_string().then(|| value.to_rust_string_lossy(scope)),
         ));
     }
     found

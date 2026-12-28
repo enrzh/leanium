@@ -54,6 +54,7 @@ pub mod capture;
 mod cipher;
 mod coding;
 mod crash;
+pub mod desktop;
 mod dragging;
 mod exchange;
 #[cfg(target_os = "macos")]

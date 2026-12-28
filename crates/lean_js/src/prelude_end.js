@@ -61,8 +61,7 @@
         idle.delete(id);
         // Each is a task.
         native.task(step);
-        const didTimeout = late && now >= end;
-        f(as('IdleDeadline', { didTimeout, timeRemaining: () => Math.max(0, end - native.now()) }));
+        f(makeRecord('IdleDeadline', { didTimeout: late, end: late ? now : end }));
         return;
       }
       idling = idle.size > 0;
@@ -204,6 +203,11 @@
       (parts.protocol === 'about:' && (safe === true || trustedOrigin(ownOrigin))) ||
       (parts.protocol === 'blob:' && trustedOrigin(parts.origin));
     secureContext = credentialsEnabled = trusted && (safe ?? listEvery(ancestorOrigins(), trustedOrigin));
+    if (secureContext) desktopEvents();
+    if (native.desktop(0)) {
+      if (secureContext) installPads();
+      installSpeech();
+    }
     if (!credentialsEnabled) {
       delete window.Credential;
       delete window.CredentialsContainer;

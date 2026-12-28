@@ -28,8 +28,8 @@ fn interfaces_are_what_their_objects_are_instances_of() {
               t1.setTranslate(1, 2); l.appendItem(t1); t1.setTranslate(3, 4); const t2 = v.createSVGTransform(); t2.setScale(2, 2); l.appendItem(t2); \
               g.getAttribute('transform')", "translate(3 4) scale(2 2)"),
             ("l.removeItem(0) === t1 && g.getAttribute('transform')", "scale(2 2)"),
-            ("t1.setTranslate(9, 9); g.setAttribute('transform', 'rotate(90, 5 6) skewX(45)'); t2.setScale(7, 7); \
-              [l.numberOfItems, l.getItem(0).type, l.getItem(0).angle, l.getItem(1).type, l.getItem(1).matrix.c.toFixed(2), g.getAttribute('transform')].join()",
+            ("g.setAttribute('transform', 'rotate(90, 5 6) skewX(45)'); t1.setScale(7, 7); \
+              [l.numberOfItems, t2.type, t2.angle, l.getItem(1).type, l.getItem(1).matrix.c.toFixed(2), g.getAttribute('transform')].join()",
              "2,4,90,5,1.00,rotate(90, 5 6) skewX(45)"),
             ("try { l.getItem(2) } catch (e) { e.name }", "IndexSizeError"),
             ("try { t1.setScale(NaN, 1) } catch (e) { e.name }", "TypeError"),

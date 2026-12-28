@@ -420,6 +420,7 @@ pub struct Document {
     /// Inputs that were for a password and say something else now, see
     /// [`Document::holds_password`].
     unmasked: HashSet<NodeId>,
+    custom_errors: HashSet<NodeId>,
     /// Made with the first shadow root.
     pub(crate) shadow: Option<Box<ShadowStore>>,
     /// Made with the first range or iterator.
@@ -499,6 +500,7 @@ impl Document {
             targets: HashMap::new(),
             typed: HashMap::new(),
             unmasked: HashSet::new(),
+            custom_errors: HashSet::new(),
             shadow: None,
             followers: None,
             names: HashMap::new(),
@@ -1371,6 +1373,30 @@ impl Document {
 
     // ----- element data -----
 
+    /// Whether a disabled HTML fieldset disables this control, allowing
+    /// descendants of its first legend through to the next outer fieldset.
+    pub fn disabled_by_fieldset(&self, el: NodeId) -> bool {
+        use crate::atoms as a;
+        let html = |n| self.tag(n).filter(|_| self.is_html_element(n));
+        let disabled = |n| self.attr(n, a::DISABLED).is_some();
+        let mut child = el;
+        for ancestor in self.ancestors(el) {
+            if html(ancestor) == Some(a::FIELDSET) && disabled(ancestor) {
+                // Only the first legend exempts its descendants.
+                if html(child) != Some(a::LEGEND)
+                    || self
+                        .children(ancestor)
+                        .find(|&n| html(n) == Some(a::LEGEND))
+                        != Some(child)
+                {
+                    return true;
+                }
+            }
+            child = ancestor;
+        }
+        false
+    }
+
     /// The element's local name.
     pub fn tag(&self, id: NodeId) -> Option<Atom> {
         let n = self.node(id);
@@ -1607,6 +1633,19 @@ impl Document {
     /// HTML attribute names are stored lowercase.
     pub fn attr_by_name(&self, id: NodeId, name: &str) -> Option<&str> {
         self.attr(id, self.peek_atom(name)?)
+    }
+
+    /// Whether setCustomValidity supplied a nonempty message.
+    pub fn has_custom_error(&self, id: NodeId) -> bool {
+        self.custom_errors.contains(&id)
+    }
+
+    /// Keep the message in script and invalidate selectors only on transitions.
+    pub fn set_custom_error(&mut self, id: NodeId, on: bool) {
+        let changed = if on { self.custom_errors.insert(id) } else { self.custom_errors.remove(&id) };
+        if changed {
+            self.log(MutationKind::AttributeChanged, id, None, atoms::VALUE);
+        }
     }
 
     /// What is in an `<input>`: what the user or script has put there, else what the markup
@@ -2380,6 +2419,7 @@ impl Document {
         if !self.typed.is_empty() {
             self.typed.remove(&id);
         }
+        self.custom_errors.remove(&id);
         if !self.unmasked.is_empty() {
             self.unmasked.remove(&id);
         }
@@ -2466,6 +2506,7 @@ impl Document {
                 + entry(self.typed.capacity(), size_of::<(NodeId, Box<str>)>())
                 + self.typed.values().map(|v| v.len()).sum::<usize>()
                 + entry(self.unmasked.capacity(), size_of::<NodeId>())
+                + entry(self.custom_errors.capacity(), size_of::<NodeId>())
                 + entry(self.names.capacity(), size_of::<((NodeId, Atom), RareName)>())
                 + self.followers.as_ref().map_or(0, |l| l.bytes())
                 + self.shadow.as_ref().map_or(0, |s| s.bytes()),

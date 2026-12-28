@@ -39,7 +39,7 @@
     const closed = /^(?:audio|canvas|embed|iframe|img|input|noscript|object|template|textarea|video)$/;
     const css = (element, name) => native.computed(element, name);
     // Not being rendered: all of the text, as it is in the tree.
-    if (!root.isConnected) return root.textContent;
+    if (!onPage(root)) return root.textContent;
     let childOfAncestor = null;
     for (let e = root; e; e = e.assignedSlot ?? e.parentElement ?? e.getRootNode().host) {
       if (e !== root && (css(e, 'content-visibility') === 'hidden'

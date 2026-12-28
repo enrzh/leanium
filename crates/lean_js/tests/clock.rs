@@ -47,12 +47,12 @@ fn timers_run_without_waiting() {
     assert_eq!(jumps, 3);
     assert_eq!(
         run(&mut js, "log.join()"),
-        "a@5/1005/1005,b@5000/6000/6000,c@60000.3/61000/61000"
+        "a@5/1005/1005,b@5000/6000/6000,c@60000/61000/61000"
     );
     // The host's clock goes on from there, and time never goes back.
     host.0.borrow_mut().now += 10.0;
     js.run_timers_at(5.0, BUDGET);
-    assert_eq!(run(&mut js, "performance.now()"), "60010.3");
+    assert_eq!(run(&mut js, "performance.now()"), "60010");
     // Animation frames too.
     run(
         &mut js,

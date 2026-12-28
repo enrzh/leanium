@@ -398,7 +398,8 @@ fn connect(judge: &Judge, port: &Port, requests: Arc<Requests>) {
 /// scripts find. They are the arguments of the program, after [`WEBGL`] if that is there.
 fn client() -> Client {
     let languages = std::env::args_os().skip(1).filter(|a| a != WEBGL).take(2).filter_map(|a| a.into_string().ok()).collect();
-    Client::new(ClientConfig { languages, ..ClientConfig::default() })
+    // The helper has no window privacy state. Leave speculative requests to the browser.
+    Client::new(ClientConfig { languages, max_preconnect_origins: 0, ..ClientConfig::default() })
 }
 
 /// Runs a service worker until the browser ends this process. The worker asks for nothing

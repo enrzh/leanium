@@ -254,6 +254,8 @@ impl Shared {
 }
 
 pub(crate) struct State {
+    pub speech: lean_sys::desktop::Speech,
+    pub pad_active: bool,
     pub doc: Document,
     pub url: String,
     pub ready_state: &'static str,
@@ -474,6 +476,8 @@ impl State {
         State {
             doc,
             url: url.to_owned(),
+            speech: Default::default(),
+            pad_active: false,
             ready_state: "loading",
             encoding: "UTF-8",
             user_agent: String::new(),

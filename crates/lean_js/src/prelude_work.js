@@ -20,6 +20,8 @@
     // Interfaces that can be cloned: what they consist of, and back.
     const portable = {
       __proto__: null,
+      FileList: [(list) => [listSlice(list, 0, recordOf(list, 'FileList').length)],
+        ({ 0: files }) => freeze(asList('FileList', files))],
       Blob: [(b) => [internals.blobBytes(b), b.type], ({ 0: bytes, 1: type }) => new (the('Blob'))(only, { bytes, type })],
       File: [(b) => [internals.blobBytes(b), b.type, b.name, b.lastModified],
         ({ 0: bytes, 1: type, 2: name, 3: lastModified }) => new (the('File'))(only, name, { bytes, type, lastModified })],
@@ -82,7 +84,7 @@
           listPush(out.specials, [c, name, ...each(listMap(made, copy))]);
           return c;
         }
-        return keep(v, entry[1](name === 'ImageData' ? listMap(made, copy) : made));
+        return keep(v, entry[1](name === 'ImageData' || name === 'FileList' ? listMap(made, copy) : made));
       };
       const copy = (v) => {
         const type = typeof v;
@@ -233,6 +235,9 @@
           const canvas = canvas2d().canvasFrom(made[0], made[1], port === null ? null : internals.takePipe(port));
           listPush(moved, canvas);
           seen.set(c, canvas);
+        } else if (name === 'FileList') {
+          // File records precede their list, including files also sent separately.
+          seen.set(c, portable.FileList[1]([listMap(made[0], (file) => seen.get(file))]));
         } else seen.set(c, name === 'MessagePort' ? ports[made[0]] : portable[name][1](made));
       }
       for (const port of each(pipes)) listSplice(ports, listIndexOf(ports, port), 1);
@@ -445,8 +450,12 @@
           if (key !== only) url = typed('TrustedScriptURL', url, 'Worker constructor');
           const to = native.resolve(`${url}`);
           if (to === null) throw new DOMException(`'${url}' is not a valid URL`, 'SyntaxError');
-          const type = `${options?.type ?? 'classic'}`;
-          if (type !== 'classic' && type !== 'module') throw new TypeError(`'${type}' is not a type of worker`);
+          const { credentials = 'same-origin', name = '', type = 'classic' } = options ?? {};
+          const mode = listIndexOf(['same-origin', 'omit', 'include'], `${credentials}`);
+          if (mode < 0) throw new TypeError('invalid worker credentials');
+          const workerName = `${name}`;
+          const kind = `${type}`;
+          if (kind !== 'classic' && kind !== 'module') throw new TypeError(`'${kind}' is not a type of worker`);
           // From here on nothing that a page can replace: another script than
           // the one that was admitted could run.
           const parts = native.url(to);
@@ -459,8 +468,8 @@
           const blob = protocol === 'blob:' ? objectUrls.get(beforeHash(to)) : null;
           let source = blob ? native.decode(internals.blobBytes(blob), 0, false) : undefined;
           if (blob && begins(source, '\ufeff')) source = apply(cut, source, [1]);
-          const made = blob === undefined ? 'there is no such blob' : rare(6).worker(to, type === 'module',
-            `${options?.name ?? ''}`, listIndexOf(['same-origin', 'omit', 'include'], `${options?.credentials}`), source, key === only ? rate : undefined);
+          const made = blob === undefined ? 'there is no such blob' : rare(6).worker(to, kind === 'module',
+            workerName, mode, source, key === only ? rate : undefined);
           if (typeof made === 'string') {
             // As with connections, the object is there and reports that its
             // script cannot be loaded, so pages take the way they have for that.

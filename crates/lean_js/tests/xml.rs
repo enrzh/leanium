@@ -16,7 +16,7 @@ fn documents_of_all_types() {
         &[
             ("const parse = (text, type) => new DOMParser().parseFromString(text, type); const x = parse('<!DOCTYPE r [<!ENTITY e \"big\">]><r xmlns:p=\"urn:p\"><p:Item/><![CDATA[x<y]]><?pi data?>&e;</r>', 'text/xml'); \
               [x.nodeType, x.contentType, x.documentElement.tagName, x.querySelector('Item').prefix, x.documentElement.childNodes[1].nodeType, x instanceof XMLDocument, x.doctype.name].join()", "9,text/xml,r,p,4,true,r"),
-            ("[x.documentElement.ownerDocument === x, x.ownerDocument, x.documentElement.isConnected, x.defaultView].join()", "true,,false,"),
+            ("[x.documentElement.ownerDocument === x, x.ownerDocument, x.documentElement.isConnected, x.defaultView].join()", "true,,true,"),
             ("['application/xml', 'application/xhtml+xml', 'image/svg+xml'].map((t) => parse('<a/>', t).contentType).join()", "application/xml,application/xhtml+xml,image/svg+xml"),
             ("['', 'text/plain', 'TEXT/XML', 'text/xml;charset=utf-8'].map((t) => { try { parse('<a/>', t); return 'fine'; } catch (e) { return e.name; } }).join()", "TypeError,TypeError,TypeError,TypeError"),
             ("const h = parse('<!DOCTYPE html><title> a  b </title><body class=q><p>x', 'text/html'); [h.title, h.body.className, h.doctype.name, h.compatMode, h.head.tagName, h instanceof HTMLDocument].join()", "a b,q,html,CSS1Compat,HEAD,true"),

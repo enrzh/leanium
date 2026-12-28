@@ -1718,6 +1718,12 @@ pub trait JsHost {
         false
     }
 
+    /// Only a visible tab may poll controllers.
+    fn desktop_visible(&mut self) -> bool { false }
+
+    /// Ask before registering a same-origin URL for links with this scheme.
+    fn protocol_handler(&mut self, _scheme: &str, _template: &str, _remove: bool) {}
+
     /// `alert`, `confirm` and `prompt`: asks the user and returns only with the
     /// answer, so script waits. `Some(None)`: dismissed or refused;
     /// `Some(Some(text))`: accepted, with the text of a prompt. `None`: there is

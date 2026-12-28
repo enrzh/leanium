@@ -81,12 +81,14 @@
     return go;
   });
   const originalClick = window.HTMLElement.prototype.click;
-  method(window.HTMLElement.prototype, 'click', function click() {
-    if (this.disabled) return;
-    const kind = this.localName === 'input' && this.type;
-    if (kind === 'checkbox' || kind === 'radio') return void apply(originalClick, this, []);
+  const clickAndFollow = function () {
     const event = new PointerEvent('click', { bubbles: true, cancelable: true, composed: true, view: window });
     if (apply(send, this, [event])) follow(this);
+  };
+  method(window.HTMLElement.prototype, 'click', function click() {
+    const kind = this.localName === 'input' && this.type;
+    if (kind === 'checkbox' || kind === 'radio') return void apply(originalClick, this, []);
+    runClick(this, clickAndFollow);
   });
 
   // ----- navigation -----

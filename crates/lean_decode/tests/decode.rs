@@ -327,3 +327,31 @@ fn packets_of_mp3() {
     }
     assert_eq!(out.len(), 4 * 1152 * 2);
 }
+
+/// One mono constant subframe, 4096 samples of value 256, in both containers.
+/// Mapping header, Vorbis comment and frame each have their own Ogg page.
+#[test]
+fn native_and_ogg_flac_use_the_sound_fence() {
+    let _alone = alone();
+    let ogg: &[u8] = &[
+        79, 103, 103, 83, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0,
+        0, 0, 0, 0, 0, 0, 0, 150, 212, 240, 1, 51, 127, 70, 76, 65,
+        67, 1, 0, 0, 1, 102, 76, 97, 67, 0, 0, 0, 34, 16, 0, 16,
+        0, 0, 0, 0, 0, 0, 0, 10, 196, 64, 240, 0, 0, 16, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 79,
+        103, 103, 83, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0,
+        0, 1, 0, 0, 0, 96, 209, 246, 1, 1, 12, 132, 0, 0, 8, 0,
+        0, 0, 0, 0, 0, 0, 0, 79, 103, 103, 83, 0, 4, 0, 16, 0,
+        0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 189, 96, 11,
+        223, 1, 11, 255, 248, 201, 8, 0, 149, 0, 1, 0, 167, 190,
+    ];
+    let native = [&ogg[37..79], &ogg[107..119], &ogg[147..]].concat();
+    for file in [native, ogg.to_vec()] {
+        let mut sound = Decoder::open(Arc::new(file)).expect("opens FLAC");
+        assert!(sound.process().is_some());
+        assert_eq!((sound.rate(), sound.channels(), sound.frames()), (44100.0, 1, 4096));
+        let mut samples = [0; 128];
+        assert_eq!(sound.read(&mut samples), samples.len());
+        assert!(samples.iter().all(|&v| v == 256));
+    }
+}

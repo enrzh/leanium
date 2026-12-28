@@ -115,6 +115,8 @@ mod names;
 mod node;
 mod observer;
 mod parsing;
+mod desktop;
+mod protocol;
 mod platform;
 mod policy;
 mod quick;
