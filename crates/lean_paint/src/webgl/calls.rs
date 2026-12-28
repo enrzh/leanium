@@ -40,7 +40,7 @@ calls! {
     transformFeedbackVaryings getTransformFeedbackVarying bindBufferRange getIndexedParameter
     getUniformBlockIndex getUniformIndices getActiveUniforms getActiveUniformBlockParameter
     getActiveUniformBlockName uniformBlockBinding getFragDataLocation framebufferTextureLayer drawBuffers
-    readBuffer blitFramebuffer clearBuffer getInternalformatParameter contextInfo isContextLost
+    readBuffer blitFramebuffer clearBuffer getInternalformatParameter contextInfo isContextLost retained
 }
 
 macro_rules! extensions {

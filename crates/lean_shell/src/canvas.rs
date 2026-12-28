@@ -255,11 +255,11 @@ impl Canvases {
         self.gl.call(id, call, numbers, data)
     }
 
-    /// Puts what a context has drawn on its canvas. False if the context is lost.
+    /// Puts what a context has drawn on its canvas. False on loss or a pending picture.
     pub fn webgl_show(&mut self, id: js::CanvasId) -> bool {
-        let (shown, works) = self.gl.show(id, &mut self.store);
+        let (shown, complete) = self.gl.show(id, &mut self.store);
         self.drawn |= shown;
-        works
+        complete
     }
 
     /// What a `<canvas>` shows, if script has drawn on it. Its size comes from

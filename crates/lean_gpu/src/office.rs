@@ -415,7 +415,7 @@ impl Office {
             (Want::Memory(_), News::Done(_) | News::Nothing)
             | (Want::Open(_), News::Refused)
             | (Want::Done, News::Done(_))
-            | (Want::Show, News::Nothing)
+            | (Want::Show, News::Nothing | News::Retry)
             | (Want::Close, News::Closed(_)) => {}
             _ => return false,
         }

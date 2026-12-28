@@ -72,7 +72,7 @@ impl Contexts {
         }
     }
 
-    /// Puts on its canvas what was drawn since the last time. Returns whether there was anything, and whether the context still works.
+    /// Puts on its canvas what was drawn since the last time. Returns whether there was anything, and whether presentation is complete.
     pub fn show(&mut self, id: js::CanvasId, store: &mut CanvasStore) -> (bool, bool) {
         let Some(context) = self.list.get_mut(&id.0) else { return (false, false) };
         let shown = match context.show() {
@@ -83,7 +83,7 @@ impl Contexts {
             None => false,
         };
         self.trouble |= context.had_trouble();
-        (shown, !context.is_lost())
+        (shown, !context.is_lost() && !context.pending_picture())
     }
 
     /// The page was painted.

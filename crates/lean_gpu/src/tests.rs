@@ -481,6 +481,8 @@ fn query_arguments_determine_the_reply() {
         assert!(accepts(call, &[], Reply::None));
         assert!(!accepts(call, &[], Reply::Number(0.0)));
     }
+    assert!(accepts(retained, &[], Reply::Numbers(vec![1.0; 1025])));
+    assert!(!accepts(retained, &[], Reply::Numbers(vec![1.0; 1026])));
     for call in [is, isEnabled, isContextLost] {
         assert!(accepts(call, &[], Reply::Bool(true)));
         assert!(!accepts(call, &[], Reply::Number(0.0)));
@@ -574,20 +576,55 @@ fn wrong_order_length_and_partial_answers_end_the_helper() {
 }
 
 #[test]
+fn explicit_loss_closes_the_helper_and_reports_loss_once() {
+    let (office, _) = office(times(), good);
+    let mut c = open(&office, "a").unwrap();
+    assert!(c.show().is_some());
+    c.call(Call::fail, &[OUT_OF_MEMORY.into()], Data::None);
+    c.call(Call::lose, &[], Data::None);
+    until("picture released", || office.pictures() == 0);
+    assert!(c.is_lost());
+    assert_eq!(error(&mut c), f64::from(crate::CONTEXT_LOST));
+    assert_eq!(error(&mut c), 0.0);
+    c.call(Call::fail, &[INVALID_OPERATION.into()], Data::None);
+    assert_eq!(error(&mut c), f64::from(INVALID_OPERATION));
+}
+
+#[test]
+fn a_full_picture_budget_leaves_a_pending_frame() {
+    let count = AtomicUsize::new(0);
+    let (office, _) = office(times(), move |p, about, order| match order {
+        Order::Show => match count.fetch_add(1, Ordering::SeqCst) {
+            0 => say(p, about, News::Retry),
+            1 => good(p, about, order),
+            _ => say(p, about, News::Nothing),
+        },
+        _ => good(p, about, order),
+    });
+    let mut c = open(&office, "a").unwrap();
+    office.limits(0, 1 << 20);
+    assert!(c.show().is_none() && c.pending_picture());
+    office.limits(16 << 10, 1 << 20);
+    assert!(c.show().is_some() && !c.pending_picture());
+    assert!(c.show().is_none() && !c.pending_picture());
+}
+
+#[test]
 fn refused_picture_releases_its_reservation_and_can_be_retried() {
     let count = AtomicUsize::new(0);
     let (office, _) = office(times(), move |p, about, order| match order {
         Order::Memory(_) if count.fetch_add(1, Ordering::SeqCst) == 1 => say(p, about, News::Nothing),
-        Order::Show => say(p, about, News::Nothing),
+        Order::Show if count.load(Ordering::SeqCst) == 2 => say(p, about, News::Retry),
+        Order::Show if count.load(Ordering::SeqCst) == 3 => say(p, about, News::Shown { size: [65, 65], premultiplied: true }),
         _ => good(p, about, order),
     });
     let mut c = open(&office, "a").unwrap();
     c.show();
     assert_eq!(office.pictures(), 16 << 10);
     c.call(Call::resize, &[65.0, 65.0], Data::None);
-    c.show();
+    assert!(c.show().is_none() && c.pending_picture());
     assert_eq!(office.pictures(), 16 << 10);
-    c.show();
+    assert!(c.show().is_some() && !c.pending_picture());
     assert_eq!(office.pictures(), 32 << 10);
     assert!(!c.is_lost());
     drop(c);

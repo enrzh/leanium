@@ -432,7 +432,7 @@ impl Context {
             }
             Call::getQueryParameter => return self.query_value(a.u(0), a.u(1)),
             Call::clientWaitSync => {
-                check(a.u(1) & !1 == 0, INVALID_VALUE)?;
+                check(a.u(1) & !1 == 0, INVALID_OPERATION)?;
                 // MAX_CLIENT_WAIT_TIMEOUT_WEBGL is zero. Keep the full
                 // timeout here so a large value cannot turn into a poll.
                 check(a.f(2) == 0.0, INVALID_OPERATION)?;

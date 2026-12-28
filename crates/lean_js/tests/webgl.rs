@@ -14,10 +14,13 @@ struct Notes {
     opened: Vec<(u32, u32, u32, GlAttributes)>,
     calls: Vec<(u32, Vec<f64>, GlData)>,
     shown: usize,
+    pending: bool,
     lost: bool,
     blocked: bool,
     slow: bool,
     limited: bool,
+    retained: Vec<f64>,
+    error: u32,
 }
 
 #[derive(Clone, Default)]
@@ -65,6 +68,24 @@ impl JsHost for Host {
         if call == number("isContextLost") {
             return GlAnswer::Bool(self.0.borrow().lost);
         }
+        if call == number("retained") {
+            return GlAnswer::Numbers(self.0.borrow().retained.clone());
+        }
+        if call == number("clientWaitSync") && numbers[2] == 0.0 {
+            return GlAnswer::Number(0x911a as f64);
+        }
+        if call == number("getSyncParameter") {
+            return GlAnswer::Number(0x9119 as f64);
+        }
+        if call == number("resize") {
+            self.0.borrow_mut().error = 0x505;
+        }
+        if call == number("lose") {
+            self.0.borrow_mut().error = 0x9242;
+        }
+        if call == number("getError") {
+            return GlAnswer::Number(std::mem::take(&mut self.0.borrow_mut().error).into());
+        }
         if call == number("contextInfo") {
             return GlAnswer::Numbers(vec![if self.0.borrow().limited { 0.0 } else { 1.0 }; 3]);
         }
@@ -82,7 +103,7 @@ impl JsHost for Host {
     fn webgl_show(&mut self, _: CanvasId) -> bool {
         let n = &mut *self.0.borrow_mut();
         n.shown += 1;
-        !n.lost
+        !n.lost && !n.pending
     }
 }
 
@@ -208,6 +229,20 @@ fn the_newer_version_has_more_calls() {
 }
 
 #[test]
+fn a_pending_frame_retries_once_without_another_draw() {
+    for still_full in [false, true] {
+        let (mut js, host) = start();
+        host.0.borrow_mut().pending = true;
+        run(&mut js, "var g = c.getContext('webgl'); g.clear(g.COLOR_BUFFER_BIT); 0");
+        assert_eq!(host.0.borrow().shown, 1);
+        host.0.borrow_mut().pending = still_full;
+        js.run_until_idle(Duration::from_secs(1));
+        assert_eq!(host.0.borrow().shown, 2);
+        assert_eq!(run(&mut js, "g.isContextLost()"), "false");
+    }
+}
+
+#[test]
 fn a_context_can_be_lost_and_come_back() {
     for (canvas, kind) in [("c", "webgl"), ("c", "webgl2"), ("new OffscreenCanvas(8, 4)", "webgl2")] {
         lost_and_back(canvas, kind);
@@ -237,6 +272,20 @@ fn lost_and_back(canvas: &str, kind: &str) {
     let n = host.0.borrow();
     assert_eq!(n.opened.len(), 3);
     assert!(n.opened.iter().all(|o| o == &n.opened[0]));
+}
+
+#[test]
+fn manual_restore_requires_a_completed_canceled_simulated_loss() {
+    let (mut js, host) = start();
+    run(&mut js, "var g = c.getContext('webgl'), x = g.getExtension('WEBGL_lose_context');
+        c.addEventListener('webglcontextlost', e => { e.preventDefault(); x.restoreContext(); });
+        x.loseContext(); x.restoreContext(); 0");
+    js.run_until_idle(Duration::from_secs(1));
+    assert_eq!(run(&mut js, "g.isContextLost()"), "true");
+    assert_eq!(host.0.borrow().calls.iter().filter(|c| c.0 == number("fail") && c.1 == [1282.0]).count(), 2);
+    run(&mut js, "x.restoreContext(); 0");
+    js.run_until_idle(Duration::from_secs(1));
+    assert_eq!(run(&mut js, "g.isContextLost()"), "false");
 }
 
 #[test]
@@ -277,7 +326,10 @@ fn uncanceled_loss_or_refused_reopen_stays_lost() {
         host.0.borrow_mut().lost = true;
         run(&mut js, "g.clear(g.COLOR_BUFFER_BIT); 0");
         js.run_until_idle(Duration::from_secs(1));
+        host.0.borrow_mut().blocked = false;
+        host.0.borrow_mut().calls.clear();
         run(&mut js, "x.restoreContext(); 0");
+        assert!(host.0.borrow().calls.iter().any(|c| c.0 == number("fail") && c.1 == [1282.0]));
         js.run_until_idle(Duration::from_secs(1));
         check(&mut js, &[("[seen, g.isContextLost(), g.getSupportedExtensions()].join()", "webglcontextlost,true,")]);
         assert_eq!(host.0.borrow().opened.len(), 1);
@@ -297,6 +349,17 @@ fn attributes_and_extensions_follow_the_device() {
         ("['OES_texture_float_linear','WEBGL_compressed_texture_s3tc','EXT_texture_compression_bptc','EXT_color_buffer_float'].every(k => !names.includes(k) && g.getExtension(k) === null)", "true"),
         ("g.getExtension('webgl_DEBUG_renderer_info') === g.getExtension('WEBGL_debug_renderer_info')", "true"),
     ]);
+}
+
+#[test]
+fn finish_cannot_signal_a_fence_in_the_creating_task() {
+    let (mut js, _) = start();
+    assert_eq!(run(&mut js, "var g = c.getContext('webgl2'), f = g.fenceSync(g.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        var micro; queueMicrotask(() => { micro = g.getSyncParameter(f, g.SYNC_STATUS); });
+        g.finish(); g.clientWaitSync(f, 0, 0) === g.TIMEOUT_EXPIRED &&
+        g.getSyncParameter(f, g.SYNC_STATUS) === g.UNSIGNALED"), "true");
+    assert_eq!(run(&mut js, "micro === g.UNSIGNALED && g.clientWaitSync(f, 0, 0) === g.ALREADY_SIGNALED &&
+        g.getSyncParameter(f, g.SYNC_STATUS) === g.SIGNALED"), "true");
 }
 
 #[test]
@@ -353,6 +416,22 @@ fn queued_creations_are_bounded_before_the_host_answers() {
 }
 
 #[test]
+fn deleted_objects_in_use_still_count_until_the_helper_releases_them() {
+    for make in ["g.createProgram()", "g.createShader(g.VERTEX_SHADER)"] {
+        let (mut js, host) = start();
+        host.0.borrow_mut().retained = vec![1.0];
+        let script = format!("var g = c.getContext('webgl'), first = {make};
+            for (let i = 1; i < 1024; i++) {make};
+            if (first instanceof WebGLProgram) g.deleteProgram(first); else g.deleteShader(first);
+            {make} === null");
+        assert_eq!(run(&mut js, &script), "true");
+        host.0.borrow_mut().retained.clear();
+        assert_eq!(run(&mut js, &format!("{make} !== null")), "true");
+        assert_eq!(run(&mut js, make), "null");
+    }
+}
+
+#[test]
 fn failed_drawing_buffer_replacement_blocks_old_pixels() {
     // This host returns null for resize. Neither resizing nor transferring can
     // leave the previous drawing buffer available for readPixels.
@@ -365,7 +444,9 @@ fn failed_drawing_buffer_replacement_blocks_old_pixels() {
              g.isContextLost() && g.createBuffer() === null"
         );
         assert_eq!(run(&mut js, &script), "true");
+        assert_eq!(run(&mut js, "g.getError() === g.CONTEXT_LOST_WEBGL && g.getError() === g.NO_ERROR"), "true");
         let notes = host.0.borrow();
+        assert_eq!(notes.calls.iter().filter(|c| c.0 == number("lose")).count(), 1);
         assert!(notes.calls.iter().any(|c| c.0 == number("resize")));
         assert!(!notes.calls.iter().any(|c| c.0 == number("readPixels")));
     }

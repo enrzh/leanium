@@ -14,7 +14,7 @@
 //!          <----------------------    Answer
 //!   Memory ----------------------->   from the browser only, with an open file, see `lean_sys::Sheet`
 //!   Show ------------------------->
-//!          <----------------------    Shown, when the picture is in that memory, or Nothing
+//!          <----------------------    Shown, when the picture is in that memory, Nothing if unchanged, Retry if still pending
 //!   Painted ---------------------->
 //!   Close ------------------------>
 //!          <----------------------    Closed
@@ -28,7 +28,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 2;
+pub const BUILD: u64 = 3;
 /// Numbers of a call.
 pub const MAX_NUMBERS: usize = 16;
 /// Bytes or text that a step has itself.
@@ -68,6 +68,7 @@ const BUSY: u16 = FIRST_OWN + 132;
 const PIECE: u16 = FIRST_OWN + 133;
 const ANSWER: u16 = FIRST_OWN + 134;
 const SHOWN: u16 = FIRST_OWN + 135;
+const RETRY: u16 = FIRST_OWN + 139;
 const NOTHING: u16 = FIRST_OWN + 136;
 const LOST: u16 = FIRST_OWN + 137;
 const CLOSED: u16 = FIRST_OWN + 138;
@@ -365,6 +366,8 @@ pub enum News {
     },
     /// There is nothing new to be seen.
     Nothing,
+    /// A picture is pending but could not be copied.
+    Retry,
     /// The context is lost, and whether that is the fault of its site. It still answers.
     Lost(bool),
     /// It is gone, and whether there was trouble with its last work.
@@ -383,6 +386,7 @@ impl Message for News {
             News::Answer(_) => ANSWER,
             News::Shown { .. } => SHOWN,
             News::Nothing => NOTHING,
+            News::Retry => RETRY,
             News::Lost(_) => LOST,
             News::Closed(_) => CLOSED,
         }
@@ -400,7 +404,7 @@ impl Message for News {
                 to.bool(*premultiplied);
             }
             News::Lost(trouble) | News::Closed(trouble) => to.bool(*trouble),
-            News::Refused | News::Busy | News::Nothing => {}
+            News::Refused | News::Busy | News::Nothing | News::Retry => {}
         }
     }
 
@@ -413,7 +417,7 @@ impl Message for News {
             ANSWER => Some(Rule::bulk(MAX_TEXT + 16)),
             SHOWN => Some(Rule::bulk(9)),
             LOST | CLOSED => Some(Rule::bulk(1)),
-            REFUSED | BUSY | NOTHING => Some(Rule::bulk(0)),
+            REFUSED | BUSY | NOTHING | RETRY => Some(Rule::bulk(0)),
             _ => None,
         }
     }
@@ -433,6 +437,7 @@ impl Message for News {
             ANSWER => Reply::read(from).map(News::Answer),
             SHOWN => Ok(News::Shown { size: size(from)?, premultiplied: from.bool()? }),
             NOTHING => Ok(News::Nothing),
+            RETRY => Ok(News::Retry),
             LOST => from.bool().map(News::Lost),
             CLOSED => from.bool().map(News::Closed),
             _ => Err(Fault::Kind(kind)),

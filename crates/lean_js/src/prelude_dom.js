@@ -726,7 +726,7 @@
       },
       findRule(key) { return listFindLast(rulesOf(of(this)), (r) => r.keyText === keyframe(`${key}`)) ?? null; },
       deleteRule(key) {
-        const i = rulesOf(of(this)).lastIndexOf(this.findRule(key));
+        const i = listIndexOf(rulesOf(of(this)), this.findRule(key));
         if (i >= 0) remove(rulesOf(of(this)), i), changed(of(this));
       },
     });

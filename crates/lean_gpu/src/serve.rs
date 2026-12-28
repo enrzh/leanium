@@ -27,6 +27,33 @@ fn told<E: std::fmt::Display>(error: E) -> String {
 /// An order with its number, and the file of memory.
 type Job = (u64, Order, Option<OwnedFd>);
 
+// Refused opens never get a Close. Reap them before adding another thread.
+// A site stays shared while any context (including one closing) still holds it.
+fn reap(contexts: &mut HashMap<u32, Sender<Job>>, sites: &mut HashMap<u64, Trouble>, ended: &Receiver<u32>) {
+    for id in ended.try_iter() {
+        contexts.remove(&id);
+    }
+    sites.retain(|_, trouble| !trouble.is_alone());
+}
+
+#[cfg(test)]
+#[test]
+fn refused_contexts_leave_only_active_sites() {
+    let (done, ended) = mpsc::channel();
+    let mut contexts = HashMap::new();
+    let mut sites = HashMap::<u64, Trouble>::new();
+    let active = sites.entry(1).or_default().clone();
+    for id in 2..100 {
+        contexts.insert(id, mpsc::channel().0);
+        sites.insert(id.into(), Trouble::default());
+        done.send(id).unwrap();
+        reap(&mut contexts, &mut sites, &ended);
+        assert!(contexts.is_empty());
+        assert_eq!(sites.len(), 1);
+        assert!(sites[&1].is_same(&active));
+    }
+}
+
 /// Returns when the browser is done, or has sent something that cannot be.
 pub fn serve() -> Result<(), String> {
     // Closes all but the standard files.
@@ -47,6 +74,7 @@ pub fn serve() -> Result<(), String> {
     let mut contexts: HashMap<u32, Sender<Job>> = HashMap::new();
     // Work that hung, or failed, by site. The browser remembers it, too, for longer.
     let mut sites: HashMap<u64, Trouble> = HashMap::new();
+    let (done, ended) = mpsc::channel();
     while let Some(envelope) = from.next::<FromBrowser<Order>>().map_err(told)? {
         let order = match envelope.message {
             Sent::Control(Control::Stop) => break,
@@ -56,11 +84,17 @@ pub fn serve() -> Result<(), String> {
         let (id, number) = asked(envelope.about);
         let file = envelope.handles.into_iter().next();
         if let Order::Open { size, look, site } = order {
+            reap(&mut contexts, &mut sites, &ended);
+            let done = done.clone();
             let (to, jobs) = mpsc::channel();
             let desk = Desk { port: port.clone(), id, number, sign: Instant::now() };
             let trouble = sites.entry(site).or_default().clone();
             let thread = std::thread::Builder::new().name("context".into()).stack_size(STACK);
-            thread.spawn(move || desk.run(size, look, &trouble, &jobs)).map_err(told)?;
+            thread.spawn(move || {
+                let _ = desk.run(size, look, &trouble, &jobs);
+                drop(trouble);
+                let _ = done.send(id);
+            }).map_err(told)?;
             contexts.insert(id, to);
             continue;
         }
@@ -136,6 +170,7 @@ impl Desk {
                 Order::Show => {
                     news = match to.as_ref().and_then(|to| context.show_in(to)) {
                         Some((width, height)) => News::Shown { size: [width, height], premultiplied: context.is_premultiplied() },
+                        None if context.is_drawn() && !context.is_lost() => News::Retry,
                         None => News::Nothing,
                     };
                 }

@@ -1,11 +1,24 @@
 //! Web IDL attributes belong to the interface and read the supplied receiver.
 mod common;
 
-use common::{check, page, run};
+use common::{check, page, run, TestHost};
+use lean_js::JsRuntime;
 
 #[test]
 fn attributes_check_receivers_and_have_chrome_flags() {
-    let (mut js, _) = page("<math></math><canvas></canvas><script type=text/plain>left</script>");
+    let host = TestHost::default();
+    host.0.borrow_mut().draws = true;
+    let doc = lean_dom::parse_html(
+        b"<math></math><canvas></canvas><script type=text/plain>left</script>",
+        None,
+    );
+    let mut js = JsRuntime::new(
+        Default::default(),
+        Box::new(host),
+        doc,
+        "https://example.com:8080/a/b?q=1#top",
+    )
+    .unwrap();
     let source = r#"
         const make = tag => document.createElement(tag), desc = Object.getOwnPropertyDescriptor;
         const wrong = (get, self) => {

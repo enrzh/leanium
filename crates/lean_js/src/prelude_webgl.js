@@ -26,7 +26,7 @@
       + 'transformFeedbackVaryings getTransformFeedbackVarying bindBufferRange getIndexedParameter '
       + 'getUniformBlockIndex getUniformIndices getActiveUniforms getActiveUniformBlockParameter '
       + 'getActiveUniformBlockName uniformBlockBinding getFragDataLocation framebufferTextureLayer drawBuffers '
-      + 'readBuffer blitFramebuffer clearBuffer getInternalformatParameter contextInfo isContextLost').split(' '), (name, i) => { C[name] = i; });
+      + 'readBuffer blitFramebuffer clearBuffer getInternalformatParameter contextInfo isContextLost retained').split(' '), (name, i) => { C[name] = i; });
     // And those of its extensions.
     const E = create(null);
     listEach(('OES_standard_derivatives OES_element_index_uint OES_vertex_array_object ANGLE_instanced_arrays '
@@ -122,7 +122,7 @@
     const restore = (s) => {
       if (s.restoring) return;
       s.restoring = true;
-      later(() => {
+      native.task(() => {
         s.restoring = false;
         // Opening again goes through the same site and crash limits as creation.
         if (!s.restorable) return void lent.gl(s.id, C.fail, null, INVALID_OPERATION);
@@ -136,17 +136,33 @@
       s.lost = true;
       s.size = [0, 0];
       s.restorable = false;
-      s.pendingLoss = true;
+      s.simulated = simulated;
+      s.deleted.clear();
+      listEach(s.objects, (objects) => objects.clear());
       drawn.delete(s);
-      later(() => {
+      native.task(() => {
         const event = new WebGLContextEvent('webglcontextlost', { cancelable: true });
         s.restorable = !dispatch(s.canvas, event, true);
-        s.pendingLoss = false;
         if (s.restorable && !simulated) restore(s);
       });
     };
+    const resizeFailed = (s) => {
+      // Discard the old objects and replace any allocation error with context loss.
+      run(s, C.lose, null);
+      lose(s, false);
+    };
     const show = (s) => {
-      if (drawn.delete(s) && !lent.glShow(s.id)) lose(s, false);
+      if (!drawn.delete(s) || lent.glShow(s.id)) return;
+      if (run(s, C.isContextLost, null) !== false) return lose(s, false);
+      // One more chance after other tasks can release picture memory.
+      if (s.retry) return;
+      s.retry = true;
+      const life = s.life;
+      native.task(() => {
+        if (life !== s.life || s.lost) return;
+        s.retry = false;
+        if (!drawn.has(s) && !lent.glShow(s.id) && run(s, C.isContextLost, null) !== false) lose(s, false);
+      });
     };
     // Whether pictures are flipped and multiplied, the length and the number of rows, and what is left out before: pixels, rows, pictures.
     const newUnpack = () => ({ flip: 0, multiply: 0, row: 0, rows: 0, x: 0, y: 0, z: 0 });
@@ -157,10 +173,13 @@
       if (size === undefined) return false;
       s.size = size;
       s.lost = false;
+      s.retry = false;
       s.life++;
       s.info = null;
       s.objects = listMap(kinds, () => new Map());
-      s.live = listMap(kinds, () => 0);
+      s.created = listMap(kinds, () => 0);
+      s.deleted = new Set();
+      s.scheduled = false;
       s.extensions = create(null);
       s.unpack = newUnpack();
       s.pack = [0, 0, 0];
@@ -192,32 +211,65 @@
       }
       return o.id;
     };
+    // A fence created or observed unsignaled in this task cannot change
+    // status until control has returned to the event loop, even after finish.
+    // A queued callback could run after another task has already polled.
+    const waiting = new WeakMap();
+    const unsignaled = (sync) => waiting.set(sync, lent.glTask());
     let last = 0;
+    // Only the helper knows which deleted programs are still current and
+    // which deleted shaders are still attached. Batch one query per task,
+    // or ask sooner when creation needs a slot.
+    const sweep = (s) => {
+      if (!s.deleted.size || s.lost) return;
+      const ids = run(s, C.retained, null);
+      if (ids === null) return;
+      const keep = new Set(each(ids));
+      for (const o of each(s.deleted)) {
+        if (keep.has(o.id)) continue;
+        s.objects[o.kind].delete(o.id);
+        s.deleted.delete(o);
+      }
+    };
+    const scheduleSweep = (s) => {
+      if (!s.deleted.size || s.scheduled || s.lost) return;
+      s.scheduled = true;
+      const life = s.life;
+      native.task(() => {
+        if (s.life !== life) return;
+        s.scheduled = false;
+        sweep(s);
+      });
+    };
     const make = (s, kind, what = 0) => {
       if (s.lost) return null;
       // Match the live and retained name limits in lean_gpu::record, even when
       // creation is queued and script never checks getError().
-      if (last >= 0xffffffff || s.live[kind] >= (stays(kind) ? 1024 : 65536)
-        || (stays(kind) && s.objects[kind].size >= 1 << 20)) return fail(s, 0x505), null;
+      if (stays(kind) && s.objects[kind].size >= 1024) sweep(s);
+      if (last >= 0xffffffff || s.objects[kind].size >= (stays(kind) ? 1024 : 65536)
+        || (stays(kind) && s.created[kind] >= 1 << 20)) return fail(s, 0x505), null;
       const made = new kinds[kind](only);
       const id = ++last;
       inner.set(made, { s, life: s.life, kind, id, deleted: false });
       run(s, C.create, null, kind, id, what);
       s.objects[kind].set(id, made);
-      s.live[kind]++;
+      s.created[kind]++;
       return made;
     };
     const drop = (s, kind, value) => {
-      if (value === null || value === undefined) return;
+      if (value === null || value === undefined || s.lost) return;
       const o = inner.get(value);
       if (o === undefined || o.kind !== kind) throw new TypeError(`the value is not a ${kinds[kind].name}`);
       if (o.s !== s || o.life !== s.life) return fail(s, INVALID_OPERATION);
       if (o.deleted) return;
       o.deleted = true;
-      s.live[kind]--;
       run(s, C.remove, null, kind, o.id);
       // Those that are in use can still be asked for.
       if (!stays(kind)) s.objects[kind].delete(o.id);
+      else {
+        s.deleted.add(o);
+        scheduleSweep(s);
+      }
     };
     const is = (s, kind, value) => {
       const o = value === null || value === undefined ? undefined : inner.get(value);
@@ -413,7 +465,7 @@
           lose(s, true);
         },
         restoreContext() {
-          if (!s.lost || !(s.pendingLoss || s.restorable)) return void lent.gl(s.id, C.fail, null, INVALID_OPERATION);
+          if (!s.lost || !s.simulated || !s.restorable) return void lent.gl(s.id, C.fail, null, INVALID_OPERATION);
           restore(s);
         },
       }),
@@ -738,7 +790,10 @@
         const s = stateOf(this);
         const a = idOf(s, program, PROGRAM, true);
         const b = idOf(s, shader, SHADER, true);
-        if (a > 0 && b > 0) run(s, C.detachShader, null, a, b);
+        if (a > 0 && b > 0) {
+          run(s, C.detachShader, null, a, b);
+          scheduleSweep(s);
+        }
       }
       getAttachedShaders(program) {
         const s = stateOf(this);
@@ -759,7 +814,10 @@
       useProgram(program) {
         const s = stateOf(this);
         const id = idOf(s, program, PROGRAM);
-        if (id >= 0) run(s, C.useProgram, null, id);
+        if (id >= 0) {
+          run(s, C.useProgram, null, id);
+          scheduleSweep(s);
+        }
       }
       getProgramParameter(program, name) {
         const s = stateOf(this);
@@ -1217,7 +1275,9 @@
         const s = stateOf(this);
         if (condition >>> 0 !== 0x9117) return fail(s, INVALID_ENUM), null;
         if (flags >>> 0 !== 0) return fail(s, INVALID_VALUE), null;
-        return make(s, SYNC);
+        const sync = make(s, SYNC);
+        if (sync !== null) unsignaled(sync);
+        return sync;
       }
       deleteSync(sync) { drop(stateOf(this), SYNC, sync); }
       isSync(sync) { return is(stateOf(this), SYNC, sync); }
@@ -1225,7 +1285,9 @@
         if (arguments.length < 3) throw new TypeError('clientWaitSync requires three arguments');
         const s = stateOf(this);
         const id = idOf(s, sync, SYNC, true);
-        return (id > 0 ? run(s, C.clientWaitSync, null, id, flags >>> 0, size(timeout)) : null) ?? 0x911d;
+        const result = (id > 0 ? run(s, C.clientWaitSync, null, id, flags >>> 0, size(timeout)) : null) ?? 0x911d;
+        if (result === 0x911b) unsignaled(sync);
+        return result !== 0x911d && waiting.get(sync) === lent.glTask() ? 0x911b : result;
       }
       waitSync(sync, flags, timeout) {
         if (arguments.length < 3) throw new TypeError('waitSync requires three arguments');
@@ -1236,7 +1298,11 @@
       getSyncParameter(sync, name) {
         const s = stateOf(this);
         const id = idOf(s, sync, SYNC, true);
-        return id > 0 ? run(s, C.getSyncParameter, null, id, name >>> 0) : null;
+        name >>>= 0;
+        const result = id > 0 ? run(s, C.getSyncParameter, null, id, name) : null;
+        if (name !== 0x9114 || result === null) return result;
+        if (result === 0x9118) unsignaled(sync);
+        return waiting.get(sync) === lent.glTask() ? 0x9118 : result;
       }
 
       // ----- what vertices write -----
@@ -1417,8 +1483,8 @@
           preserveDrawingBuffer: on('preserveDrawingBuffer', false), stencil: on('stencil', false),
         };
         const s = {
-          id: 0, canvas, two, attributes, info: null, lost: false, pendingLoss: false, restorable: false, restoring: false,
-          life: 0, size: [0, 0], objects: [], live: [], extensions: null, unpack: newUnpack(), pack: [0, 0, 0],
+          id: 0, canvas, two, attributes, info: null, lost: false, retry: false, simulated: false, restorable: false, restoring: false,
+          life: 0, size: [0, 0], objects: [], created: [], deleted: null, scheduled: false, extensions: null, unpack: newUnpack(), pack: [0, 0, 0],
         };
         const context = new (two ? WebGL2RenderingContext : WebGLRenderingContext)(only, s);
         const { width, height } = canvas;
@@ -1433,13 +1499,13 @@
           present: () => show(s),
           // Transfer takes the drawing buffer immediately, even before the page is painted.
           leave() {
-            if (run(s, C.resize, null, s.size[0], s.size[1]) === null) lose(s, false);
+            if (run(s, C.resize, null, s.size[0], s.size[1]) === null) resizeFailed(s);
             s.info = null;
           },
           resized(w, h) {
             const got = run(s, C.resize, null, w, h);
             // A failed allocation leaves the old drawing buffer in the helper.
-            if (got === null) return lose(s, false);
+            if (got === null) return resizeFailed(s);
             s.size = got;
             s.info = null;
             drawn.add(s);

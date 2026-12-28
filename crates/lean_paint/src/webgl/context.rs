@@ -405,6 +405,12 @@ impl Context {
         let s = &mut self.s;
         match call {
             Call::getError => {}
+            Call::retained => {
+                // Script assigns unique names across both kinds.
+                let programs = self.objects.programs.iter().filter_map(|(&id, p)| p.deleted.then_some(id));
+                let shaders = self.objects.shaders.iter().filter_map(|(&id, s)| s.deleted.then_some(id));
+                return Ok(Answer::Numbers(programs.chain(shaders).map(f64::from).collect()));
+            }
             Call::contextInfo => {
                 // The drawing buffer, independent of the currently bound framebuffer.
                 let flags = [self.screen.many.is_some(), self.gpu.smooths_floats(), self.gpu.supports_bc()];

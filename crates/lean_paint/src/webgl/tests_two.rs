@@ -320,16 +320,15 @@ fn context_info_tracks_the_screen_even_with_another_framebuffer_bound() {
 }
 
 #[test]
-fn client_wait_is_a_poll_even_for_an_already_signaled_fence() {
+fn client_wait_validates_flags_and_timeout_after_finish() {
     let Some(mut c) = context() else { return };
     assert_eq!(say(&mut c, Call::getParameter, &[MAX_CLIENT_WAIT_TIMEOUT_WEBGL]), Answer::Number(0.0));
     say(&mut c, Call::create, &[9, 1]);
     say(&mut c, Call::finish, &[]);
-    assert_eq!(say(&mut c, Call::clientWaitSync, &[1, 0, 0]), Answer::Number(ALREADY_SIGNALED.into()));
     assert_eq!(say(&mut c, Call::clientWaitSync, &[1, 0, 1]), Answer::None);
     assert_eq!(error(&mut c), INVALID_OPERATION);
-    say(&mut c, Call::clientWaitSync, &[1, 2, 0]);
-    assert_eq!(error(&mut c), INVALID_VALUE);
+    assert_eq!(say(&mut c, Call::clientWaitSync, &[1, 2, 0]), Answer::None);
+    assert_eq!(error(&mut c), INVALID_OPERATION);
 }
 
 #[test]

@@ -24,6 +24,9 @@ static TOTAL: AtomicUsize = AtomicUsize::new(0);
 enum Item {
     Order(u64, Order),
     News(u32, u64, News, Option<OwnedFd>),
+    Refuse(u64),
+    Close(u32),
+    Flood,
     End,
 }
 
@@ -43,6 +46,10 @@ type Tell = Box<dyn Fn(u64, News, Option<OwnedFd>) -> bool + Send>;
 struct Queue {
     to: Sender<(Item, Option<Charge>)>,
     waiting: Arc<AtomicUsize>,
+    // Separate from payload accounting so shared pressure cannot cause
+    // a local flood. Reserve room for opens even during a stream of data.
+    refusals: Arc<AtomicUsize>,
+    closes: Arc<AtomicUsize>,
     /// The page has sent too much at once.
     flooded: AtomicBool,
 }
@@ -51,6 +58,7 @@ struct Queue {
 struct Charge {
     waiting: Arc<AtomicUsize>,
     bytes: usize,
+    shared: bool,
 }
 
 fn reserve(counter: &AtomicUsize, bytes: usize, limit: usize) -> bool {
@@ -60,27 +68,67 @@ fn reserve(counter: &AtomicUsize, bytes: usize, limit: usize) -> bool {
 impl Drop for Charge {
     fn drop(&mut self) {
         self.waiting.fetch_sub(self.bytes, Ordering::Relaxed);
-        TOTAL.fetch_sub(self.bytes, Ordering::Relaxed);
+        if self.shared {
+            TOTAL.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
     }
 }
 
 impl Queue {
-    fn put(&self, item: Item, bytes: usize) {
-        if self.flooded.load(Ordering::Relaxed) {
-            return;
+    fn new(to: Sender<(Item, Option<Charge>)>) -> Self {
+        Self {
+            to,
+            waiting: Arc::default(),
+            refusals: Arc::default(),
+            closes: Arc::default(),
+            flooded: AtomicBool::new(false),
         }
-        if reserve(&self.waiting, bytes, MOST_WAITING) {
-            if reserve(&TOTAL, bytes, TOTAL_WAITING) {
-                let charge = Charge { waiting: self.waiting.clone(), bytes };
-                let _ = self.to.send((item, Some(charge)));
+    }
+
+    fn put(&self, item: Item, bytes: usize) {
+        self.put_with_limit(item, bytes, TOTAL_WAITING);
+    }
+
+    fn put_with_limit(&self, item: Item, bytes: usize, limit: usize) {
+        if !self.flooded.load(Ordering::Relaxed) {
+            if reserve(&self.waiting, bytes, MOST_WAITING) {
+                if reserve(&TOTAL, bytes, limit) {
+                    let charge = Charge { waiting: self.waiting.clone(), bytes, shared: true };
+                    let _ = self.to.send((item, Some(charge)));
+                    return;
+                }
+                self.waiting.fetch_sub(bytes, Ordering::Relaxed);
+            } else if !self.flooded.swap(true, Ordering::Relaxed) {
+                let _ = self.to.send((Item::Flood, None));
+            }
+        }
+        // Never block either reader. Keep a small allowance for refusals even
+        // when full. A dropped command or reply invalidates only its context.
+        let control = match item {
+            Item::Order(about, Order::Open { .. }) => Item::Refuse(about),
+            _ if self.flooded.load(Ordering::Relaxed) => return,
+            Item::Order(about, _) => Item::Close(asked(about).0),
+            Item::News(id, number, News::Opened(_) | News::Refused, _) => Item::News(id, number, News::Refused, None),
+            Item::News(id, ..) => Item::Close(id),
+            _ => return,
+        };
+        let (control, counter) = if matches!(control, Item::Refuse(_)) {
+            // At most MOST opens can wait in far::Line. Allow one more
+            // while the preceding refusal is being delivered.
+            if !reserve(&self.refusals, 1, MOST + 1) {
                 return;
             }
-            self.waiting.fetch_sub(bytes, Ordering::Relaxed);
-        }
-        // Another page may have filled the shared budget while this desk was asleep.
-        if !self.flooded.swap(true, Ordering::Relaxed) {
-            let _ = self.to.send((Item::End, None));
-        }
+            (control, &self.refusals)
+        } else if reserve(&self.closes, 1, 64) {
+            (control, &self.closes)
+        } else if reserve(&self.closes, 1, 65) {
+            // Coalesce a backlog of dropped commands. New opens still work.
+            (Item::Flood, &self.closes)
+        } else {
+            return;
+        };
+        let charge = Charge { waiting: counter.clone(), bytes: 1, shared: false };
+        let _ = self.to.send((control, Some(charge)));
     }
 }
 
@@ -114,7 +162,7 @@ impl Relay {
             }
             let Some(tell) = self.tell.take() else { return };
             let (to, items) = mpsc::channel();
-            let queue = Arc::new(Queue { to, waiting: Arc::default(), flooded: AtomicBool::new(false) });
+            let queue = Arc::new(Queue::new(to));
             let (site, shared) = (self.site.clone(), queue.clone());
             let office = self.office.clone().unwrap_or_else(Office::get);
             let run = move || Desk { office, site, tell, list: HashMap::new(), queue: shared }.run(&items);
@@ -150,10 +198,21 @@ struct Desk {
 impl Desk {
     fn run(mut self, items: &Receiver<(Item, Option<Charge>)>) {
         while let Ok((item, _charge)) = items.recv() {
-            if self.queue.flooded.load(Ordering::Relaxed) {
-                break;
-            }
             let there = match item {
+                Item::Refuse(about) => (self.tell)(about, News::Refused, None),
+                Item::Close(id) => self.list.remove(&id).is_none() || self.say(id, 0, News::Closed(false), None),
+                Item::Flood => {
+                    let all = std::mem::take(&mut self.list);
+                    for id in all.into_keys() {
+                        self.say(id, 0, News::Closed(false), None);
+                    }
+                    true
+                }
+                Item::End => return,
+                Item::Order(about, Order::Open { .. }) if self.queue.flooded.load(Ordering::Relaxed) => {
+                    (self.tell)(about, News::Refused, None)
+                }
+                _ if self.queue.flooded.load(Ordering::Relaxed) => continue,
                 Item::Order(about, order) => self.order(about, order),
                 Item::News(id, number, news, file) => {
                     if !self.list.contains_key(&id) {
@@ -165,16 +224,10 @@ impl Desk {
                     }
                     self.say(id, number, news, file)
                 }
-                Item::End => return,
             };
             if !there {
                 return;
             }
-        }
-        // Too much at once.
-        let all: Vec<u32> = self.list.drain().map(|(id, _)| id).collect();
-        for id in all {
-            self.say(id, 0, News::Closed(false), None);
         }
     }
 
@@ -226,7 +279,7 @@ mod tests {
     #[test]
     fn replies_count_the_payload_and_abandoned_items_return_space() {
         let (to, items) = mpsc::channel();
-        let queue = Queue { to, waiting: Arc::default(), flooded: AtomicBool::new(false) };
+        let queue = Queue::new(to);
         for (reply, size) in [(Reply::Numbers(vec![1.0; 17]), 17 * 8), (Reply::Text("text".into()), 4), (Reply::Info("name".into(), 1, 0), 4)] {
             let news = News::Answer(reply);
             assert_eq!(weight(&news), 1024 + size);
@@ -239,6 +292,38 @@ mod tests {
         queue.put(Item::Order(1, Order::Show), MOST_WAITING + 1);
         assert!(queue.flooded.load(Ordering::Relaxed));
         assert_eq!(queue.waiting.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn shared_pressure_refuses_opens_without_disabling_the_page() {
+        let (to, items) = mpsc::channel();
+        let queue = Queue::new(to);
+        let open = || Item::Order(7, Order::Open { size: [1, 1], look: Default::default(), site: 0 });
+        for _ in 0..100 {
+            queue.put_with_limit(Item::Order(7, Order::Show), 1024, 0);
+        }
+        for _ in 0..MOST {
+            queue.put_with_limit(open(), 1024, 0);
+        }
+        assert_eq!(queue.closes.load(Ordering::Relaxed), 65);
+        for _ in 0..65 {
+            drop(items.try_recv().unwrap());
+        }
+        for _ in 0..MOST {
+            assert!(matches!(items.try_recv(), Ok((Item::Refuse(7), _))));
+        }
+        assert!(!queue.flooded.load(Ordering::Relaxed));
+        queue.put(open(), 1024);
+        assert!(matches!(items.try_recv(), Ok((Item::Order(7, Order::Open { .. }), _))));
+        queue.put_with_limit(open(), 1024, 0);
+        queue.put(open(), MOST_WAITING + 1);
+        queue.put(open(), 1024);
+        queue.to.send((Item::End, None)).unwrap();
+        let (send, replies) = mpsc::channel();
+        let tell: Tell = Box::new(move |about, news, _| send.send((about, news)).is_ok());
+        let desk = Desk { office: Office::get(), site: String::new(), tell, list: HashMap::new(), queue: Arc::new(queue) };
+        desk.run(&items);
+        assert_eq!(replies.try_iter().collect::<Vec<_>>(), vec![(7, News::Refused); 3]);
     }
 
     #[test]

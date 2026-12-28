@@ -72,6 +72,11 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "glOpen", open);
     add(s, natives, "glPending", pending);
     add(s, natives, "glShow", show);
+    add(s, natives, "glTask", task);
+}
+
+fn task(scope: Scope, _args: Args, mut rv: Ret) {
+    rv.set_double(ffi::shared(scope).state.borrow().canvases.gl_task as f64);
 }
 
 pub(crate) fn draws_webgl(scope: Scope, _args: Args, mut rv: Ret) {
@@ -101,7 +106,7 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
     }
 }
 
-/// `glShow(id)`: puts what was drawn on the canvas. False if the context is lost.
+/// `glShow(id)`: puts what was drawn on the canvas. False on loss or a pending picture.
 fn show(scope: Scope, args: Args, mut rv: Ret) {
     let id = CanvasId(args.get(0).uint32_value(scope).unwrap_or(0));
     let shared = ffi::shared(scope);

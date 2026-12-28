@@ -42,7 +42,7 @@ fn with_options(html: &str, options: SessionOptions, f: impl FnOnce(&mut Page)) 
 
 #[test]
 fn visual_viewport_updates_its_original_object_after_replacement() {
-    with("<body>", |p| {
+    with("<body><script>0</script>", |p| {
         assert_eq!(
             p.eval("var lens = visualViewport; window.visualViewport = {}; lens.width"),
             "600"

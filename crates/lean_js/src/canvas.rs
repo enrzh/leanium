@@ -354,13 +354,16 @@ pub(crate) struct Canvases {
     pub pending: bool,
     /// Some WebGL context has something to show.
     pub gl_pending: bool,
+    /// Task in which a WebGL fence was last observed unsignaled.
+    pub gl_task: u64,
 }
 
 impl Canvases {
     // Zero means no canvas. Reusing an id could give an old bitmap the
     // pixels and origin flag of a different surface.
     fn next_id(&mut self) -> Option<CanvasId> {
-        self.last = self.last.checked_add(1)?;
+        // Videos and frames use bits 30 and 31 of the same surface key.
+        self.last = self.last.checked_add(1).filter(|&id| id < 1 << 30)?;
         Some(CanvasId(self.last))
     }
 
@@ -1358,12 +1361,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn canvas_ids_never_wrap() {
+    fn canvas_ids_stop_before_video_ids() {
         let mut canvases = Canvases {
-            last: u32::MAX - 1,
+            last: (1 << 30) - 2,
             ..Default::default()
         };
-        assert_eq!(canvases.next_id(), Some(CanvasId(u32::MAX)));
+        assert_eq!(canvases.next_id(), Some(CanvasId((1 << 30) - 1)));
         assert_eq!(canvases.next_id(), None);
         assert_eq!(canvases.next_id(), None);
     }
