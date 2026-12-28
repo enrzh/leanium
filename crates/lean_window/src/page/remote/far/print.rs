@@ -29,16 +29,24 @@ const ALL: Duration = Duration::from_secs(120);
 /// Only spend picture memory on frames that can reach a printed sheet.
 /// Clips are in page coordinates, sheet sizes in device pixels.
 fn visible_on_paper(paper: &Sheets, [x, y, w, h]: [f32; 4]) -> bool {
-    let scale = paper.scale;
-    w > 0.0 && h > 0.0 && x + w > 0.0 && paper.all.iter().any(|&(top, width, height)| {
-        x * scale < width as f32 && y + h > top && (y - top) * scale < height as f32
-    })
+    let (top, width, height) = paper.slice;
+    w > 0.0
+        && h > 0.0
+        && x + w > 0.0
+        && x * paper.scale < width as f32
+        && y + h > top
+        && (y - top) * paper.scale < height as f32
 }
 
 /// What is printed.
 pub(super) struct Job {
     paper: Sheets,
     began: Instant,
+    /// One request per frame and one memory and wait budget across all sheets.
+    requested: BTreeSet<u32>,
+    bytes: usize,
+    remaining: Duration,
+    waiting_since: Option<Instant>,
     /// Frames whose pictures are to come, those that are there, and those that make one though
     /// they are out of sight.
     waiting: BTreeSet<u32>,
@@ -49,6 +57,7 @@ pub(super) struct Job {
     at: (u32, u32),
     asked: bool,
     coming: Option<Vec<u8>>,
+    ready: bool,
     /// One raster and the PDF written so far.
     sheet: Vec<u8>,
     done: PicturePdf,
@@ -128,59 +137,80 @@ impl Far {
 
     /// The page is laid out for paper. `may`: the user prints it, or it may save files.
     pub(in crate::page::remote) fn print(&mut self, paper: Sheets, may: bool) {
-        if let Some(job) = &mut self.job {
+        if let Some(mut job) = self.job.take() {
             // The first strip of each subsequent sheet begins with its dimensions.
             if job.paper.job == paper.job && job.asked && job.at == (paper.number, 0) && job.paper.number.checked_add(1) == Some(paper.number)
                 && paper.geometry == job.paper.geometry && paper.scale == job.paper.scale {
                 job.paper.number = paper.number;
                 job.paper.slice = paper.slice;
                 job.paper.last = paper.last;
+                self.ask_frames(&mut job);
             }
+            self.job = Some(job);
             return;
         }
         if !may || paper.number != 0 {
             return self.say_page(Word::Sheet(None));
         }
         self.jobs = self.jobs.saturating_add(1);
-        let (mut bytes, mut waiting, mut woken) = (0usize, BTreeSet::new(), Vec::new());
+        let mut job = Job {
+            done: PicturePdf::new(paper.geometry),
+            paper,
+            began: Instant::now(),
+            requested: BTreeSet::new(),
+            bytes: 0,
+            remaining: FRAMES,
+            waiting_since: None,
+            waiting: BTreeSet::new(),
+            pictures: BTreeMap::new(),
+            woken: Vec::new(),
+            at: (0, 0),
+            asked: false,
+            coming: None,
+            ready: false,
+            sheet: Vec::new(),
+        };
+        self.ask_frames(&mut job);
+        self.job = Some(job);
+    }
+
+    /// Later sheets announce their bounds just before their first strip.
+    fn ask_frames(&mut self, job: &mut Job) {
+        if job.remaining.is_zero() {
+            return;
+        }
+        let paper = &job.paper;
         let px = |css: f32| ((css * paper.scale).round() as u32).max(1);
         let visible: Vec<_> = self.frames.keys().copied().filter(|&number| {
-            self.on_paper(&paper.places, number).is_some_and(|place| visible_on_paper(&paper, place.clip))
+            !job.requested.contains(&number)
+                && self.on_paper(&paper.places, number).is_some_and(|place| visible_on_paper(paper, place.clip))
         }).collect();
         for number in visible {
             let Some(frame) = self.frames.get_mut(&number) else { continue };
             let Some(size) = frame.size.filter(|_| frame.open) else { continue };
             let (width, height) = (px(size.width), px(size.height));
             let pixels = u64::from(width) * u64::from(height);
-            let all = bytes.saturating_add((pixels as usize).saturating_mul(4));
+            let all = job.bytes.saturating_add((pixels as usize).saturating_mul(4));
             if pixels > u64::from(MAX_PIXELS) || all > MAX_PRINTED {
                 continue;
             }
-            bytes = all;
-            waiting.insert(number);
+            job.bytes = all;
+            job.requested.insert(number);
+            job.waiting.insert(number);
             if !frame.shown {
-                woken.push(number);
+                job.woken.push(number);
             }
             frame.printing.ask(self.jobs, (width, height));
         }
-        for number in &waiting {
-            if woken.contains(number) {
+        for number in &job.waiting {
+            if job.woken.contains(number) {
                 self.say_to(*number, Word::Shown(true));
             }
             self.say_to(*number, Word::Paper(self.jobs, paper.scale));
         }
-        self.job = Some(Job {
-            done: PicturePdf::new(paper.geometry),
-            paper,
-            began: Instant::now(),
-            waiting,
-            pictures: BTreeMap::new(),
-            woken,
-            at: (0, 0),
-            asked: false,
-            coming: None,
-            sheet: Vec::new(),
-        });
+        if !job.waiting.is_empty() {
+            job.waiting_since = Some(Instant::now());
+        }
     }
 
     /// A frame announces its picture for paper.
@@ -216,9 +246,8 @@ impl Far {
             // Not what it said. There is no file then.
             _ => return self.end_print(None),
         }
-        if self.job.as_ref().is_some_and(|j| j.coming.as_ref().is_some_and(|all| all.len() == length)) {
-            self.strip_is_there();
-        }
+        // The first strip may arrive before the newly visible frames answer.
+        job.ready = job.coming.as_ref().is_some_and(|all| all.len() == length);
     }
 
     /// Puts the frames below a strip, and that to the others.
@@ -237,6 +266,7 @@ impl Far {
         }
         ground(&mut strip, [255; 3]);
         job.sheet.append(&mut strip);
+        job.ready = false;
         (job.asked, job.at.1) = (false, job.at.1 + 1);
         if job.paper.strip(job.at.0, job.at.1).is_none() {
             let file = png(&std::mem::take(&mut job.sheet), size.0, height);
@@ -266,16 +296,23 @@ impl Far {
         if job.began.elapsed() > ALL {
             return self.end_print(None);
         }
-        let frames = &self.frames;
-        job.waiting.retain(|n| frames.get(n).is_some_and(|f| f.open && !f.printing.is_over()));
-        if job.asked || (!job.waiting.is_empty() && job.began.elapsed() < FRAMES) {
-            return;
+        if let Some(start) = job.waiting_since {
+            let frames = &self.frames;
+            job.waiting.retain(|n| frames.get(n).is_some_and(|f| f.open && !f.printing.is_over()));
+            if !job.waiting.is_empty() && start.elapsed() < job.remaining {
+                return;
+            }
+            job.remaining = job.remaining.saturating_sub(start.elapsed());
+            job.waiting_since = None;
+            job.waiting.clear();
+            self.rest_again();
         }
-        // What comes now is too late.
-        job.waiting.clear();
+        if self.job.as_ref().is_some_and(|j| j.ready) {
+            self.strip_is_there();
+        }
+        let Some(job) = self.job.as_mut().filter(|j| !j.asked) else { return };
         job.asked = true;
         let at = job.at;
-        self.rest_again();
         self.say_page(Word::Sheet(Some(at)));
     }
 
@@ -299,7 +336,10 @@ impl Far {
 
     /// Until when that waits at most.
     pub(in crate::page::remote) fn print_waits(&self) -> Option<Instant> {
-        self.job.as_ref().map(|j| j.began + if j.asked { ALL } else { FRAMES } + Duration::from_millis(1))
+        let job = self.job.as_ref()?;
+        let end = job.began + ALL;
+        let next = job.waiting_since.map_or(end, |start| end.min(start + job.remaining));
+        Some(next + Duration::from_millis(1))
     }
 }
 
@@ -316,8 +356,11 @@ mod tests {
 
     #[test]
     fn only_frames_on_a_sheet_need_pictures() {
-        let paper = Sheets { scale: 2.0, all: vec![(0.0, 400, 200), (150.0, 400, 200)], ..Sheets::default() };
-        let visible = |x, y, h| visible_on_paper(&paper, [x, y, 10.0, h]);
+        let first = Sheets { scale: 2.0, slice: (0.0, 400, 200), ..Sheets::default() };
+        let second = Sheets { number: 1, slice: (150.0, 400, 200), last: true, ..first.clone() };
+        let later = [199.0, 145.0, 10.0, 10.0];
+        assert!(!visible_on_paper(&first, later) && visible_on_paper(&second, later));
+        let visible = |x, y, h| [&first, &second].into_iter().any(|sheet| visible_on_paper(sheet, [x, y, 10.0, h]));
         assert!(visible(-5.0, -5.0, 10.0) && visible(199.0, 145.0, 10.0));
         assert!(!visible(200.0, 0.0, 5.0) && !visible(0.0, 100.0, 50.0));
         assert!(!visible(0.0, 250.0, 10.0) && !visible(0.0, 10.0, 0.0));

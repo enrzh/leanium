@@ -334,6 +334,7 @@ fn restart_drafts_skip_secrets_and_recheck_the_destination() {
 fn restored_radios_reset_to_the_markup() {
     with("<form id=f><input id=x name=r type=radio checked><input id=y name=r type=radio></form><script>1</script>", |s| {
         let values = ["x", "y"].into_iter().enumerate().map(|(index, id)| FormValue {
+            restart: false,
             index,
             name: ["input", "radio", "r", id].map(str::to_owned),
             state: ControlState::Checked(index == 1),

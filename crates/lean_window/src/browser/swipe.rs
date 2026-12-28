@@ -560,6 +560,8 @@ fn redirect_replacing_the_swipe_target_does_not_skip_back() {
         scroll: (0.0, 0.0),
         title: String::new(),
         initiator: None,
+        posted: false,
+        drafts: Default::default(),
     };
     history.push(entry(1, "a"));
     history.push(entry(2, "b"));

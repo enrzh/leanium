@@ -396,7 +396,7 @@ mod tests {
         let client = Arc::new(lean_net::Client::new(Default::default()));
         let to = Navigation::to(format!("data:text/html;charset=utf-8,{coded}"));
         let arrived = Arrived::fetch(&client, &to, SessionOptions::default()).unwrap();
-        let mut s = PageSession::open_whole(arrived, None, None, true, &Cancel::default()).unwrap();
+        let mut s = PageSession::open_whole(arrived, None, true, &Cancel::default()).unwrap();
         settle(&mut s);
         s
     }
