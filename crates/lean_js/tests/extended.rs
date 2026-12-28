@@ -234,6 +234,11 @@ fn attributes_in_other_namespaces() {
             ("e.removeAttribute('title'); [e.getAttributeNS('urn:x', 'title'), e.getAttribute('title')].join()", ",own"),
             ("e = document.createElement('input'); e.setAttributeNS('urn:x', 'disabled', ''); was = e.disabled; e.disabled = true; [was, e.disabled, e.attributes.length].join()", "false,true,2"),
             ("e.disabled = false; [e.disabled, e.hasAttribute('disabled'), e.attributes.length].join()", "false,true,1"),
+            // React empties <html> this way.
+            ("z = document.createElement('div'); z.setAttribute('a', '1'); z.setAttribute('data-b', '2'); z.className = 'c'; at = z.attributes; while (at.length) z.removeAttributeNode(at[0]); [at.length, z.attributes === at, z.outerHTML].join()", "0,true,<div></div>"),
+            ("z.setAttribute('a', '1'); n = at.a; [at[0] === n, z.getAttributeNode('A') === n, at.item(0) === n, 0 in at, 1 in at, at[1], at.item(1), Object.keys(at).join('/'), [...at].length].join()", "true,true,true,true,false,,,0,1"),
+            ("z.removeAttribute('a'); z.id = 'i'; r = at.removeNamedItem('id'); [r.value, r.ownerElement, at.length].join()", "i,,0"),
+            ("try { at.removeNamedItem('id') } catch (e) { e.name }", "NotFoundError"),
             ("e = document.createElement('div'); document.body.append(e); e.setAttributeNS('urn:x', 'popover', 'auto'); try { e.showPopover() } catch (x) { x.name }", "NotSupportedError"),
             ("e.setAttributeNS('urn:x', 'class', 'ghost'); [e.classList.length, e.classList.contains('ghost'), e.className].join()", "0,false,"),
             ("e.isContentEditable + '' + document.body.isContentEditable", "falsefalse"),
