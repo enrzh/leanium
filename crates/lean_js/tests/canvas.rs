@@ -461,6 +461,7 @@ fn images_and_pixels() {
         &mut js,
         &[
             // The picture is from elsewhere, for all this host says.
+            ("bad(() => c.captureStream())", "SecurityError"),
             ("bad(() => x.getImageData(0, 0, 1, 1)) + bad(() => c.toDataURL()) + bad(() => c.toBlob(() => 0))", "SecurityErrorSecurityErrorSecurityError"),
             // And so is what was drawn with this canvas.
             ("var o = new OffscreenCanvas(4, 4), y = o.getContext('2d'); y.fillStyle = y.createPattern(c, ''); y.fillRect(0, 0, 1, 1); bad(() => y.getImageData(0, 0, 1, 1))", "SecurityError"),

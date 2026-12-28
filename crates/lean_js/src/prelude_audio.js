@@ -4,7 +4,7 @@
   section('BaseAudioContext AudioContext webkitAudioContext OfflineAudioContext webkitOfflineAudioContext AudioBuffer AudioNode AudioParam '
     + 'AudioDestinationNode AudioListener AudioScheduledSourceNode AudioBufferSourceNode OscillatorNode ConstantSourceNode PeriodicWave GainNode '
     + 'BiquadFilterNode IIRFilterNode AnalyserNode StereoPannerNode PannerNode DynamicsCompressorNode DelayNode ConvolverNode WaveShaperNode '
-    + 'ChannelSplitterNode ChannelMergerNode MediaElementAudioSourceNode MediaStreamAudioSourceNode MediaStreamTrackAudioSourceNode OfflineAudioCompletionEvent', () => {
+    + 'ChannelSplitterNode ChannelMergerNode MediaElementAudioSourceNode MediaStreamAudioSourceNode MediaStreamAudioDestinationNode MediaStreamTrackAudioSourceNode OfflineAudioCompletionEvent', () => {
     const lent = native.part(10);
     const fail = (name, why) => { throw new DOMException(why, name); };
     const noRoom = () => fail('NotSupportedError', 'there is no memory for so much sound');
@@ -388,6 +388,23 @@
       run(n.context);
       return n;
     };
+    class MediaStreamAudioDestinationNode extends AudioNode {
+      constructor(context, options) {
+        super(heir);
+        if (live(context).offline) throw new TypeError('a live AudioContext is required');
+        the('MediaStream');
+        const n = setUp(this, context, 0, { outputs: 0, mode: 2 });
+        settle(this, options, []);
+        mix(this);
+        const t = internals.tracks.generated(true);
+        t.destination = this;
+        n.stream = internals.tracks.stream(undefined, [t]);
+        tellNode(this, 13, t.id);
+        run(n.context);
+      }
+      get stream() { return need(nodes, this).stream; }
+    }
+    tag(MediaStreamAudioDestinationNode);
     class MediaStreamAudioSourceNode extends AudioNode {
       constructor(context, options) {
         super(heir);
@@ -709,6 +726,7 @@
         return { contextTime, performanceTime: native.now() };
       }
       createMediaElementSource(mediaElement) { return new MediaElementAudioSourceNode(this, { mediaElement }); }
+      createMediaStreamDestination() { return new MediaStreamAudioDestinationNode(this); }
       createMediaStreamSource(mediaStream) { return new MediaStreamAudioSourceNode(this, { mediaStream }); }
       createMediaStreamTrackSource(mediaStreamTrack) { return new MediaStreamTrackAudioSourceNode(this, { mediaStreamTrack }); }
       async resume() {
@@ -810,6 +828,6 @@
       AudioNode, AudioParam, AudioDestinationNode, AudioListener, AudioScheduledSourceNode, AudioBufferSourceNode, OscillatorNode, ConstantSourceNode,
       PeriodicWave, GainNode, BiquadFilterNode, IIRFilterNode, AnalyserNode, StereoPannerNode, PannerNode, DynamicsCompressorNode, DelayNode, ConvolverNode,
       WaveShaperNode, ChannelSplitterNode, ChannelMergerNode, MediaElementAudioSourceNode,
-      MediaStreamAudioSourceNode, MediaStreamTrackAudioSourceNode, OfflineAudioCompletionEvent,
+      MediaStreamAudioSourceNode, MediaStreamAudioDestinationNode, MediaStreamTrackAudioSourceNode, OfflineAudioCompletionEvent,
     };
   });

@@ -102,6 +102,7 @@ mod svg_parts;
 pub mod sys;
 mod threads;
 mod timelines;
+mod recorder;
 mod tracks;
 mod ts;
 mod urls;

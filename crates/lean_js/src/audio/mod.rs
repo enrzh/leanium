@@ -492,6 +492,20 @@ fn act(scope: Scope, args: Args, mut rv: Ret) {
             let down = context(scope, id, |c| Some(f32::from_bits(c.nodes.get(&node)?.reduction.load(Ordering::Relaxed))));
             return rv.set_double(f64::from(down.unwrap_or(0.0)));
         }
+        13 => {
+            let Some(feed) = crate::capture::feed(shared, n[0] as u32) else {
+                return;
+            };
+            let Some(to) = context(scope, id, |c| Some(Arc::downgrade(&c.words))) else {
+                return;
+            };
+            feed.wakes(Box::new(move || {
+                if let Some(to) = to.upgrade() {
+                    let _ = to.send(Word::Wake);
+                }
+            }));
+            Order::Stream(node, feed)
+        }
         11 | 12 => {
             let id_of = n[0] as u32;
             let tap = if what == 11 { shared.host.borrow_mut().media_tap(MediaId(id_of)) } else { crate::capture::tap(shared, id_of) };

@@ -94,6 +94,10 @@ impl Track {
         Arc::new(track)
     }
 
+    pub(crate) fn is_feed(&self) -> bool {
+        matches!(&*lock(&self.source), Some(Source::Feed(_)))
+    }
+
     pub fn is_over(&self) -> bool {
         self.is_over.load(Ordering::Acquire)
     }
@@ -111,6 +115,15 @@ impl Track {
             return sink.over(self.number);
         }
         lock(&self.sinks).push((key, sink));
+        // A newly attached recorder also needs the first black frame.
+        lock(&self.shape).dark = false;
+        let wake = match &*lock(&self.source) {
+            Some(Source::Feed(feed)) => feed.wake.get().cloned(),
+            _ => None,
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
         self.look();
     }
 
@@ -285,18 +298,24 @@ pub(crate) fn shrunk(from: &Picture, (width, height): (u32, u32)) -> Option<Pict
 
 /// Something that is no device, for all tracks that are made of it.
 #[derive(Default)]
-pub(crate) struct Feed(Mutex<Vec<Weak<Track>>>);
+pub(crate) struct Feed {
+    copies: Mutex<Vec<Weak<Track>>>,
+    wake: OnceLock<Arc<dyn Fn() + Send + Sync>>,
+}
 
 impl Feed {
     fn add(&self, track: &Arc<Track>) {
-        let mut all = lock(&self.0);
+        let mut all = lock(&self.copies);
         all.retain(|t| t.strong_count() > 0);
         all.push(Arc::downgrade(track));
     }
 
     /// Those that are left.
     pub fn tracks(&self) -> Vec<Arc<Track>> {
-        lock(&self.0).iter().filter_map(Weak::upgrade).collect()
+        lock(&self.copies)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
     }
 }
 
@@ -497,7 +516,46 @@ impl Tracks {
     }
 }
 
+impl lean_js::TrackFeed for Feed {
+    fn wanted(&self) -> bool {
+        self.tracks().iter().any(|t| t.is_wanted())
+    }
+
+    fn wakes(&self, wake: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.wake.set(wake.into());
+    }
+
+    fn send(&self, piece: Caught) {
+        for track in self.tracks() {
+            track.caught(piece.clone());
+        }
+    }
+}
+
 impl TrackHost for Tracks {
+    fn recording_codecs(&self) -> u32 {
+        crate::recorder::codecs()
+    }
+
+    fn record(
+        &self,
+        options: lean_js::Recording,
+        ear: lean_js::RecordEar,
+    ) -> Option<lean_js::Recorder> {
+        crate::recorder::start(self, options, ear)
+    }
+
+    fn generated(
+        &self,
+        id: u32,
+        sound: bool,
+        ear: TrackEar,
+    ) -> Option<Arc<dyn lean_js::TrackFeed>> {
+        let feed = Arc::<Feed>::default();
+        self.feed(id, sound, &feed, ear);
+        Some(feed)
+    }
+
     fn devices(&self, done: Box<dyn FnOnce(Vec<TrackDevice>) + Send>) {
         let may = self.allowed();
         let origin = self.origin();

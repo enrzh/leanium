@@ -120,6 +120,7 @@ pub(crate) enum Order {
     Curve(u32, Option<Arc<Curve>>),
     Panning(u32, Panning),
     Tap(u32, Arc<dyn AudioTap>),
+    Stream(u32, Arc<dyn crate::TrackFeed>),
 }
 
 struct Node {
@@ -266,6 +267,14 @@ impl Engine {
             Order::Panning(id, panning) => {
                 if let Some(Kind::Panner(own, _)) = self.node(id).map(|n| &mut n.kind) {
                     *own = panning;
+                }
+            }
+            Order::Stream(id, feed) => {
+                if let Some(node) = self
+                    .node(id)
+                    .filter(|n| n.id != 0 && matches!(n.kind, Kind::Through))
+                {
+                    node.kind = Kind::Stream(super::nodes::Stream::new(feed));
                 }
             }
             Order::Tap(id, tap) => {
@@ -644,6 +653,7 @@ impl Engine {
                 Kind::Player(p) => p.times,
                 Kind::Oscillator(o) => o.times,
                 Kind::Constant(times) => *times,
+                Kind::Stream(stream) if stream.wanted() => return None,
                 Kind::Media(taps) if taps.iter().any(|t| t.plays()) => return None,
                 _ => {
                     tail = tail.max(node.kind.tail(self.rate));
@@ -705,6 +715,35 @@ mod tests {
             }
             out
         }
+    }
+
+    #[test]
+    fn recorder_destination_hears_the_graph_without_the_speaker() {
+        use lean_sys::capture::Caught;
+        #[derive(Default)]
+        struct Samples(Mutex<Vec<f32>>);
+        impl crate::TrackFeed for Samples {
+            fn wanted(&self) -> bool {
+                true
+            }
+            fn send(&self, piece: Caught) {
+                if let Caught::Sound(samples) = piece {
+                    self.0.lock().unwrap().extend_from_slice(&samples);
+                }
+            }
+        }
+        let feed = Arc::<Samples>::default();
+        let mut b = Bench::new();
+        b.node(2, kind::CONSTANT, Extra::default());
+        b.node(3, kind::DESTINATION, Extra::default());
+        b.0.obey(Order::Stream(3, feed.clone()));
+        b.wire(2, 3);
+        b.set(2, 0, 0.5);
+        b.start(2, 0.);
+        assert!(b.run(10)[0].iter().all(|v| *v == 0.));
+        let sent = feed.0.lock().unwrap();
+        assert_eq!(sent.len(), (10 * BLOCK * 48000) / 44100);
+        assert!(sent.iter().skip(2).all(|v| *v == 0.5));
     }
 
     #[test]

@@ -38,6 +38,10 @@ mod none {
         }
         /// Bits in a second.
         pub fn set_rate(&mut self, _bits: u32) {}
+        /// No frames on this platform.
+        pub fn complete(&mut self) -> bool {
+            match self.0 {}
+        }
         /// The next picture.
         pub fn encode(&mut self, _rgba: &[u8], _time: u64, _key: bool) -> bool {
             match self.0 {}
@@ -339,6 +343,13 @@ mod mac {
             }
         }
 
+        /// Drain submitted frames even if no more are coming, for a recorder
+        /// that takes one picture at a time. Only on the encoding thread.
+        pub fn complete(&mut self) -> bool {
+            // SAFETY: the session and its output callback are alive until drop.
+            unsafe { (self.api.complete)(self.session.1, NEVER) == 0 }
+        }
+
         /// The next picture: opaque RGBA rows from the top, and its time in 1/90000 s, which only grows. With `key` it
         /// needs no other one. `false` if it is not taken.
         pub fn encode(&mut self, rgba: &[u8], time: u64, key: bool) -> bool {
@@ -419,6 +430,9 @@ mod tests {
         assert!(!encoder.encode(&red[4..], 0, false));
         for i in 0..10 {
             assert!(encoder.encode(&red, i * 3000, i == 6));
+            if i == 0 {
+                assert!(encoder.complete());
+            }
         }
         drop(encoder);
         let all: Vec<Coded> = told.try_iter().collect();

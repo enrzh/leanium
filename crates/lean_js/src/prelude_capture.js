@@ -1,8 +1,9 @@
 
   // ===== prelude_capture.js: camera, microphone, and tracks of any origin, see capture.rs =====
 
-  section('MediaStream MediaStreamTrack MediaStreamTrackEvent MediaDevices MediaDeviceInfo InputDeviceInfo OverconstrainedError', () => {
-    const lent = native.part(12);
+  const { setInterval: captureTimer, clearInterval: stopCaptureTimer } = window;
+  section('CanvasCaptureMediaStreamTrack MediaStream MediaStreamTrack MediaStreamTrackEvent MediaDevices MediaDeviceInfo InputDeviceInfo OverconstrainedError', () => {
+    const lent = rare(12);
     // What is known of the objects of a page: none of it is on them.
     const tracks = new WeakMap(), streams = new WeakMap(), devices = new WeakMap(), errors = new WeakMap();
     const need = (map, object) => map.get(object) ?? guard(object);
@@ -173,8 +174,15 @@
     const cloneTrack = MediaStreamTrack.prototype.clone;
     tag(MediaStreamTrack);
     defineHandlers([MediaStreamTrack.prototype], ['ended', 'mute', 'unmute']);
+    class CanvasCaptureMediaStreamTrack extends MediaStreamTrack {
+      get canvas() { return need(tracks, this).source.canvas; }
+      requestFrame() { need(tracks, this).source.frame(); }
+    }
+    tag(CanvasCaptureMediaStreamTrack);
     const made = (t) => {
       t.object = new MediaStreamTrack(only);
+      if (t.source) setPrototypeOf(t.object, CanvasCaptureMediaStreamTrack.prototype);
+      if (t.source && t.id) t.source.copies.add(t);
       tracks.set(t.object, t);
       if (t.id !== 0) live.set(t.id, t);
       return t;
@@ -184,6 +192,7 @@
       if (t.state !== 'live') return;
       t.state = 'ended';
       live.delete(t.id);
+      if (t.source && t.source.copies.delete(t) && !t.source.copies.size) stopCaptureTimer(t.source.timer);
       lent.trackStop(t.id);
       if (told) fire(t.object, 'ended');
       for (const f of each([...each(t.over ?? [])])) f(t);
@@ -282,11 +291,38 @@
     };
     // For prelude_audio.js and prelude_calls.js.
     internals.tracks = {
+      generated(sound, source) {
+        const id = lent.trackGenerated(sound);
+        if (!id) throw new DOMException('cannot create another track', 'NotSupportedError');
+        const settings = sound ? { __proto__: null, sampleRate: 48000, channelCount: 1 } : { __proto__: null, frameRate: source.rate };
+        return made({ __proto__: null, id, name: newId(), sound, label: '', settings, source, wish: create(null),
+          state: 'live', enabled: true, muted: false, hint: '', object: null });
+      },
+      canvas(canvas, rate = 30) {
+        rate = +rate;
+        if (rate - rate !== 0) throw new TypeError('a finite frame rate is required');
+        if (rate < 0) throw new DOMException('negative frame rate', 'NotSupportedError');
+        rate = Math.min(rate, 60);
+        canvas2d().capture(canvas, 0);
+        const source = { __proto__: null, canvas, rate, copies: new Set(), timer: 0, frame() {
+          for (const t of each(source.copies)) {
+            try { canvas2d().capture(canvas, t.id); }
+            catch {
+              for (const copy of each([...each(source.copies)])) finish(copy, true);
+            }
+            break;
+          }
+        } };
+        const t = internals.tracks.generated(false, source);
+        if (rate) source.timer = captureTimer(source.frame, Math.min(2147483647, Math.ceil(1000 / rate)));
+        return internals.tracks.stream(undefined, [t]);
+      },
       of: (object) => tracks.get(object),
       firstSound(stream) {
         for (const t of each(need(streams, stream).tracks)) if (t.sound) return t;
         return undefined;
       },
+      details: (object) => streams.get(object),
       isStream: (object) => streams.has(object),
       nameOf: (object) => streams.get(object)?.name,
       make: (id, sound, label) => made({
@@ -409,6 +445,7 @@
       : new DOMException(name === 'NotFoundError' ? 'there is no such device' : name === 'NotAllowedError' ? 'the user or the system does not allow it' : 'the device cannot be used now', name));
     // By the numbers in capture.rs.
     internals.trackNews = (id, what, numbers, texts) => {
+      if (what >= 6) return internals.recordNews(id, what, numbers, texts);
       if (what === 3) {
         const done = asked.get(id);
         asked.delete(id);
@@ -434,7 +471,7 @@
       }
     };
     return {
-      MediaStream, MediaStreamTrack, MediaStreamTrackEvent, MediaDevices, MediaDeviceInfo, InputDeviceInfo, OverconstrainedError,
+      CanvasCaptureMediaStreamTrack, MediaStream, MediaStreamTrack, MediaStreamTrackEvent, MediaDevices, MediaDeviceInfo, InputDeviceInfo, OverconstrainedError,
       mediaDevices: new MediaDevices(only),
     };
   });

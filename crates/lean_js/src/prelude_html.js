@@ -641,6 +641,11 @@
           if (drawsCanvas) canvas2d().toBlob(this, callback, type, quality);
           else later(() => callback(null));
         },
+        captureStream(rate) {
+          if (!drawsCanvas) throw new DOMException('there are no canvases', 'NotSupportedError');
+          the('MediaStream');
+          return internals.tracks.canvas(this, rate);
+        },
         transferControlToOffscreen() {
           if (!drawsCanvas) throw new DOMException('there are no canvases', 'NotSupportedError');
           return canvas2d().handOver(this);

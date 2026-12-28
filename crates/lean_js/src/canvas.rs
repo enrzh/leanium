@@ -879,6 +879,7 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "canvasFits", fits);
     add(s, natives, "canvasFresh", fresh);
     add(s, natives, "canvasRead", read);
+    add(s, natives, "canvasFrame", frame);
     add(s, natives, "canvasWrite", write);
     add(s, natives, "canvasEncode", encode);
     add(s, natives, "canvasDecode", decode);
@@ -1095,6 +1096,32 @@ fn pixels(isolate: &v8::Isolate, id: u32, area: [i64; 4]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Check origin cleanliness even before a track has a consumer. Read the
+/// actual surface size, never dimensions supplied by a page getter.
+fn frame(scope: Scope, args: Args, _: Ret) {
+    use lean_sys::capture::{Caught, Picture};
+    let id = args.get(0).uint32_value(scope).unwrap_or(0);
+    let track = args.get(1).uint32_value(scope).unwrap_or(0);
+    if !may_read(scope, id) || track == 0 {
+        return;
+    }
+    let shared = ffi::shared(scope);
+    let Some(feed) = crate::capture::feed(shared, track).filter(|f| f.wanted()) else {
+        return;
+    };
+    let size = shared.state.borrow_mut().canvases.get(id).map(|s| s.size);
+    let Some([width, height]) = size else { return };
+    if width == 0 || height == 0 || width > 4096 || height > 4096 || width * height > 4096 * 2160 {
+        return;
+    }
+    let pixels = pixels(scope, id, [0, 0, width.into(), height.into()]);
+    feed.send(Caught::Picture(std::sync::Arc::new(Picture {
+        width,
+        height,
+        pixels,
+    })));
 }
 
 /// `canvasRead(id, x, y, width, height)`: a `Uint8Array`, or `undefined` if

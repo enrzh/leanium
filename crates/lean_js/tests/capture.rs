@@ -40,7 +40,48 @@ fn device(sound: bool, id: &str) -> TrackDevice {
 
 struct Way(Arc<Room>);
 
+impl lean_js::TrackFeed for Room {
+    fn wanted(&self) -> bool {
+        true
+    }
+    fn send(&self, piece: lean_sys::capture::Caught) {
+        if let lean_sys::capture::Caught::Picture(p) = piece {
+            self.say(format!("frame {}x{}", p.width, p.height));
+        }
+    }
+}
+
 impl TrackHost for Way {
+    fn recording_codecs(&self) -> u32 {
+        7
+    }
+
+    fn generated(&self, id: u32, _: bool, ear: TrackEar) -> Option<Arc<dyn lean_js::TrackFeed>> {
+        self.0.ears.lock().unwrap().insert(id, Arc::new(ear));
+        Some(self.0.clone())
+    }
+
+    fn record(
+        &self,
+        options: lean_js::Recording,
+        ear: lean_js::RecordEar,
+    ) -> Option<lean_js::Recorder> {
+        use lean_js::{RecordCommand as C, RecordEvent as E};
+        self.0.say(format!(
+            "record {} {} {}",
+            options.audio, options.video, options.slice
+        ));
+        ear(E::Start);
+        Some(Box::new(move |command| {
+            ear(match command {
+                C::Pause => E::Pause,
+                C::Resume => E::Resume,
+                C::Flush => E::Data(0., vec![1, 2]),
+                C::Stop(error) => E::End(20., vec![3], error),
+            });
+        }))
+    }
+
     fn devices(&self, done: Box<dyn FnOnce(Vec<TrackDevice>) + Send>) {
         done(vec![device(true, "mic"), device(false, "cam")]);
     }
@@ -89,6 +130,18 @@ impl JsHost for Host {
     }
     fn now(&mut self) -> f64 {
         0.0
+    }
+    fn draws_canvas(&mut self) -> bool {
+        true
+    }
+    fn canvas_open(
+        &mut self,
+        _: lean_js::CanvasId,
+        _: Option<lean_dom::NodeId>,
+        _: u32,
+        _: u32,
+    ) -> bool {
+        true
     }
     fn track_host(&mut self) -> Option<Arc<dyn TrackHost>> {
         Some(Arc::new(Way(self.0.clone())))
@@ -173,6 +226,9 @@ fn the_screen_is_shared_after_a_click() {
     answer(&mut js, 2, true);
     assert_eq!(run(&mut js, "take()"), "yes");
     assert_eq!(room.said(), "open 1 false screen \"\" false (1280, 720, 30.0) true");
+    run(&mut js, "var recorder = new MediaRecorder(s); recorder.start(500); recorder.stop()");
+    rest(&mut js);
+    assert_eq!(room.said(), "record 0 1 500");
     check(&mut js, &[("var v = s.getVideoTracks()[0]; [s.getTracks().length, v.getSettings().displaySurface, v.getSettings().width].join()", "1,monitor,640")]);
 }
 
@@ -267,4 +323,53 @@ fn cloned_tracks_have_private_watchers() {
         [t.contentHint, stream.active, copy.active].join()
     "#);
     assert_eq!(got, "speech,true,false");
+}
+
+#[test]
+fn recorder_events_and_combined_tracks() {
+    let (mut js, room) = open();
+    run(
+        &mut js,
+        "var s; md.getUserMedia({video:true,audio:true}).then(v => {s=v})",
+    );
+    rest(&mut js);
+    answer(&mut js, 1, true);
+    room.said();
+    check(&mut js, &[
+        ("var ok = MediaRecorder.isTypeSupported; ['', 'Audio/WebM; codecs=\"opus\"', 'video/mp4;codecs=avc1,mp4a.40.2', 'video/webm', 'audio/mp4;codecs=opus', 'audio/webm;codecs=opus,opus'].map(ok).join()", "true,true,true,false,false,false"),
+        ("var bad = f => {try { f() } catch(e) { return e.name }}; bad(() => new MediaRecorder(s,{mimeType:'video/webm'}))", "NotSupportedError"),
+        ("bad(() => new MediaRecorder(s,{mimeType:'audio/webm'}).start())", "NotSupportedError"),
+        ("var r = new MediaRecorder(s); r.stream === s && bad(() => r.requestData())", "InvalidStateError"),
+        ("for (let k of ['start','pause','resume','stop']) r['on'+k] = e => note(e.type); r.onerror=e=>note(e.error.name); r.ondataavailable=e=>note(e instanceof BlobEvent && e.data instanceof Blob && e.data.size); r.start(250); r.state", "recording"),
+        ("bad(() => r.start())", "InvalidStateError"),
+        ("r.pause(); r.pause(); r.requestData(); r.state", "paused"),
+        ("r.resume(); r.resume(); r.stop(); r.stop(); r.state + take()", "inactive"),
+    ]);
+    rest(&mut js);
+    assert_eq!(run(&mut js, "take()"), "start,pause,2,resume,1,stop");
+    assert_eq!(room.said(), "record 1 2 250");
+    run(&mut js, "r.start(); s.removeTrack(s.getVideoTracks()[0])");
+    rest(&mut js);
+    assert_eq!(
+        run(&mut js, "take()"),
+        "start,InvalidModificationError,1,stop"
+    );
+    run(&mut js, "r.start(); s.getAudioTracks()[0].stop()");
+    rest(&mut js);
+    assert_eq!(
+        run(&mut js, "r.state + ':' + take()"),
+        "inactive:start,1,stop"
+    );
+}
+
+#[test]
+fn recorder_canvas_and_audio_destination_need_no_device() {
+    let (mut js, room) = open();
+    check(&mut js, &[
+        ("var c=document.createElement('canvas'); c.width=64; c.height=40; c.getContext('2d').fillRect(1,1,2,2); var s=c.captureStream(0), t=s.getVideoTracks()[0]; t instanceof CanvasCaptureMediaStreamTrack && t.canvas===c", "true"),
+        ("t.requestFrame(); t.stop(); s.active", "false"),
+        ("var ac=new AudioContext(), d=ac.createMediaStreamDestination(); d instanceof MediaStreamAudioDestinationNode && d.numberOfOutputs===0 && d.stream.getAudioTracks()[0].kind", "audio"),
+        ("d.stream.getTracks()[0].stop(); ac.close(); d.stream.active", "false"),
+    ]);
+    assert_eq!(room.said(), "frame 64x40 stop 1 stop 2");
 }

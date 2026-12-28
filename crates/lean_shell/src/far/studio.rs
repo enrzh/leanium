@@ -213,6 +213,27 @@ fn shape_of((width, height, rate): (u32, u32, f64)) -> (u32, u32, f32) {
 }
 
 impl TrackHost for Host {
+    fn recording_codecs(&self) -> u32 {
+        self.tracks.recording_codecs()
+    }
+
+    fn record(
+        &self,
+        options: lean_js::Recording,
+        ear: lean_js::RecordEar,
+    ) -> Option<lean_js::Recorder> {
+        self.tracks.record(options, ear)
+    }
+
+    fn generated(
+        &self,
+        id: u32,
+        sound: bool,
+        ear: TrackEar,
+    ) -> Option<Arc<dyn lean_js::TrackFeed>> {
+        self.tracks.generated(id, sound, ear)
+    }
+
     fn devices(&self, done: Box<dyn FnOnce(Vec<TrackDevice>) + Send>) {
         let number = self.studio.next();
         lock(&self.studio.lists).insert(number, done);
@@ -229,15 +250,22 @@ impl TrackHost for Host {
 
     fn copy(&self, from: u32, to: u32, ear: TrackEar) -> bool {
         let Some(old) = self.tracks.get(from).filter(|t| !t.is_over()) else { return false };
+        if old.is_feed() { return self.tracks.copy(from, to, ear) }
         self.tracks.far(to, old.is_sound, FarSource::new(&self.studio, to, true), ear);
         self.studio.say(StudioAct::Copy { from, to })
     }
 
     fn enable(&self, id: u32, on: bool) {
+        if self.tracks.get(id).is_some_and(|t| t.is_feed()) {
+            return self.tracks.enable(id, on);
+        }
         self.studio.say(StudioAct::Enable(id, on));
     }
 
     fn shape(&self, id: u32, shape: (u32, u32, f64)) {
+        if self.tracks.get(id).is_some_and(|t| t.is_feed()) {
+            return self.tracks.shape(id, shape);
+        }
         self.studio.say(StudioAct::Shape(id, shape_of(shape)));
     }
 
