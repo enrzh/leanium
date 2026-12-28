@@ -290,6 +290,38 @@ fn print_rect_clip_crops_pixels_and_charges_the_whole_job() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn print_clipped_text_keeps_only_pixels() {
+    let fonts = FontContext::new();
+    let text = "שלום";
+    let runs = fonts.shape(text, &FontRequest::default(), 16.);
+    // The inner clip always fits. Moving the run can cross the outer
+    // field edge or the sheet itself.
+    for (width, dx, clipped) in [(120., 0., false), (52., 20., true), (300., 168., true)] {
+        let mut list = DisplayList::new();
+        list.keep_clusters();
+        list.push_clip_rect(Rect::new(0., 0., width, 60.));
+        list.push_transform(Affine::translate(dx, 0.));
+        list.push_clip_rect(Rect::new(0., 0., 160., 80.));
+        for run in &runs {
+            list.clusters(run, text);
+            list.shaped_run(run, Point::new(20., 40.), Color::BLACK, None);
+        }
+        list.pop_clip();
+        list.pop_transform();
+        list.pop_clip();
+        let mut pdf = job();
+        sheet(&mut pdf, &list, &fonts, &ImageStore::default());
+        let bytes = pdf.finish().unwrap();
+        let doc = String::from_utf8_lossy(&bytes);
+        assert_eq!(doc.contains("/Subtype /Image"), clipped);
+        for marker in ["/ActualText", "/ToUnicode", "/CharProcs", " Tj"] {
+            assert_eq!(doc.contains(marker), !clipped, "{marker}");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn print_links_exclude_clipped_ink_and_empty_space() {
     let fonts = FontContext::new();
     let mut list = DisplayList::new();

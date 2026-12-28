@@ -254,7 +254,7 @@ impl Calls {
         let _ = self.dial.set(dial);
     }
 
-    /// Servers that are reached by UDP have to be at an address for which this is true. Without it all may be.
+    /// Restricts UDP servers and remote ICE candidates to allowed addresses. By default all are allowed.
     pub fn allow_only(&self, allows: Allows) {
         let _ = self.allows.set(allows);
     }
@@ -307,7 +307,7 @@ impl Call {
                 let streams = self.streams.clone();
                 self.later(move |end| {
                     streams.renew();
-                    end.send(Order::Servers(names::servers(all, |place| streams.name(place), |ip| streams.allows.get().is_none_or(|allows| allows(ip)))));
+                    end.send(Order::Servers(names::servers(all, |place| streams.name(place), |ip| streams.may_reach(ip))));
                 })
             }
             Order::Candidate(text) => self.candidates(vec![text]),
@@ -320,11 +320,12 @@ impl Call {
     }
 
     fn candidates(&self, mut ways: Vec<String>) -> bool {
+        let streams = self.streams.clone();
         // Most have an address, and nothing to look up.
         ways.retain(|way| {
             let is_name = way.split_ascii_whitespace().nth(4).is_some_and(|w| w.parse::<std::net::IpAddr>().is_err());
             if !is_name {
-                if let Some(way) = names::candidate(way) {
+                if let Some(way) = names::candidate(way, |ip| streams.may_reach(ip)) {
                     self.end.send(Order::Candidate(way));
                 }
             }
@@ -333,7 +334,7 @@ impl Call {
         ways.is_empty()
             || self.later(move |end| {
                 for way in ways {
-                    if let Some(way) = names::candidate(&way) {
+                    if let Some(way) = names::candidate(&way, |ip| streams.may_reach(ip)) {
                         end.send(Order::Candidate(way));
                     }
                 }

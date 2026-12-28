@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
-use std::sync::mpsc::{channel, Sender};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ use lean_ipc::call::{Word, BUILD, MAX_CALLS};
 use lean_ipc::control::{begin, Control, FromBrowser, Role, Sent};
 
 use crate::client::WIDE;
+use crate::inbox::{weight, Inbox};
 use crate::peer::{run, Voice};
 use crate::words::{News, Order, State};
 
@@ -23,7 +24,7 @@ fn told<E: std::fmt::Display>(error: E) -> String {
 }
 
 struct Line {
-    orders: Sender<Order>,
+    orders: Arc<Inbox>,
     wake: UnixStream,
     thread: JoinHandle<()>,
 }
@@ -52,25 +53,31 @@ pub fn serve() -> Result<(), String> {
             Sent::Own(word) => word,
         };
         // The browser has read it before it was sent.
+        let bytes = weight(&word);
         let order = Order::of(word).ok_or("not an order")?;
         let about = message.about;
-        if matches!(order, Order::Open { .. }) && !lines.contains_key(&about) {
+        if let Order::Open { relayed, shown } = order {
+            if lines.contains_key(&about) {
+                continue;
+            }
             lines.retain(|_, line| !line.thread.is_finished());
             let voice = Voice { port: port.clone(), about };
             if lines.len() >= MAX_CALLS {
                 voice.say(News::State(State::Failed));
                 continue;
             }
-            let (orders, inbox) = channel();
+            let orders = Arc::<Inbox>::default();
+            let inbox = orders.clone();
             let (wake, bell) = UnixStream::pair().map_err(told)?;
             // It never waits: one byte that is not read yet is as good as two.
             wake.set_nonblocking(true).map_err(told)?;
-            let thread = std::thread::Builder::new().name("call".into()).spawn(move || run(voice, &inbox, bell)).map_err(told)?;
+            let thread = std::thread::Builder::new().name("call".into()).spawn(move || run(voice, &inbox, bell, relayed, shown)).map_err(told)?;
             lines.insert(about, Line { orders, wake, thread });
+            continue;
         }
         let is_last = order == Order::Close;
         if let Some(line) = lines.get_mut(&about) {
-            if line.orders.send(order).is_ok() {
+            if line.orders.push(order, bytes) {
                 let _ = line.wake.write(&[1]);
             }
         }

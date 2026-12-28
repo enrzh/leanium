@@ -73,6 +73,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Streams {
+    /// The address policy of the document, for both servers and peers.
+    pub(crate) fn may_reach(&self, ip: IpAddr) -> bool {
+        self.allows.get().is_none_or(|allows| allows(ip))
+    }
+
     /// Other servers are named: those that nothing was sent to are forgotten.
     pub fn renew(&self) {
         lock(&self.all).1.retain(|_, state| matches!(state, State::Open(..)));

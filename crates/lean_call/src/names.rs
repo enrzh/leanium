@@ -64,25 +64,28 @@ pub(crate) fn forget(gone: &[String]) {
 
 /// A way to the other side with its address in place of a name. `None` if there is nothing to be
 /// had: it is not by UDP, or nobody knows the name. This may take seconds.
-pub(crate) fn candidate(text: &str) -> Option<String> {
+pub(crate) fn candidate(text: &str, may: impl Fn(IpAddr) -> bool) -> Option<String> {
     let text = text.trim();
     let mut words: Vec<&str> = text.strip_prefix("a=").unwrap_or(text).split_ascii_whitespace().collect();
     if words.len() < 8 || !words[2].eq_ignore_ascii_case("udp") || !words[0].starts_with("candidate:") {
         return None;
     }
-    let host = words[4];
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return may_reach(ip).then(|| words.join(" "));
-    }
-    let host = host.to_ascii_lowercase();
-    // Any other name would let a page ask the name servers of the user for whatever it likes.
-    if host.len() > MAX_HOST || !host.ends_with(".local") {
+    let ip = words[4].parse::<IpAddr>().ok().or_else(|| {
+        let host = words[4].to_ascii_lowercase();
+        // Any other name would let a page ask the name servers of the user for whatever it likes.
+        if host.len() > MAX_HOST || !host.ends_with(".local") {
+            return None;
+        }
+        let known = names().as_ref().and_then(|all| all.get(&host).copied());
+        if known.is_some() || HOME.load(Ordering::Relaxed) {
+            return known;
+        }
+        Some((host.as_str(), 0).to_socket_addrs().ok()?.next()?.ip())
+    })?;
+    if !may_reach(ip) || !may(ip) {
         return None;
     }
-    let known = names().as_ref().and_then(|all| all.get(&host).copied());
-    // Who stays at home asks nobody else.
-    let ask = || Some((host.as_str(), 0).to_socket_addrs().ok()?.next()?.ip());
-    let ip = known.or_else(|| if HOME.load(Ordering::Relaxed) { None } else { ask() })?.to_string();
+    let ip = ip.to_string();
     words[4] = &ip;
     Some(words.join(" "))
 }
@@ -181,11 +184,25 @@ mod tests {
     }
 
     #[test]
+    fn the_document_must_allow_the_resolved_peer() {
+        let name = "01234567-89ab-4cde-8f01-23456789abce.local";
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        assert!(keep(name, ip));
+        for host in [name, "127.0.0.1", "::1"] {
+            let text = format!("candidate:1 1 udp 99 {host} 5000 typ host");
+            assert_eq!(candidate(&text, |at| !at.is_loopback()), None);
+            assert!(candidate(&text, |at| at.is_loopback()).is_some());
+        }
+        forget(&[name.to_owned()]);
+    }
+
+    #[test]
     fn a_made_up_name_leads_to_its_address() {
         let name = "01234567-89ab-4cde-8f01-23456789abcd.local";
         let ip: IpAddr = "192.0.2.5".parse().unwrap();
         let way = |host: &str| format!("candidate:1 1 udp 99 {host} 7 typ host");
         assert!(keep(name, ip) && !keep(name, ip) && !keep("www.example.org", ip));
+        let candidate = |text: &str| candidate(text, |_| true);
         assert_eq!(candidate(&way(name)), Some(way("192.0.2.5")));
         forget(&[name.to_owned()]);
         assert_eq!(candidate(&way("192.0.2.5")), Some(way("192.0.2.5")));

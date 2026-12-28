@@ -208,6 +208,7 @@ impl Pdf {
         list: &DisplayList,
         at: u32,
         fonts: &FontContext,
+        visible: impl Fn(Rect) -> bool,
     ) -> Option<bool> {
         let (r, glyphs) = list.text_at(at)?;
         if list
@@ -226,10 +227,34 @@ impl Pdf {
             let Some(face) = fonts.share(r.font) else {
                 return Some(false);
             };
-            if glyphs.size_hint().0 != letters.len()
-                || glyphs.clone().any(|g| face.has_bitmap(g.id))
-            {
+            if glyphs.size_hint().0 != letters.len() {
                 return Some(false);
+            }
+            // Check the whole run before recording ActualText or adding any
+            // subset mappings. Use the same outlines and units as Subsets::code.
+            let scale = r.size / 1000.;
+            for (g, letter) in glyphs.clone().zip(letters) {
+                if face.has_bitmap(g.id) {
+                    return Some(false);
+                }
+                let x = r.origin.x + g.x;
+                let y = r.origin.y + g.y;
+                let bounds = if let Some(path) = face.glyph_path(g.id, 1000.) {
+                    let b = path.bounds();
+                    Rect::from_edges(
+                        x + b.left() * scale,
+                        y + b.top() * scale,
+                        x + b.right() * scale,
+                        y + b.bottom() * scale,
+                    )
+                } else if letter.text == " " {
+                    Rect::from_edges(x + letter.advance.min(0.), y, x + letter.advance.max(0.), y)
+                } else {
+                    return Some(false);
+                };
+                if !visible(bounds) {
+                    return Some(false);
+                }
             }
             s.push_str("q\n");
             self.color(s, r.color)?;

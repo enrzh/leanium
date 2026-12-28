@@ -377,9 +377,10 @@ impl Pdf {
         fonts: &FontContext,
         images: &ImageStore,
         scale: f32,
-        sheet: IRect,
+        page: Rect,
     ) -> Option<()> {
         use Command::*;
+        let sheet = page.round_out();
         let base = Affine::scale(scale, scale);
         let mut t = Affine::IDENTITY;
         let mut stack = Vec::new();
@@ -489,7 +490,7 @@ impl Pdf {
                         && inner.bottom() <= outer.bottom()
                 };
                 let dest = ts.map_rect(&r);
-                inside(sheet.to_rect(), dest)
+                inside(page, dest)
                     && clips.iter().all(|(clip, transform)| match clip {
                         PushClipRect(c) if transform.is_scale_translate() => {
                             inside(transform.map_rect(c), dest)
@@ -521,7 +522,10 @@ impl Pdf {
                     true
                 }
                 Border(n) => self.border(s, list.border_at(n)?)?,
-                TextRun(n) => self.text(s, list, n, fonts)?,
+                TextRun(n) => {
+                    let det = ts.a * ts.d - ts.b * ts.c;
+                    det.is_finite() && det != 0. && self.text(s, list, n, fonts, visible)?
+                }
                 Image(n) => {
                     let d = *list.images().get(n as usize)?;
                     d.src.is_none() && visible(d.dest) && self.image(s, images, d)?

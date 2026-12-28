@@ -8,7 +8,6 @@ use std::io::Read;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
-use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use lean_ipc::{Port, SendError};
@@ -21,6 +20,7 @@ use str0m::net::{Protocol, Receive};
 use str0m::stats::{MediaEgressStats, MediaIngressStats, PeerStats};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
+use crate::inbox::Inbox;
 use crate::sdp::{self, Mids};
 use crate::turn::{Got, Turn};
 use crate::words::{Channel, Codec, Frame, Kind, Line, News, Order, Reach, Server, State, MAX_MESSAGE, MAX_PART};
@@ -33,12 +33,20 @@ const PACKET: usize = 2048;
 const AT_ONCE: usize = 64;
 /// Messages for the other side that wait. The page is told to hold back far earlier.
 const MAX_WAITING: usize = 32 << 20;
+/// Charge each completed message once, including an empty one.
+const MESSAGE_COST: usize = std::mem::size_of::<(u32, bool, Vec<u8>)>();
+
 /// Most channels.
 const MAX_CHANNELS: usize = 1024;
 /// Without a packet for so long after it was missed, a connection has failed.
 const SILENCE: Duration = Duration::from_secs(15);
 /// So long nothing is waited for at most.
 const LONG: Duration = Duration::from_secs(3600);
+
+fn reserve_part(queued: usize, bytes: usize, last: bool) -> Option<usize> {
+    let cost = if last { MESSAGE_COST } else { 0 };
+    queued.checked_add(bytes)?.checked_add(cost).filter(|n| *n <= MAX_WAITING)
+}
 
 /// The way to the browser.
 pub(crate) struct Voice {
@@ -192,8 +200,7 @@ fn made_up() -> Option<String> {
 }
 
 /// Runs a connection until the browser ends it.
-pub(crate) fn run(voice: Voice, orders: &Receiver<Order>, mut wake: UnixStream) {
-    let Ok(Order::Open { relayed, shown }) = orders.recv() else { return };
+pub(crate) fn run(voice: Voice, orders: &Inbox, mut wake: UnixStream, relayed: bool, shown: bool) {
     if wake.set_nonblocking(true).is_err() {
         return;
     }
@@ -235,10 +242,14 @@ pub(crate) fn run(voice: Voice, orders: &Receiver<Order>, mut wake: UnixStream) 
     };
     loop {
         loop {
-            match orders.try_recv() {
-                Ok(Order::Close) | Err(TryRecvError::Disconnected) => return peer.end(),
-                Ok(order) => peer.obey(order),
-                Err(TryRecvError::Empty) => break,
+            match orders.pop() {
+                Ok(Some(Order::Close)) => return peer.end(),
+                Ok(Some(order)) => peer.obey(order),
+                Ok(None) => break,
+                Err(()) => {
+                    peer.settle(false);
+                    return peer.end();
+                }
             }
         }
         if !peer.wait(&mut wake) {
@@ -917,12 +928,12 @@ impl Peer {
             None => return,
         };
         let Some((_, whole)) = self.parts.get_mut(at) else { return };
-        whole.extend_from_slice(&bytes);
-        self.queued += bytes.len();
-        if whole.len() > MAX_MESSAGE || self.queued > MAX_WAITING {
-            // Script is kept from that in the prelude.
+        let Some(queued) = reserve_part(self.queued, bytes.len(), last) else { return self.settle(false) };
+        if whole.len().saturating_add(bytes.len()) > MAX_MESSAGE {
             return self.settle(false);
         }
+        whole.extend_from_slice(&bytes);
+        self.queued = queued;
         if last {
             let (_, whole) = self.parts.swap_remove(at);
             self.queue.push_back((channel, binary, whole));
@@ -948,7 +959,7 @@ impl Peer {
             }
             let (number, length) = (*number, bytes.len());
             self.queue.pop_front();
-            self.queued = self.queued.saturating_sub(length);
+            self.queued = self.queued.saturating_sub(length + MESSAGE_COST);
             self.voice.say(News::Left(number, length as u32));
             self.settle(true);
         }
@@ -1006,5 +1017,20 @@ impl Peer {
             .collect();
         let _ = write!(out, "\"sent\":[{}],\"received\":[{}]}}", sent.join(","), received.join(","));
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn even_an_empty_message_needs_room_in_the_send_queue() {
+        let almost_full = MAX_WAITING - MESSAGE_COST;
+        assert_eq!(reserve_part(almost_full, 0, true), Some(MAX_WAITING));
+        assert_eq!(reserve_part(MAX_WAITING, 0, true), None);
+        let partial = reserve_part(almost_full - 1, 1, false).unwrap();
+        assert_eq!(reserve_part(partial, 0, true), Some(MAX_WAITING));
+        assert_eq!(reserve_part(partial, 1, true), None);
     }
 }
