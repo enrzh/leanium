@@ -211,6 +211,7 @@
     if (!credentialsEnabled) {
       delete window.Credential;
       delete window.CredentialsContainer;
+      for (const name of each(keyInterfaces.split(' '))) delete window[name];
     } else if (values.Navigator !== undefined) addSecureNavigator(values.Navigator.prototype);
     // Pages look whether it is there, and then go another way.
     if (!takesSources) for (const name of each(['MediaSource', 'MediaSourceHandle', 'SourceBuffer', 'SourceBufferList'])) delete window[name];

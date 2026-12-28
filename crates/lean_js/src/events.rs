@@ -1763,12 +1763,12 @@ fn fullscreen(scope: Scope, args: Args, mut rv: Ret) {
 /// the screen on, until there is an answer or `(6, number)`; `(7, number)`: asks where the user is; `(8, number,
 /// text, bytes)`: does something with files, and what is written goes behind the text; `(9, number, film)`:
 /// shows that in a small window, after an activation has been used up, until there is an answer or
-/// `(10, number)`; `(14, number, sound, pictures)`: asks for microphones and cameras. Whether there will be an answer. A document in a frame may only ask for the screen and
-/// the place.
+/// `(10, number)`; `(14, number, sound, pictures)`: asks for microphones and cameras. Whether there will be an answer. A document in a frame may only ask for the screen, the place and
+/// a security key, subject to the embedding policy.
 fn permission(scope: Scope, args: Args, mut rv: Ret) {
     let shared = ffi::shared(scope);
     let what = args.get(0).uint32_value(scope).unwrap_or(0);
-    if !shared.place.is_main() && !(5..=7).contains(&what) || shared.inside.is_some() {
+    if shared.place.is_dead() || !shared.place.is_main() && !matches!(what, 5..=7 | 20..=22) || shared.inside.is_some() {
         return rv.set_int32(0);
     }
     if what == 0 {
@@ -1846,6 +1846,11 @@ fn permission(scope: Scope, args: Args, mut rv: Ret) {
             }
             PermissionAsk::WriteRich(item)
         }
+        20 | 21 => {
+            let Some(text) = to_text(scope, args.get(2)).filter(|s| s.len() <= 128 << 10) else { return rv.set_bool(false) };
+            PermissionAsk::SecurityKey { by: 0, cross: false, create: what == 20, options: Some(text) }
+        }
+        22 => PermissionAsk::SecurityKey { by: 0, cross: false, create: false, options: None },
         14 => PermissionAsk::Capture { sound: args.get(2).is_true(), pictures: args.get(3).is_true() },
         4 => {
             let Some(text) = to_text(scope, args.get(2)) else { return };

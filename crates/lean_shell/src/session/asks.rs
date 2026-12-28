@@ -24,8 +24,8 @@ struct Asked {
     node: NodeId,
     document: u64,
     number: u32,
-    /// The screen stays on until there is an answer.
-    lasts: bool,
+    /// Cancel outstanding operations if the frame disappears.
+    cancel: Option<PermissionAsk>,
 }
 
 #[derive(Default)]
@@ -37,24 +37,30 @@ pub(super) struct Asks {
 impl PageSession<'_> {
     /// A document in a frame wants something.
     pub(super) fn frame_asks(&mut self, node: NodeId, document: u64, wish: WantsPermission) {
-        let WantsPermission { number, ask, .. } = wish;
-        let origin = self.security.asks_as(&ask);
-        if ask == PermissionAsk::StayAwake(false) {
-            let held = self.input.asks.all.iter().position(|a| a.lasts && (a.node, a.document, a.number) == (node, document, number));
+        let WantsPermission { number, ask, origin: caller } = wish;
+        let key = matches!(ask, PermissionAsk::SecurityKey { .. });
+        // The child's host has already checked its inherited policy.
+        let origin = self.security.asks_as(&ask).map(|top| if key { caller } else { top });
+        if ask == PermissionAsk::StayAwake(false) || matches!(ask, PermissionAsk::SecurityKey { options: None, .. }) {
+            let held = self.input.asks.all.iter().position(|a| a.cancel.as_ref() == Some(&ask) && (a.node, a.document, a.number) == (node, document, number));
             if let Some(held) = held.map(|at| self.input.asks.all.remove(at)) {
                 self.pass_ask(held.own, origin, ask);
             }
             return;
         }
-        let lasts = ask == PermissionAsk::StayAwake(true);
-        let may = (lasts || ask == PermissionAsk::Place) && origin.is_some() && self.input.asks.all.len() < MOST && self.is_there(node, Some(document));
+        let cancel = match &ask {
+            PermissionAsk::StayAwake(true) => Some(PermissionAsk::StayAwake(false)),
+            PermissionAsk::SecurityKey { by, cross, .. } => Some(PermissionAsk::SecurityKey { by: *by, cross: *cross, create: false, options: None }),
+            _ => None,
+        };
+        let may = (cancel.is_some() || ask == PermissionAsk::Place) && origin.is_some() && self.input.asks.all.len() < MOST && self.is_there(node, Some(document));
         if !may {
             return self.order(node, Order::Command(Command::Permission { number, answer: None }));
         }
         let asks = &mut self.input.asks;
         asks.last = (asks.last + 1) % FRAMES;
         let own = FRAMES | asks.last;
-        asks.all.push(Asked { own, node, document, number, lasts });
+        asks.all.push(Asked { own, node, document, number, cancel });
         self.pass_ask(own, origin, ask);
     }
 
@@ -86,8 +92,8 @@ impl PageSession<'_> {
         let (stay, gone) = std::mem::take(&mut self.input.asks.all).into_iter().partition(|a: &Asked| self.is_there(a.node, Some(a.document)));
         self.input.asks.all = stay;
         let gone: Vec<Asked> = gone;
-        for asked in gone.into_iter().filter(|a| a.lasts) {
-            let ask = PermissionAsk::StayAwake(false);
+        for asked in gone {
+            let Some(ask) = asked.cancel else { continue };
             self.pass_ask(asked.own, self.security.asks_as(&ask), ask);
         }
     }

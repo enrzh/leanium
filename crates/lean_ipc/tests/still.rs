@@ -170,7 +170,7 @@ fn what_is_under_the_pointer() {
     for (what, title) in [(18, ""), (20, ""), (21, "42")] {
         there_and_back(Up::Tell(Tell::Permission { number: 7, what, title: title.into(), body: String::new() }));
     }
-    let (bytes, _) = frame::encode(7, &Up::Tell(Tell::Permission { number: 7, what: 22, title: String::new(), body: String::new() }), 0).expect("fits");
+    let (bytes, _) = frame::encode(7, &Up::Tell(Tell::Permission { number: 7, what: 25, title: String::new(), body: String::new() }), 0).expect("fits");
     let mut frames = Frames::default();
     frames.push(&bytes, &mut Vec::new());
     assert!(frames.next::<Up>().is_err());

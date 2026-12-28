@@ -1933,6 +1933,17 @@ pub enum PermissionAsk {
     /// text, with a line for each of the first two. The answer is `+`, or `-` if he has
     /// chosen none.
     Share(String),
+    /// USB WebAuthn options, or cancellation of the same numbered request.
+    SecurityKey {
+        /// Browser document number, filled by the shell for IPC.
+        by: u32,
+        /// Whether an ancestor has a different origin, determined by the host.
+        cross: bool,
+        /// Registration rather than assertion.
+        create: bool,
+        /// Bounded JSON without an origin, or None to cancel.
+        options: Option<String>,
+    },
     /// To know where the user is. The answer has the latitude, longitude, accuracy, altitude and
     /// its accuracy, heading, speed and time in milliseconds, with a space between them and `-`
     /// for what is not known. It is empty if nothing is.
@@ -1981,6 +1992,7 @@ impl PermissionAsk {
     pub fn is_free(&self) -> bool {
         match self {
             PermissionAsk::CloseNotice
+            | PermissionAsk::SecurityKey { .. }
             | PermissionAsk::MenuPicture(..)
             | PermissionAsk::Capture { .. }
             | PermissionAsk::Notify { .. }

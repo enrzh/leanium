@@ -21,8 +21,8 @@ struct Asked {
     own: u32,
     /// The frame, its document, and the number there.
     by: (u32, u32, u32),
-    /// The screen stays on until there is an answer.
-    lasts: bool,
+    /// Cancel outstanding operations if the frame disappears.
+    cancel: Option<PermissionAsk>,
 }
 
 #[derive(Default)]
@@ -38,17 +38,25 @@ pub(in crate::page::remote) fn is_far(number: u32) -> bool {
 
 impl Far {
     /// The document in a frame wants something. What the window is to hear of that.
-    pub(super) fn wish(&mut self, frame: u32, documents: &Documents, number: u32, ask: PermissionAsk) -> Option<Update> {
+    pub(super) fn wish(&mut self, frame: u32, documents: &Documents, number: u32, mut ask: PermissionAsk) -> Option<Update> {
         let (room, document) = self.frames.get(&frame).map(|f| (f.room, f.document))?;
         let by = (frame, document, number);
-        let origin = self.home.first().asks_as(&ask);
-        if ask == PermissionAsk::StayAwake(false) {
-            let held = self.asks.all.iter().position(|a| a.lasts && a.by == by)?;
+        let origin = if let PermissionAsk::SecurityKey { by, cross, .. } = &mut ask {
+            let caller = documents.get_in(room, *by)?;
+            *cross = caller.cross_origin_frame();
+            caller.asks_as(&ask)
+        } else { self.home.first().asks_as(&ask) };
+        if ask == PermissionAsk::StayAwake(false) || matches!(ask, PermissionAsk::SecurityKey { options: None, .. }) {
+            let held = self.asks.all.iter().position(|a| a.cancel.as_ref() == Some(&ask) && a.by == by)?;
             let number = self.asks.all.remove(held).own;
             return Some(wanted(number, origin, ask));
         }
-        let lasts = ask == PermissionAsk::StayAwake(true);
-        let may = (lasts || ask == PermissionAsk::Place)
+        let cancel = match &ask {
+            PermissionAsk::StayAwake(true) => Some(PermissionAsk::StayAwake(false)),
+            PermissionAsk::SecurityKey { by, cross, .. } => Some(PermissionAsk::SecurityKey { by: *by, cross: *cross, create: false, options: None }),
+            _ => None,
+        };
+        let may = (cancel.is_some() || ask == PermissionAsk::Place)
             && origin.is_some()
             && self.asks.all.len() < MOST
             && documents.get_in(room, document).is_some_and(|judge| judge.asks_as(&ask).is_some());
@@ -58,7 +66,7 @@ impl Far {
         }
         self.asks.last = (self.asks.last + 1) % FAR;
         let own = FAR | self.asks.last;
-        self.asks.all.push(Asked { own, by, lasts });
+        self.asks.all.push(Asked { own, by, cancel });
         Some(wanted(own, origin, ask))
     }
 
@@ -87,8 +95,8 @@ impl Far {
         let all = std::mem::take(&mut self.asks.all);
         let (stay, gone): (Vec<Asked>, Vec<Asked>) = all.into_iter().partition(|a| self.is_asking(a));
         self.asks.all = stay;
-        for asked in gone.into_iter().filter(|a| a.lasts) {
-            let ask = PermissionAsk::StayAwake(false);
+        for asked in gone {
+            let Some(ask) = asked.cancel else { continue };
             self.out.push(wanted(asked.own, self.home.first().asks_as(&ask), ask));
         }
     }

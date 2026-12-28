@@ -206,6 +206,8 @@ pub(crate) fn asked(what: u8, title: String, body: String) -> PermissionAsk {
         19 => PermissionAsk::WriteRich(body),
         20 => PermissionAsk::CloseNotice,
         21 => PermissionAsk::MenuPicture(NodeId::DOCUMENT, title.parse().unwrap_or(0)),
+        22 | 23 => PermissionAsk::SecurityKey { by: title.parse().unwrap_or(UNKNOWN), cross: false, create: what == 22, options: Some(body) },
+        24 => PermissionAsk::SecurityKey { by: title.parse().unwrap_or(UNKNOWN), cross: false, create: false, options: None },
         13..=16 => PermissionAsk::Capture { sound: (what - 13) & 1 != 0, pictures: what >= 15 },
         _ => PermissionAsk::Notify { title, body },
     }
@@ -282,6 +284,8 @@ pub fn tell(update: Update) -> Option<Tell> {
                 PermissionAsk::Pointer(element) => (if element.is_some() { 11 } else { 12 }, String::new(), String::new()),
                 PermissionAsk::StayAwake(on) => (if on { 4 } else { 5 }, String::new(), String::new()),
                 PermissionAsk::Capture { sound, pictures } => (13 + u8::from(sound) + 2 * u8::from(pictures), String::new(), String::new()),
+                PermissionAsk::SecurityKey { by, create, options: Some(text), .. } => (if create { 22 } else { 23 }, by.to_string(), text),
+                PermissionAsk::SecurityKey { by, options: None, .. } => (24, by.to_string(), String::new()),
                 PermissionAsk::Screen => (17, String::new(), String::new()),
                 PermissionAsk::CloseNotice => (20, String::new(), String::new()),
                 PermissionAsk::MenuPicture(_, ticket) => (21, ticket.to_string(), String::new()),
@@ -338,6 +342,9 @@ mod tests {
             PermissionAsk::WriteRich("item".into()),
             PermissionAsk::CloseNotice,
             PermissionAsk::MenuPicture(NodeId::DOCUMENT, 42),
+            PermissionAsk::SecurityKey { by: 42, cross: false, create: true, options: Some("{}".into()) },
+            PermissionAsk::SecurityKey { by: 42, cross: false, create: false, options: Some("{}".into()) },
+            PermissionAsk::SecurityKey { by: 42, cross: false, create: false, options: None },
         ]) {
             let wish = WantsPermission { number: 1, origin: String::new(), ask: ask.clone() };
             let Some(Tell::Permission { what, title, body, .. }) = tell(Update::Permission(Box::new(wish))) else { panic!("no word") };

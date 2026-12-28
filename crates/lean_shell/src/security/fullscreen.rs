@@ -26,6 +26,8 @@ use super::origin::Origin;
 const FULLSCREEN: &str = "fullscreen";
 const WAKES: &str = "screen-wake-lock";
 const PLACES: &str = "geolocation";
+const AUTHENTICATE: &str = "publickey-credentials-get";
+const REGISTER: &str = "publickey-credentials-create";
 
 /// Origins that something is for.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -56,13 +58,15 @@ pub(super) struct Rights {
     pub fullscreen: Right,
     pub wakes: Right,
     pub places: Right,
+    pub authenticate: Right,
+    pub register: Right,
 }
 
 impl Rights {
     /// For a document of this origin with these headers.
     pub fn new(own: &Origin, headers: &[(String, String)]) -> Rights {
         let right = |feature| Right::new(feature, own, headers);
-        Rights { fullscreen: right(FULLSCREEN), wakes: right(WAKES), places: right(PLACES) }
+        Rights { fullscreen: right(FULLSCREEN), wakes: right(WAKES), places: right(PLACES), authenticate: right(AUTHENTICATE), register: right(REGISTER) }
     }
 
     /// See [`Right::enclose`].
@@ -70,6 +74,8 @@ impl Rights {
         self.fullscreen.enclose(own, (&around.fullscreen, origin), &frame.fullscreen);
         self.wakes.enclose(own, (&around.wakes, origin), &frame.wakes);
         self.places.enclose(own, (&around.places, origin), &frame.places);
+        self.authenticate.enclose(own, (&around.authenticate, origin), &frame.authenticate);
+        self.register.enclose(own, (&around.register, origin), &frame.register);
     }
 
     /// Allows what these allow, and nothing else.
@@ -77,6 +83,8 @@ impl Rights {
         self.fullscreen.allowed = other.fullscreen.allowed;
         self.wakes.allowed = other.wakes.allowed;
         self.places.allowed = other.places.allowed;
+        self.authenticate.allowed = other.authenticate.allowed;
+        self.register.allowed = other.register.allowed;
     }
 
     /// What is left of what a frame in the document lets others do: nothing that the document may
@@ -87,6 +95,8 @@ impl Rights {
             fullscreen: if_own(&self.fullscreen, lent.fullscreen),
             wakes: if_own(&self.wakes, lent.wakes),
             places: if_own(&self.places, lent.places),
+            authenticate: if_own(&self.authenticate, lent.authenticate),
+            register: if_own(&self.register, lent.register),
         }
     }
 }
@@ -191,30 +201,32 @@ pub(crate) struct Grants {
     fullscreen: Grant,
     wakes: Grant,
     places: Grant,
+    authenticate: Grant,
+    register: Grant,
 }
 
 impl Grants {
     /// Reads the attributes, see [`Grant::new`].
     pub fn new(allow: Option<&str>, allowfullscreen: bool, own: &Origin, src: impl Fn() -> Option<Origin>) -> Grants {
         let grant = |feature, legacy| Grant::new(feature, allow, legacy, own, &src);
-        Grants { fullscreen: grant(FULLSCREEN, allowfullscreen), wakes: grant(WAKES, false), places: grant(PLACES, false) }
+        Grants { fullscreen: grant(FULLSCREEN, allowfullscreen), wakes: grant(WAKES, false), places: grant(PLACES, false), authenticate: grant(AUTHENTICATE, false), register: grant(REGISTER, false) }
     }
 
     /// Everything for everybody.
     pub fn open() -> Grants {
         let all = || Grant::Lists(vec![List { all: true, origins: Vec::new() }]);
-        Grants { fullscreen: all(), wakes: all(), places: all() }
+        Grants { fullscreen: all(), wakes: all(), places: all(), authenticate: all(), register: all() }
     }
 
     /// See [`Grant::lets`].
     pub fn lent(&self, own: &Origin) -> Lent {
-        Lent { fullscreen: self.fullscreen.lets(own), wakes: self.wakes.lets(own), places: self.places.lets(own) }
+        Lent { fullscreen: self.fullscreen.lets(own), wakes: self.wakes.lets(own), places: self.places.lets(own), authenticate: self.authenticate.lets(own), register: self.register.lets(own) }
     }
 }
 
 impl From<&Lent> for Grants {
     fn from(lent: &Lent) -> Grants {
-        Grants { fullscreen: Grant::from(&lent.fullscreen), wakes: Grant::from(&lent.wakes), places: Grant::from(&lent.places) }
+        Grants { fullscreen: Grant::from(&lent.fullscreen), wakes: Grant::from(&lent.wakes), places: Grant::from(&lent.places), authenticate: Grant::from(&lent.authenticate), register: Grant::from(&lent.register) }
     }
 }
 
@@ -404,6 +416,25 @@ mod tests {
         assert_eq!((lent.places.origins.len(), lent.wakes.origins.len()), (1, 0));
         assert_eq!(page("https://a.test/", "geolocation=()").rights.hand_on(lent), Lent::default());
         assert!(a.asks_as(&Notifications).is_some());
+    }
+
+    #[test]
+    fn webauthn_inherits_each_policy_and_remembers_cross_origin_ancestors() {
+        let a = page("https://a.test/", "");
+        let allowed = |p: &PageSecurity, create| p.asks_as(&lean_js::PermissionAsk::SecurityKey {
+            by: 0, cross: false, create, options: Some("{}".into())
+        });
+        let same = framed(&a, "https://a.test/in", None, false, None);
+        assert!(allowed(&same, true).is_some() && !same.cross_origin_frame());
+        let b = "https://b.test/";
+        assert!(allowed(&framed(&a, b, None, false, None), false).is_none());
+        let inner = framed(&a, b, Some("publickey-credentials-get"), false, None);
+        assert_eq!(allowed(&inner, false).as_deref(), Some("https://b.test"));
+        assert!(inner.cross_origin_frame() && allowed(&inner, true).is_none());
+        let back = framed(&inner, "https://a.test/", Some("publickey-credentials-get; publickey-credentials-create"), false, None);
+        assert!(back.cross_origin_frame() && allowed(&back, true).is_none());
+        let denied = page("https://a.test/", "publickey-credentials-get=(self)");
+        assert!(allowed(&framed(&denied, b, Some("publickey-credentials-get *"), false, None), false).is_none());
     }
 
     #[test]

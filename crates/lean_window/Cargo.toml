@@ -27,6 +27,16 @@ path = "src/bin/leanium-watch.rs"
 gpu = ["dep:wgpu", "dep:pollster"]
 
 [dependencies]
+# WebAuthn wire data and CTAP PIN protocol 1 (MIT / Apache-2.0, ring ISC-style).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+ring = "0.17"
+aes = "0.9"
+cbc = "0.2"
+# NFC for PIN input, already in the dependency graph (Unicode-3.0).
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+zeroize = "1"
 lean_dom = { path = "../lean_dom" }
 # Messages to the process of a page (--page-processes).
 lean_ipc = { path = "../lean_ipc" }

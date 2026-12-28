@@ -45,12 +45,17 @@ pub(super) struct State {
 impl Browser {
     /// Whether the user has just done something in this page, which he looks at, with nothing
     /// of the browser in between.
-    fn is_at(&self, index: usize, from_loading: bool, now: Instant) -> Option<PageId> {
+    pub(super) fn is_at(&self, index: usize, from_loading: bool, now: Instant) -> Option<PageId> {
+        let page = self.focused_page(index, from_loading)?;
+        let shown = self.tabs.get(index)?.shown.as_ref()?;
+        let touched = shown.touched.is_some_and(|at| at >= self.in_front_since && now.saturating_duration_since(at) < ACTIVATION);
+        touched.then_some(page)
+    }
+
+    pub(super) fn focused_page(&self, index: usize, from_loading: bool) -> Option<PageId> {
         let free = index == self.active && !from_loading && self.in_front && !self.in_field() && !self.has_menu() && self.asked().is_none();
         let tab = self.tabs.get(index).filter(|t| free && t.loading.is_none())?;
-        let shown = tab.shown.as_ref()?;
-        let touched = shown.touched.is_some_and(|at| at >= self.in_front_since && now.saturating_duration_since(at) < ACTIVATION);
-        touched.then_some(shown.page.id)
+        Some(tab.shown.as_ref()?.page.id)
     }
 
     /// A page wants to hold the pointer, or not any more.

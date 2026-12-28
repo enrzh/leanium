@@ -1344,7 +1344,7 @@
   section('AbortSignal AbortController', () => {
     const signalKey = {};
     class AbortSignal extends EventTarget {
-      #aborted = false; #reason;
+      #aborted = false; #reason; #steps;
       get aborted() { return this.#aborted; }
       get reason() { return this.#reason; }
       throwIfAborted() { if (this.#aborted) throw this.#reason; }
@@ -1354,11 +1354,20 @@
       }
       static {
         internals.signal = () => new AbortSignal(signalKey);
+        internals.checkAbort = (s) => { if (s.#aborted) throw s.#reason; };
+        internals.onAbort = (s, step) => {
+          if (s.#aborted) { step(s.#reason); return; }
+          (s.#steps ??= new Set()).add(step);
+          return () => s.#steps?.delete(step);
+        };
         internals.abort = (s, reason) => {
           if (s.#aborted) return;
           s.#aborted = true;
           s.#reason = reason === undefined
             ? new DOMException('signal is aborted without reason', 'AbortError') : reason;
+          const steps = s.#steps;
+          s.#steps = undefined;
+          steps?.forEach((step) => step(s.#reason));
           dispatch(s, new Event('abort'), true);
         };
       }
@@ -1380,7 +1389,7 @@
             internals.abort(s, other.reason);
             break;
           }
-          other.addEventListener('abort', () => internals.abort(s, other.reason), { once: true });
+          internals.onAbort(other, (reason) => internals.abort(s, reason));
         }
         return s;
       }

@@ -213,8 +213,14 @@ impl Browser {
             return self.heed_wish_of_pane(index, from_loading, wish, now);
         }
         // What needs no click is looked at when the page is there: many ask as they load.
-        if from_loading && matches!(wish.ask, PermissionAsk::Place | PermissionAsk::StayAwake(_) | PermissionAsk::Capture { .. }) {
+        if from_loading && matches!(wish.ask, PermissionAsk::SecurityKey { .. } | PermissionAsk::Place | PermissionAsk::StayAwake(_) | PermissionAsk::Capture { .. }) {
             let loading = self.tabs.get_mut(index).and_then(|t| t.loading.as_mut());
+            if matches!(wish.ask, PermissionAsk::SecurityKey { options: None, .. }) {
+                if let Some(l) = loading {
+                    l.wishes.retain(|w| w.number != wish.number || !matches!(w.ask, PermissionAsk::SecurityKey { .. }));
+                }
+                return;
+            }
             if let Some(l) = loading.filter(|l| l.wishes.len() < SEARCHES) {
                 return l.wishes.push(wish);
             }
@@ -242,6 +248,10 @@ impl Browser {
                 return answer.into_iter().for_each(|a| self.answer_wish(index, from_loading, number, a));
             }
             PermissionAsk::Pointer(element) => return self.heed_pointer(index, from_loading, number, element.is_some(), now),
+            #[cfg(target_os = "macos")]
+            PermissionAsk::SecurityKey { create, options, cross, .. } => return self.heed_key(index, from_loading, number, origin, create, options, cross, now),
+            #[cfg(not(target_os = "macos"))]
+            PermissionAsk::SecurityKey { .. } => return self.answer_wish(index, from_loading, number, None),
             PermissionAsk::Share(words) => return self.heed_share(index, from_loading, number, &words, now),
             PermissionAsk::Small(film) => return self.heed_small(index, from_loading, number, &origin, film.is_some(), None, now),
             PermissionAsk::MenuPicture(_, ticket) => return self.heed_small(index, from_loading, number, &origin, true, Some(ticket), now),

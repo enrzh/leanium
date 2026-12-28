@@ -38,11 +38,13 @@ const COPIES: u8 = 3;
 const FILES: u8 = 7;
 const SHARE: u8 = 10;
 /// How many it is for, see `hand.rs` in `lean_window`.
-const ASKS: u8 = 22;
+const ASKS: u8 = 25;
 
 fn longest(what: u8) -> usize {
     if what == 19 {
         MAX_RICH
+    } else if matches!(what, 22 | 23) {
+        128 << 10
     } else if matches!(what, COPIES | FILES | SHARE) {
         MAX_PASTE
     } else {
@@ -254,6 +256,7 @@ pub enum Tell {
     /// clipboard, 1 to show notifications, 2 to show this one, 3 to put `body` on the
     /// clipboard, which is at most [`MAX_PASTE`] long. 18 and 19 read and write a rich item.
     /// 20 closes a notification and 21 requests picture-in-picture from the menu.
+    /// 22 and 23 create and get a public key credential, and 24 cancels the request.
     Permission { number: u32, what: u8, title: String, body: String },
     /// Address sent by a form.
     Address(Box<Address>),
@@ -875,5 +878,19 @@ impl Tell {
             82 => Tell::ExtensionIn { frame: from.u32()?, parent: from.u32()?, document: from.u32()?, gone: from.bool()?, text: text(from, MAX_PASTE)? },
             _ => return Err(Fault::Value("what a page tells")),
         })
+    }
+}
+
+#[test]
+fn webauthn_options_and_cancel_round_trip() {
+    for what in 22..=24 {
+        let body = if what == 24 { String::new() } else { "A".repeat(128 << 10) };
+        let request = Tell::Permission { number: 42, what, title: String::new(), body };
+        let mut writer = Writer::default();
+        request.write(&mut writer);
+        let wire = writer.finish();
+        let mut reader = Reader::new(&wire);
+        assert_eq!(Tell::read(&mut reader).unwrap(), request);
+        reader.finish().unwrap();
     }
 }
