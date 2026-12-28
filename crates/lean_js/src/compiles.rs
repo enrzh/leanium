@@ -18,6 +18,9 @@ use crate::strings::js_str;
 /// The longest module. V8 would take 1 GB, and keeps the bytes for as long as
 /// there is something of the module.
 const MAX_BYTES: usize = 256 << 20;
+/// A stream can stay open forever, even without any bytes.
+const MAX_STREAMS: usize = 16;
+const MAX_TOTAL: usize = 256 << 20;
 /// Longer addresses, as those with `data:`, are not kept with the module.
 const MAX_URL: usize = 2048;
 /// So much is copied at once.
@@ -36,12 +39,34 @@ struct Compile {
 pub(crate) struct Compiles {
     list: RefCell<HashMap<u32, Compile>>,
     last: Cell<u32>,
+    // Include streams temporarily outside the map while V8 has their bytes.
+    active: Cell<usize>,
+    total: Cell<usize>,
 }
 
 impl Compiles {
     // V8 may call back, so nothing is borrowed while it works.
     fn take(&self, id: u32) -> Option<Compile> {
-        self.list.borrow_mut().remove(&id)
+        let compile = self.list.borrow_mut().remove(&id)?;
+        self.release(&compile);
+        Some(compile)
+    }
+
+    fn release(&self, compile: &Compile) {
+        self.active.set(self.active.get().saturating_sub(1));
+        self.total
+            .set(self.total.get().saturating_sub(compile.bytes));
+    }
+
+    fn charge(&self, bytes: &mut usize, length: usize) -> bool {
+        let total = self.total.get().saturating_add(length);
+        let module = bytes.saturating_add(length);
+        if total > MAX_TOTAL || module > MAX_BYTES {
+            return false;
+        }
+        self.total.set(total);
+        *bytes = module;
+        true
     }
 }
 
@@ -59,7 +84,15 @@ pub(crate) fn begin<'s>(
             return streaming.abort(None);
         };
         let compiles = &shared.heap.compiles;
-        let id = compiles.last.get().wrapping_add(1);
+        if compiles.active.get() >= MAX_STREAMS {
+            let message = js_str(scope, "too many WebAssembly streams");
+            return streaming.abort(Some(v8::Exception::type_error(scope, message)));
+        }
+        let mut id = compiles.last.get().wrapping_add(1);
+        while compiles.list.borrow().contains_key(&id) {
+            id = id.wrapping_add(1);
+        }
+        compiles.active.set(compiles.active.get() + 1);
         compiles.last.set(id);
         let place = shared.place.id;
         let compile = Compile { place, bytes: 0, streaming };
@@ -134,12 +167,18 @@ fn piece(scope: Scope, args: Args, mut rv: Ret) {
         return rv.set(js_str(scope, "a piece of the body is not a Uint8Array").into());
     };
     let compiles = &ffi::shared(scope).heap.compiles;
-    let Some(mut compile) = compiles.take(id) else { return };
+    let Some(mut compile) = compiles.list.borrow_mut().remove(&id) else {
+        return;
+    };
     let length = array.byte_length();
-    compile.bytes = compile.bytes.saturating_add(length);
-    if compile.bytes > MAX_BYTES {
-        compiles.list.borrow_mut().insert(id, compile);
-        return rv.set(js_str(scope, "the module is too long").into());
+    if !compiles.charge(&mut compile.bytes, length) {
+        compiles.release(&compile);
+        // Abort before cancellation can call back into script.
+        let message = js_str(scope, "WebAssembly streaming byte limit exceeded");
+        compile
+            .streaming
+            .abort(Some(v8::Exception::type_error(scope, message)));
+        return rv.set(message.into());
     }
     // V8 copies what it gets. The array is of script, which may change it, so
     // it is read through a small copy.
@@ -170,4 +209,15 @@ fn finish(scope: Scope, args: Args, _rv: Ret) {
     } else {
         streaming.finish();
     }
+}
+
+#[test]
+fn streams_share_the_byte_limit() {
+    let streams = Compiles::default();
+    let (mut a, mut b) = (0, 0);
+    assert!(streams.charge(&mut a, MAX_TOTAL - 1));
+    assert!(streams.charge(&mut b, 1));
+    assert!(!streams.charge(&mut b, 1));
+    assert!(!streams.charge(&mut a, usize::MAX));
+    assert_eq!((b, streams.total.get()), (1, MAX_TOTAL));
 }

@@ -67,6 +67,9 @@ const ENTRY: u64 = 48;
 const ITEMS: &str = "items.local";
 /// The file with its service workers.
 const WORKERS: &str = "workers.local";
+/// Private files used to share a path with a legal IndexedDB name.
+const LEGACY_FILES: &str = "\u{1}files";
+const OPFS: &str = "files.local";
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -727,6 +730,7 @@ impl DatabaseStore for FileStore {
 
 /// The directory of a partition.
 struct Files {
+    legacy: legacy::State,
     dir: PathBuf,
     /// The text that tells whose it is, for `about`.
     about: String,
@@ -781,22 +785,82 @@ impl Files {
     }
 }
 
+#[path = "database_legacy.rs"]
+mod legacy;
+
+impl Files {
+    fn room(&mut self) -> Result<(), StoreError> {
+        self.check_legacy()?;
+        let private = self.dir.join(OPFS).try_exists().map_err(failed)?
+            || (matches!(self.legacy, legacy::State::Mixed(_)) && self.legacy.has_database());
+        if self.all()?.len() + usize::from(private) >= MAX_DATABASES {
+            return Err(StoreError::Full);
+        }
+        Ok(())
+    }
+}
+
 impl DatabaseBackend for Files {
+    fn files(&mut self, create: bool) -> Result<Option<Box<dyn DatabaseStore>>, StoreError> {
+        if let Some(store) = self.legacy_store(true)? {
+            return Ok(Some(store));
+        }
+        let path = self.dir.join(OPFS);
+        if !path.try_exists().map_err(failed)? {
+            if !create {
+                return Ok(None);
+            }
+            self.room()?;
+            self.prepare()?;
+        }
+        let store = FileStore::open(
+            path,
+            LEGACY_FILES,
+            self.cipher.clone(),
+            self.gate.clone(),
+            self.quota,
+        )?;
+        Ok(Some(Box::new(store)))
+    }
+
     fn names(&mut self) -> Result<Vec<String>, StoreError> {
-        Ok(self.all()?.iter().filter_map(|p| self.name_of(p)).collect())
+        self.check_legacy()?;
+        let visible = self.legacy.has_database();
+        Ok(self
+            .all()?
+            .iter()
+            .filter_map(|p| self.name_of(p))
+            .filter(|n| visible || n != LEGACY_FILES)
+            .collect())
     }
 
     fn open(&mut self, name: &str) -> Result<Box<dyn DatabaseStore>, StoreError> {
+        if name == LEGACY_FILES {
+            if let Some(store) = self.legacy_store(false)? {
+                if !self.legacy.has_database() {
+                    self.room()?;
+                }
+                return Ok(store);
+            }
+        }
         self.prepare()?;
         let path = self.path(name);
-        if !path.exists() && self.all()?.len() >= MAX_DATABASES {
-            return Err(StoreError::Full);
+        if !path.exists() {
+            self.room()?;
         }
         let store = FileStore::open(path, name, self.cipher.clone(), self.gate.clone(), self.quota)?;
         Ok(Box::new(store))
     }
 
     fn delete(&mut self, name: &str) -> Result<(), StoreError> {
+        if name == LEGACY_FILES {
+            if let Some(mut store) = self.legacy_store(false)? {
+                if self.legacy.has_database() {
+                    store.commit(vec![StoreChange::DeleteRange(vec![], vec![255])], true)?;
+                }
+                return Ok(());
+            }
+        }
         let gone = lock(&self.gate.gone);
         if *gone {
             return Ok(());
@@ -899,7 +963,7 @@ impl Storage {
         let part = part(&about, root.join(cipher.name(&about)), &parts.all);
         let part = parts.all.entry(about.clone()).or_insert(part);
         let files =
-            Files { dir: part.dir.clone(), about, cipher: cipher.clone(), gate: part.gate.clone(), quota: self.quota };
+            Files { legacy: Default::default(), dir: part.dir.clone(), about, cipher: cipher.clone(), gate: part.gate.clone(), quota: self.quota };
         let open = Databases::with_retry(Box::new(files), &part.retry);
         part.open = Arc::downgrade(&open);
         open
@@ -921,7 +985,7 @@ impl Storage {
         let (dir, gate) = (part.dir.clone(), part.gate.clone());
         let path = dir.join(ITEMS);
         let store = FileStore::open(path, "localStorage", cipher.clone(), gate.clone(), self.quota);
-        let files = Files { dir, about, cipher: cipher.clone(), gate, quota: self.quota };
+        let files = Files { legacy: Default::default(), dir, about, cipher: cipher.clone(), gate, quota: self.quota };
         // One that cannot be read is as if there were none, until the browser ends.
         let area = Area::new(store.ok().map(|store| Box::new(Items { files, store }) as Box<dyn DatabaseStore>));
         part.items = Arc::downgrade(&area);
@@ -938,7 +1002,7 @@ impl Storage {
         let part = parts.all.entry(about.clone()).or_insert(part);
         let (dir, gate) = (part.dir.clone(), part.gate.clone());
         let store = FileStore::open(dir.join(WORKERS), "workers", cipher.clone(), gate.clone(), self.quota).ok()?;
-        let files = Files { dir, about, cipher: cipher.clone(), gate, quota: self.quota };
+        let files = Files { legacy: Default::default(), dir, about, cipher: cipher.clone(), gate, quota: self.quota };
         Some(Box::new(Items { files, store }))
     }
 

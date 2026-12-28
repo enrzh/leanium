@@ -15,7 +15,7 @@ use crate::databases::{next_id, Databases, Detached, Entry, Fail, Handle, Progre
 use crate::idb::key_length;
 use crate::limits::JsLimits;
 use crate::messages::{Mail, Mailbox};
-use crate::own_files::{FileAsk, FileDeed, FileSaid, FILES};
+use crate::own_files::{FileAsk, FileDeed, FileSaid};
 
 /// Goes from the last record to the first one.
 const REVERSE: u32 = 1;
@@ -343,9 +343,6 @@ impl Desk {
         Ok(match ask {
             DatabaseAsk::Open { name, version } => {
                 self.has_place()?;
-                if name == FILES {
-                    return Err(DatabaseFail::Failed("there can be no database with this name".to_owned()));
-                }
                 let database = self.all.database(&name)?;
                 let id = database.request(version, mail);
                 self.requests.push((id, database));
@@ -366,7 +363,7 @@ impl Desk {
                 DatabaseSaid::Nothing
             }
             DatabaseAsk::Names => DatabaseSaid::Names(self.all.list()?),
-            DatabaseAsk::Usage => DatabaseSaid::Usage(self.all.usage(), self.room().total),
+            DatabaseAsk::Usage => DatabaseSaid::Usage(self.all.checked_usage()?, self.room().total),
             DatabaseAsk::Begin { connection, stores, writes } => {
                 self.has_place()?;
                 if self.detached.contains_key(&connection) {
@@ -747,10 +744,12 @@ impl DatabaseDesk {
     }
 
     /// The databases that it keeps open or may open again, with that number; some more than
-    /// once.
-    pub fn databases(&self) -> impl Iterator<Item = (usize, &str)> {
+    /// once. The private file store has no database name.
+    pub fn databases(&self) -> impl Iterator<Item = (usize, Option<&str>)> {
         let desk = &self.desk;
         let open = desk.requests.iter().map(|(_, d)| d).chain(desk.connections.values());
-        open.map(Handle::place).chain(desk.detached.values().map(Detached::place)).chain(desk.transactions.values().map(Transaction::place)).chain(desk.uses_files.then(|| (self.whose(), FILES)))
+        open.map(Handle::place).chain(desk.detached.values().map(Detached::place)).chain(desk.transactions.values().map(Transaction::place))
+            .map(|(owner, name)| (owner, Some(name)))
+            .chain(desk.uses_files.then(|| (self.whose(), None)))
     }
 }

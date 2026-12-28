@@ -455,6 +455,37 @@ fn modules_are_compiled_as_they_arrive() {
 }
 
 #[test]
+fn unfinished_wasm_streams_are_bounded() {
+    let mut p = Page::new();
+    if run(&mut p.0, "typeof WebAssembly") == "undefined" {
+        return;
+    }
+    let out = p.run(
+        r#"
+        var controllers = [];
+        var startWasm = () => {
+            const body = new ReadableStream({ start(c) {
+                controllers.push(c);
+                c.enqueue(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+            } });
+            const r = new Response(body, {headers: {'Content-Type': 'application/wasm'}});
+            WebAssembly.compileStreaming(r).catch(e => log.push(e.name));
+            return r;
+        };
+        for (let i = 0; i < 17; i++) startWasm();
+    "#,
+    );
+    assert_eq!(if out.is_empty() { p.compiled() } else { out }, "TypeError");
+    let out = p.run("controllers[0].error(new RangeError())");
+    assert_eq!(
+        if out.is_empty() { p.compiled() } else { out },
+        "RangeError"
+    );
+    assert_eq!(p.run("var nextWasm = startWasm()"), "");
+    assert_eq!(run(&mut p.0, "String(nextWasm.bodyUsed)"), "true");
+}
+
+#[test]
 fn not_every_response_is_a_module() {
     let mut p = Page::new();
     if run(&mut p.0, "typeof WebAssembly") == "undefined" {

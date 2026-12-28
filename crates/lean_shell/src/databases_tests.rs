@@ -210,7 +210,7 @@ fn partitions() {
     let dir = Dir::new("partitions");
     let write = |s: &Storage, origin: &str, site: &str, name: &str| {
         let part = part_of(s, origin, site);
-        let mut files = Files { dir: part.0, about: part.1, cipher: s.files.as_ref().unwrap().1.clone(), gate: part.2, quota: 1 << 30 };
+        let mut files = Files { legacy: Default::default(), dir: part.0, about: part.1, cipher: s.files.as_ref().unwrap().1.clone(), gate: part.2, quota: 1 << 30 };
         files.open(name).unwrap().commit(vec![put("k", &[1; 100])], false).unwrap();
         files.names().unwrap().len()
     };
@@ -312,4 +312,65 @@ fn failed_worker_save_survives_the_last_document() {
     );
     drop(next);
     assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn legacy_files_and_indexed_db_remain_reachable() {
+    for (idb, opfs) in [(true, false), (false, true), (true, true)] {
+        let dir = Dir::new("legacy-files");
+        let mut files = Files {
+            legacy: Default::default(),
+            dir: dir.0.clone(),
+            about: "https://a.test\nhttps://a.test".into(),
+            cipher: Arc::new(Cipher::new(Some(&[7; 32])).unwrap()),
+            gate: Gate::new(Arc::default()),
+            quota: 1 << 30,
+        };
+        files.prepare().unwrap();
+        let path = files.path(LEGACY_FILES);
+        let mut old = FileStore::open(
+            path,
+            LEGACY_FILES,
+            files.cipher.clone(),
+            files.gate.clone(),
+            files.quota,
+        )
+        .unwrap();
+        let mut changes = Vec::new();
+        if idb {
+            changes.extend([put("m", &3u64.to_be_bytes()), put("record", &[9; 100])]);
+        }
+        if opfs {
+            changes.extend([put("n", &1u64.to_be_bytes()), put("chunk", &[7; 100])]);
+        }
+        old.commit(changes, true).unwrap();
+        drop(old);
+
+        let expected = if idb { vec![LEGACY_FILES] } else { vec![] };
+        assert_eq!(files.names().unwrap(), expected);
+        let mut public = files.open(LEGACY_FILES).unwrap();
+        assert_eq!(public.get(b"record").unwrap(), idb.then(|| vec![9; 100]));
+        assert_eq!(public.get(b"chunk").unwrap(), None);
+        let mut private = files.files(true).unwrap().unwrap();
+        assert_eq!(private.get(b"record").unwrap(), None);
+        assert_eq!(private.get(b"chunk").unwrap(), opfs.then(|| vec![7; 100]));
+        private.commit(vec![put("chunk", &[8; 100])], true).unwrap();
+        public
+            .commit(vec![put("m", &4u64.to_be_bytes())], true)
+            .unwrap();
+        public
+            .commit(vec![StoreChange::DeleteRange(vec![], vec![255])], true)
+            .unwrap();
+        assert_eq!(private.get(b"chunk").unwrap(), Some(vec![8; 100]));
+        assert_eq!(public.get(b"record").unwrap(), None);
+        drop(public);
+        drop(private);
+        files.delete(LEGACY_FILES).unwrap();
+        files.legacy = Default::default();
+        assert!(files.names().unwrap().is_empty());
+        assert_eq!(
+            files.files(false).unwrap().unwrap().get(b"chunk").unwrap(),
+            Some(vec![8; 100])
+        );
+    }
 }

@@ -17,7 +17,7 @@ use std::sync::{mpsc, Arc, LazyLock};
 use lean_ipc::still::Down;
 use lean_ipc::store::{Note, MAX_QUERY};
 use lean_ipc::wire::{Fault, Reader, Writer};
-use lean_js::{DatabaseAnswer, DatabaseAsk, DatabaseDesk, DatabaseEnd, DatabaseEntry, DatabaseEvent, DatabaseFail, DatabaseLine, DatabaseSaid, Databases, FileAsk, FileDeed, JsLimits, MAX_DESCRIPTION, OWN_FILES};
+use lean_js::{DatabaseAnswer, DatabaseAsk, DatabaseDesk, DatabaseEnd, DatabaseEntry, DatabaseEvent, DatabaseFail, DatabaseLine, DatabaseSaid, Databases, FileAsk, FileDeed, JsLimits, MAX_DESCRIPTION};
 use lean_net::Profile;
 
 use super::keep;
@@ -312,9 +312,11 @@ fn room_for(id: u64, ask: &DatabaseAsk, desks: &Desks, all: &mut Held) -> Result
         }
     }
     let opens = match ask {
-        DatabaseAsk::Open { name, .. } => Some(name.as_str()),
+        DatabaseAsk::Open { name, .. } => Some(Some(name.as_str())),
         // They are in one of their own.
-        DatabaseAsk::File(_) if desks.get(&id).is_some_and(|(desk, _)| !desk.has_files()) => Some(OWN_FILES),
+        DatabaseAsk::File(_) if desks.get(&id).is_some_and(|(desk, _)| !desk.has_files()) => {
+            Some(None)
+        }
         _ => None,
     };
     let record = |ask: &DatabaseAsk| match ask {
@@ -324,7 +326,7 @@ fn room_for(id: u64, ask: &DatabaseAsk, desks: &Desks, all: &mut Held) -> Result
     let more = match ask {
         DatabaseAsk::Many(all) => all.iter().map(record).fold(0, usize::saturating_add),
         _ if opens.is_some() => {
-            let open: HashSet<(usize, &str)> = desks.values().flat_map(|(desk, _)| desk.databases()).collect();
+            let open: HashSet<(usize, Option<&str>)> = desks.values().flat_map(|(desk, _)| desk.databases()).collect();
             let is_open = desks.get(&id).is_some_and(|(desk, _)| open.contains(&(desk.whose(), opens.unwrap_or_default())));
             return if is_open || open.len() < MAX_OPEN { Ok(()) } else { Err(DatabaseFail::TooMany) };
         }

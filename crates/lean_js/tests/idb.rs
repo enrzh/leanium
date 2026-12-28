@@ -1555,7 +1555,10 @@ fn a_desk_counts_what_it_holds() {
     assert!(desk.held() > 400 + 1000);
     desk.ask(DatabaseAsk::Abort(transaction)).unwrap();
     assert_eq!(desk.held(), 0);
-    assert_eq!(desk.databases().map(|(_, name)| name.to_owned()).collect::<Vec<_>>(), ["d"]);
+    assert_eq!(
+        desk.databases().map(|(_, name)| name).collect::<Vec<_>>(),
+        [Some("d")]
+    );
     desk.ask(DatabaseAsk::Detach).unwrap();
     assert_eq!(desk.databases().count(), 1);
     desk.ask(DatabaseAsk::Close(connection)).unwrap();
@@ -1624,7 +1627,19 @@ fn a_page_has_files_of_its_own() {
         const back = await ask(s.get(1));
         same([await back.a.isSameEntry(a), await back.root.isSameEntry(root)], [true, true]);
         same((await indexedDB.databases()).map((d) => d.name), ['h']);
-        same(await rejection(ask(indexedDB.open('\x01files'))) !== 'nothing', true);
+        const name = '\x01files';
+        const first = await open(name, 3, db => db.createObjectStore('data'));
+        const tx = first.transaction('data', 'readwrite');
+        tx.objectStore('data').put('kept', 1);
+        await done(tx);
+        first.close();
+        same((await indexedDB.databases()).map(d => d.name), [name, 'h']);
+        const again = await open(name);
+        same(again.version, 3);
+        same(await ask(again.transaction('data').objectStore('data').get(1)), 'kept');
+        again.close();
+        await drop(name);
+        same((await indexedDB.databases()).map(d => d.name), ['h']);
         same((await navigator.storage.estimate()).usage > 12, true);
         same(await navigator.storage.persist(), false);
         "#,

@@ -23,8 +23,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::databases::{DatabaseStore, Fail, StoreChange, StoreError};
 
-/// The database that they are in. No page can open it.
-pub const FILES: &str = "\u{1}files";
 const CHUNK: u64 = 64 << 10;
 /// Most chunks in memory.
 const MAX_CHUNKS: usize = 64;
