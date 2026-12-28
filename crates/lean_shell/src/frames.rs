@@ -896,7 +896,7 @@ impl Frames {
 
     /// Whether a frame must not be thrown away.
     pub fn is_held(&self) -> bool {
-        self.list.iter().any(|f| f.status.held)
+        self.list.iter().any(|f| f.mail.as_ref().is_some_and(|mail| mail.status().held))
     }
 
     /// Bytes of all frames of the page, if this is its document.

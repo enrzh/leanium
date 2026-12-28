@@ -241,7 +241,9 @@ pub(super) fn start_program(program: &PageProgram, instance: u32, wanted: impl F
     // Behind its fence it cannot look itself. Script may know it in any case.
     let zone = lean_sys::time_zone();
     let zone: Vec<_> = zone.iter().map(|name| ("TZ", name.as_str())).collect();
+    let starting = program.processes.start();
     let (helper, socket) = Helper::start_with(&path, &args, &zone, Some(errors.as_fd())).map_err(told)?;
+    let helper = starting.register(helper);
     // Else the pipe would not end with the process.
     drop(errors);
     let thread = std::thread::Builder::new().name("page errors".into()).stack_size(64 << 10);
@@ -254,7 +256,7 @@ pub(super) fn start_program(program: &PageProgram, instance: u32, wanted: impl F
 
 struct Process {
     /// Killed when this is dropped, see `bye` for what comes before.
-    helper: Helper,
+    helper: super::processes::Registered,
     port: Port,
     /// How long [`Process::send`] waits for it to read.
     patience: Duration,
@@ -960,7 +962,7 @@ impl Remote<'_> {
                 self.far.print(*sheets, may);
             }
             Up::Far(word) => self.far.from_page(about, word),
-            Up::Rest(reply) => self.rested(reply, post),
+            Up::Rest(reply) => self.rested(about, reply, post),
             Up::Icon(icon) => post.send(PageEvent::Icon(icon.map(|i| i.into_pixels().into()))),
             // The browser takes it if somebody reads the page.
             Up::Access(tree) => post.send(PageEvent::Update(self.passed, Update::Access(Arc::new(tree)))),
@@ -1363,6 +1365,9 @@ pub(super) fn show(
         if let Some(r) = remote.as_mut() {
             r.attend(post);
             r.send_saved(post);
+            if let Err(why) = r.check_rest() {
+                fail(&mut remote, why);
+            }
         }
         let probe = match remote.as_mut().map(Remote::check_page).transpose() {
             Ok(next) => next,
@@ -1466,12 +1471,12 @@ pub(super) fn show(
                         post.send(PageEvent::LinkRect(None));
                     }
                 }
-                // Of a page whose process is gone nothing goes on, and nothing is lost.
-                Request::Part => match remote.as_mut().map(Remote::part) {
-                    Some(Ok(())) => {}
-                    Some(Err(why)) => fail(&mut remote, why),
-                    None => post.send(PageEvent::Parting(None, Vec::new())),
-                },
+                // A failed process cannot authorize discarding the crash page.
+                Request::Part => {
+                    if let Some(Err(why)) = remote.as_mut().map(|r| r.part(number)) {
+                        fail(&mut remote, why);
+                    }
+                }
                 Request::Freeze(force) => match remote.as_ref().map(|r| r.freeze(force)) {
                     Some(Ok(())) => {}
                     Some(Err(why)) => fail(&mut remote, why),

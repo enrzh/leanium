@@ -8,14 +8,14 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
-use lean_ipc::helper::Helper;
+use super::processes::Registered;
 use lean_ipc::{Port, Receiver};
 
 use super::remote::start_program;
 use super::{Mailbox, PageProgram};
 
 /// A process that waits for its first message.
-pub(super) type Begun = (Helper, Port, Receiver);
+pub(super) type Begun = (Registered, Port, Receiver);
 
 /// One that is being started.
 pub(super) struct Ahead {

@@ -189,6 +189,8 @@ pub struct State {
     pub settled: bool,
     /// Something may still change soon.
     pub busy: bool,
+    /// The frame stopped without losing edits, media or pending work.
+    pub frozen: bool,
     /// A text field has the focus.
     pub editing: bool,
     /// The wheel may be for something in it.
@@ -488,7 +490,7 @@ impl State {
     fn write(self, to: &mut Writer) {
         to.u32(self.document);
         to.u32(self.loads);
-        for on in [self.settled, self.busy, self.editing, self.wheel] {
+        for on in [self.settled, self.busy, self.frozen, self.editing, self.wheel] {
             to.bool(on);
         }
         for v in [self.scroll.0, self.scroll.1, self.most.0, self.most.1] {
@@ -502,6 +504,7 @@ impl State {
             loads: from.u32()?,
             settled: from.bool()?,
             busy: from.bool()?,
+            frozen: from.bool()?,
             editing: from.bool()?,
             wheel: from.bool()?,
             scroll: (from.f32()?, from.f32()?),
@@ -772,3 +775,11 @@ impl Word {
 
 // Pasted text is the longest input.
 const _: () = assert!(Act::MAX <= Tell::MAX && MAX_PASTE < Tell::MAX);
+
+#[test]
+fn frozen_frame_state_round_trips() {
+    let state = State { frozen: true, wheel: true, ..State::default() };
+    let mut out = Writer::default();
+    state.write(&mut out);
+    assert_eq!(State::read(&mut Reader::new(&out.finish())).unwrap(), state);
+}

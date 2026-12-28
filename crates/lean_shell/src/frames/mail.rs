@@ -186,6 +186,8 @@ pub(crate) struct Status {
     pub editing: bool,
     /// It must not be thrown away.
     pub held: bool,
+    /// The frame has stopped running scripts.
+    pub frozen: bool,
 }
 
 /// What a frame looks like: the commands that paint a part of its document. The
@@ -406,6 +408,13 @@ impl Mailbox {
         if self.lock().places != places {
             self.tell(|s| s.places = places);
         }
+    }
+
+    /// The browser checks stand-ins in their own processes. A live local
+    /// document must have acknowledged the stop and have no work in transit.
+    pub fn may_discard(&self) -> bool {
+        let s = self.lock();
+        s.ended || s.far.is_some() || (!s.status.busy && !s.status.held && (s.document == 0 || s.status.frozen))
     }
 
     /// How the frame is right now.

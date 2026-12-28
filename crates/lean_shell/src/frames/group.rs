@@ -370,6 +370,13 @@ impl Group {
         drop(gone);
     }
 
+    /// Includes nested documents even if their parent has already stopped
+    /// reading frame updates.
+    pub fn may_discard(&self) -> bool {
+        let tree = self.lock();
+        tree.away.is_none() && tree.members.values().all(|m| m.wishes.is_empty() && m.mail.as_ref().is_none_or(|mail| mail.may_discard()))
+    }
+
     /// Frames with a document, and what they take in bytes.
     pub fn weight(&self) -> (usize, usize) {
         let tree = self.lock();
@@ -572,6 +579,28 @@ mod tests {
 
     fn letter(from: u32, target: &str) -> Letter {
         Letter { from, origin: String::new(), target: target.into(), port: None, text: "1".into() }
+    }
+
+    #[test]
+    fn nested_frames_must_agree_to_discard() {
+        use crate::frames::mail::Status;
+
+        let g = Group::default();
+        let outer = g.add(TOP, "");
+        let inner = g.add(outer, "");
+        let mail = Arc::new(Mailbox::new(Arc::default(), TOP));
+        g.set_mail(inner, mail.clone());
+        mail.set_document(1);
+        assert!(!g.may_discard());
+        let stopped = Status { frozen: true, ..Status::default() };
+        mail.set_status(Status { held: true, ..stopped });
+        assert!(!g.may_discard());
+        mail.set_status(stopped);
+        assert!(g.may_discard());
+        mail.set_status(Status::default());
+        assert!(!g.may_discard());
+        mail.set_far(Some(2));
+        assert!(g.may_discard(), "the browser checks that process separately");
     }
 
     #[test]

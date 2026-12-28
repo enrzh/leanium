@@ -16,8 +16,10 @@ use super::*;
 pub(super) struct Rest {
     /// The tab is in front.
     visible: bool,
-    /// Questions what would be lost that are not answered.
-    asked: u32,
+    /// Only the latest request for this spell in the background counts.
+    asked: Option<u64>,
+    waiting: Option<u64>,
+    frozen: bool,
     /// The figures may be others than those that were sent last, and since when.
     report: bool,
     reported: Option<Instant>,
@@ -26,7 +28,7 @@ pub(super) struct Rest {
 
 impl Rest {
     pub(super) fn new(visible: bool) -> Rest {
-        Rest { visible, asked: 0, report: true, reported: None, acted: Instant::now() }
+        Rest { visible, asked: None, waiting: None, frozen: false, report: true, reported: None, acted: Instant::now() }
     }
 
     /// The process may hold more or less than before.
@@ -53,6 +55,9 @@ impl Remote<'_> {
         if std::mem::replace(&mut self.rest.visible, visible) == visible {
             return;
         }
+        self.rest.asked = None;
+        self.rest.waiting = None;
+        self.rest.frozen = false;
         if visible {
             // There are no rows. The window asks for them once it looks.
             // The page process sends the layout again, with what does not scroll.
@@ -85,9 +90,29 @@ impl Remote<'_> {
     }
 
     /// Asks what would be lost.
-    pub(super) fn part(&mut self) -> Result<(), String> {
-        self.process.send(0, Down::Rest(Order::Part))?;
-        self.rest.asked = self.rest.asked.saturating_add(1);
+    pub(super) fn part(&mut self, number: u64) -> Result<(), String> {
+        if self.rest.visible {
+            return Ok(());
+        }
+        self.rest.asked = None;
+        self.rest.waiting = Some(number);
+        if !self.far.may_discard() && !self.rest.frozen {
+            self.freeze(true)?;
+        }
+        self.check_rest()
+    }
+
+    /// The frame processes may answer after the page. Ask for the fields
+    /// only once they agree, and check again when the fields arrive.
+    pub(super) fn check_rest(&mut self) -> Result<(), String> {
+        if self.rest.frozen {
+            self.far.rest();
+        }
+        if let Some(number) = self.rest.waiting.filter(|_| self.far.may_discard()) {
+            self.process.send(number, Down::Rest(Order::Part))?;
+            self.rest.waiting = None;
+            self.rest.asked = Some(number);
+        }
         Ok(())
     }
 
@@ -103,24 +128,25 @@ impl Remote<'_> {
     }
 
     /// Takes in what the page process says to these.
-    pub(super) fn rested(&mut self, reply: Reply, post: &Post) {
+    pub(super) fn rested(&mut self, number: u64, reply: Reply, post: &Post) {
         self.rest.reported = None;
         match reply {
             Reply::Frozen(frozen) => {
                 // A page that is seen does not stop, whatever its process says.
                 if !self.rest.visible {
-                    if frozen {
-                        self.far.in_view = false;
-                        self.far.rest();
-                    }
+                    self.rest.frozen = frozen;
                     post.send(PageEvent::Frozen(frozen));
                 }
             }
             // An answer to nothing is none: the tab would be dropped for it.
             Reply::Parting { hold, fields } => {
-                let Some(left) = self.rest.asked.checked_sub(1) else { return };
-                self.rest.asked = left;
-                post.send(PageEvent::Parting(hold.map(Hold::from), fields.into_iter().map(FormValue::from).collect()));
+                if self.rest.asked != Some(number) {
+                    return;
+                }
+                self.rest.asked = None;
+                if !self.rest.visible && self.far.may_discard() {
+                    post.send(PageEvent::Parting(number, hold.map(Hold::from), fields.into_iter().map(FormValue::from).collect()));
+                }
             }
         }
     }

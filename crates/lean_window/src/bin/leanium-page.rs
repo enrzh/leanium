@@ -616,12 +616,12 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
                 // It is done only now.
                 page.answered = None;
             }
-            Some((_, Down::Rest(order))) => {
+            Some((number, Down::Rest(order))) => {
                 if let Order::Relieve { critical } = order {
                     page.brush.let_go(critical);
                 }
                 if let Some(reply) = page.resting.hear(&mut page.session, order) {
-                    send(port, 0, Up::Rest(reply))?;
+                    send(port, number, Up::Rest(reply))?;
                 }
                 // Its figures are looked at after this.
                 page.answered = None;

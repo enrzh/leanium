@@ -1031,6 +1031,9 @@ impl Far {
             }
             Word::Visible(on) => {
                 frame.visible = *on;
+                if *on {
+                    frame.state.frozen = false;
+                }
                 frame.forget();
             }
             Word::Covered(on) => frame.covered = *on,

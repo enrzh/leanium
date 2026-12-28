@@ -108,8 +108,6 @@ struct Resident {
     id: u64,
     /// Its tabs as they were seen last.
     saved: SavedWindow,
-    /// Bytes that its pages hold in processes of their own.
-    outside: usize,
     /// It is there. Those that go when all of it ends are still in the list.
     open: bool,
 }
@@ -238,6 +236,7 @@ impl Kept {
 
 /// See the module.
 pub struct House {
+    pub(super) budget: Rc<RefCell<super::budget::Budget>>,
     pub(super) shared: Arc<Shared>,
     options: Options,
     waker: Waker,
@@ -322,7 +321,8 @@ impl House {
         let mut session = SessionOptions { freeze_after: options.freeze_after, script_cookies: Some(cookies), ..SessionOptions::default() };
         session.load.load_images = options.load_images;
         session.load.scripts.console = options.console;
-        let page_program = PageProgram { path: options.page_program.clone(), languages: client.languages().to_vec(), webgl: options.webgl };
+        let processes = home.as_ref().map(|h| h.shared.page_program.processes.clone()).unwrap_or_default();
+        let page_program = PageProgram { processes, path: options.page_program.clone(), languages: client.languages().to_vec(), webgl: options.webgl };
         let shared = Shared {
             client: Arc::new(client),
             extensions,
@@ -350,7 +350,9 @@ impl House {
             None => Filters::of(shared.client.profile()).start(&shared.client, &waker),
         }
         let downloads = Downloads::new(options.downloads.clone(), shared.client.clone(), shared.session.clone(), options.file_opener.clone(), waker.clone());
+        let budget = home.as_ref().map(|h| h.budget.clone()).unwrap_or_else(|| Rc::new(RefCell::new(super::budget::Budget::new(&options))));
         Rc::new(House {
+            budget,
             shared: Arc::new(shared),
             options,
             waker,
@@ -461,7 +463,6 @@ impl House {
             select: None,
             id: kept.last_id,
             saved: SavedWindow::default(),
-            outside: 0,
             open: true,
         });
         kept.last_id
@@ -489,14 +490,6 @@ impl House {
             let front = windows.remove(at);
             windows.push(front);
         }
-    }
-
-    /// Notes what the pages of a window hold outside of this process, and says how much that is
-    /// for all windows.
-    pub(super) fn outside(&self, window: u64, bytes: usize) -> usize {
-        let windows = &mut self.kept.borrow_mut().windows;
-        windows.iter_mut().filter(|w| w.id == window).for_each(|w| w.outside = bytes);
-        windows.iter().filter(|w| w.open).fold(0, |sum, w| sum.saturating_add(w.outside))
     }
 
     /// Whether what a window has is of use once that is closed: the program goes on.

@@ -138,6 +138,7 @@ fn a_worker_answers_for_pages_in_other_processes() {
     let mut t = Bench::served();
     t.run("fetch('/made', { method: 'POST', body: 'words' }).then(async (r) => await r.text() + ' ' + r.headers.get('x-from'))", "made of words worker");
     assert_eq!(t.times("/made"), 0);
+    t.until("the page and its service worker", |t| t.b.page_processes().0 == 2);
     // Out of the cache, which the page sees as well.
     let before = t.times("/kept");
     t.run("fetch('/kept').then((r) => r.text())", "kept");

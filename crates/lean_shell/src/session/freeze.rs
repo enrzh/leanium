@@ -155,18 +155,19 @@ impl PageSession<'_> {
     /// Why the page must stay as it is, if there is a reason.
     pub fn hold(&mut self) -> Option<Hold> {
         let connected = matches!(&self.engine, Engine::Live(l) if l.is_connected());
-        if self.is_fetching() || connected {
+        if self.is_fetching() || connected || self.pending(std::time::Duration::ZERO).locks > 0 {
             return Some(Hold::Fetching);
         }
         if self.updates.iter().any(|u| matches!(u, Update::Navigate { .. } | Update::Reload(_))) {
             return Some(Hold::Leaving);
         }
+        // Frames answer asynchronously, even after the parent has packed.
+        if self.services.borrow().frames.is_held() {
+            return Some(Hold::Edited);
+        }
         if self.frost.packed.is_some() {
             // What was typed or plays would have kept it from that.
             return None;
-        }
-        if self.services.borrow().frames.is_held() {
-            return Some(Hold::Edited);
         }
         // Its fields would not show what is put back into them.
         if self.paper_touched() || self.input.is_choosing() || !self.services.borrow().files.is_empty() {
@@ -205,6 +206,18 @@ impl PageSession<'_> {
         }
     }
 
+    /// Stop a hidden page before collecting its fields. A frame on another
+    /// thread can still be processing the stop, so check the whole group.
+    pub fn discard_hold(&mut self) -> Option<Hold> {
+        if self.visible {
+            return Some(Hold::Leaving);
+        }
+        self.freeze();
+        self.hold().or_else(|| {
+            (!self.frozen || !self.services.borrow().frames.seat.group.may_discard()).then_some(Hold::Fetching)
+        })
+    }
+
     /// Stops timers and the network until the page is shown again, and gives
     /// back the memory that is not needed for that. If there is a reason not
     /// to, the time until the next attempt starts again.
@@ -219,6 +232,11 @@ impl PageSession<'_> {
         self.services.borrow().frames.freeze();
         self.view.borrow().images.canvases.borrow_mut().trim();
         if let Engine::Live(l) = &mut self.engine {
+            // Guests share this thread. Once the parent stops there is no
+            // next turn to deliver their visibility and freeze orders.
+            if self.services.borrow().frames.has_guests() {
+                l.step_guests(std::time::Instant::now());
+            }
             l.set_activity(lean_js::Activity::Frozen);
         }
         self.frozen = true;

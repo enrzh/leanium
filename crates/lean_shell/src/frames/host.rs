@@ -291,6 +291,7 @@ impl FarPage {
             loads: s.loads,
             settled: s.settled,
             busy: s.busy,
+            frozen: s.frozen && self.group.may_discard(),
             editing: s.editing,
             wheel: s.wheel || !s.laid,
             scroll: s.scroll,

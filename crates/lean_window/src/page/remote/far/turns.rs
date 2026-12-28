@@ -241,6 +241,16 @@ impl Far {
         }
     }
 
+    /// Every live frame must have finished stopping. A late reply from the
+    /// page alone cannot release an edited, playing or posted frame.
+    pub(in crate::page::remote) fn may_discard(&self) -> bool {
+        self.is_quiet() && self.frames.values().all(|f| self.can_end(f))
+    }
+
+    fn can_end(&self, f: &Frame) -> bool {
+        !f.state.busy && (f.site.is_none() || (f.open && !f.visible && f.state.frozen)) && self.own_loss(f).is_none()
+    }
+
     /// The page has stopped, and nobody looks at it. Ends each process with nothing to lose
     /// whose frames the user will see again, which has them fetched: one that is nowhere on
     /// the page is there for its script. So may be one that has had letters with others.
@@ -249,7 +259,7 @@ impl Far {
             return;
         }
         let is_box = |number: u32| self.whole(number).is_some_and(|w| w.bounds()[2] > 1.0 && w.bounds()[3] > 1.0);
-        let may = |number: u32| is_box(number) && self.loss(number).is_none() && !self.frames.iter().any(|(n, f)| f.wrote && self.is_within(*n, number));
+        let may = |number: u32| is_box(number) && self.frames.iter().all(|(n, f)| !self.is_within(*n, number) || (!f.wrote && self.can_end(f)));
         let ends = |site: &Site| {
             let mut own = self.frames.iter().filter(|(_, f)| f.site == Some(site.number)).peekable();
             own.peek().is_some() && own.all(|(n, f)| f.open && may(*n))
@@ -266,14 +276,14 @@ impl Far {
 
     /// What of a frame, or of one in it, would be lost with the process.
     fn loss(&self, number: u32) -> Option<Loss> {
-        let now = Instant::now();
-        let of = |f: &Frame| {
-            let site = self.site(f.site);
-            let posted = || site.is_some_and(|s| f.open && s.documents.has_posted(f.room)) || f.landed.as_ref().is_some_and(|l| l.posted);
-            let heard = || site.and_then(|s| s.process.as_ref()).is_some_and(|p| p.heard.is_recent(now));
-            (f.touched.is_some() || posted() || heard()).then_some(f.touched)
-        };
-        self.frames.iter().filter(|(n, _)| self.is_within(**n, number)).filter_map(|(_, f)| of(f)).max()
+        self.frames.iter().filter(|(n, _)| self.is_within(**n, number)).filter_map(|(_, f)| self.own_loss(f)).max()
+    }
+
+    fn own_loss(&self, f: &Frame) -> Option<Loss> {
+        let site = self.site(f.site);
+        let posted = || site.is_some_and(|s| f.open && s.documents.has_posted(f.room)) || f.landed.as_ref().is_some_and(|l| l.posted);
+        let heard = || site.and_then(|s| s.process.as_ref()).is_some_and(|p| p.heard.is_recent(Instant::now()));
+        (f.touched.is_some() || posted() || heard()).then_some(f.touched)
     }
 
     /// The process that is farthest from the view, of those of whose frames all `may` go and

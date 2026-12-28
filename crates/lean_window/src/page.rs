@@ -57,6 +57,7 @@ use crate::trouble::{self, Failed, Trouble};
 mod ahead;
 mod flows;
 mod help;
+mod processes;
 mod remote;
 mod service;
 mod sockets;
@@ -151,6 +152,7 @@ impl Shared {
 /// The program for pages in processes of their own, and what all of them are told.
 #[derive(Clone, Debug, Default)]
 pub struct PageProgram {
+    pub(crate) processes: processes::Processes,
     /// Where it is, if not next to this one.
     pub path: Option<std::path::PathBuf>,
     /// The languages that requests name, for `navigator.languages`. The browser makes the
@@ -227,9 +229,9 @@ pub enum PageEvent {
     Memory(PageMemory),
     /// The page was frozen, or there was a reason not to when it was asked to.
     Frozen(bool),
-    /// Answer to [`PageHandle::part`]: what keeps the page from being dropped,
+    /// Request number of [`PageHandle::part`], what keeps the page from being dropped,
     /// and what the user has entered.
-    Parting(Option<Hold>, Vec<FormValue>),
+    Parting(u64, Option<Hold>, Vec<FormValue>),
 }
 
 /// A part of a page that is painted at another scale, for a page in a process of its own.
@@ -423,9 +425,9 @@ impl PageHandle {
         self.request(Request::Crash);
     }
 
-    /// Asks what would be lost if the page were dropped.
-    pub fn part(&self) {
-        self.request(Request::Part);
+    /// Asks what would be lost if the page were dropped and returns the request number.
+    pub fn part(&self) -> u64 {
+        self.request(Request::Part)
     }
 
     /// Asks a hidden page to stop and to keep only what it cannot make again.
@@ -1116,9 +1118,13 @@ impl Worker<'_, '_> {
                 self.report_now();
             }
             Request::Part => {
-                let hold = self.session.hold();
+                let frozen = self.session.is_frozen();
+                let hold = self.session.discard_hold();
+                if !frozen && self.session.is_frozen() {
+                    self.froze();
+                }
                 let forms = self.session.form_values();
-                self.post.send(PageEvent::Parting(hold, forms));
+                self.post.send(PageEvent::Parting(number, hold, forms));
             }
             Request::FindLink(text) => {
                 self.session.refresh();

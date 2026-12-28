@@ -514,6 +514,7 @@ impl Birth {
             rolled: None,
             weighed: false,
             held: false,
+            posted: target.to.post.is_some(),
             seat,
             frame_at: Instant::now(),
         };
@@ -623,6 +624,7 @@ struct Page {
     rolled: Option<(Instant, bool)>,
     weighed: bool,
     held: bool,
+    posted: bool,
     seat: Seat,
     /// When the next picture is due.
     frame_at: Instant,
@@ -765,7 +767,8 @@ impl Page {
             wheel: listens.blocking_wheel,
             laid: self.session.is_laid(),
             editing: listens.editing,
-            held: self.held,
+            held: self.posted || (self.held && !self.session.is_frozen()),
+            frozen: self.session.is_frozen(),
             ..self.status
         };
         self.mail.set_status(self.status);
@@ -808,7 +811,10 @@ impl Page {
                 }
                 self.session.command(Command::Visible(on), now);
             }
-            Order::Freeze => self.session.command(Command::Freeze, now),
+            Order::Freeze => {
+                self.session.command(Command::Freeze, now);
+                self.held = !self.session.is_frozen();
+            }
             Order::Relieve(pressure) => {
                 crate::relieve(pressure, None, Some(&mut self.session));
             }

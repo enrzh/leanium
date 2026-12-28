@@ -1385,3 +1385,73 @@ fn a_frame_that_is_needed_keeps_its_process() {
     t.eval("document.querySelector('iframe').remove(); 0");
     t.colored((250, 150), 0xff_0000);
 }
+
+#[test]
+fn a_frame_can_veto_discard_of_the_whole_tab() {
+    let mut t = Bench::open(INPUT);
+    assert_eq!(t.b.page_processes().0, 2);
+    t.click(20.0, 70.0);
+    t.titled("click 20,20");
+    t.key("a");
+    t.titled("typed a");
+    let at = t.eval("location.href");
+    t.b.open_tab(&at, false, Instant::now());
+    t.titled("-");
+    t.b.retire(TabState::Frozen);
+    t.steps();
+    t.b.retire(TabState::Discarded);
+    t.steps();
+    assert_ne!(t.b.tab_memory()[0].state, TabState::Discarded);
+    t.b.select_tab(0, Instant::now());
+    t.click(50.0, 70.0);
+    t.titled("click 50,20");
+    t.key("b");
+    t.titled("typed ab");
+}
+
+#[test]
+fn a_posted_frame_is_not_replayed_by_discard() {
+    const PAGES: Pages = &[
+        ("/", "", "<body><iframe name=f></iframe><form id=form action='FAR/post' method=post target=f></form><script>form.submit()</script>"),
+        ("/post", "", "<body style='background:red'>"),
+        ("/other", "", "<title>other</title>"),
+    ];
+    let mut t = Bench::open(PAGES);
+    t.colored((100, 100), 0xff_0000);
+    let at = t.eval("location.href");
+    t.b.open_tab(&format!("{at}other"), false, Instant::now());
+    t.titled("other");
+    t.b.retire(TabState::Discarded);
+    t.steps();
+    assert_ne!(t.b.tab_memory()[0].state, TabState::Discarded);
+    t.b.select_tab(0, Instant::now());
+    t.colored((100, 100), 0xff_0000);
+    assert_eq!(t.sent.lock().unwrap().iter().filter(|s| s.0 == "/post").count(), 1);
+}
+
+#[test]
+fn playing_audio_keeps_a_far_frame_but_an_idle_frame_can_go() {
+    const PAGES: Pages = &[
+        ("/", "", "<body><iframe id=f src='FAR/sound'></iframe><script>onmessage=e=>document.title=e.data</script>"),
+        ("/sound", "", "<body style='background:red'><audio></audio><script>
+            const a = document.querySelector('audio');
+            Object.defineProperty(a, 'paused', {value:false, configurable:true});
+            onmessage = () => { delete a.paused; parent.postMessage('idle', '*') }</script>"),
+        ("/other", "", "<title>other</title>"),
+    ];
+    let mut t = Bench::open(PAGES);
+    t.colored((100, 100), 0xff_0000);
+    let at = t.eval("location.href");
+    t.b.open_tab(&format!("{at}other"), false, Instant::now());
+    t.titled("other");
+    t.b.retire(TabState::Discarded);
+    t.steps();
+    assert_ne!(t.b.tab_memory()[0].state, TabState::Discarded);
+    assert_eq!(t.b.page_processes().0, 3);
+    t.b.select_tab(0, Instant::now());
+    t.eval("f.contentWindow.postMessage('stop','*'); 0");
+    t.titled("idle");
+    t.b.select_tab(1, Instant::now());
+    t.b.retire(TabState::Discarded);
+    t.until("the page and frame have ended", |t| t.b.tab_memory()[0].state == TabState::Discarded && t.b.page_processes().0 == 1);
+}
