@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'">
+  <title>Leanium | Browser-Engine in Rust</title>
+  <meta name="description" content="Leanium ist eine eigenständige Browser-Engine in Rust. Sie nutzt V8 für JavaScript und dient als Grundlage für eigene Browser.">
+  <link rel="canonical" href="https://enrzh.github.io/leanium/de/">
+  <link rel="alternate" hreflang="en" href="https://enrzh.github.io/leanium/">
+  <link rel="alternate" hreflang="de" href="https://enrzh.github.io/leanium/de/">
+  <link rel="alternate" hreflang="x-default" href="https://enrzh.github.io/leanium/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Leanium | Browser-Engine in Rust">
+  <meta property="og:description" content="Leanium ist eine eigenständige Browser-Engine in Rust. Sie nutzt V8 für JavaScript und dient als Grundlage für eigene Browser.">
+  <meta property="og:url" content="https://enrzh.github.io/leanium/de/">
+  
+  
+  <link rel="stylesheet" href="../site.css">
+</head>
+<body>
+<header class="shell header">
+  <a href="https://aiity.de">aiity.de</a>
+  <a href="../" lang="en" hreflang="en">English</a>
+</header>
+<main id="main">
+  
+  
+  <h1>Leanium</h1>
+  <p class="lede">Leanium ist eine eigenständige Browser-Engine in Rust. Sie nutzt V8 für JavaScript und dient als Grundlage für eigene Browser.</p>
+  <p>Version 0.0.1 ist eine frühe Version nur für macOS. Eine fertige Schnittstelle zum Einbetten fehlt noch. Leanium eignet sich weder für den Alltag noch für Seiten mit sensiblen Daten.</p>
+  <p class="links"><a href="https://github.com/enrzh/leanium">Quelltext</a>
+  <a href="https://github.com/enrzh/leanium/blob/1e565b02/ARCHITECTURE.md">Architektur</a>
+  <a href="https://github.com/enrzh/leanium/blob/1e565b02/MILESTONES.md">Entwicklungsstand</a></p>
+  <h2>Unter macOS bauen</h2>
+  <pre><code>git clone https://github.com/enrzh/leanium.git
+cd leanium
+cargo build --release -p lean_shell -p lean_window -p lean_decode</code></pre>
+  <p>Beim ersten Build lädt Cargo V8 herunter.</p>
+  <p>Lizenz nach Wahl: MIT oder Apache-2.0.</p>
+  <section>
+  <h2>Speicherspitzen am 28.12.2026</h2>
+  <p>Mac mit Apple Silicon, jeweils eine Seite, fünf Läufe. Der Vergleich ist nur bedingt fair. Leanium lief ohne Fenster, bei Chrome 158 wurden alle Prozesse zusammengezählt.</p>
+  <table>
+    <thead><tr><th>Seite</th><th>Leanium</th><th>Chrome 158</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Wikipedia mit Skripten</th><td>21,7&nbsp;MB</td><td>398&nbsp;MB</td></tr>
+      <tr><th scope="row">Hacker News</th><td>10,9&nbsp;MB</td><td>323&nbsp;MB</td></tr>
+    </tbody>
+  </table>
+  <p>Leanium lud 47 gespeicherte Kopien echter Webseiten ohne Absturz. In 22 ausgewählten Bereichen der Web Platform Tests bestand Leanium 230.766 von 242.742 Teilprüfungen (95,1 %). Nicht ausführbare Tests zählen nicht mit. Das Ergebnis gilt nur für diese Auswahl.</p>
+</section>
+</main>
+<footer class="shell footer">
+  <a href="https://aiity.de">aiity.de</a>
+  <a href="https://aiity.de/impressum">Impressum</a>
+  <a href="https://aiity.de/datenschutz">Datenschutz</a>
+</footer>
+</body>
+</html>
