@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use lean_net::{Challenge, OwnAnswer, Profile};
+use lean_net::{Challenge, OwnAnswer, Profile, ProfileMode};
 use lean_shell::blocker::Sight;
 use lean_shell::session::World;
 use lean_update::package;
@@ -86,6 +86,9 @@ fn random_id() -> Option<String> {
 
 /// Deletes a folder that this has made, and nothing else.
 fn remove_copy(profile: &Profile, dir: &Path) {
+    if profile.mode() != ProfileMode::ReadWrite {
+        return;
+    }
     let ours = profile.path().and_then(|p| p.join(COPIES).canonicalize().ok());
     if ours.is_some_and(|ours| dir.parent() == Some(&ours)) {
         let _ = std::fs::remove_dir_all(dir);
@@ -216,9 +219,9 @@ impl Extensions {
         let all = self.in_use(private).into_iter().filter(|e| e.is_at(url, place));
         let of = |e: Arc<Extension>| {
             let added = self.lock().added.get(&(e.id.clone(), private)).cloned().unwrap_or_default();
-            (e.manifest.name.clone(), e.for_page(url, private, place, &added))
+            (e.manifest.name.clone(), move |room| e.for_page(url, private, place, &added, room))
         };
-        let (text, left_out) = joined(all.map(of).collect());
+        let (text, left_out) = joined(all.map(of));
         for name in left_out {
             eprintln!("leanium: the scripts of the extension {name} are too long for a page");
         }
@@ -227,7 +230,13 @@ impl Extensions {
 
     /// An extension has these scripts for pages from now on, besides those of its manifest.
     pub fn set_added(&self, id: &str, private: bool, scripts: Vec<ContentScript>) {
-        self.lock().added.insert((id.to_owned(), private), Arc::new(scripts));
+        let mut inner = self.lock();
+        let key = (id.to_owned(), private);
+        if scripts.is_empty() {
+            inner.added.remove(&key);
+        } else if inner.all.iter().any(|e| e.id == id && is_on(e, private)) {
+            inner.added.insert(key, Arc::new(scripts));
+        }
     }
 
     /// A page has asked for something. True if whoever looks at that has to be woken.
@@ -285,10 +294,14 @@ impl Extensions {
 
     // ----- changes -----
 
-    fn save(&self, profile: &Profile) {
+    fn save(inner: &mut Inner, profile: &Profile) -> Result<(), String> {
+        match profile.mode() {
+            ProfileMode::Ephemeral => return Ok(()),
+            ProfileMode::ReadOnly => return Err("The profile is read-only".into()),
+            ProfileMode::ReadWrite => {}
+        }
         let text = |t: &str| Json::Text(t.to_owned());
         let list = |all: &[String]| Json::List(all.iter().map(|t| text(t)).collect());
-        let mut inner = self.lock();
         let lines = inner.all.iter().map(|e| {
             Json::Object(vec![
                 ("id".into(), text(&e.id)),
@@ -302,18 +315,15 @@ impl Extensions {
             ])
         });
         let lines = lines.chain(inner.broken.iter().map(|b| b.0.clone())).collect();
-        let saved = (|| {
-            if inner.unreadable {
-                profile.set_aside_own(LIST)?;
-                inner.unreadable = false;
-            }
-            profile.write_own(LIST, Json::List(lines).write().as_bytes())
-        })();
-        drop(inner);
-        if let Err(why) = saved {
-            eprintln!("leanium: could not save the list of extensions: {why}");
+        let bytes = Json::List(lines).write();
+        if bytes.len() > MAX_LIST {
+            return Err("The extension list is too large".into());
         }
-        self.changed();
+        if inner.unreadable {
+            profile.set_aside_own(LIST).map_err(|e| e.to_string())?;
+            inner.unreadable = false;
+        }
+        profile.write_own_through(LIST, bytes.as_bytes()).map_err(|e| e.to_string())
     }
 
     /// Adds what the user has chosen: a folder, or a file that is unpacked into the profile. It is
@@ -323,11 +333,11 @@ impl Extensions {
     ///
     /// Says to the user why it cannot be used.
     pub fn add(&self, profile: &Profile, path: &Path) -> Result<String, String> {
-        if self.lock().all.len() >= MOST {
-            return Err("There are too many extensions".into());
+        if profile.mode() == ProfileMode::ReadOnly {
+            return Err("The profile is read-only".into());
         }
         let no_id = || "No name could be made for the extension".to_owned();
-        let (dir, mut id, copied) = if path.is_dir() {
+        let (dir, id, copied) = if path.is_dir() {
             (path.to_owned(), None, false)
         } else {
             let length = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
@@ -337,7 +347,7 @@ impl Extensions {
             let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
             let copies = profile.path().ok_or("This window keeps no extensions")?.join(COPIES);
             let dir: PathBuf = copies.join(random_id().ok_or_else(no_id)?);
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(&copies).and_then(|_| std::fs::create_dir(&dir)).map_err(|e| e.to_string())?;
             let dir = dir.canonicalize().map_err(|e| e.to_string())?;
             match package::unpack(&bytes, &dir) {
                 Ok(id) => (dir, id, true),
@@ -347,25 +357,26 @@ impl Extensions {
                 }
             }
         };
-        let read = |id: String| Extension::read(id, &dir, &self.languages);
-        let added = read(String::new()).and_then(|e| {
-            // The key in the manifest names it, as elsewhere.
-            id = id.take().or_else(|| key_of(&e.manifest).map(|k| package::id_of_key(&k)));
-            let id = id.take().or_else(random_id).filter(|id| is_id(id)).ok_or_else(no_id)?;
-            Ok(Extension { id, copied, ..e })
-        });
-        let e = added.inspect_err(|_| if copied { remove_copy(profile, &dir) }).map_err(|why| format!("Not added: {why}"))?;
-        let name = e.manifest.name.clone();
-        let old = {
+        let install = || {
+            // Only unpack can establish a publisher ID. A manifest key is public.
+            let id = id.or_else(random_id).filter(|id| is_id(id)).ok_or_else(no_id)?;
+            let mut e = Extension::read(id, &dir, &self.languages)?;
             let mut inner = self.lock();
-            let same = |o: &Arc<Extension>| o.id == e.id || o.dir == e.dir;
-            let old: Vec<_> = inner.all.iter().filter(|o| same(o)).cloned().collect();
-            inner.all.retain(|o| !same(o));
+            if inner.all.len() + inner.broken.len() >= MOST {
+                return Err("There are too many extensions".into());
+            }
+            if inner.all.iter().any(|o| o.id == e.id || o.dir == e.dir)
+                || inner.broken.iter().any(|b| b.0.get("id").and_then(Json::text) == Some(e.id.as_str())) {
+                return Err("This extension is already installed".to_owned());
+            }
+            e.copied = copied;
+            let name = e.manifest.name.clone();
             inner.all.push(Arc::new(e));
-            old
+            Self::save(&mut inner, profile).inspect_err(|_| { inner.all.pop(); })?;
+            Ok(name)
         };
-        old.iter().filter(|o| o.copied && o.dir != dir).for_each(|o| remove_copy(profile, &o.dir));
-        self.save(profile);
+        let name = install().inspect_err(|_| if copied { remove_copy(profile, &dir) }).map_err(|why| format!("Not added: {why}"))?;
+        self.changed();
         Ok(format!("{name} is there, and off. Allow it below to turn it on"))
     }
 
@@ -373,20 +384,32 @@ impl Extensions {
     /// is no such one, else what to say.
     pub fn change(&self, profile: &Profile, what: &str, id: &str, more: &str) -> Option<String> {
         let mut inner = self.lock();
+        let before = inner.all.clone();
         if what == "remove" {
+            let broken_before = inner.broken.clone();
             let gone = inner.all.iter().position(|e| e.id == id).map(|at| inner.all.remove(at));
             let is_it = |b: &(Json, String)| b.0.get("id").and_then(Json::text) == Some(id);
             let broken = inner.broken.iter().any(is_it);
             inner.broken.retain(|b| !is_it(b));
-            drop(inner);
             if gone.is_none() && !broken {
                 return None;
             }
+            if let Err(why) = Self::save(&mut inner, profile) {
+                inner.all = before;
+                inner.broken = broken_before;
+                return Some(format!("Not removed: {why}"));
+            }
+            inner.added.retain(|(x, _), _| x != id);
+            drop(inner);
+            self.changed();
             if let Some(e) = gone.filter(|e| e.copied) {
                 remove_copy(profile, &e.dir);
             }
-            let _ = profile.remove_own(id);
-            self.save(profile);
+            if profile.mode() == ProfileMode::ReadWrite {
+                if let Err(why) = profile.remove_own(id) {
+                    return Some(format!("Extension removed but storage could not be deleted: {why}"));
+                }
+            }
             return Some("Extension removed, with what it had stored".into());
         }
         let e = Arc::make_mut(inner.all.iter_mut().find(|e| e.id == id)?);
@@ -419,17 +442,29 @@ impl Extensions {
             }
             _ => return None,
         };
+        if let Err(why) = Self::save(&mut inner, profile) {
+            inner.all = before;
+            return Some(format!("Not changed: {why}"));
+        }
         drop(inner);
-        self.save(profile);
+        self.changed();
         Some(says)
     }
 
     /// An extension has these rights from now on, besides those of its manifest.
-    pub fn set_granted(&self, profile: &Profile, id: &str, all: &[String]) {
-        if let Some(e) = self.lock().all.iter_mut().find(|e| e.id == id) {
-            Arc::make_mut(e).set_granted(all);
+    pub fn set_granted(&self, profile: &Profile, id: &str, all: &[String]) -> bool {
+        let mut inner = self.lock();
+        let before = inner.all.clone();
+        let Some(e) = inner.all.iter_mut().find(|e| e.id == id) else { return false };
+        Arc::make_mut(e).set_granted(all);
+        if let Err(why) = Self::save(&mut inner, profile) {
+            inner.all = before;
+            eprintln!("leanium: could not save rights: {why}");
+            return false;
         }
-        self.save(profile);
+        drop(inner);
+        self.changed();
+        true
     }
 
     /// What an extension has stored: nothing that can be read if there is something else.
@@ -482,30 +517,6 @@ impl Extensions {
         }
         out
     }
-}
-
-/// The public key in a manifest.
-fn key_of(manifest: &Manifest) -> Option<Vec<u8>> {
-    let text = manifest.whole.get("key")?.text()?;
-    let (mut out, mut bits, mut have) = (Vec::new(), 0u32, 0);
-    for b in text.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'=') {
-        let value = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        bits = bits << 6 | u32::from(value);
-        have += 6;
-        if have >= 8 {
-            have -= 8;
-            out.push((bits >> have) as u8);
-            bits &= (1 << have) - 1;
-        }
-    }
-    (!out.is_empty()).then_some(out)
 }
 
 /// The sites that patterns among these rights mean; `None` is all.
@@ -569,12 +580,65 @@ fn adding_preserves_an_unreadable_extension_list() {
     for suffix in ["old", "old2", "old3"] {
         std::fs::create_dir(dir.join(format!("profile/own-extensions.{suffix}"))).unwrap();
     }
-    extensions.save(&profile);
+    assert!(extensions.add(&profile, &dir).is_err());
+    assert!(extensions.lock().all.is_empty());
     assert_eq!(profile.read_own(LIST, MAX_LIST).unwrap(), b"[broken");
     std::fs::remove_dir(dir.join("profile/own-extensions.old")).unwrap();
     extensions.add(&profile, &dir).unwrap();
     assert_eq!(std::fs::read(dir.join("profile/own-extensions.old")).unwrap(), b"[broken");
     assert_eq!(Extensions::load(&profile, &[]).lock().all.len(), 1);
+    drop(profile);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unsigned_folders_cannot_claim_a_manifest_key() {
+    let dir = std::env::temp_dir().join(format!("leanium-ids-{}", random_id().unwrap()));
+    let profile = Profile::ephemeral();
+    let extensions = Extensions::default();
+    for folder in ["one", "two"] {
+        let path = dir.join(folder);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("manifest.json"), r#"{"manifest_version":3,"name":"Test","version":"1","key":"YWJj"}"#).unwrap();
+        extensions.add(&profile, &path).unwrap();
+    }
+    let inner = extensions.lock();
+    assert_eq!(inner.all.len(), 2);
+    assert_ne!(inner.all[0].id, inner.all[1].id);
+    assert!(inner.all.iter().all(|e| e.id != package::id_of_key(b"abc")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn removal_needs_a_writable_list_and_clears_both_script_sets() {
+    let dir = std::env::temp_dir().join(format!("leanium-remove-{}", random_id().unwrap()));
+    let profile = Profile::open(&dir).unwrap();
+    let copy = dir.join(COPIES).join("test");
+    std::fs::create_dir_all(&copy).unwrap();
+    std::fs::write(copy.join("manifest.json"), r#"{"manifest_version":3,"name":"Test","version":"1"}"#).unwrap();
+    let id = random_id().unwrap();
+    let list = format!(r#"[{{"id":"{id}","dir":"{}","copied":true}}]"#, copy.display());
+    profile.write_own(LIST, list.as_bytes()).unwrap();
+    let reader = Profile::open(&dir).unwrap();
+    assert_eq!(reader.mode(), ProfileMode::ReadOnly);
+    let other = Extensions::load(&reader, &[]);
+    assert!(other.add(&reader, &copy).is_err());
+    assert!(other.change(&reader, "remove", &id, "").unwrap().contains("read-only"));
+    assert!(copy.exists() && other.lock().all.len() == 1);
+    drop(reader);
+    let extensions = Extensions::load(&profile, &[]);
+    for private in [true, false] {
+        extensions.lock().added.insert((id.clone(), private), Arc::default());
+    }
+    let file = dir.join("own-extensions");
+    std::fs::rename(&file, dir.join("saved")).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert!(extensions.change(&profile, "remove", &id, "").unwrap().contains("Not removed"));
+    assert!(copy.exists() && extensions.lock().added.len() == 2);
+    std::fs::remove_dir(&file).unwrap();
+    extensions.change(&profile, "remove", &id, "").unwrap();
+    assert!(!copy.exists() && extensions.lock().added.is_empty());
+    assert_eq!(profile.read_own(LIST, MAX_LIST).unwrap(), b"[]");
     drop(profile);
     std::fs::remove_dir_all(dir).unwrap();
 }

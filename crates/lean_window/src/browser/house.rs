@@ -288,7 +288,7 @@ impl House {
             None => Arc::new(Extensions::load(&profile, &options.languages)),
         };
         store.extensions = extensions.clone();
-        let extend = State::new(home.is_some());
+        let extend = State::new(options.private);
         if let Some(on) = store.settings.page_processes.filter(|_| !options.page_processes_given) {
             options.page_processes = on;
         }
@@ -299,7 +299,7 @@ impl House {
         if options.local_only {
             lean_shell::calls_stay_home();
         }
-        let (own, private) = (extensions.clone(), home.is_some());
+        let (own, private) = (extensions.clone(), options.private);
         let (reach, worlds, lends) = (extensions.clone(), extensions.clone(), extensions.clone());
         let (logins, wakes) = (extensions.clone(), waker.clone());
         let client = Client::new(ClientConfig {
@@ -324,6 +324,7 @@ impl House {
         session.load.scripts.console = options.console;
         let page_program = PageProgram { path: options.page_program.clone(), languages: client.languages().to_vec(), webgl: options.webgl };
         let shared = Shared {
+            private,
             client: Arc::new(client),
             extensions,
             threads: Threads::default(),
@@ -709,4 +710,29 @@ impl House {
         *warned = Some(now);
         true
     }
+}
+
+#[test]
+fn private_start_has_no_home_but_still_filters_extensions() {
+    let options = Options { private: true, ..Options::default() };
+    let house = House::build(options, Arc::new(|| {}), None);
+    assert!(house.shared.home.is_none());
+    let extensions = &house.shared.extensions;
+    let profile = house.shared.client.profile();
+    let dir = std::env::temp_dir().join(format!("leanium-private-ext-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let manifest = r#"{"manifest_version":3,"name":"Private","version":"1","content_scripts":[{"matches":["https://a.test/*"],"js":["a.js"]}]}"#;
+    std::fs::write(dir.join("manifest.json"), manifest).unwrap();
+    std::fs::write(dir.join("a.js"), "1").unwrap();
+    extensions.add(profile, &dir).unwrap();
+    let id = extensions.section().split("name=extension-id value=").find_map(|s| {
+        let value = s.split('>').next()?;
+        crate::ext::installed::is_id(value).then(|| value.to_owned())
+    }).unwrap();
+    extensions.change(profile, "allow", &id, "").unwrap();
+    let world = || extensions.world(1, "https://a.test/", house.shared.private);
+    assert!(world().is_none());
+    extensions.change(profile, "private", &id, "").unwrap();
+    assert!(world().is_some());
+    std::fs::remove_dir_all(dir).unwrap();
 }

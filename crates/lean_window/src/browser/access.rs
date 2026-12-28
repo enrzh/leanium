@@ -660,7 +660,7 @@ impl Browser {
             match part {
                 1 => return self.close_tab(tab, now),
                 2 => {
-                    self.mute_tab(tab, now);
+                    self.press_sound(tab, now);
                     return true;
                 }
                 _ => {}

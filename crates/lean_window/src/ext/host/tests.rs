@@ -28,7 +28,7 @@ fn set(e: &Arc<Extension>) -> Set {
     h.set_extensions(vec![e.clone()], now, |_| Some("{}".into()));
     let tab = |id, page, url: &str, active| Tab { id, window: 1, pages: [page, 0], url: url.into(), active, ..Tab::default() };
     h.set_tabs(1, true, vec![tab(5, 50, "https://a.test/x", true), tab(6, 60, "https://b.test/", false)], now);
-    assert!(matches!(&h.take_orders(|_| true)[..], [Order::Start(x, url)] if x == X && url.ends_with("/_background")));
+    assert!(matches!(&h.take_orders(|_| true)[..], [Order::Scripts(_, scripts), Order::Start(x, url)] if scripts.is_empty() && x == X && url.ends_with("/_background")));
     h.begun(X, 99, now);
     let mut s = Set { h, now };
     s.back(r#"{"do":"listen","name":"runtime.onMessage"}"#);
@@ -49,7 +49,7 @@ impl Set {
         self.say(50, "https://a.test/x", words);
     }
     fn sent(&mut self) -> Vec<(PageId, String)> {
-        self.h.take_orders(|_| true).into_iter().filter_map(|o| if let Order::Send(p, t) = o { Some((p, t)) } else { None }).collect()
+        self.h.take_orders(|_| true).into_iter().filter_map(|o| if let Order::Send(p, t) | Order::Inject(p, _, _, t) = o { Some((p, t)) } else { None }).collect()
     }
 }
 
@@ -736,11 +736,107 @@ fn scripts_that_were_added_are_there_the_next_time() {
         let mut h = Host::new(false);
         h.set_extensions(vec![e.clone()], s.now, |_| Some(text.to_owned()));
         let given = h.take_orders(|_| true).into_iter().find_map(|o| if let Order::Scripts(_, all) = o { Some(all) } else { None });
-        (h.states[X].added.iter().map(|a| a.0.clone()).collect::<Vec<_>>(), given.map(|g| (g.len(), g[0].frames)))
+        (h.states[X].added.iter().map(|a| a.0.clone()).collect::<Vec<_>>(), given.map(|g| (g.len(), g.first().is_some_and(|s| s.frames))))
     };
     assert_eq!(begin(&kept, &e), (vec!["one".to_owned()], Some((1, true))));
     // Not for another version, nor without the right, nor if a file is not there any more.
-    assert_eq!(begin(&kept.replace(r#""version":"1""#, r#""version":"0""#), &e), (vec![], None));
-    assert_eq!(begin(&kept, &extension("noright", "")), (vec![], None));
-    assert_eq!(begin(&kept.replace("b.js", "c.js"), &e), (vec![], None));
+    assert_eq!(begin(&kept.replace(r#""version":"1""#, r#""version":"0""#), &e), (vec![], Some((0, false))));
+    assert_eq!(begin(&kept, &extension("noright", "")), (vec![], Some((0, false))));
+    assert_eq!(begin(&kept.replace("b.js", "c.js"), &e), (vec![], Some((0, false))));
+}
+
+#[test]
+fn injection_needs_the_displayed_document() {
+    let e = extension("displayed", ALL);
+    let mut s = set(&e);
+    let tab = s.h.tabs[1].clone();
+    s.h.lend(&e, &tab);
+    s.h.tabs[1].pages = [0, 60];
+    let call = r#"{"do":"call","n":1,"name":"scripting.executeScript","args":[{"target":{"tabId":6},"code":"1"}]}"#;
+    s.back(call);
+    assert!(matches!(&s.sent()[..], [(99, why)] if why.contains("not there yet")));
+    s.h.tabs[1].pages = [60, 61];
+    s.back(call);
+    let orders = s.h.take_orders(|_| true);
+    assert_eq!(orders.len(), 2);
+    for order in orders {
+        let Order::Inject(60, url, n, _) = order else { panic!() };
+        assert_eq!(url, tab.url);
+        s.h.injection_lost(n, 60);
+    }
+    assert!(matches!(&s.sent()[..], [(99, why)] if why.contains("document changed")));
+}
+
+#[test]
+fn repeated_storage_keys_count_once_and_large_reads_fail() {
+    let e = extension("duplicates", ALL);
+    let mut s = set(&e);
+    let area = &mut s.h.states.get_mut(X).unwrap().areas[0];
+    for key in ["a", "b"] {
+        area.insert(key.into(), (Json::Text("x".repeat(MAX_TEXT / 2)), MAX_TEXT / 2 + 3, 1));
+    }
+    let keys = Json::List(vec![text("a"); 1000]);
+    let read = s.h.storage(&e, true, "local", "get", keys.clone(), s.now).unwrap();
+    assert_eq!(read.members().len(), 1);
+    assert_eq!(s.h.storage(&e, true, "local", "getBytesInUse", keys, s.now).unwrap(), Json::Number((MAX_TEXT / 2 + 3) as f64));
+    assert!(s.h.storage(&e, true, "local", "get", Json::Null, s.now).is_err());
+}
+
+#[test]
+fn repeated_files_and_localized_css_share_the_world_limit() {
+    let e = extension("worldlimit", r#","content_scripts":[{"matches":["https://a.test/*"],"js":["b.js","b.js"],"css":["a.css"]}]"#);
+    std::fs::write(e.dir.join("b.js"), "x".repeat(800)).unwrap();
+    std::fs::write(e.dir.join("a.css"), "__MSG_@@extension_id__".repeat(30)).unwrap();
+    let page = |room| e.for_page("https://a.test/", false, super::super::manifest::Place::Page, &[], room);
+    assert!(page(4096).is_some());
+    assert!(page(2500).is_none());
+    std::fs::write(e.dir.join("a.css"), "__MSG_@@extension_id__".repeat(150)).unwrap();
+    assert!(page(4096).is_none());
+}
+
+#[test]
+fn first_post_waits_for_a_sleeping_background() {
+    let mut s = set(&extension("firstpost", ALL));
+    s.back(r#"{"do":"listen","name":"runtime.onConnect"}"#);
+    s.now += IDLE;
+    s.h.tick(s.now);
+    s.sent();
+    s.page(r#"{"do":"connect","port":"1:1"}"#);
+    s.page(r#"{"do":"post","port":"1:1","value":7}"#);
+    assert!(matches!(&s.h.take_orders(|_| true)[..], [Order::Start(..)]));
+    s.h.begun(X, 100, s.now);
+    s.say(100, &format!("https://{X}.extension.invalid/_background"), r#"{"do":"ready"}"#);
+    assert!(matches!(&s.sent()[..], [(100, a), (100, b)] if a.contains("connect") && b.contains("post") && b.contains("\"value\":7")));
+}
+
+#[test]
+fn undeliverable_messages_do_not_fill_pending_replies() {
+    let e = extension("timeout", ALL);
+    let mut s = set(&e);
+    let from = (50, 1.0);
+    assert!(s.h.message(&e, from, text("sender"), None, Json::Text("x".repeat(MAX_TEXT - 1)), s.now).is_err());
+    assert!(s.h.asked.is_empty());
+    s.h.states.get_mut(X).unwrap().back = Back::Asked(s.now);
+    s.h.states.get_mut(X).unwrap().waits = vec![String::new(); MOST];
+    assert!(s.h.message(&e, from, Json::Null, None, Json::Null, s.now).is_err());
+    assert!(s.h.asked.is_empty());
+    let state = s.h.states.get_mut(X).unwrap();
+    state.back = Back::Awake(99, s.now);
+    state.waits.clear();
+    assert!(s.h.message(&e, from, text("sender"), None, Json::Null, s.now).is_ok());
+    s.sent();
+    s.h.tick(s.now + Duration::from_secs(61));
+    assert!(s.h.asked.is_empty());
+    assert!(s.sent().iter().any(|(page, t)| *page == 50 && t.contains("timed out")));
+}
+
+#[test]
+fn own_panes_can_reach_the_window_gesture_check() {
+    for is_beside in [false, true] {
+        let mut s = set(&extension("panerights", r#","optional_permissions":["tabs"]"#));
+        let url = format!("https://{X}.extension.invalid/p.html");
+        s.h.set_panes(1, vec![Pane { window: 1, page: 70, extension: X.into(), url: url.clone(), is_beside }]);
+        s.say(70, &url, r#"{"do":"call","n":1,"name":"permissions.request","args":[{"permissions":["tabs"]}]}"#);
+        assert!(matches!(&s.h.take_orders(|_| true)[..], [Order::Ask { page: 70, .. }]));
+    }
 }

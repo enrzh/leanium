@@ -112,6 +112,8 @@ fn next_id() -> u64 {
 
 /// What all pages share.
 pub struct Shared {
+    /// Also true when the first window itself is private.
+    pub(crate) private: bool,
     /// Network client: connections, cookies, cache.
     pub client: Arc<Client>,
     /// Extensions: those of the ordinary windows, also in private ones.
@@ -625,7 +627,7 @@ fn run(
     arrived.judge().tally().set_page(post.id);
     let asks_as = arrived.judge().asks_as(&PermissionAsk::Notifications);
     arrived.set_notifications(asks_as.map_or(Permission::Denied, |origin| shared.notifications(&origin)));
-    let world = Some(arrived.url().to_owned()).filter(|_| !failed).and_then(|url| shared.extensions.world(post.id, &url, shared.home.is_some()));
+    let world = Some(arrived.url().to_owned()).filter(|_| !failed).and_then(|url| shared.extensions.world(post.id, &url, shared.private));
     let _noted = world.map(|(world, noted)| {
         arrived.set_world(Some(Arc::new(world)));
         noted

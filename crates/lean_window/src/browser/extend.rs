@@ -21,7 +21,7 @@ use crate::ext::commands::Keys;
 use crate::ext::host::{frame_of, top, Host, Item, Order, Tab as Seen, Under};
 use crate::ext::installed::{owner, BACKGROUND, ZONE};
 use crate::ext::json::Json;
-use crate::ext::rules::{list, Rule, MAX_RULES};
+use crate::ext::rules::{list, Rule, MAX_FILTER, MAX_RULES};
 use crate::ext::store::Extensions;
 use crate::page::{Inbox, PageEvent, PageHandle, PageId};
 
@@ -181,12 +181,13 @@ impl Browser {
             return blocker.set_added(Added { owner: id, number, table: None, sites: None });
         };
         let read = move || {
-            let mut all: Vec<Rule> = rules.iter().filter_map(|r| Rule::parse(r).ok()).collect();
+            let mut room = MAX_FILTER;
+            let mut all: Vec<Rule> = rules.iter().take(MAX_RULES).filter_map(|r| Rule::parse_with_budget(r, &mut room).ok()).collect();
             let mut left = 0;
             for file in files {
                 let there = e.file(&file).and_then(|b| Json::parse_with_comments(&String::from_utf8(b).ok()?));
                 for rule in there.as_ref().map(Json::items).unwrap_or_default() {
-                    match Rule::parse(rule) {
+                    match Rule::parse_with_budget(rule, &mut room) {
                         Ok(rule) if all.len() < MAX_RULES => all.push(rule),
                         _ => left += 1,
                     }
@@ -208,12 +209,14 @@ impl Browser {
     pub(super) fn give_rights(&mut self, more: &More, allowed: bool) {
         let now = Instant::now();
         let has = self.shared.extensions.in_use(self.is_private()).into_iter().find(|e| e.id == more.extension);
-        if let Some(e) = has.as_ref().filter(|_| allowed && !self.is_private()) {
+        let granted = has.as_ref().filter(|_| allowed && !self.is_private()).is_some_and(|e| {
             let all: Vec<String> = e.granted.iter().chain(&more.wants).cloned().collect();
-            self.shared.extensions.set_granted(self.home_profile(), &e.id, &all);
+            self.shared.extensions.set_granted(self.home_profile(), &e.id, &all)
+        });
+        if granted {
             self.look_at_list(now);
         }
-        self.house.extend.host.borrow_mut().answered(more.ask, allowed && has.is_some() && !self.is_private());
+        self.house.extend.host.borrow_mut().answered(more.ask, granted);
         (self.waker)();
     }
 
@@ -386,9 +389,18 @@ impl Browser {
                     self.house.extend.host.borrow_mut().answered(ask, false);
                 }
             }
-            Order::Give(id, all) if !self.is_private() => self.shared.extensions.set_granted(self.home_profile(), &id, &all),
+            Order::Give(id, all) if !self.is_private() => {
+                self.shared.extensions.set_granted(self.home_profile(), &id, &all);
+            }
             Order::Give(..) => {}
             Order::Scripts(id, all) => self.shared.extensions.set_added(&id, self.is_private(), all),
+            Order::Inject(page, url, n, text) => {
+                if let Some(s) = self.tabs.iter().filter_map(|t| t.shown.as_ref()).find(|s| s.page.id == page && s.info.url == url) {
+                    s.page.send(Command::Extension(text));
+                } else {
+                    self.house.extend.host.borrow_mut().injection_lost(n, page);
+                }
+            }
             Order::Send(document, text) => {
                 let (page, frame) = (top(document), frame_of(document));
                 let command = if frame == 0 { Command::Extension(text) } else { Command::ExtensionIn { frame, text } };

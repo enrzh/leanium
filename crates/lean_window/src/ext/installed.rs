@@ -199,47 +199,51 @@ impl Extension {
             let script = script.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
             return Some(("text/html; charset=utf-8", format!("<!doctype html><script src=\"/{script}\"{kind}></script>").into_bytes(), self.policy(path)));
         }
-        let mut file = self.file(path)?;
-        if path.ends_with(".css") {
-            file = self.with_texts(&String::from_utf8_lossy(&file)).into_bytes();
-        }
+        let file = if path.ends_with(".css") {
+            self.with_texts(&self.script_text(path, MAX_WORLD)?, MAX_WORLD)?.into_bytes()
+        } else {
+            self.file(path)?
+        };
         Some((kind_of(path), file, self.policy(path)))
     }
 
     /// A style sheet with the texts of the language in place of `__MSG_name__`.
-    fn with_texts(&self, css: &str) -> String {
+    fn with_texts(&self, css: &str, limit: usize) -> Option<String> {
         let is_right = ["ar", "fa", "he", "iw", "ur", "yi"].contains(&self.locale.split('_').next().unwrap_or_default());
         let (start, end) = if is_right { ("right", "left") } else { ("left", "right") };
         let mut parts = css.split("__MSG_");
-        let mut out = parts.next().unwrap_or_default().to_owned();
+        let mut out = parts.next().filter(|s| s.len() <= limit)?.to_owned();
         for part in parts {
             let found = part.split_once("__").and_then(|(name, rest)| {
                 let text = match name {
-                    "@@extension_id" => self.id.clone(),
-                    "@@ui_locale" => self.locale.clone(),
-                    "@@bidi_dir" => if is_right { "rtl" } else { "ltr" }.into(),
-                    "@@bidi_reversed_dir" => if is_right { "ltr" } else { "rtl" }.into(),
-                    "@@bidi_start_edge" => start.into(),
-                    "@@bidi_end_edge" => end.into(),
+                    "@@extension_id" => self.id.as_str(),
+                    "@@ui_locale" => self.locale.as_str(),
+                    "@@bidi_dir" => if is_right { "rtl" } else { "ltr" },
+                    "@@bidi_reversed_dir" => if is_right { "ltr" } else { "rtl" },
+                    "@@bidi_start_edge" => start,
+                    "@@bidi_end_edge" => end,
                     _ => {
                         let (_, entry) = self.messages.members().iter().find(|(n, _)| n.eq_ignore_ascii_case(name))?;
-                        entry.get("message")?.text()?.to_owned()
+                        entry.get("message")?.text()?
                     }
                 };
                 Some((text, rest))
             });
-            match found {
-                Some((text, rest)) => {
-                    out.push_str(&text);
-                    out.push_str(rest);
-                }
-                None => {
-                    out.push_str("__MSG_");
-                    out.push_str(part);
-                }
+            let (text, rest) = found.unwrap_or(("__MSG_", part));
+            if text.len() + rest.len() > limit - out.len() {
+                return None;
             }
+            out.push_str(text);
+            out.push_str(rest);
         }
-        out
+        Some(out)
+    }
+
+    /// Avoid reading a large file just to discover that it cannot fit.
+    pub(crate) fn script_text(&self, name: &str, limit: usize) -> Option<String> {
+        let bytes = read_in(&self.dir, &file_name(name)?, MAX_FILE.min(limit as u64))?;
+        let text = String::from_utf8_lossy(&bytes);
+        (text.len() <= limit).then(|| text.into_owned())
     }
 
     /// The policies of one of its pages. It can only forbid itself more than all have to: but a
@@ -298,21 +302,36 @@ impl Extension {
     }
 
     /// What a document gets that it may be in. `more` are scripts that it has added itself.
-    pub fn for_page(&self, url: &str, private: bool, place: Place, more: &[ContentScript]) -> Json {
-        let read = |name: &String| self.file(name).map(|b| String::from_utf8_lossy(&b).into_owned());
+    pub(crate) fn for_page(&self, url: &str, private: bool, place: Place, more: &[ContentScript], limit: usize) -> Option<Json> {
+        // Reserve the fixed fields and the two list headers before copying the config.
+        let mut left = limit.checked_sub(self.manifest.whole.written_len())?;
+        left = left.checked_sub(self.messages.written_len())?;
+        let mut config = self.config(private);
+        let fixed = config.iter().filter(|(k, _)| k != "manifest" && k != "messages");
+        left = left.checked_sub(64 + fixed.map(|(k, v)| k.len() + 4 + v.written_len()).sum::<usize>())?;
         let (mut css, mut scripts) = (Vec::new(), Vec::new());
         // Those that it has added need the right to the site, too.
         let more = more.iter().filter(|_| self.has("scripting") && self.may_see(url));
         for script in self.manifest.scripts.iter().chain(more).filter(|s| self.is_let_to(url) && s.is_at(url, place)) {
-            css.extend(script.css.iter().filter_map(read).map(|t| Json::Text(self.with_texts(&t))));
-            let files = script.js.iter().filter_map(|name| Some(code(name, read(name)?))).collect();
+            left = left.checked_sub(64)?;
+            for name in &script.css {
+                let css_text = self.script_text(name, left)?;
+                let value = Json::Text(self.with_texts(&css_text, left)?);
+                left = left.checked_sub(value.written_len() + 1)?;
+                css.push(value);
+            }
+            let mut files = Vec::new();
+            for name in &script.js {
+                let file = code(name, self.script_text(name, left)?);
+                left = left.checked_sub(file.written_len() + 1)?;
+                files.push(file);
+            }
             let when = Json::Text(script.when.name().into());
             scripts.push(Json::Object(vec![("when".into(), when), ("main".into(), Json::Bool(script.main)), ("files".into(), Json::List(files))]));
         }
-        let mut config = self.config(private);
         config.push(("css".into(), Json::List(css)));
         config.push(("scripts".into(), Json::List(scripts)));
-        Json::Object(config)
+        Some(Json::Object(config))
     }
 }
 
@@ -323,14 +342,15 @@ pub fn code(name: &str, code: String) -> Json {
 
 /// Puts what several extensions have for a page together. Those for which there is no room are
 /// left out, and named.
-pub fn joined(all: Vec<(String, Json)>) -> (Option<String>, Vec<String>) {
+pub(crate) fn joined<F: FnOnce(usize) -> Option<Json>>(all: impl IntoIterator<Item = (String, F)>) -> (Option<String>, Vec<String>) {
     let (mut text, mut left_out) = (String::new(), Vec::new());
-    for (name, config) in all {
-        let config = config.write();
-        if text.len() + config.len() + 20 > MAX_WORLD {
+    for (name, build) in all {
+        let room = MAX_WORLD.saturating_sub(text.len() + 20);
+        let Some(config) = build(room).filter(|c| c.written_len() <= room) else {
             left_out.push(name);
             continue;
-        }
+        };
+        let config = config.write();
         text.push_str(if text.is_empty() { "" } else { "," });
         text.push_str(&config);
     }

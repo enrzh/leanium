@@ -130,7 +130,7 @@ impl Host {
         }
     }
 
-    fn tell_added(&mut self, e: &Extension) {
+    pub(super) fn tell_added(&mut self, e: &Extension) {
         let all = self.states.get(&e.id).map(|s| s.added.iter().map(|a| a.2.clone()).collect()).unwrap_or_default();
         self.orders.push_back(Order::Scripts(e.id.clone(), all));
     }
@@ -151,7 +151,6 @@ impl Host {
         let added: Vec<_> = list.iter().take(MOST).filter_map(read).collect();
         if let Some(s) = self.states.get_mut(&e.id).filter(|_| !added.is_empty()) {
             s.added = added;
-            self.tell_added(e);
         }
     }
 
@@ -198,7 +197,7 @@ impl Host {
         const NOT_LET: &str = "Cannot access contents of the page. The extension was not allowed this site.";
         let number = target.get("tabId").and_then(Json::number);
         let tab = self.tabs.iter().find(|t| Some(t.id as f64) == number).ok_or("No tab with that id.")?;
-        let page = tab.pages.into_iter().find(|p| *p != 0).ok_or("the page is not there yet")?;
+        let page = tab.pages.first().copied().filter(|p| *p != 0).ok_or("the page is not there yet")?;
         let lent = self.is_lent(e, tab);
         let may = |document: PageId| match self.frames.get(&document) {
             Some(f) => e.may_see(&f.url) || lent && same_site(&f.url, &tab.url),
@@ -233,9 +232,11 @@ impl Host {
         let targets = self.targets(e, info.get("target").unwrap_or(&Json::Null))?;
         let main = !is_css && info.get("world").and_then(Json::text) == Some("MAIN");
         let mut all = Vec::new();
+        let mut left = MAX_TEXT;
         for name in info.texts("files").iter().take(100) {
-            let bytes = e.file(name).ok_or_else(|| format!("Could not load file: '{name}'."))?;
-            all.push((name.clone(), String::from_utf8_lossy(&bytes).into_owned()));
+            let source = e.script_text(name, left).ok_or_else(|| format!("Could not load file: '{name}'."))?;
+            left = left.checked_sub(name.len() + source.len()).ok_or("the script is too long")?;
+            all.push((name.clone(), source));
         }
         let given = info.get(if is_css { "css" } else { "code" }).and_then(Json::text);
         all.extend(given.map(|t| (String::new(), t.to_owned())));
@@ -250,7 +251,7 @@ impl Host {
         let words = object(words).write();
         let overhead = 4 + n.to_string().len() + e.id.len();
         let too_long = targets.iter().filter_map(|d| self.frames.get(d)).any(|f| f.url.len().saturating_add(overhead) > MAX_TEXT.saturating_sub(words.len()));
-        if words.len() > MAX_TEXT || too_long {
+        if words.len() > MAX_TEXT || too_long || self.orders.len() + targets.len() + 1 > 10 * MOST {
             self.asked.remove(&n);
             return Err("the script is too long to be put into a page later".into());
         }
@@ -261,15 +262,26 @@ impl Host {
                 }
                 continue;
             }
-            let url = self.tabs.iter().find(|t| t.pages.contains(&document)).map(|t| t.url.clone());
-            if let Some(url) = url.filter(|u| !e.is_for(u)) {
-                // It is not in the page yet.
-                let (text, _) = joined(vec![(String::new(), e.for_page(&url, self.private, Place::Page, &[]))]);
-                self.send(document, text.unwrap_or_default());
+            let Some(tab) = self.tabs.iter().find(|t| t.pages[0] == document) else { continue };
+            let url = tab.url.clone();
+            if !e.is_for(&url) {
+                let (text, _) = joined([(String::new(), |room: usize| e.for_page(&url, self.private, Place::Page, &[], room.min(MAX_TEXT - 20)))]);
+                let Some(text) = text else {
+                    self.asked.remove(&n);
+                    return Err("the extension is too large for this page".into());
+                };
+                self.orders.push_back(Order::Inject(document, url.clone(), n, text));
             }
-            self.send(document, words.clone());
+            self.orders.push_back(Order::Inject(document, url, n, words.clone()));
         }
         Ok(Came::Later)
+    }
+
+    /// The approved main document went away before delivery.
+    pub fn injection_lost(&mut self, n: u64, page: PageId) {
+        if self.asked.get(&n).is_some_and(|a| a.left.contains(&page)) {
+            self.script_ends(n, page, Err("the document changed".into()));
+        }
     }
 
     /// What has come of a script in one of the documents that it was put into.

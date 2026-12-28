@@ -28,6 +28,14 @@ use crate::page::Waker;
 
 mod kept;
 
+/// Removes the saved download history without opening any listed file.
+///
+/// # Errors
+/// Returns the profile error if the list cannot be removed.
+pub fn forget_saved(profile: &lean_net::Profile) -> Result<(), lean_net::ProfileError> {
+    profile.remove_own(kept::NAME)
+}
+
 use kept::{Line, INTERRUPTED};
 
 /// Files at the same time.
@@ -286,7 +294,7 @@ impl List {
             return true;
         }
         let profile = self.client.profile();
-        let done = if bytes.is_empty() { profile.remove_own(kept::NAME) } else { profile.write_own(kept::NAME, &bytes) };
+        let done = if bytes.is_empty() { forget_saved(profile) } else { profile.write_own(kept::NAME, &bytes) };
         // It is tried again with the next change, not all the time.
         self.written = bytes;
         done.is_ok()
@@ -734,4 +742,20 @@ pub fn default_dir() -> Option<PathBuf> {
     let var = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
     let home = || var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|h| h.join("Downloads"));
     var("XDG_DOWNLOAD_DIR").filter(|_| cfg!(target_os = "linux")).or_else(home).filter(|d| d.is_dir())
+}
+
+#[test]
+fn forgetting_saved_downloads_leaves_the_files() {
+    let dir = std::env::temp_dir().join(format!("leanium-download-clear-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("finished");
+    std::fs::write(&file, "here").unwrap();
+    let profile = lean_net::Profile::open(dir.join("profile")).unwrap();
+    let bytes = kept::to_bytes(&[(1, Line::Done("finished".into(), file.clone()))]);
+    profile.write_own(kept::NAME, &bytes).unwrap();
+    forget_saved(&profile).unwrap();
+    assert!(!profile.has_own(kept::NAME));
+    assert_eq!(std::fs::read(file).unwrap(), b"here");
+    drop(profile);
+    std::fs::remove_dir_all(dir).unwrap();
 }

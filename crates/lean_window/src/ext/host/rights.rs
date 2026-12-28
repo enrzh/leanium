@@ -55,7 +55,8 @@ impl Host {
                     let known = all.iter().all(|r| e.offers(r) || e.manifest.whole.texts("optional_permissions").contains(r));
                     return if known { Ok(Came::Now(Json::Bool(false))) } else { Err("Only permissions specified in the manifest may be requested.".into()) };
                 }
-                if !tab.is_some_and(|t| t.active && t.window == self.window) {
+                let pane = self.pane(from.0).is_some_and(|p| p.page == from.0 && p.extension == e.id && p.window == self.window);
+                if !pane && !tab.is_some_and(|t| t.active && t.window == self.window) {
                     return Err("This function must be called during a user gesture".into());
                 }
                 if self.asking.as_ref().is_some_and(|a| self.asked.contains_key(&a.0)) {

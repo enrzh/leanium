@@ -422,6 +422,10 @@ const STEP: f64 = 24.0;
 /// A new version that has shown something and goes on for this long is a good one.
 const PROBATION: Duration = Duration::from_secs(10);
 
+fn probation_over(drawn: Option<Instant>, now: Instant) -> bool {
+    drawn.is_some_and(|first| now.saturating_duration_since(first) >= PROBATION)
+}
+
 /// The settings of the system are looked at this often at most.
 const ASKING: Duration = Duration::from_secs(1);
 
@@ -1491,6 +1495,7 @@ impl ApplicationHandler<Wake> for App {
 
     /// On some systems the process ends right after this.
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        let confirmed = self.exit == 0 && probation_over(self.drawn, Instant::now());
         // First of all: who logs out does not wait for the rest, and this is no crash.
         if let Some(trial) = self.trial.as_ref().filter(|_| self.exit == 0) {
             trial.ends();
@@ -1506,8 +1511,8 @@ impl ApplicationHandler<Wake> for App {
         self.windows.iter().for_each(|o| o.window.set_visible(false));
         // The list of tabs knows them in this order.
         self.windows.iter_mut().for_each(|o| o.browser.close());
-        // Who has seen something and ends it is content with the version.
-        if self.exit == 0 && self.drawn.is_some() {
+        // Time spent closing the windows does not count towards probation.
+        if confirmed {
             if let Some(work) = self.runs_well() {
                 let _ = work.join();
             }
@@ -1586,7 +1591,7 @@ fn main() -> ExitCode {
             }
         }
         let client = Client::new(ClientConfig { profile: Some(profile), ..ClientConfig::default() });
-        let done = lean_shell::clear_data(&client, ClearWhat::All, None);
+        let done = lean_shell::clear_data(&client, ClearWhat::All, None).and(lean_window::downloads::forget_saved(client.profile()));
         // They were in the databases.
         let _ = client.profile().remove_own(lean_window::SHELVED);
         client.profile().flush();
@@ -1664,6 +1669,14 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn first_frame_does_not_confirm_an_update() {
+        let first = super::Instant::now();
+        assert!(!super::probation_over(None, first));
+        assert!(!super::probation_over(Some(first), first + super::Duration::from_secs(9)));
+        assert!(super::probation_over(Some(first), first + super::PROBATION));
+    }
+
     #[test]
     fn languages_are_selected_before_the_script_is_parsed() {
         assert_eq!(super::window_options().languages, lean_sys::languages());

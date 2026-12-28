@@ -3727,8 +3727,7 @@ impl Browser {
                 self.select_tab(i, now);
                 self.hold_tab();
             }
-            Some(Zone::Sound(i)) if self.tabs.get(i).is_some_and(|t| capture::is_capture(t.sound)) => self.end_capture(i, now),
-            Some(Zone::Sound(i)) => self.mute_tab(i, now),
+            Some(Zone::Sound(i)) => self.press_sound(i, now),
             Some(Zone::CloseTab(i)) => return self.close_tab(i, now),
             Some(Zone::SearchTabs) => self.search_tabs(),
             Some(Zone::NewTab) => self.open_tab("about:newtab", false, now),

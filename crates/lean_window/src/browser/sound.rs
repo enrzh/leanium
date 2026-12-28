@@ -66,6 +66,14 @@ impl Browser {
         }
     }
 
+    pub(super) fn press_sound(&mut self, index: usize, now: Instant) {
+        if self.tabs.get(index).is_some_and(|t| super::capture::is_capture(t.sound)) {
+            self.end_capture(index, now);
+        } else {
+            self.mute_tab(index, now);
+        }
+    }
+
     /// Silences a tab, or lets it be heard again.
     pub(super) fn mute_tab(&mut self, index: usize, now: Instant) {
         if let Some(t) = self.tabs.get_mut(index) {
