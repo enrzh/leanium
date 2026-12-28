@@ -457,7 +457,6 @@ impl View {
         };
         self.heard.add(Some(changes));
         self.arrived.clear();
-        self.index.clear();
         let fonts = self.fonts.get_or_insert_with(FontContext::new);
         self.images.drawings.borrow_mut().changed();
         let resolver = Resolver(&self.images, styles, fonts);
@@ -479,6 +478,17 @@ impl View {
             self.service = None;
             self.copy_styles.clear();
             self.heard.add(None);
+        }
+        // The box index contains only node and box numbers. Repainting
+        // changes neither. Embedded SVG documents have their own cache.
+        if updated > Updated::Repainted
+            || settled
+            || resized
+            || !changes.iter().all(|c| matches!(c, Change::Style(_, _)))
+        {
+            self.index.clear();
+        } else {
+            self.index.foreign = Default::default();
         }
         self.keep_offsets();
         let at = Point::new(self.scroll.0, self.scroll.1);
@@ -1253,6 +1263,13 @@ impl JsHost for LiveHost {
     }
 
     fn element_layout(&mut self, dom: &DomView, node: NodeId) -> Option<ElementLayout> {
+        if dom.measuring_observers && self.view.borrow().observer_current(dom, node) {
+            return self
+                .view
+                .borrow()
+                .look(dom.document, |p| p.layout_of(node))
+                .flatten();
+        }
         self.reveal(dom, node);
         self.ask(dom, |p| p.layout_of(node))
     }
@@ -1263,6 +1280,13 @@ impl JsHost for LiveHost {
     }
 
     fn clipping_ancestor(&mut self, dom: &DomView, node: NodeId) -> Option<NodeId> {
+        if dom.measuring_observers && self.view.borrow().observer_current(dom, node) {
+            return self
+                .view
+                .borrow()
+                .look(dom.document, |p| p.clipping_ancestor(node))
+                .flatten();
+        }
         self.ask(dom, |p| p.clipping_ancestor(node))
     }
 
@@ -1279,6 +1303,13 @@ impl JsHost for LiveHost {
     }
 
     fn clip_area(&mut self, dom: &DomView, node: NodeId) -> Option<ClipArea> {
+        if dom.measuring_observers && self.view.borrow().observer_current(dom, node) {
+            return self
+                .view
+                .borrow()
+                .look(dom.document, |p| p.clip_area(node))
+                .flatten();
+        }
         self.ask(dom, |p| p.clip_area(node))
     }
 

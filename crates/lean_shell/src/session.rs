@@ -1415,8 +1415,8 @@ pub struct PageSession<'a> {
     known: HashSet<String>,
     /// An element that is to be in view once the layout is up to date.
     show: Option<NodeId>,
-    /// The layout and the scroll offset that observers have been told of.
-    observed: (u64, (f32, f32)),
+    /// Layout, transforms and scroll offset last reported to observers.
+    observed: (u64, u64, (f32, f32)),
     /// When the user has last pressed something.
     /// It is in a frame that is far from what the user sees.
     parked: bool,
@@ -1636,7 +1636,7 @@ impl<'a> PageSession<'a> {
             listens: Listens::default(),
             known: HashSet::new(),
             show: None,
-            observed: (0, (0.0, 0.0)),
+            observed: (0, 0, (0.0, 0.0)),
             parked: false,
             exit: None,
             turn: 0,
@@ -2291,9 +2291,9 @@ impl<'a> PageSession<'a> {
         }
     }
 
-    fn place(&self) -> (u64, (f32, f32)) {
+    fn place(&self) -> (u64, u64, (f32, f32)) {
         let v = self.view.borrow();
-        (v.geometry, v.scroll)
+        (v.geometry, v.moves.transformed, v.scroll)
     }
 
     /// Whether observers of the layout may have to hear something. While a

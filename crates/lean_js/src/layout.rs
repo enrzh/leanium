@@ -466,7 +466,8 @@ fn with_boxes<R>(
     let (width, height) = state.viewport;
     let ratio = state.device_pixel_ratio;
     let result = {
-        let view = state.view();
+        let mut view = state.view();
+        view.measuring_observers = true;
         let mut boxes = Boxes {
             view: &view,
             host: &mut **shared.host.borrow_mut(),

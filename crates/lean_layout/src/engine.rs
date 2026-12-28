@@ -1631,6 +1631,8 @@ impl<'a> Engine<'a> {
     /// its size. `fixed` overrides the height from its style. With `full`
     /// false only the result counts and positions inside are not final.
     pub fn layout_root(&mut self, id: u32, w: f32, fixed: Option<f32>, cb: Cb, full: bool) -> Laid {
+        #[cfg(test)]
+        crate::tests::LAYOUTS.set(crate::tests::LAYOUTS.get() + 1);
         let b = *self.t.b(id);
         let vague = std::mem::take(&mut self.vague) && fixed.is_some();
         let w = finite(w).max(0.0);

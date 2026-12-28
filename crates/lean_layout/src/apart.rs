@@ -917,22 +917,7 @@ impl LayoutResult {
             {
                 return None;
             }
-            // The cache of text goes by the address of these.
-            let style = match Rc::ptr_eq(&old.text, &style.text) {
-                true => style.clone(),
-                false => {
-                    let mut own = (**style).clone();
-                    own.text = old.text.clone();
-                    Rc::new(own)
-                }
-            };
-            if self.moves.owns(at) {
-                self.styles[at as usize] = style;
-            } else {
-                let new = build::push_style(&mut self.styles, style);
-                self.moves.own.insert(new);
-                self.restyle(id, at, new);
-            }
+            self.replace_motion(id, at, &old, style);
             self.moves.moved.set(true);
             self.loosen(place.layer);
         }
@@ -946,6 +931,33 @@ impl LayoutResult {
             false => Affine::IDENTITY,
         };
         Some((matrix, style.rare.opacity))
+    }
+
+    /// Reuse a private style slot even when the window paints this layer
+    /// with the rest of the page. Its text and box structure must be unchanged.
+    pub(crate) fn replace_motion(
+        &mut self,
+        id: u32,
+        at: u32,
+        old: &ComputedStyle,
+        style: &Rc<ComputedStyle>,
+    ) {
+        // The cache of text goes by the address of these.
+        let style = match Rc::ptr_eq(&old.text, &style.text) {
+            true => style.clone(),
+            false => {
+                let mut own = (**style).clone();
+                own.text = old.text.clone();
+                Rc::new(own)
+            }
+        };
+        if self.moves.owns(at) {
+            self.styles[at as usize] = style;
+        } else {
+            let new = build::push_style(&mut self.styles, style);
+            self.moves.own.insert(new);
+            self.restyle(id, at, new);
+        }
     }
 
     /// It is not known any more how far a layer and those around it reach.
@@ -1185,7 +1197,7 @@ fn join_or(a: Rect, b: Rect) -> Rect {
 }
 
 /// Whether two styles differ only in what moves an element.
-fn only_moves(old: &ComputedStyle, new: &ComputedStyle) -> bool {
+pub(crate) fn only_moves(old: &ComputedStyle, new: &ComputedStyle) -> bool {
     if !(old.text == new.text && old.layout == new.layout && old.visual == new.visual) {
         return false;
     }

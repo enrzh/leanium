@@ -340,6 +340,9 @@ pub(crate) struct Inner {
     web_families: HashMap<String, Vec<u32>>,
     records: Vec<Record>,
     ids: HashMap<RecordKey, FontId>,
+    // IDs are permanent. Avoid cloning and hashing all axes for each run.
+    last_size: Option<(FontId, u32, FontId)>,
+    last_stack: usize,
     loaded: HashMap<FontId, Loaded>,
     loaded_bytes: usize,
     registered_bytes: usize,
@@ -422,6 +425,8 @@ impl FontContext {
                 web_families: HashMap::new(),
                 records: Vec::new(),
                 ids: HashMap::new(),
+                last_size: None,
+                last_stack: 0,
                 loaded: HashMap::new(),
                 loaded_bytes: 0,
                 registered_bytes: 0,
@@ -740,7 +745,15 @@ impl Inner {
         use_stack: impl FnOnce(&mut Self, usize) -> R,
     ) -> R {
         self.clock = self.clock.saturating_add(1);
-        if let Some(&i) = self.stack_index.get(request) {
+        // An eviction can swap another stack into this position. Always
+        // compare the entire request, even on consecutive calls.
+        let recent = self
+            .stacks
+            .get(self.last_stack)
+            .filter(|s| s.request.as_ref() == request)
+            .map(|_| self.last_stack);
+        if let Some(i) = recent.or_else(|| self.stack_index.get(request).copied()) {
+            self.last_stack = i;
             self.stacks[i].used = self.clock;
             return use_stack(self, i);
         }
@@ -811,6 +824,7 @@ impl Inner {
             result
         } else {
             self.stack_bytes += bytes;
+            self.last_stack = i;
             self.stack_index.insert(request, i);
             use_stack(self, i)
         }
@@ -1009,8 +1023,20 @@ impl Inner {
         };
         // Whole pixels keep the number of instances small.
         let opsz = clean_size(size).round().max(min).min(max);
+        let bits = opsz.to_bits();
+        if let Some((base, size, sized)) = self.last_size {
+            if base == id && size == bits {
+                return sized;
+            }
+        }
         let mut key = record.key.clone();
-        key.axes.push((*b"opsz", opsz.to_bits()));
+        key.axes.push((*b"opsz", bits));
+        let sized = self.optical_face(key);
+        self.last_size = Some((id, bits, sized));
+        sized
+    }
+
+    fn optical_face(&mut self, key: RecordKey) -> FontId {
         if let Some(id) = self.ids.get(&key) {
             return *id;
         }
@@ -1417,4 +1443,29 @@ fn stack_eviction_preserves_recent_requests_and_indices() {
         assert_eq!(inner.stacks[inner.stack_index[r]].request.as_ref(), r);
     }
     assert!(inner.stack_bytes <= STACK_BYTES);
+}
+
+#[test]
+fn repeated_font_keys_skip_the_maps() {
+    let context = FontContext::without_system_fonts(FontBudget::default());
+    let inner = &mut *context.inner.borrow_mut();
+    let request = FontRequest::default();
+    let first = inner.with_stack(&request, |_, i| i);
+    let index = std::mem::take(&mut inner.stack_index);
+    assert_eq!(inner.with_stack(&request, |_, i| i), first);
+    inner.stack_index = index;
+    let key = RecordKey {
+        metrics: FaceMetrics::default(),
+        source: Source::Web(0),
+        axes: vec![],
+        embolden: false,
+        skew: 0,
+    };
+    let base = inner.intern(key, Some((8.0, 72.0)), None);
+    let small = inner.sized(base, 12.0);
+    let ids = std::mem::take(&mut inner.ids);
+    assert_eq!(inner.sized(base, 12.1), small);
+    inner.ids = ids;
+    assert_ne!(inner.sized(base, 13.0), small);
+    assert_eq!(inner.records.len(), 3);
 }

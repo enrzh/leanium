@@ -10,6 +10,8 @@ use crate::boxes::{Dots, FragKind};
 use crate::*;
 
 thread_local! {
+    pub(crate) static SHAPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FONTS: OnceCell<Rc<FontContext>> = const { OnceCell::new() };
 }
 
@@ -4098,3 +4100,40 @@ fn solid_faces_project_for_paint_and_hits() {
 }
 
 mod fields;
+
+#[test]
+fn motion_beside_trimmed_text_reuses_the_layout() {
+    let mut live = crate::random::Live::new(
+        "<!doctype html><p style='text-box:trim-end cap alphabetic'>words</p>
+         <div id=m style='transform:translateX(1px);opacity:.2'>moving</div>",
+    );
+    assert!(!live.page.tree.trims.is_empty());
+    let node = live
+        .doc
+        .descendants(live.doc.root())
+        .find(|n| live.doc.id(*n).is_some())
+        .unwrap();
+    let before = live.page.styles.len();
+    LAYOUTS.set(0);
+    SHAPES.set(0);
+    for x in 2..12 {
+        let updated = live.change(|doc| {
+            let change = lean_style::StyleChange::attribute(doc, node, "style");
+            let css = format!("transform:translateX({x}px);opacity:.{x}");
+            doc.set_attr(node, "style", &css).unwrap();
+            vec![change]
+        });
+        assert_eq!(updated, Updated::Repainted);
+    }
+    assert_eq!((LAYOUTS.get(), SHAPES.get()), (0, 0));
+    assert!(live.page.styles.len() <= before + 1);
+    assert_eq!(live.difference(), None);
+    LAYOUTS.set(0);
+    let resized = live.change(|doc| {
+        let change = lean_style::StyleChange::attribute(doc, node, "style");
+        doc.set_attr(node, "style", "width:40px").unwrap();
+        vec![change]
+    });
+    assert_eq!(resized, Updated::Rebuilt);
+    assert!(LAYOUTS.get() > 0);
+}

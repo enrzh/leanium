@@ -167,6 +167,8 @@ pub(crate) struct CustomProperties {
     /// Sorted by name.
     own: Box<[Entry]>,
     depth: u32,
+    /// This sorted slice may supply SVG paint or geometry.
+    has_lean: bool,
     /// The own ones are registered as not inheriting: children get the
     /// parent set instead of this one.
     local: bool,
@@ -450,6 +452,7 @@ impl CustomProperties {
             sum: Self::sum_with(parent.as_ref(), &this.own),
             parent,
             own: this.own.clone(),
+            has_lean: this.has_lean,
             depth,
             local: this.local,
             held: this.held.clone(),
@@ -479,8 +482,13 @@ impl CustomProperties {
     }
 
     pub fn get(&self, name: &str) -> Option<&Rc<str>> {
+        let lean = name.starts_with("--lean-");
         let mut set = self;
         loop {
+            if lean && !set.has_lean {
+                set = set.parent.as_deref()?;
+                continue;
+            }
             if let Ok(i) = set.own.binary_search_by(|(k, _)| (**k).cmp(name)) {
                 return set.own[i].1.as_ref();
             }
@@ -492,6 +500,10 @@ impl CustomProperties {
         self.parent.as_ref()
     }
 
+    fn has_lean(entries: &[Entry]) -> bool {
+        entries.iter().any(|(name, _)| name.starts_with("--lean-"))
+    }
+
     fn extend(parent: Option<&Rc<Self>>, own: Vec<Entry>, mut held: Vec<Rc<Held>>) -> Rc<Self> {
         let depth = parent.map_or(0, |p| p.depth + 1);
         let sum = Self::sum_with(parent, &own);
@@ -499,6 +511,7 @@ impl CustomProperties {
             return Rc::new(CustomProperties {
                 parent: parent.cloned(),
                 sum,
+                has_lean: Self::has_lean(&own),
                 own: own.into(),
                 depth,
                 local: false,
@@ -517,6 +530,7 @@ impl CustomProperties {
         Rc::new(CustomProperties {
             parent: None,
             sum,
+            has_lean: all.keys().any(|name| name.starts_with("--lean-")),
             own: all.into_iter().collect(),
             depth: 0,
             local: false,
@@ -789,6 +803,7 @@ pub(crate) fn resolve(
             // Without one, children would get nothing instead of this.
             parent: set.or_else(|| Some(CustomProperties::extend(None, Vec::new(), Vec::new()))),
             sum,
+            has_lean: CustomProperties::has_lean(&local),
             own: local.into(),
             depth,
             local: true,
@@ -1545,4 +1560,19 @@ fn conflicting_changes_share_one_copy_budget() {
         || CustomProperties::on_top_of(Some(&own), None, Some(&new), &names, &mut spent);
     assert!(shift().is_some());
     assert!(shift().is_none());
+}
+
+#[test]
+fn svg_names_skip_unrelated_sets_but_keep_inheritance_and_resets() {
+    let set = |parent: Option<&Rc<CustomProperties>>, key: &str, value: Option<&str>| {
+        CustomProperties::extend(parent, vec![(key.into(), value.map(Rc::from))], vec![])
+    };
+    let mut root = set(None, "--lean-fill", Some("red"));
+    for _ in 0..=MAX_CHAIN {
+        root = set(Some(&root), "--other", Some("blue"));
+        assert_eq!(root.get("--lean-fill").map(|v| &**v), Some("red"));
+    }
+    assert!(!root.has_lean);
+    let reset = set(Some(&root), "--lean-fill", None);
+    assert_eq!(reset.get("--lean-fill"), None);
 }
