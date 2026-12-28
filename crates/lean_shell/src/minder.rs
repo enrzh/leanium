@@ -51,6 +51,7 @@ impl Driver {
             };
             let job = script_job(PageSecurity::worker_request(&request, url), &self.opts);
             let rules = match self.minder.rules.get(&request.worker) {
+                _ if request.kind == WorkerScriptKind::AudioWorklet => self.security.clone(),
                 Some(rules) if request.kind == WorkerScriptKind::JsonImport => rules.requests.clone(),
                 Some(rules) => rules.imports.clone(),
                 // The page starts it.

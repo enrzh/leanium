@@ -1055,6 +1055,9 @@ impl Open {
         // A moving page is advanced once per frame.
         if !o.browser.moving() || now >= o.frame_due {
             o.browser.update(now);
+            if o.browser.take_service_focus() {
+                o.come_forward();
+            }
         }
         #[cfg(target_os = "macos")]
         if o.reader.as_mut().is_some_and(|r| !r.serve(&mut o.browser, now)) {

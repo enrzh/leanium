@@ -166,7 +166,7 @@
       const seen = new Map();
       const ports = [];
       // What is taken from script once all could be copied.
-      const after = [];
+      const after = [], handles = [];
       for (const t of each(transfer)) {
         if (typeof t === 'object' && t !== null && seen.has(t)) throw cloneError('an object is transferred twice');
         if (native.kind(t) === BUFFER) {
@@ -181,14 +181,14 @@
           listPush(ports, t);
         } else if (internals.sourceHandle?.(t)) {
           const handle = internals.sourceHandle(t);
-          if (!handle.pipe || handle.assigned || handle.used) throw cloneError('the MediaSourceHandle is detached or in use');
+          if (!handle.pipe || handle.pipe.closed || handle.assigned || handle.used) throw cloneError('the MediaSourceHandle is detached or in use');
           const c = {};
           seen.set(t, c);
           listPush(out.specials, [c, 'MediaSourceHandle', ports.length]);
           listPush(ports, new MessagePort(only, handle.pipe));
           listPush(after, () => {
-            if (!handle.pipe || handle.assigned || handle.used) throw cloneError('the MediaSourceHandle was already transferred');
-            handle.pipe = null;
+            if (!handle.pipe || handle.pipe.closed || handle.assigned || handle.used) throw cloneError('the MediaSourceHandle was already transferred');
+            listPush(handles, handle);
           });
         } else if (canvasParts?.isBitmap(t)) {
           const c = {};
@@ -208,7 +208,10 @@
       }
       const plain = [copier(OUT, seen, out)(value), out.specials];
       listEach(after, (f) => f());
-      return { plain, buffers: out.buffers, ports };
+      const commit = () => {
+        for (const handle of each(handles)) internals.detachSource(handle);
+      };
+      return { plain, buffers: out.buffers, ports, restricted: handles.length !== 0, commit };
     };
     // Takes the pipes of canvases out of `ports`, as script gets those. The canvases go into `moved`.
     const unpack = ({ 0: value, 1: specials }, ports, moved = []) => {
@@ -241,6 +244,7 @@
       if (transfer.length === 0) return { data: isPrimitive(value) ? value : copier(HERE, new Map())(value), ports: [] };
       const packed = pack(value, transfer);
       const plain = native.clone(packed.plain, packed.buffers);
+      packed.commit();
       const ports = listMap(packed.ports, (port) => new MessagePort(only, internals.takePipe(port)));
       const moved = [];
       return { data: unpack(plain, ports, moved), ports, moved };
@@ -280,17 +284,19 @@
       if (pipe.id !== 0) rare(6).startPort(pipe.id);
     };
     const sendRemote = (id, data, transfer) => {
-      const { plain, buffers, ports } = pack(data, transfer);
+      const { plain, buffers, ports, restricted, commit } = pack(data, transfer);
       const ids = listMap(ports, (port) => goRemote(internals.pipeOf(port)));
-      rare(6).send(id, plain, buffers, ids);
+      rare(6).send(id, plain, buffers, ids, restricted);
+      commit();
       for (const port of each(ports)) internals.takePipe(port);
       for (const gone of each(ids)) remote.delete(gone);
     };
     // To the window of another frame, see `targetOf`.
     const postTo = (id, data, transfer, target) => {
-      const { plain, buffers, ports } = pack(data, transfer);
+      const { plain, buffers, ports, restricted, commit } = pack(data, transfer);
       const ids = listMap(ports, (port) => goRemote(internals.pipeOf(port)));
-      rare(6).post(id, plain, buffers, ids, target);
+      rare(6).post(id, plain, buffers, ids, target, restricted);
+      commit();
       for (const port of each(ports)) internals.takePipe(port);
       for (const gone of each(ids)) remote.delete(gone);
     };
@@ -327,9 +333,10 @@
     };
     // The same for natives that take a message along: `use` gets what to give them.
     const outgoing = (data, options, use) => {
-      const { plain, buffers, ports } = pack(data, transferOf(options));
+      const { plain, buffers, ports, restricted, commit } = pack(data, transferOf(options));
       const ids = listMap(ports, (port) => goRemote(internals.pipeOf(port)));
-      use(plain, buffers, ids);
+      use(plain, buffers, ids, restricted);
+      commit();
       for (const port of each(ports)) internals.takePipe(port);
       for (const gone of each(ids)) remote.delete(gone);
     };
@@ -445,7 +452,7 @@
           const parts = native.url(to);
           const protocol = parts[1];
           const origin = parts[10];
-          if (protocol !== 'data:' && (origin === 'null' || origin !== ownOrigin)) {
+          if (key !== only && protocol !== 'data:' && (origin === 'null' || origin !== ownOrigin)) {
             throw new DOMException(`the script at '${to}' has another origin`, 'SecurityError');
           }
           super();
@@ -453,7 +460,7 @@
           let source = blob ? native.decode(internals.blobBytes(blob), 0, false) : undefined;
           if (blob && begins(source, '\ufeff')) source = apply(cut, source, [1]);
           const made = blob === undefined ? 'there is no such blob' : rare(6).worker(to, type === 'module',
-            `${options?.name ?? ''}`, ['same-origin', 'omit', 'include'].indexOf(`${options?.credentials}`), source, key === only ? rate : undefined);
+            `${options?.name ?? ''}`, listIndexOf(['same-origin', 'omit', 'include'], `${options?.credentials}`), source, key === only ? rate : undefined);
           if (typeof made === 'string') {
             // As with connections, the object is there and reports that its
             // script cannot be loaded, so pages take the way they have for that.
@@ -570,7 +577,10 @@
       const pipe = remote.get(id);
       switch (event) {
         case 0: {
-          if (pipe === undefined) return;
+          if (pipe === undefined) {
+            for (const n of each(args[1])) rare(6).closePort(n);
+            return;
+          }
           const ports = portsOf(args[1]);
           const message = { data: unpack(args[0], ports), ports };
           // It may have been transferred within the runtime meanwhile.
@@ -598,6 +608,7 @@
         case 6: {
           const posted = rare(6).posted();
           if (posted === undefined) return;
+          if (posted === false) return dispatch(window, new (the('MessageEvent'))('messageerror'), true);
           const { 0: value, 1: ids, 2: origin, 3: source } = posted;
           const ports = portsOf(ids);
           fireMessage(window, { data: unpack(value, ports), ports }, { origin, source: source === null ? null : viewOf(source) });

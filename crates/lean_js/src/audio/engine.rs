@@ -171,6 +171,7 @@ pub(crate) struct Engine {
     held: Arc<AtomicUsize>,
     /// Sources that are over since this was last looked at.
     pub ended: Vec<u32>,
+    pub worklet_failed: bool,
     /// Blocks since something was to be heard.
     pub quiet: usize,
     wires: usize,
@@ -189,6 +190,7 @@ impl Engine {
             lost: false,
             held,
             ended: Vec::new(),
+            worklet_failed: false,
             quiet: 0,
             wires: 0,
         }
@@ -582,6 +584,7 @@ impl Engine {
         let held = self.held.clone();
         let moment = Moment { t, frame, listener: &listener, held: &held };
         let order = std::mem::take(&mut self.order);
+        let mut deadline = None;
         let mut inputs: Vec<Bus> = Vec::new();
         let mut added = Bus::default();
         let one = Mixing { count: 1, mode: 2, is_discrete: false };
@@ -618,7 +621,9 @@ impl Engine {
                 let is_silent = inputs.iter().all(|i| i.is_silent);
                 node.quiet = if is_silent { node.quiet.saturating_add(1) } else { 0 };
                 if let Kind::Worklet(p) = &mut node.kind {
-                    p.run(self.frame, &inputs, &node.params, &mut node.outs, &held);
+                    if !self.worklet_failed {
+                        self.worklet_failed = !p.run(self.frame, &inputs, &node.params, &mut node.outs, &held, &mut deadline, self.rate);
+                    }
                 } else if node.kind.run(&node.params, &inputs, &mut node.outs, &moment) {
                     over.push(place);
                 }

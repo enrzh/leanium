@@ -224,6 +224,7 @@ pub struct House {
     quits: Cell<bool>,
     /// What extensions do.
     pub(super) extend: State,
+    pub(super) services: Arc<super::services::Windows>,
 }
 
 impl House {
@@ -316,8 +317,11 @@ impl House {
             None => Filters::of(shared.client.profile()).start(&shared.client, &waker),
         }
         let downloads = Downloads::new(options.downloads.clone(), shared.client.clone(), shared.session.clone(), options.file_opener.clone(), waker.clone());
+        let shared = Arc::new(shared);
+        let services = super::services::Windows::install(&shared, waker.clone());
         Rc::new(House {
-            shared: Arc::new(shared),
+            shared,
+            services,
             options,
             waker,
             downloads,
@@ -440,6 +444,10 @@ impl House {
 
     pub(super) fn has(&self, window: u64) -> bool {
         self.kept.borrow().windows.iter().any(|w| w.id == window && w.open)
+    }
+
+    pub(super) fn front(&self, window: u64) -> bool {
+        self.kept.borrow().windows.iter().rev().find(|w| w.open).is_some_and(|w| w.id == window)
     }
 
     pub(super) fn to_front(&self, window: u64) {

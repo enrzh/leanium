@@ -81,7 +81,8 @@
           data.set(plane, cursor);
           cursor += 128;
         }
-        if (!active) instances.delete(id);
+        // A transform can become active again when a source connects.
+        if (!active && !p.inputs) instances.delete(id);
         return !!active;
       } catch {
         error(id);
@@ -93,6 +94,7 @@
       const { id, url, name, options } = message.data;
       if (url !== undefined) {
         try {
+          rare(6).workletMode(message.data.credentials === 'omit' ? 1 : message.data.credentials === 'include' ? 2 : 0);
           await import(url);
           ready();
         } catch { send({ failed: true }); }
@@ -134,7 +136,7 @@
         if (w.modules.has(url)) return w.modules.get(url);
         if (w.modules.size >= 128) fail('NotSupportedError', 'too many modules');
         const credentials = options?.credentials ?? 'same-origin';
-        if (!['omit', 'include', 'same-origin'].includes(credentials)) throw new TypeError('invalid credentials');
+        if (credentials !== 'omit' && credentials !== 'include' && credentials !== 'same-origin') throw new TypeError('invalid credentials');
         const load = async () => {
           if (c.over) fail('InvalidStateError', 'closed context');
           const result = Promise.withResolvers();
@@ -162,7 +164,7 @@
               }
               w.pending = null;
             };
-          } else internals.toWorker(w.worker, { url });
+          } else internals.toWorker(w.worker, { url, credentials });
           await result.promise;
         };
         const promise = whenSettled(w.tail, load, load);

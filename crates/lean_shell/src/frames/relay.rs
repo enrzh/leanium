@@ -287,8 +287,8 @@ impl JsHost for Relay {
         self.0.borrow_mut().animates()
     }
 
-    fn scroll_timeline(&mut self, dom: &DomView, node: NodeId, text: &str, id: AnimationNumber) -> Option<f64> {
-        self.0.borrow_mut().scroll_timeline(dom, node, text, id)
+    fn scroll_timeline(&mut self, dom: &DomView, node: NodeId, text: &str, id: AnimationNumber, start: f64) -> Option<f64> {
+        self.0.borrow_mut().scroll_timeline(dom, node, text, id, start)
     }
 
     fn view_source(&mut self, dom: &DomView, node: NodeId) -> Option<NodeId> {

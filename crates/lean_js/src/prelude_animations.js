@@ -441,10 +441,10 @@
     const percent = (fraction) => new CSSUnitValue(Math.round(fraction * 1e8) / 1e6, 'percent');
     const scrollLines = new WeakMap();
     const driven = (a) => scrollLines.has(a?.timeline);
-    const sample = (timeline, id = 0) => {
+    const sample = (timeline, id = 0, start = 0) => {
       const { node, text } = scrollLines.get(timeline);
       if (node === null) return null;
-      const at = host.scrollTimeline(node, id, text);
+      const at = host.scrollTimeline(node, id, text, start);
       // CSS keeps the last frame in the active interval at the scroll limit.
       return at === 1 - 1e-8 ? 1 : at ?? null;
     };
@@ -586,7 +586,7 @@
           COMPOSITES.indexOf(effect.composite), hostStart(a), hold, a.rate) ?? 0 : ++lastId;
         if (moves && a.id !== 0 && a.replaced === 'persisted') host.persist(effect.target, a.id);
       } else if (moves) host.clock(effect.target, a.id, hostStart(a), hold, a.rate);
-      if (moves && a.id !== 0 && driven(a) && a.start !== null && a.rate !== 0) sample(a.timeline, a.id);
+      if (moves && a.id !== 0 && driven(a) && a.start !== null && a.rate !== 0) sample(a.timeline, a.id, a.start);
       if (a.id !== 0) register(a);
       if (driven(a)) return;
       if ((moves && a.id !== 0) || stateOf(a) !== 'running' || a.pending !== null || a.rate === 0) return;

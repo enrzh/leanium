@@ -690,13 +690,18 @@ pub(crate) fn deliver(scope: &mut v8::PinScope, mail: AudioMail) {
             let list: Vec<v8::Local<v8::Value>> = nodes.into_iter().map(|n| v8::Integer::new_from_unsigned(scope, n).into()).collect();
             (id, vec![v8::Integer::new(scope, 0).into(), v8::Array::new_with_elements(scope, &list).into()])
         }
-        AudioMail::News(id, News::Rendered(channels, room)) => {
+        AudioMail::News(id, news) => {
             let shared = ffi::shared(scope);
             with(shared, |audio| {
                 audio.contexts.remove(&id);
                 audio.rendering = audio.rendering.saturating_sub(1);
                 audio.render_next(&shared.mail);
             });
+            let News::Rendered(channels, room) = news else {
+                let failed = v8::Integer::new(scope, 4).into();
+                messages::tell(scope, Event::Audio, id, &[failed]);
+                return;
+            };
             // One after the other, so that only one is there twice.
             let list: Vec<v8::Local<v8::Value>> = channels.into_iter().filter_map(|c| given(scope, &c)).collect();
             drop(room);

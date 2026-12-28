@@ -38,6 +38,10 @@ pub(super) struct Transition {
     groups: Vec<Group>,
     background: Option<Picture>,
     root: ViewEffect,
+    pub(super) suppressed: bool,
+    generation: u64,
+    pub(super) dirty: bool,
+    old_pixels: u64,
     pixels: u64,
     elapsed: f64,
     pub images: Rc<[TransitionImage]>,
@@ -52,6 +56,11 @@ impl Transition {
         let scale = v.cx.device_pixel_ratio.clamp(0.5, 4.0);
         let parts = v.layout.as_ref()?.snapshots(fonts, viewport)?;
         self.background = None;
+        self.pixels = self.old_pixels;
+        self.groups.retain(|g| g.old.is_some());
+        for g in &mut self.groups {
+            g.new = None;
+        }
         for part in parts {
             let r = part.rect;
             let x = (r.x.max(0.0) * scale).floor() as i32;
@@ -91,6 +100,9 @@ impl Transition {
                 image,
                 rect,
             };
+            if old && !part.name.is_empty() {
+                self.old_pixels += u64::from(width) * u64::from(height);
+            }
             if part.name.is_empty() {
                 self.background = Some(picture);
             } else if let Some(g) = self.groups.iter_mut().find(|g| g.name == part.name) {
@@ -245,6 +257,7 @@ impl View {
         ms: f64,
     ) -> Option<bool> {
         let previous = self.transition.take();
+        let generation = self.generation;
         if previous.is_some() || phase == "old" {
             self.generation = self.generation.wrapping_add(1);
             self.edited = true;
@@ -252,9 +265,7 @@ impl View {
         if phase == "end" || self.cx.reduced_motion || !self.moves.is_on {
             return Some(phase == "old");
         }
-        if phase != "frame" {
-            self.fonts.get_or_insert_with(lean_paint::FontContext::new);
-        }
+        self.fonts.get_or_insert_with(lean_paint::FontContext::new);
         let size = self.viewport();
         let viewport = Rect::new(0.0, 0.0, size.width, size.height);
         let mut transition = if phase == "old" {
@@ -264,19 +275,29 @@ impl View {
         };
         let running = match phase {
             "old" => {
+                transition.suppressed = true;
                 transition.capture(self, true)?;
                 transition.sample(0.0, viewport);
                 true
             }
-            "new" => {
-                transition.capture(self, false)?;
-                transition.style(self, dom, services)?;
-                transition.sample(0.0, viewport)
+            "new" | "frame" => {
+                transition.suppressed = false;
+                let changed = transition.dirty
+                    || generation != transition.generation
+                    || !self.plays.damage.is_empty()
+                    || self.images.canvases.borrow().is_drawn()
+                    || self.styles.as_ref().is_some_and(|s| s.has_animations());
+                if phase == "new" || changed {
+                    transition.capture(self, false)?;
+                    transition.style(self, dom, services)?;
+                    transition.dirty = false;
+                }
+                transition.sample(if phase == "new" { 0.0 } else { ms }, viewport)
             }
-            "frame" => transition.sample(ms, viewport),
             _ => return None,
         };
         if running {
+            transition.generation = self.generation;
             self.transition = Some(transition);
         }
         Some(running)

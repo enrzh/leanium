@@ -1129,8 +1129,9 @@ pub trait JsHost {
         node: NodeId,
         text: &str,
         id: AnimationNumber,
+        start: f64,
     ) -> Option<f64> {
-        let _ = (view, node, text, id);
+        let _ = (view, node, text, id, start);
         None
     }
 

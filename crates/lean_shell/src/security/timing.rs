@@ -92,7 +92,7 @@ fn initiator_of(to: Destination) -> &'static str {
         Destination::Media => "audio",
         Destination::Object => "object",
         Destination::Connect => "fetch",
-        Destination::Worker | Destination::WorkerImport => "other",
+        Destination::Worker | Destination::AudioWorklet | Destination::WorkerImport => "other",
     }
 }
 

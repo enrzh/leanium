@@ -1898,11 +1898,12 @@ impl JsHost for ShellHost {
         node: NodeId,
         text: &str,
         id: AnimationNumber,
+        start: f64,
     ) -> Option<f64> {
         let line = lean_style::Line::anonymous(text)?;
         if id != 0 {
             self.with_web(Some(dom), |web, styles, _| {
-                web.follow(styles, id, node, line)
+                web.follow(styles, id, node, line, start)
             });
             return None;
         }

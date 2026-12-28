@@ -98,14 +98,21 @@ pub(crate) struct Mailbox {
 }
 
 impl Mailbox {
-    /// Only for a dedicated audio worker. The output must never wait for the
-    /// inbox lock or invoke a page waker. A missed quantum is silence.
-    pub(crate) fn try_audio(&self, jobs: &mut VecDeque<crate::audio::AudioMail>) {
-        if let Ok(mut inbox) = self.inbox.try_lock() {
-            inbox.queue.extend(jobs.drain(..).map(Mail::Audio));
-            self.full.store(true, Ordering::Release);
-            self.arrived.notify_one();
-        }
+    /// Retry inbox contention only within the live render deadline.
+    pub(crate) fn try_audio(&self, job: crate::audio::AudioMail, until: std::time::Instant) -> bool {
+        let mut inbox = loop {
+            if let Ok(inbox) = self.inbox.try_lock() {
+                break inbox;
+            }
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::yield_now();
+        };
+        inbox.queue.push_back(Mail::Audio(job));
+        self.full.store(true, Ordering::Release);
+        self.arrived.notify_one();
+        true
     }
 
     pub fn push(&self, mail: Mail) {
@@ -264,6 +271,7 @@ impl OnTheWay {
 /// What the links of a page and its workers have in common.
 #[derive(Default)]
 pub(crate) struct Family {
+    number: std::sync::OnceLock<usize>,
     links: Mutex<Vec<Weak<Link>>>,
     /// By origin.
     databases: Mutex<HashMap<String, Arc<Databases>>>,
@@ -276,6 +284,14 @@ pub(crate) struct Family {
 }
 
 impl Family {
+    // Same-origin frames share the page family. Dedicated workers inherit
+    // their creator's key, including for opaque URLs.
+    fn cluster(&self, origin: &str) -> String {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        let id = self.number.get_or_init(|| NEXT.fetch_add(1, Ordering::Relaxed));
+        format!("MSH:{}:{id}:{origin}\0", std::process::id())
+    }
+
     /// The databases of an origin; `ask` is for those of the host.
     pub fn databases(
         &self,
@@ -303,6 +319,13 @@ impl Family {
             }
         }
     }
+}
+
+pub(crate) fn cluster(shared: &crate::state::Shared) -> String {
+    if let Some(key) = shared.inside.as_ref().and_then(|i| i.cluster.as_ref()) {
+        return key.clone();
+    }
+    shared.ports.borrow().family.cluster(shared.origin().key())
 }
 
 /// A message in transit.
@@ -652,19 +675,26 @@ impl Ports {
         }
     }
 
-    pub fn adopt(&mut self, end: Endpoint) -> u32 {
+    fn fits(&self, count: usize) -> bool {
+        count <= MAX_PORTS.saturating_sub(self.open.len()) && count <= (u32::MAX - self.last) as usize
+    }
+
+    pub fn adopt(&mut self, end: Endpoint) -> Option<u32> {
+        if !self.fits(1) {
+            return None;
+        }
         self.last += 1;
         self.open.insert(self.last, end);
-        self.last
+        Some(self.last)
     }
 
     /// Two ports that belong together.
     pub fn pair(&mut self) -> Option<(u32, u32)> {
-        if self.open.len() + 2 > MAX_PORTS {
+        if !self.fits(2) {
             return None;
         }
         let (a, b) = Endpoint::pair(&self.family);
-        Some((self.adopt(a), self.adopt(b)))
+        Some((self.adopt(a)?, self.adopt(b)?))
     }
 
     pub fn start(&self, id: u32, mailbox: &Arc<Mailbox>) {
@@ -791,8 +821,9 @@ pub(crate) fn send(
     value: v8::Local<v8::Value>,
     buffers: v8::Local<v8::Value>,
     ports: v8::Local<v8::Value>,
+    restricted: bool,
 ) -> Option<()> {
-    let packet = pack(scope, value, buffers, ports)?;
+    let packet = pack(scope, value, buffers, ports, restricted)?;
     let shared = ffi::shared(scope);
     match shared.ports.borrow().open.get(&port) {
         Some(end) => end.send(packet),
@@ -807,6 +838,7 @@ pub(crate) fn pack(
     value: v8::Local<v8::Value>,
     buffers: v8::Local<v8::Value>,
     ports: v8::Local<v8::Value>,
+    restricted: bool,
 ) -> Option<Packet> {
     let shared = ffi::shared(scope);
     let buffers = buffers_in(scope, buffers)?;
@@ -816,7 +848,13 @@ pub(crate) fn pack(
             ids.push(list.get_index(scope, i)?.uint32_value(scope)?);
         }
     }
-    let data = write(scope, value, &buffers)?;
+    let mut data = write(scope, value, &buffers)?;
+    // A V8 header begins with 0xff. The prefix travels through IPC too.
+    if restricted {
+        let mut tagged = cluster(shared).into_bytes();
+        tagged.append(&mut data);
+        data = tagged;
+    }
     let count = shared.ports.borrow().sent.clone();
     let bytes = data.len() + 256 + ids.len() * PORT_BYTES;
     let waiting = count.waiting.fetch_add(1, Ordering::Relaxed);
@@ -851,24 +889,32 @@ pub(crate) fn unpack<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     mut packet: Packet,
 ) -> Option<(v8::Local<'s, v8::Value>, v8::Local<'s, v8::Value>)> {
-    let ports = take_ports(scope, &mut packet);
-    let buffers = std::mem::take(&mut packet.buffers);
-    Some((read(scope, &packet.data, buffers)?, ports))
+    let shared = ffi::shared(scope);
+    let data = if packet.data.starts_with(b"MSH:") {
+        packet.data.strip_prefix(cluster(shared).as_bytes())?
+    } else {
+        &packet.data
+    };
+    if !shared.ports.borrow().fits(packet.ports.len()) {
+        return None;
+    }
+    let value = read(scope, data, std::mem::take(&mut packet.buffers))?;
+    Some((value, take_ports(scope, &mut packet)?))
 }
 
 fn take_ports<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     packet: &mut Packet,
-) -> v8::Local<'s, v8::Value> {
+) -> Option<v8::Local<'s, v8::Value>> {
     let shared = ffi::shared(scope);
     let ports: Vec<v8::Local<v8::Value>> = std::mem::take(&mut packet.ports)
         .into_iter()
         .map(|end| {
-            let id = shared.ports.borrow_mut().adopt(end);
-            v8::Integer::new_from_unsigned(scope, id).into()
+            let id = shared.ports.borrow_mut().adopt(end)?;
+            Some(v8::Integer::new_from_unsigned(scope, id).into())
         })
-        .collect();
-    v8::Array::new_with_elements(scope, &ports).into()
+        .collect::<Option<_>>()?;
+    Some(v8::Array::new_with_elements(scope, &ports).into())
 }
 
 /// What happens at the hook `receive` of the prelude.
@@ -923,7 +969,7 @@ pub(crate) fn deliver(scope: &mut v8::PinScope, id: u32) {
         // It was closed or given away meanwhile.
         None => return,
     };
-    let mut packet = match received {
+    let packet = match received {
         Ok(packet) => packet,
         Err(false) => return,
         Err(true) => {
@@ -932,9 +978,18 @@ pub(crate) fn deliver(scope: &mut v8::PinScope, id: u32) {
             return;
         }
     };
-    let ports = take_ports(scope, &mut packet);
-    let buffers = std::mem::take(&mut packet.buffers);
-    hand_over(scope, Event::Message, id, &packet.data, buffers, ports);
+    let message = {
+        v8::tc_scope!(let tc, scope);
+        let message = unpack(tc, packet);
+        if message.is_none() {
+            let _ = crate::event_loop::caught(tc);
+        }
+        message
+    };
+    match message {
+        Some((value, ports)) => tell(scope, Event::Message, id, &[value, ports]),
+        None => tell(scope, Event::Malformed, id, &[]),
+    };
 }
 
 pub(crate) fn deliver_broadcast(scope: &mut v8::PinScope, id: u32, data: &[u8]) {
@@ -991,7 +1046,7 @@ pub(crate) fn join(scope: &mut v8::PinScope, name: String) -> Option<u32> {
     if lock(&group.0).len() >= MAX_PORTS {
         return None;
     }
-    ports.last += 1;
+    ports.last = ports.last.checked_add(1)?;
     // Those of the page's workers follow its origin. Opaque ones are equal to
     // none, not even to themselves in other pages.
     let origin = shared.origin();
@@ -1049,6 +1104,106 @@ mod tests {
             count: count.clone(),
             bytes: 0,
         }
+    }
+
+    struct MediaHost;
+
+    impl crate::JsHost for MediaHost {
+        fn trusted_types(&mut self) -> crate::TrustedTypes { crate::TrustedTypes::Free }
+        fn allows_trusted_policy(&mut self, _: &str, _: bool) -> bool { true }
+        fn trusted_types_violated(&mut self, _: &str, _: &str) {}
+        fn worker_trusted_types(&mut self, _: u32, _: &str) -> Option<crate::TrustedTypes> { None }
+        fn worker_types_violated(&mut self, _: u32, _: &str, _: &str) {}
+        fn worker_allows_policy(&mut self, _: u32, _: &str, _: bool) -> bool { true }
+        fn log(&mut self, _: crate::LogLevel, _: &str) {}
+        fn media_source_supports(&mut self, _: &str) -> bool { true }
+        fn worker_script(&mut self, r: &crate::WorkerRequest) -> Result<(), String> {
+            assert!(r.known);
+            Ok(())
+        }
+    }
+
+    fn media_page() -> crate::JsRuntime {
+        let doc = lean_dom::parse_html(b"<p>", None);
+        let mut js = crate::JsRuntime::new(Default::default(), Box::new(MediaHost), doc, "https://a.test/").unwrap();
+        js.eval(r#"
+            var h, result = '', w = new Worker(URL.createObjectURL(new Blob([`
+                const handle = new MediaSource().handle;
+                onmessage = e => postMessage(e.data instanceof MediaSourceHandle);
+                postMessage(handle, [handle]);
+            `], {type:'text/javascript'})));
+            w.onmessageerror = () => result = 'error';
+            w.onmessage = e => {
+                if (e.data === true) result = 'returned';
+                else { h = e.data; result = 'received'; }
+            };
+        "#, "test.js").unwrap();
+        js
+    }
+
+    fn wait_for(js: &mut crate::JsRuntime, condition: &str) {
+        let start = std::time::Instant::now();
+        while js.eval(condition, "test.js").unwrap() != crate::JsValue::Bool(true) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            js.run_until_idle(Duration::from_millis(20));
+            js.wait_for_messages(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn quota_failure_leaves_handle_transferable() {
+        let mut js = media_page();
+        wait_for(&mut js, "result === 'received'");
+        let sent = js.with_scope(|s| ffi::shared(s).ports.borrow().sent.clone());
+        sent.waiting.store(MAX_WAITING, Ordering::Relaxed);
+        let error = js.eval("try { w.postMessage(h,[h]) } catch(e) { e.name }", "test.js").unwrap();
+        assert_eq!(error.to_string(), "QuotaExceededError");
+        sent.waiting.store(0, Ordering::Relaxed);
+        js.eval("w.postMessage(h,[h])", "test.js").unwrap();
+        wait_for(&mut js, "result === 'returned'");
+    }
+
+    #[test]
+    fn closing_sender_releases_unattached_handle() {
+        let mut js = media_page();
+        wait_for(&mut js, "result === 'received'");
+        js.eval("w.terminate()", "test.js").unwrap();
+        let start = std::time::Instant::now();
+        while js.with_scope(|s| !ffi::shared(s).ports.borrow().open.is_empty()) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            js.run_until_idle(Duration::from_millis(20));
+            js.wait_for_messages(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn foreign_cluster_gets_messageerror_without_adopting_the_handle() {
+        let mut js = media_page();
+        // Keep the worker's original family alive while simulating a different receiver.
+        let _original = js.with_scope(|s| std::mem::take(&mut ffi::shared(s).ports.borrow_mut().family));
+        wait_for(&mut js, "result === 'error'");
+        assert_eq!(js.with_scope(|s| ffi::shared(s).ports.borrow().open.len()), 1);
+    }
+
+    #[test]
+    fn media_handle_cluster_keys_separate_pages_and_origins() {
+        let family = Family::default();
+        let key = family.cluster("https://a.test");
+        assert_eq!(key, family.cluster("https://a.test"));
+        assert_ne!(key, family.cluster("https://b.test"));
+        assert_ne!(key, Family::default().cluster("https://a.test"));
+    }
+
+    #[test]
+    fn received_ports_share_the_limit_and_close_releases_room() {
+        let mut ports = Ports::default();
+        for _ in 0..MAX_PORTS / 2 {
+            ports.pair().unwrap();
+        }
+        let (a, b) = Endpoint::pair(&ports.family);
+        assert!(ports.adopt(a).is_none());
+        ports.close(1);
+        assert!(ports.adopt(b).is_some());
     }
 
     #[test]

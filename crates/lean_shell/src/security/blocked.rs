@@ -29,7 +29,7 @@ impl Destination {
     /// What rules call it. `last` is for what goes on without the page.
     pub(super) fn kind(self, last: bool) -> Kind {
         match self {
-            Destination::Script | Destination::Module | Destination::Worker | Destination::WorkerImport => Kind::Script,
+            Destination::Script | Destination::Module | Destination::Worker | Destination::AudioWorklet | Destination::WorkerImport => Kind::Script,
             Destination::Style => Kind::Style,
             Destination::Image => Kind::Image,
             Destination::Font => Kind::Font,

@@ -45,6 +45,8 @@ pub enum WorkerScriptKind {
     Classic,
     /// The module the worker consists of, `new Worker(url, { type: 'module' })`.
     Module,
+    /// AudioWorklet module graph fetched with CORS.
+    AudioWorklet,
     /// `importScripts(url)`. The worker stands still until it is there.
     Import,
     /// A module that a module of the worker imports.
@@ -105,6 +107,7 @@ pub(crate) enum Report {
     /// A request it does not want answered any more.
     Abort(u32),
     Need {
+        mode: Option<FetchCredentials>,
         kind: WorkerScriptKind,
         url: String,
     },
@@ -168,6 +171,7 @@ pub(crate) enum Order {
 
 /// The part of a worker that both threads see.
 struct Common {
+    cluster: Option<String>,
     worklet_rate: Option<f64>,
     id: u32,
     url: String,
@@ -430,13 +434,15 @@ pub(crate) fn create(
     source: Option<String>,
     worklet_rate: Option<f64>,
 ) -> Result<(u32, u32), String> {
-    let kind = if module {
+    let kind = if worklet_rate.is_some() {
+        WorkerScriptKind::AudioWorklet
+    } else if module {
         WorkerScriptKind::Module
     } else {
         WorkerScriptKind::Classic
     };
     // The prelude checks this too, but script can change what that relies on.
-    if source.is_none() && !url.starts_with("data:") {
+    if worklet_rate.is_none() && source.is_none() && !url.starts_with("data:") {
         let origin = url::Url::parse(url).map(|url| url.origin().ascii_serialization());
         let allowed = origin.is_ok_and(|to| to != "null" && to == shared.origin().text());
         if !allowed {
@@ -480,9 +486,14 @@ pub(crate) fn create(
     let (outer, inner) = {
         let ports = &mut *shared.ports.borrow_mut();
         let (outer, inner) = Endpoint::pair(&ports.family);
-        (ports.adopt(outer), inner)
+        let Some(port) = ports.adopt(outer) else {
+            shared.workers.borrow_mut().requests.remove(&request);
+            return Err("too many ports".into());
+        };
+        (port, inner)
     };
     let handle = WorkerHandle(Arc::new(Common {
+        cluster: Some(messages::cluster(shared)),
         worklet_rate,
         id,
         url: url.to_owned(),
@@ -542,7 +553,7 @@ pub(crate) fn complete(shared: &Shared, request: u32, result: Result<WorkerSourc
     };
     let module = matches!(
         kind,
-        WorkerScriptKind::Module | WorkerScriptKind::ModuleImport
+        WorkerScriptKind::AudioWorklet | WorkerScriptKind::Module | WorkerScriptKind::ModuleImport
     );
     // The page is asked now: a worker could not wait for the answer.
     let cache = match &result {
@@ -564,11 +575,11 @@ pub(crate) fn complete(shared: &Shared, request: u32, result: Result<WorkerSourc
             let order = Order::Module { module, result, cache };
             workers.send(worker, order);
         }
-        WorkerScriptKind::Classic | WorkerScriptKind::Module => {
+        WorkerScriptKind::Classic | WorkerScriptKind::Module | WorkerScriptKind::AudioWorklet => {
             let started = result.and_then(|source| {
                 // It would have the origin of that. The page made it, and has
                 // asked for a script of its own.
-                if is_elsewhere(&url, &source.url) {
+                if kind != WorkerScriptKind::AudioWorklet && is_elsewhere(&url, &source.url) {
                     return Err("the script came from another origin".to_owned());
                 }
                 let group = shared.ports.borrow().group.clone();
@@ -757,7 +768,7 @@ pub(crate) fn on_report(scope: &mut v8::PinScope, id: u32, report: Report) {
         }
         Report::Cache(key, bytes) => shared.host.borrow_mut().store_code_cache(&key, bytes),
         Report::Blob(url, data) => tell_blob(scope, &url, id, data),
-        Report::Need { kind, url } => {
+        Report::Need { kind, url, mode } => {
             let blob = url.starts_with("blob:").then(|| {
                 let blob = find_blob(scope, &url)?;
                 let is_own = matches!(&blob.maker, BlobMaker::Worker(w) if w.id == id);
@@ -772,11 +783,12 @@ pub(crate) fn on_report(scope: &mut v8::PinScope, id: u32, report: Report) {
                 let Some(worker) = workers.running.get(&id) else {
                     return;
                 };
-                let (referrer, credentials) = (worker.handle.0.url.clone(), worker.credentials);
+                let (referrer, credentials) = (worker.handle.0.url.clone(), mode.unwrap_or(worker.credentials));
+                let audio = worker.handle.0.worklet_rate.is_some();
                 WorkerRequest {
                     id: workers.ask(id, kind, &url),
                     worker: id,
-                    kind,
+                    kind: if audio && kind == WorkerScriptKind::ModuleImport { WorkerScriptKind::AudioWorklet } else { kind },
                     url,
                     referrer,
                     credentials,
@@ -1027,6 +1039,8 @@ const TIDY_AFTER: Duration = Duration::from_secs(2);
 
 /// What a runtime knows about the worker it is.
 pub(crate) struct Inside {
+    pub cluster: Option<String>,
+    pub worklet_mode: Cell<Option<FetchCredentials>>,
     handle: WorkerHandle,
     page: Arc<Mailbox>,
     pub name: String,
@@ -1387,6 +1401,8 @@ fn live(luggage: Luggage) -> Result<(), JsError> {
     }
     handle.busy(true);
     let inside = Rc::new(Inside {
+        cluster: handle.0.cluster.clone(),
+        worklet_mode: Cell::new(None),
         handle: handle.clone(),
         page: luggage.page,
         name: luggage.name,
@@ -1462,7 +1478,7 @@ fn live(luggage: Luggage) -> Result<(), JsError> {
                 ModuleType::Json => WorkerScriptKind::JsonImport,
                 _ => WorkerScriptKind::ModuleImport,
             };
-            inside.report(Report::Need { kind, url });
+            inside.report(Report::Need { kind, url, mode: inside.worklet_mode.get() });
         }
         if let Some(script) = module.take_if(|script| js.is_module_ready(script)) {
             let ran = js.run_module(&script);
@@ -1535,7 +1551,9 @@ fn live(luggage: Luggage) -> Result<(), JsError> {
 pub(crate) fn unpack_port(shared: &Shared) {
     if let Some(inside) = &shared.inside {
         if let Some(port) = inside.port.borrow_mut().take() {
-            inside.port_id.set(shared.ports.borrow_mut().adopt(port));
+            if let Some(id) = shared.ports.borrow_mut().adopt(port) {
+                inside.port_id.set(id);
+            }
         }
     }
 }
@@ -1554,6 +1572,7 @@ pub(crate) fn import_script(scope: &mut v8::PinScope, url: &str, known: Option<S
         })),
         None => {
             inside.report(Report::Need {
+                mode: None,
                 kind: WorkerScriptKind::Import,
                 url: url.to_owned(),
             });

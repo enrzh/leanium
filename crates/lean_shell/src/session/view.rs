@@ -966,7 +966,7 @@ impl JsHost for LiveHost {
     }
 
     fn view_transition(&mut self, dom: &DomView, phase: &str, elapsed: f64) -> Option<bool> {
-        if matches!(phase, "old" | "new") {
+        if matches!(phase, "old" | "new" | "frame") {
             self.update(dom, true);
         }
         self.view
@@ -984,13 +984,14 @@ impl JsHost for LiveHost {
         node: NodeId,
         text: &str,
         id: AnimationNumber,
+        start: f64,
     ) -> Option<f64> {
         let line = lean_style::Line::anonymous(text)?;
         if id != 0 {
             self.view
                 .borrow_mut()
                 .with_web(Some(dom), |web, styles, _| {
-                    web.follow(styles, id, node, line)
+                    web.follow(styles, id, node, line, start)
                 });
             return None;
         }

@@ -19,6 +19,7 @@ const GAP: f32 = 12.0;
 
 struct Card {
     notice: Notice,
+    click: Option<Box<dyn FnOnce() + Send>>,
     /// No other one in the window has had it.
     number: u64,
     lines: Vec<String>,
@@ -58,6 +59,10 @@ fn moved(r: Rect, by: Rect) -> Rect {
 impl Browser {
     /// An extension has something to say. What it has said by the same name before goes.
     pub(super) fn show_card(&mut self, notice: Notice, now: Instant) {
+        self.add_card(notice, now, None);
+    }
+
+    pub(super) fn add_card(&mut self, notice: Notice, now: Instant, click: Option<Box<dyn FnOnce() + Send>>) {
         if !self.in_front {
             self.show_notice(&notice.name, &notice.title, &notice.body, now);
         }
@@ -65,7 +70,7 @@ impl Browser {
         self.cards.all.retain(|c| !is_same(c));
         self.cards.last += 1;
         let (lines, until) = (self.toolbar.card_lines(&notice.body), (!notice.stays).then(|| now + LASTS));
-        self.cards.all.push(Card { notice, number: self.cards.last, lines, since: now, until });
+        self.cards.all.push(Card { notice, click, number: self.cards.last, lines, since: now, until });
         self.dirty = true;
     }
 
@@ -78,6 +83,9 @@ impl Browser {
         let mut host = house.extend.host().borrow_mut();
         let before = self.cards.all.len();
         self.cards.all.retain(|c| {
+            if c.click.is_some() {
+                return c.until.is_none_or(|at| at > now);
+            }
             if c.until.is_some_and(|at| at <= now) {
                 host.notice_said(&c.notice.extension, &c.notice.id, Said::Gone, now);
             }
@@ -89,7 +97,9 @@ impl Browser {
     /// The window goes, and all in it.
     pub(super) fn end_cards(&mut self, now: Instant) {
         for c in std::mem::take(&mut self.cards.all) {
-            self.house.extend.host().borrow_mut().notice_said(&c.notice.extension, &c.notice.id, Said::Gone, now);
+            if c.click.is_none() {
+                self.house.extend.host().borrow_mut().notice_said(&c.notice.extension, &c.notice.id, Said::Gone, now);
+            }
         }
     }
 
@@ -143,7 +153,13 @@ impl Browser {
             CardPart::Button(i) => Said::Button(i),
             CardPart::Close => Said::Closed,
         };
-        self.house.extend.host().borrow_mut().notice_said(&c.notice.extension, &c.notice.id, said, now);
+        if let Some(click) = c.click {
+            if said == Said::Clicked {
+                click();
+            }
+        } else {
+            self.house.extend.host().borrow_mut().notice_said(&c.notice.extension, &c.notice.id, said, now);
+        }
         self.dirty = true;
         (self.waker)();
     }

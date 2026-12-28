@@ -162,6 +162,7 @@ struct Lane {
     bytes: usize,
     /// What [`ranges`](Self::ranges) has found.
     found: Option<Vec<(i64, i64)>>,
+    maximum: Option<i64>,
     longest: i64,
     /// Of the last sample: when it was decoded, and for how long it is shown.
     last: Option<(i64, i64)>,
@@ -183,6 +184,7 @@ impl Lane {
             keys: BTreeMap::new(),
             bytes: 0,
             found: None,
+            maximum: Some(0),
             longest: 0,
             last: None,
             end: None,
@@ -203,6 +205,9 @@ impl Lane {
         }
         let key = (self.group.0, self.group.1, self.next);
         self.bytes = self.bytes.saturating_add(unit.data.len() + COST);
+        if let Some(maximum) = &mut self.maximum {
+            *maximum = (*maximum).max(unit.shown.saturating_add(long));
+        }
         self.shown.insert((unit.shown, key), long);
         if unit.key {
             self.keys.insert((unit.shown, key), ());
@@ -215,7 +220,11 @@ impl Lane {
     fn take(&mut self, key: Key) {
         if let Some(unit) = self.units.remove(&key) {
             self.bytes = self.bytes.saturating_sub(unit.data.len() + COST);
-            self.shown.remove(&(unit.shown, key));
+            if let Some(long) = self.shown.remove(&(unit.shown, key)) {
+                if self.maximum == Some(unit.shown.saturating_add(long)) {
+                    self.maximum = None;
+                }
+            }
             self.keys.remove(&(unit.shown, key));
             self.found = None;
         }
@@ -261,7 +270,9 @@ impl Lane {
     }
 
     fn finish(&mut self) -> i64 {
-        self.ranges().last().map_or(0, |r| r.1)
+        *self.maximum.get_or_insert_with(|| {
+            self.shown.iter().fold(0, |end, ((at, _), long)| end.max(at.saturating_add(*long)))
+        })
     }
 
     /// Up to where it can play from `at` without a stop; `None` if it is not
@@ -1224,6 +1235,22 @@ mod tests {
     fn ranges(line: &mut Timeline) -> Vec<(i64, i64)> {
         let all = line.buffered(false);
         all.iter().map(|r| (r.0 / 1000, r.1 / 1000)).collect()
+    }
+
+    #[test]
+    fn finish_does_not_build_ranges_for_small_appends() {
+        let mut l = line();
+        for n in 0..128 {
+            group(&mut l, n * 40, 1);
+            let lane = l.lanes[VIDEO].as_mut().unwrap();
+            assert_eq!(lane.finish(), (n + 1) * 40_000);
+            assert!(lane.found.is_none());
+        }
+        let lane = l.lanes[VIDEO].as_mut().unwrap();
+        lane.remove(0, 40_000);
+        assert_eq!(lane.maximum, Some(128 * 40_000));
+        lane.remove(126 * 40_000, i64::MAX);
+        assert_eq!(lane.finish(), 126 * 40_000);
     }
 
     #[test]

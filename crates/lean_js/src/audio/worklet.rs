@@ -1,17 +1,14 @@
-//! Only owned samples cross from the graph to the worker. Live output runs in
-//! bursts of up to four 1024-frame pieces. Give the worker that much lead,
-//! then take exactly the block due, discarding late answers even after a seek.
+//! The graph thread renders ahead of the loudspeaker (thread::AHEAD).
+//! All processors in a context share one worker and one deadline per block.
 use super::engine::Range;
 use super::nodes::{Bus, Held};
 use super::param::{Param, BLOCK};
 use super::{floats, given, messages, whole, Args, AudioMail, Event, Mail, Mailbox};
-use std::collections::VecDeque;
 use std::sync::atomic::AtomicUsize;
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-const LEAD: usize = 32;
 type Answer = (Vec<u8>, Held, bool);
 
 pub(crate) struct Processor {
@@ -21,8 +18,7 @@ pub(crate) struct Processor {
     channels: Vec<usize>,
     pub offline: bool,
     pub stopped: bool,
-    pending: VecDeque<(u64, Receiver<Answer>)>,
-    deferred: VecDeque<AudioMail>,
+
     outstanding: Arc<()>,
 }
 
@@ -80,8 +76,7 @@ impl Processor {
             channels,
             offline: false,
             stopped: false,
-            pending: VecDeque::new(),
-            deferred: VecDeque::new(),
+
             outstanding: Arc::new(()),
         }))
     }
@@ -93,41 +88,31 @@ impl Processor {
         params: &[Param],
         outs: &mut [Bus],
         held: &Arc<AtomicUsize>,
-    ) {
-        let automatic = inputs.first().map_or(1, |b| b.channels.len());
+        deadline: &mut Option<Instant>,
+        rate: f64,
+    ) -> bool {
+        let automatic = inputs.first().map_or(1, |b| b.channels.len().max(1));
         for (out, &n) in outs.iter_mut().zip(&self.channels) {
             out.clear(if n == 0 { automatic } else { n });
         }
-        if self.stopped {
-            return;
+        if self.stopped && inputs.iter().all(|b| b.channels.is_empty()) {
+            return true;
         }
         let Some(mail) = self.mail.upgrade().filter(|m| !m.is_stopped()) else {
             self.stopped = true;
-            return;
+            return !self.offline;
         };
-        if !self.offline {
-            while self.pending.front().is_some_and(|(due, _)| *due <= frame) {
-                if let Some((due, rx)) = self.pending.pop_front() {
-                    if due == frame {
-                        if let Ok((bytes, _room, active)) = rx.try_recv() {
-                            copy(&bytes, outs);
-                            if !active {
-                                self.stopped = true;
-                                self.pending.clear();
-                                self.deferred.clear();
-                                return;
-                            }
-                        }
-                    }
+        // At most one unanswered job per processor even if the worker hangs.
+        let until = *deadline.get_or_insert_with(|| {
+            Instant::now()
+                + if self.offline {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_secs_f64(BLOCK as f64 / rate)
                 }
-            }
-        }
-        // Expiring a reply does not remove its request from a stalled worker.
-        if Arc::strong_count(&self.outstanding) > LEAD {
-            if !self.deferred.is_empty() {
-                mail.try_audio(&mut self.deferred);
-            }
-            return;
+        });
+        if Instant::now() >= until || Arc::strong_count(&self.outstanding) > 1 {
+            return !self.offline;
         }
         let output = outs.iter().map(|b| b.channels.len()).sum::<usize>() * BLOCK;
         let size = inputs.len()
@@ -140,7 +125,7 @@ impl Processor {
                 .sum::<usize>()
             + params.len() * BLOCK;
         let Some(room) = Held::take(held, size * 4 + 256) else {
-            return;
+            return !self.offline;
         };
         // Header of widths, then planar input, automation and zeroed output.
         let mut samples = Vec::with_capacity(size);
@@ -177,23 +162,17 @@ impl Processor {
             _ticket: self.outstanding.clone(),
         }));
         if self.offline {
-            // No loudspeaker here. Preserve sample alignment, but abandon a
-            // wedged processor once, not once per remaining block.
             mail.push(Mail::Audio(job));
-            match rx.recv_timeout(Duration::from_millis(500)) {
-                Ok((bytes, _room, active)) => {
-                    copy(&bytes, outs);
-                    self.stopped = !active;
-                }
-                Err(_) => self.stopped = true,
+        } else if !mail.try_audio(job, until) {
+            return true;
+        }
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok((bytes, _room, active)) => {
+                copy(&bytes, outs);
+                self.stopped = !active;
+                true
             }
-        } else {
-            // Contention with the worker taking another message should not
-            // cost a block. Retry the batch in order on the next quantum.
-            self.deferred.push_back(job);
-            mail.try_audio(&mut self.deferred);
-            self.pending
-                .push_back((frame.saturating_add((LEAD * BLOCK) as u64), rx));
+            Err(_) => !self.offline,
         }
     }
 }
@@ -234,6 +213,7 @@ pub(super) fn deliver(scope: &mut v8::PinScope, job: Box<Quantum>) {
             }
         }
     }
+    drop(job._ticket);
     let _ = job.reply.try_send((bytes, job.room, active));
 }
 
@@ -241,43 +221,72 @@ pub(super) fn deliver(scope: &mut v8::PinScope, job: Box<Quantum>) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn live_worklet_discards_late_replies_and_bounds_outstanding_blocks() {
-        let mail = Arc::<Mailbox>::default();
-        let held = Arc::default();
-        let mut processor = Processor {
+    fn processor(mail: &Arc<Mailbox>) -> Processor {
+        Processor {
             ranges: vec![],
-            mail: Arc::downgrade(&mail),
+            mail: Arc::downgrade(mail),
             id: 1,
             channels: vec![1],
             offline: false,
             stopped: false,
-            pending: VecDeque::new(),
-            deferred: VecDeque::new(),
             outstanding: Arc::new(()),
-        };
+        }
+    }
+
+    #[test]
+    fn stalled_worker_gets_one_deadline_and_bounded_mail() {
+        let mail = Arc::<Mailbox>::default();
+        let held = Arc::default();
+        let mut p = processor(&mail);
         let mut outs = [Bus::default()];
-        let mut next = |i| {
-            processor.run((i * BLOCK) as u64, &[], &[], &mut outs, &held);
-            outs[0].channels[0][0]
-        };
-        for i in 0..=LEAD {
-            assert_eq!(next(i), 0.);
+        for frame in 0..10 {
+            assert!(p.run(frame, &[], &[], &mut outs, &held, &mut None, 48000.));
         }
-        let answer = |v: f32| {
-            let Some(Mail::Audio(AudioMail::Process(job))) = mail.take() else {
-                panic!("missing quantum");
-            };
-            job.reply
-                .try_send((v.to_ne_bytes().repeat(BLOCK), job.room, true))
-                .is_ok()
-        };
-        assert!(!answer(1.));
-        assert!(answer(0.5));
-        assert_eq!(next(LEAD + 1), 0.5);
-        for i in LEAD + 2..LEAD * 10 {
-            assert_eq!(next(i), 0.);
+        assert_eq!(mail.len(), 1);
+        let mut deadline = Some(Instant::now());
+        for _ in 0..256 {
+            let mut p = processor(&mail);
+            p.offline = true;
+            assert!(!p.run(0, &[], &[], &mut outs, &held, &mut deadline, 48000.));
         }
-        assert_eq!(std::iter::from_fn(|| mail.take()).count(), LEAD);
+        assert_eq!(mail.len(), 1);
+    }
+
+    #[test]
+    fn two_live_processors_keep_a_parallel_impulse_in_phase() {
+        let mail = Arc::<Mailbox>::default();
+        let worker = mail.clone();
+        let echo = std::thread::spawn(move || {
+            for _ in 0..2 {
+                worker.wait(true, Some(Duration::from_secs(2)));
+                let Some(Mail::Audio(AudioMail::Process(job))) = worker.take() else {
+                    panic!()
+                };
+                let bytes = job.samples[2..2 + BLOCK]
+                    .iter()
+                    .flat_map(|v| v.to_ne_bytes())
+                    .collect();
+                assert!(job.reply.send((bytes, job.room, true)).is_ok());
+            }
+        });
+        let mut dry = Bus::default();
+        dry.channels[0][17] = 1.;
+        dry.is_silent = false;
+        let mut first = [Bus::default()];
+        let mut second = [Bus::default()];
+        let mut deadline = Some(Instant::now() + Duration::from_secs(2));
+        let held = Arc::default();
+        processor(&mail).run(
+            0,
+            std::slice::from_ref(&dry),
+            &[],
+            &mut first,
+            &held,
+            &mut deadline,
+            48000.,
+        );
+        processor(&mail).run(0, &first, &[], &mut second, &held, &mut deadline, 48000.);
+        echo.join().unwrap();
+        assert_eq!(dry.channels, second[0].channels);
     }
 }

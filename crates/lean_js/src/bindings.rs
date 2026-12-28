@@ -894,7 +894,7 @@ const RARE: &[(u32, &str)] = &[
     (
         6,
         "closePort startPort ports posted post broadcast join leave lockOrder worker terminate import \
-         isModule send close shareBlob chosenFiles filesSet readFile service",
+         isModule workletMode send close shareBlob chosenFiles filesSet readFile service",
     ),
     (
         7,
@@ -1076,6 +1076,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "sheetText", set_sheet_text);
     add(s, natives, "cookie", cookie);
     add(s, natives, "kind", kind_of);
+    add(s, natives, "workletMode", worklet_mode);
     add(s, natives, "isModule", is_module_worker);
     add(s, natives, "task", queue_task);
     add(s, natives, "clone", clone_value);
@@ -3989,6 +3990,18 @@ fn kind_of(_scope: Scope, args: Args, mut rv: Ret) {
     rv.set_int32(kind);
 }
 
+// addModule serializes graph loads in this scope.
+fn worklet_mode(scope: Scope, args: Args, _rv: Ret) {
+    let mode = match number_arg(scope, &args, 0) {
+        1 => FetchCredentials::Omit,
+        2 => FetchCredentials::Include,
+        _ => FetchCredentials::SameOrigin,
+    };
+    if let Some(i) = ffi::shared(scope).inside.as_ref().filter(|i| i.worklet_rate().is_some()) {
+        i.worklet_mode.set(Some(mode));
+    }
+}
+
 /// Whether this is a worker made with a module.
 fn is_module_worker(scope: Scope, _args: Args, mut rv: Ret) {
     let inside = ffi::shared(scope).inside.as_ref();
@@ -4026,7 +4039,7 @@ fn close_port(scope: Scope, args: Args, _rv: Ret) {
 /// `send(port, value, buffers, ports)`
 fn send_message(scope: Scope, args: Args, _rv: Ret) {
     let port = number_arg(scope, &args, 0);
-    messages::send(scope, port, args.get(1), args.get(2), args.get(3));
+    messages::send(scope, port, args.get(1), args.get(2), args.get(3), args.get(4).is_true());
 }
 
 /// `join(name)`: the number of a new broadcast channel.

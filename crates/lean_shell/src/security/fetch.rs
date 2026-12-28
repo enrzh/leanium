@@ -60,6 +60,8 @@ pub enum Destination {
     Worker,
     /// What a worker imports.
     WorkerImport,
+    /// A module of an AudioWorklet.
+    AudioWorklet,
 }
 
 impl Destination {
@@ -68,7 +70,7 @@ impl Destination {
         match self {
             Destination::Style => 0,
             Destination::Font => 1,
-            Destination::Script | Destination::Module | Destination::Worker | Destination::WorkerImport | Destination::Connect => 2,
+            Destination::Script | Destination::Module | Destination::Worker | Destination::AudioWorklet | Destination::WorkerImport | Destination::Connect => 2,
             Destination::Image | Destination::Media | Destination::Object => 3,
         }
     }
@@ -76,7 +78,7 @@ impl Destination {
     /// What is told to the server about how soon it is needed.
     fn priority(self) -> Priority {
         match self {
-            Destination::Script | Destination::Module | Destination::Worker | Destination::WorkerImport => Priority::Script,
+            Destination::Script | Destination::Module | Destination::Worker | Destination::AudioWorklet | Destination::WorkerImport => Priority::Script,
             Destination::Style => Priority::Style,
             Destination::Font => Priority::Font,
             Destination::Image => Priority::Image,
@@ -86,7 +88,7 @@ impl Destination {
 
     fn csp(self) -> CspUse {
         match self {
-            Destination::Script | Destination::Module | Destination::WorkerImport => CspUse::Script,
+            Destination::Script | Destination::Module | Destination::AudioWorklet | Destination::WorkerImport => CspUse::Script,
             Destination::Style => CspUse::Style,
             Destination::Image => CspUse::Image,
             Destination::Font => CspUse::Font,
@@ -164,7 +166,7 @@ impl SubresourceRequest {
     /// `crossorigin` attribute, or `fetch()` without options, use. Images, fonts and
     /// style sheets count as those of a style sheet.
     pub fn new(url: Url, destination: Destination) -> SubresourceRequest {
-        let cors = matches!(destination, Destination::Module | Destination::Font | Destination::Connect);
+        let cors = matches!(destination, Destination::AudioWorklet | Destination::Module | Destination::Font | Destination::Connect);
         SubresourceRequest {
             url,
             destination,
@@ -972,7 +974,7 @@ fn type_check(response: &Response, destination: Destination) -> Result<(), Strin
         .is_some_and(|v| v.split(',').next().is_some_and(|v| v.trim().eq_ignore_ascii_case("nosniff")));
     let bad = match destination {
         // Files have the type their name suggests, or none.
-        Destination::Module | Destination::WorkerImport => !is_javascript(kind),
+        Destination::Module | Destination::AudioWorklet | Destination::WorkerImport => !is_javascript(kind),
         Destination::Worker => !is_javascript(kind) && response.final_url.starts_with("http"),
         Destination::Script => {
             let never = ["image/", "audio/", "video/"].iter().any(|p| kind.starts_with(p)) || kind == "text/csv";

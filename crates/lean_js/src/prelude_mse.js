@@ -5,6 +5,8 @@
   // It does so at once; that the standard has it done in the background shows
   // only in when the events come. A source is attached by `open` in
   // prelude_media.js, which knows it by its record, `feedOf`.
+  const sourceRegistry = window.FinalizationRegistry;
+  const { register: watchSource, unregister: releaseSource } = sourceRegistry.prototype;
   section('MediaSource MediaSourceHandle SourceBuffer SourceBufferList', () => {
     const { ranges, pairs, duration: tellDuration, event, error: fail } = media().parts;
     // By the numbers in `source` of media.rs.
@@ -241,10 +243,24 @@
     // element owns the player. Only the worker has SourceBuffers. Send their
     // numbers so buffered and seekable read the same stock on either side.
     const handles = new WeakMap();
+    const unused = new sourceRegistry(pipe => work().closePipe(pipe));
+    internals.detachSource = handle => {
+      apply(releaseSource, unused, [handle]);
+      handle.pipe = null;
+    };
     class MediaSourceHandle {
       constructor(key, pipe) {
         guard(key);
-        handles.set(this, { pipe, assigned: false, used: false, feed: null });
+        const handle = { pipe, assigned: false, used: false, feed: null };
+        handles.set(this, handle);
+        if (pipe.id) {
+          // Listen for peer closure even before attachment. The port table
+          // holds the pipe, but must not keep the wrapper alive.
+          pipe.target = null;
+          pipe.hear = message => { if (message === null) work().closePipe(pipe); };
+          apply(watchSource, unused, [this, pipe, handle]);
+          work().startPipe(pipe);
+        }
       }
     }
     internals.sourceHandle = value => handles.get(value);
@@ -257,7 +273,7 @@
       const m = { state: 'closed', duration: NaN, live: null, buffers: [], s: null };
       const position = at => work().send(handle.pipe, [m.s.id, at]);
       return {
-        isFree: () => !handle.used && handle.pipe !== null,
+        isFree: () => !handle.used && handle.pipe !== null && !handle.pipe.closed,
         attach(el, s) {
           handle.used = true;
           m.s = s;
@@ -268,6 +284,7 @@
             const el = weak.deref();
             if (el === undefined) return work().closePipe(pipe);
             if (message === null || message.data[0] >= 2) {
+              if (message === null) work().closePipe(pipe);
               s.seeking = false;
               fail(el, s, message?.data[0] ?? 3, 'the worker media source ended unexpectedly');
               return;

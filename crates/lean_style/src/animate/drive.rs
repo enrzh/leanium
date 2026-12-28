@@ -30,7 +30,10 @@ impl Animation {
         }
         let end = self.timing.end_time();
         let at = at.filter(|p| p.is_finite());
-        let hold = at.map(|p| exact(p.clamp(-1.0, 2.0) * end));
+        let hold = at.map(|p| match self.line_node {
+            Some((_, start)) => exact((p * end - start) * self.rate),
+            None => exact(p.clamp(-1.0, 2.0) * end),
+        });
         (self.start, self.waits) = (None, false);
         std::mem::replace(&mut self.hold, hold) != hold
     }
@@ -38,13 +41,19 @@ impl Animation {
 
 impl StyleMap {
     /// Drive a script animation from an explicit scroll source or view subject.
-    pub fn follow_timeline(&mut self, id: super::AnimationId, node: NodeId, line: Line) {
+    pub fn follow_timeline(
+        &mut self,
+        id: super::AnimationId,
+        node: NodeId,
+        line: Line,
+        start: f64,
+    ) {
         let Some(all) = &mut self.animations else {
             return;
         };
         let Ok(a) = all.get_mut(id) else { return };
         a.line = Some(std::rc::Rc::new(line));
-        a.line_node = Some(node);
+        a.line_node = Some((node, start));
         a.driven = true;
         a.start = None;
         a.waits = false;
@@ -75,7 +84,7 @@ impl StyleMap {
             for a in all.all.iter_mut().flatten().filter(|a| a.is_driven()) {
                 any = true;
                 let to = match (a.key.id(), &a.line) {
-                    (Some(node), Some(line)) => at(self, a.line_node.unwrap_or(node), line),
+                    (Some(node), Some(line)) => at(self, a.line_node.map_or(node, |v| v.0), line),
                     _ => None,
                 };
                 moved |= a.follow(to);

@@ -23,9 +23,9 @@ use crate::session::Navigation;
 /// Longest a request may take.
 const PATIENCE: Duration = Duration::from_secs(60);
 
-const DESTINATIONS: [Destination; 10] = [
+const DESTINATIONS: [Destination; 11] = [
     Destination::Script, Destination::Module, Destination::Style, Destination::Image, Destination::Font, Destination::Media,
-    Destination::Object, Destination::Connect, Destination::Worker, Destination::WorkerImport,
+    Destination::Object, Destination::Connect, Destination::Worker, Destination::WorkerImport, Destination::AudioWorklet,
 ];
 const MODES: [RequestMode; 3] = [RequestMode::NoCors, RequestMode::Cors, RequestMode::SameOrigin];
 const CREDENTIALS: [Credentials; 3] = [Credentials::Omit, Credentials::SameOrigin, Credentials::Include];
@@ -215,7 +215,7 @@ fn understood(want: Want, upload: Option<Upload>) -> Result<(SubresourceRequest,
         request.headers = part.and_then(|(_, range)| one_range(range)).map(|r| ("Range".to_owned(), r)).into_iter().collect();
     }
     match destination {
-        Destination::Module | Destination::Font if request.mode == RequestMode::NoCors => request.mode = RequestMode::Cors,
+        Destination::AudioWorklet | Destination::Module | Destination::Font if request.mode == RequestMode::NoCors => request.mode = RequestMode::Cors,
         Destination::Worker => request.mode = RequestMode::SameOrigin,
         _ => {}
     }
@@ -290,7 +290,7 @@ fn fits(response: &Response, destination: Destination) -> bool {
         Destination::Image | Destination::Object => is(&["image/"]),
         Destination::Media => is(&["audio/", "video/", "application/ogg"]),
         // These come with CORS or from the same origin, or script reads them.
-        Destination::Module | Destination::Font | Destination::Connect | Destination::Worker => false,
+        Destination::AudioWorklet | Destination::Module | Destination::Font | Destination::Connect | Destination::Worker => false,
     }
 }
 

@@ -801,6 +801,29 @@ fn view_transition_blends_then_releases_both_pictures() {
 }
 
 #[test]
+fn view_transition_blocks_hidden_controls_and_refreshes_new_pixels() {
+    with("<style>body{background:red}::view-transition-group(root){animation-duration:2s}</style><script>let resume, ready=false, clicks=0</script>", |p| {
+        p.eval("const t=document.startViewTransition(()=>{document.body.innerHTML='<button style=width:100px;height:60px>go</button>'; document.body.onclick=()=>clicks++; return new Promise(r=>resume=r)}); t.ready.then(()=>ready=true); 0");
+        p.until("old picture", |p| p.eval("typeof resume") == "function");
+        let click = |p: &mut Page| {
+            for kind in [MouseKind::Down(0), MouseKind::Up(0)] {
+                p.send(Command::Mouse { kind, point: (10., 10.), mods: Mods::default() });
+            }
+        };
+        click(p);
+        assert_eq!(p.eval("clicks"), "0");
+        p.eval("resume()");
+        p.until("new picture", |p| p.eval("ready") == "true");
+        p.eval("document.body.style.background='blue'");
+        p.run(120);
+        assert!(p.pixel(150, 100)[2] > 0);
+        assert!(p.s.paint(|_, _, i| i.memory_usage().raw_bytes).unwrap() > 0);
+        click(p);
+        assert_eq!(p.eval("clicks"), "1");
+    });
+}
+
+#[test]
 fn view_transition_named_animation_and_skip() {
     with(
         "<style>#a{width:50px;height:40px;background:red;view-transition-name:card}
@@ -869,6 +892,9 @@ fn script_timelines_follow_the_same_boxes_as_css() {
                 format!("{n}%,{n}%,{n}%,{n},{n},{n}"));
             p.rests();
         }
+        p.eval("anim.playbackRate=-1; anim.startTime=1000; s.scrollTop=50");
+        p.run(60);
+        assert_eq!(p.eval("[anim.currentTime,b.offsetWidth].join()"), "75%,75");
         assert_eq!(
             p.eval(
                 "view.source === s && view.subject === subject && view instanceof ScrollTimeline"

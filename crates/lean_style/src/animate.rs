@@ -531,7 +531,7 @@ struct Animation {
     /// What it goes along with, if not with the clock. Then it has no `start`, and
     /// `hold` is where that is.
     line: Option<Rc<Line>>,
-    line_node: Option<NodeId>,
+    line_node: Option<(NodeId, f64)>,
     /// Not if a script has taken it from there.
     driven: bool,
     /// For keyframes that do not say.

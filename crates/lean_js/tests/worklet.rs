@@ -61,7 +61,7 @@ fn worklet_scope_ports_and_automation() {
             registerProcessor('scale', class extends AudioWorkletProcessor {
               process([input], [output]) {
                 for (let i=0;i<128;i++) output[0][i] = input[0][i] * 2;
-                return true;
+                // No return value. The input keeps this transform active.
               }
             });
           `));
@@ -207,4 +207,68 @@ fn worklet_live_source_reaches_the_analyser() {
         "a.getFloatTimeDomainData(samples); samples.every(v => v === 0.75)",
     );
     run(&mut js, "c.close()");
+}
+
+#[test]
+fn each_module_sends_its_own_credentials() {
+    use lean_js::{FetchCredentials, WorkerScriptKind};
+    let (mut js, host) = page("<p>");
+    host.0.borrow_mut().workers = true;
+    run(
+        &mut js,
+        r#"
+        var c = new AudioContext(), result = '';
+        const make = () => URL.createObjectURL(new Blob(['export {}'], {type:'text/javascript'}));
+        (async () => {
+          await c.audioWorklet.addModule(make(), {credentials:'include'});
+          await c.audioWorklet.addModule(make(), {credentials:'omit'});
+          result = 'done';
+        })().catch(e => result = String(e));
+    "#,
+    );
+    until(&mut js, "result !== ''");
+    assert_eq!(run(&mut js, "result"), "done");
+    let requests = host.0.borrow();
+    assert_eq!(
+        requests
+            .scripts
+            .iter()
+            .map(|r| (r.kind, r.credentials))
+            .collect::<Vec<_>>(),
+        [
+            (WorkerScriptKind::AudioWorklet, FetchCredentials::Include),
+            (WorkerScriptKind::AudioWorklet, FetchCredentials::Omit),
+        ]
+    );
+    drop(requests);
+    run(&mut js, "c.close()");
+}
+
+#[test]
+fn offline_timeout_rejects_and_reports_the_whole_worker() {
+    let mut js = open();
+    run(
+        &mut js,
+        r#"
+        var result = '', errors = 0, nodes = [];
+        (async () => {
+          const c = new OfflineAudioContext(1,128,48000);
+          await c.audioWorklet.addModule(blob(`
+            registerProcessor('stall', class extends AudioWorkletProcessor {
+              process() { while (true) {} }
+            });
+          `));
+          for (let i=0; i<24; ++i) {
+            const n = new AudioWorkletNode(c, 'stall', {numberOfInputs:0});
+            nodes.push(n);
+            n.onprocessorerror = () => ++errors;
+            n.connect(c.destination);
+          }
+          await c.startRendering();
+          result = 'unexpected';
+        })().catch(e => result = e.name + '/' + errors);
+    "#,
+    );
+    until(&mut js, "result !== ''");
+    assert_eq!(run(&mut js, "result"), "OperationError/24");
 }

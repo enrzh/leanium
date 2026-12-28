@@ -791,6 +791,19 @@
 
     // See `deliver` in audio/mod.rs.
     internals.audioNews = (id, what, a, b) => {
+      if (what === 4) {
+        const c = open.get(id);
+        if (!c) return;
+        open.delete(id);
+        c.over = true;
+        worklets.close(c);
+        for (const pair of each(c.scope.nodes)) {
+          const node = pair[1].deref();
+          if (node) dispatch(node, new Event('processorerror'), true);
+        }
+        later(c, 'closed', () => c.done.reject(new DOMException('audio worklet failed', 'OperationError')));
+        return;
+      }
       if (what >= 2) {
         const waits = decodings.get(id);
         if (waits === undefined) return;

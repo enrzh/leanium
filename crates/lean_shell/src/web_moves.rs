@@ -228,9 +228,10 @@ impl Scripted {
         n: AnimationNumber,
         node: NodeId,
         line: lean_style::Line,
+        start: f64,
     ) {
         if let Some(id) = self.ids.get(&n) {
-            styles.follow_timeline(*id, node, line);
+            styles.follow_timeline(*id, node, line, start);
         }
     }
 

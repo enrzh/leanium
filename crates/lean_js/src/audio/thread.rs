@@ -38,6 +38,7 @@ pub(crate) enum Word {
 pub(crate) enum News {
     /// These sources are over.
     Ended(Vec<u32>),
+    Failed,
     /// Of [`Word::Render`]: the channels, and what they are counted with.
     Rendered(Vec<Vec<f32>>, Held),
 }
@@ -202,6 +203,9 @@ fn render(words: &Receiver<Word>, engine: &mut Engine, frames: u64, room: Held, 
             out.resize_with(channels.len(), || Vec::with_capacity(all));
             let count = left.min(BLOCK);
             out.iter_mut().zip(channels).for_each(|(to, from)| to.extend_from_slice(&from[..count]));
+            if engine.worklet_failed {
+                return ear(News::Failed);
+            }
             left -= count;
         }
         if !engine.ended.is_empty() {

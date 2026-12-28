@@ -209,6 +209,7 @@
             return void dispatch(container, new Event('controllerchange'), true);
           }
           if (what !== 'message') return heardBy(what, id, texts);
+          if (value === undefined) return dispatch(container, new (the('MessageEvent'))('messageerror'), true);
           const message = [texts, work().incoming(value, ports)];
           if (waiting === null) fire(message);
           else listPush(waiting, message);
@@ -458,6 +459,7 @@
             return void internals.veilNames()((names) => tell('swept', 0, names), () => {});
           case 'more': case 'stop': return void sending.get(id)?.(what === 'more');
           case 'message': {
+            if (value === undefined) return void run(new ExtendableMessageEvent('messageerror', {origin:ownOrigin}), settled(id));
             const message = work().incoming(value, ports);
             const init = { data: message.data, ports: freeze([...each(message.ports)]), origin: ownOrigin, source: clientOf(texts) };
             return void run(new ExtendableMessageEvent('message', init), settled(id));

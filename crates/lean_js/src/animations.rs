@@ -451,9 +451,10 @@ fn scroll_timeline(scope: Scope, args: Args, mut rv: Ret) {
     let Some(text) = to_text(scope, args.get(2)) else {
         return;
     };
+    let start = number(scope, args.get(3)).filter(|n| n.is_finite()).unwrap_or_default();
     let state = &mut *shared.state.borrow_mut();
     let mut host = shared.host.borrow_mut();
-    if let Some(progress) = host.scroll_timeline(&state.view(), node, &text, id) {
+    if let Some(progress) = host.scroll_timeline(&state.view(), node, &text, id, start) {
         rv.set_double(progress);
     }
 }

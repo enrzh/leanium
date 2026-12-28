@@ -282,6 +282,7 @@ struct State {
 
 #[derive(Default)]
 struct Mailbox {
+    service_client: std::sync::OnceLock<String>,
     state: Mutex<State>,
     wake: Condvar,
 }
@@ -316,6 +317,10 @@ impl Drop for PageHandle {
 }
 
 impl PageHandle {
+    pub(crate) fn service_client(&self) -> Option<&str> {
+        self.mailbox.service_client.get().map(String::as_str)
+    }
+
     /// Starts loading a page. `visible` is false for a background tab, which
     /// gives up its caches right after layout. `storage` is that of the tab.
     /// `forms` is filled in.
@@ -621,6 +626,9 @@ fn run(
     let ahead = ahead.filter(|_| !failed);
     if cancel.is_cancelled() {
         return;
+    }
+    if let Some(id) = arrived.service_client_id().filter(|_| !failed) {
+        let _ = mailbox.service_client.set(id);
     }
     arrived.judge().tally().set_page(post.id);
     let asks_as = arrived.judge().asks_as(&PermissionAsk::Notifications);

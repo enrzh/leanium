@@ -934,6 +934,11 @@ impl Arrived {
         self.security = page.clone();
     }
 
+    /// Service client of the arriving top-level document, assigned by the browser.
+    pub fn service_client_id(&self) -> Option<String> {
+        self.security.service_client_id()
+    }
+
     pub(crate) fn security(&self) -> &PageSecurity {
         &self.security
     }
@@ -2419,6 +2424,9 @@ impl<'a> PageSession<'a> {
         if canvases.is_drawn() {
             out.append(&mut canvases.take_damage());
         }
+        if let Some(t) = &mut v.transition {
+            t.dirty |= !out.is_empty();
+        }
         out
     }
 
@@ -2520,6 +2528,13 @@ impl<'a> PageSession<'a> {
         }
         if let Command::Covered(on) = command {
             return self.cover(on);
+        }
+        if matches!(command, Command::Mouse { .. } | Command::Wheel { .. } | Command::Key { .. }
+            | Command::Paste { .. } | Command::Compose { .. } | Command::Drag { .. } | Command::Touch(..) | Command::Enter(..) | Command::Respell(_))
+            && self.view.borrow().transition.as_ref().is_some_and(|t| t.suppressed)
+        {
+            self.input.cancel_pointer();
+            return;
         }
         let moves_keyboard = command.moves_keyboard();
         self.pace.urgent |= !matches!(command, Command::Eval(_));

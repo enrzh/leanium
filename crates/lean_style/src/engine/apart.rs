@@ -59,7 +59,7 @@ impl StyleMap {
             Some((_, name)) => highlight_named(name.strip_suffix(')')?.trim()),
             None => PseudoElement::by_name(name)?,
         };
-        let kept = match which {
+        let kept = match &which {
             PseudoElement::Before => return self.before(id).cloned(),
             PseudoElement::After => return self.after(id).cloned(),
             PseudoElement::FirstLetter => return self.first_letter(id).cloned(),
@@ -80,7 +80,7 @@ impl StyleMap {
         if let Some(known) = answers.iter().find(|a| a.0 == id && a.1 == which) {
             return known.2.clone();
         }
-        let style = self.find_apart(doc, cx, sheets, id, which);
+        let style = self.find_apart(doc, cx, sheets, id, which.clone());
         if answers.len() >= MAX_ANSWERS {
             answers.clear();
         }
@@ -159,7 +159,7 @@ impl StyleMap {
     ) -> Vec<Option<Rc<ComputedStyle>>> {
         let mut tree = Tree::new(doc, cx.states);
         tree.flat = self.is_flat() && cx.shadow.is_some();
-        let mut engine = Engine::with(&tree, cx, sheets, false, Some(which));
+        let mut engine = Engine::with(&tree, cx, sheets, false, Some(which.clone()));
         if engine.shadows.is_none() && engine.rules.is_empty() {
             return Vec::new();
         }
