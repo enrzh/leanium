@@ -12,6 +12,8 @@
 //! ([`Styler::animated`]).
 
 mod drive;
+mod view;
+pub use view::ViewEffect;
 
 use std::cell::Cell;
 use std::cmp::Ordering;

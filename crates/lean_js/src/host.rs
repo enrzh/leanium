@@ -1040,6 +1040,13 @@ pub trait JsHost {
         Some(Vec::new())
     }
 
+    /// Capture the old or new view, sample a frame (milliseconds), or end.
+    /// Old returns capture success. New and frame return whether more frames
+    /// are needed, or None if capture failed.
+    fn view_transition(&mut self, _view: &DomView, phase: &str, _elapsed: f64) -> Option<bool> {
+        Some(phase == "old")
+    }
+
     /// The value of a CSS property for `getComputedStyle`. `None` reads as
     /// the empty string.
     ///

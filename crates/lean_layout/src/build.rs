@@ -1967,6 +1967,16 @@ impl<'a> Builder<'a> {
     fn record(&mut self, kind: Kind, style: u32, node: Option<NodeId>) -> BoxRec {
         let mut rec = BoxRec::new(kind, style, node);
         rec.flags = self.facts(kind, style).flags;
+        if self.root != NONE
+            && node.is_some()
+            && !matches!(kind, Kind::Inline | Kind::Text | Kind::Break)
+            && self.styles[style as usize]
+                .extra()
+                .view_transition_name
+                .is_some()
+        {
+            rec.flags |= LAYER;
+        }
         rec
     }
 

@@ -145,6 +145,7 @@ pub(crate) struct View {
     /// The current layout was changed in place since `old` was last taken, so
     /// `old` says nothing about what was painted.
     pub edited: bool,
+    pub(super) transition: Option<Box<super::transition::Transition>>,
     /// Offsets of scrolled elements.
     pub scrolls: HashMap<NodeId, Point>,
     /// Script has marked ranges with `CSS.highlights`.
@@ -964,6 +965,15 @@ impl JsHost for LiveHost {
         css_value(property, value)
     }
 
+    fn view_transition(&mut self, dom: &DomView, phase: &str, elapsed: f64) -> Option<bool> {
+        if matches!(phase, "old" | "new") {
+            self.update(dom, true);
+        }
+        self.view
+            .borrow_mut()
+            .transition_step(&mut self.services.borrow_mut(), dom, phase, elapsed)
+    }
+
     fn animates(&mut self) -> bool {
         self.view.borrow_mut().moves.is_asked()
     }
@@ -1277,6 +1287,17 @@ impl JsHost for LiveHost {
             };
         }
         if let Some((which, name)) = pseudo_values::split(property) {
+            if which.starts_with("view-transition") {
+                if dom.document.document_element() != Some(node) {
+                    return None;
+                }
+                return self
+                    .view
+                    .borrow()
+                    .transition
+                    .as_ref()?
+                    .computed(which, name);
+            }
             return self.pseudo_value(dom, node, which, name);
         }
         let tracks = tracks(property);

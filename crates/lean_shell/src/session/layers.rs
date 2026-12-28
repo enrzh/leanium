@@ -213,7 +213,9 @@ impl PageSession<'_> {
     /// that they may touch, for [`LayoutResult::split`]. The layout has to be
     /// up to date.
     pub fn may_be_apart(&self) -> Vec<Apart> {
-        if self.view.borrow().moves.layers.light.is_empty() {
+        if self.view.borrow().transition.is_some()
+            || self.view.borrow().moves.layers.light.is_empty()
+        {
             return Vec::new();
         }
         self.engine.doc(|doc| self.view.borrow_mut().may_be_apart(doc))

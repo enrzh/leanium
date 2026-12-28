@@ -3029,6 +3029,9 @@ impl<'a> Update<'a> {
         {
             flags |= BFC;
         }
+        if id != root && st.extra().view_transition_name.is_some() {
+            flags |= LAYER;
+        }
         if id == root {
             // The viewport scrolls instead.
             flags &= !CLIP;

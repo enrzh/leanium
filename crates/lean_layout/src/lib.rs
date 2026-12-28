@@ -28,6 +28,8 @@ mod anchor;
 #[cfg(test)]
 mod anchor_tests;
 mod apart;
+mod transition;
+pub use transition::{Snapshot, TransitionImage};
 #[cfg(test)]
 mod apart_tests;
 mod background;
@@ -362,6 +364,8 @@ pub struct LayoutResult {
     pub(crate) rebuilt: Option<&'static str>,
     /// The boxes are those of the flat tree.
     pub(crate) flat: bool,
+    /// Only during a session paint call.
+    pub(crate) transition: Option<Rc<[TransitionImage]>>,
     /// What is known about elements that move.
     pub(crate) moves: apart::Moves,
     /// The styles are not those of the map: something has a `zoom`.
@@ -531,6 +535,7 @@ fn from_boxes(
         index: None,
         rebuilt: None,
         flat: styles.is_flat(),
+        transition: None,
         moves: Default::default(),
         pending: None,
         zoomed: false,

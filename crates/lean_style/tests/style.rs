@@ -6109,3 +6109,29 @@ fn mask_axes_and_legacy_box_properties_leave_flex_alone() {
     assert_eq!(r.align_items, Align::Stretch);
     assert_eq!(r.flex_grow, 2.0);
 }
+
+#[test]
+fn view_transition_named_and_wildcard_keyframes() {
+    let page = sheet(
+        "::view-transition-new(*) {opacity:.2}
+        ::view-transition-new(card) {animation: show 1s linear both}
+        @keyframes show {from {opacity:0} to {opacity:1}}",
+    );
+    let root = page.node("html");
+    assert_eq!(
+        page.style("html").extra().view_transition_name.as_deref(),
+        Some("root")
+    );
+    let cx = StyleContext::new(1000.0, 500.0);
+    let sheets = collect_sheets(&page.doc, &cx);
+    let sample = |name| {
+        page.map
+            .view_effect(&page.doc, &cx, &sheets, root, name)
+            .sample(500.0, 250.0)
+    };
+    let (card, fade, active) = sample("view-transition-new(card)");
+    assert!(active && fade.is_none());
+    assert!((card.rare.opacity - 0.5).abs() < 0.001);
+    assert_eq!(sample("view-transition-new(other)").0.rare.opacity, 0.2);
+    assert_eq!(sample("view-transition-old(card)").0.rare.opacity, 1.0);
+}

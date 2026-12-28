@@ -255,6 +255,7 @@ impl LayoutResult {
             shown: self.shown.clone(),
             scrolled: self.scrolled.clone(),
             index: self.index.take(),
+            transition: None,
             moves: self.moves.clone(),
             pending: None,
             chosen: None,

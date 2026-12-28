@@ -776,3 +776,72 @@ fn an_animation_does_not_look_at_the_styles() {
         }
     });
 }
+
+#[test]
+fn view_transition_blends_then_releases_both_pictures() {
+    with(
+        "<style>body{background:red}</style><script>let state=''</script>",
+        |p| {
+            let bytes = |p: &Page| {
+                p.s.paint(|_, _, images| images.memory_usage().raw_bytes)
+                    .unwrap()
+            };
+            let initial = bytes(p);
+            p.eval("const t=document.startViewTransition(()=>document.body.style.background='blue'); t.ready.then(()=>state='ready'); t.finished.then(()=>state='done'); 0");
+            p.until("ready", |p| p.eval("state") == "ready");
+            assert!(bytes(p) >= initial + 2 * 400 * 300 * 4);
+            p.run(65);
+            let [red, green, blue] = p.pixel(20, 20);
+            assert!(red > 0 && blue > 0 && green < 3, "{red} {green} {blue}");
+            p.until("finished", |p| p.eval("state") == "done");
+            assert_eq!(p.pixel(20, 20), [0, 0, 255]);
+            assert_eq!(bytes(p), initial);
+        },
+    );
+}
+
+#[test]
+fn view_transition_named_animation_and_skip() {
+    with(
+        "<style>#a{width:50px;height:40px;background:red;view-transition-name:card}
+        ::view-transition-old(card){animation:stay 4s both}
+        ::view-transition-new(card){animation:hide 4s both}
+        @keyframes stay{from,to{opacity:1}} @keyframes hide{from,to{opacity:0}}
+        </style><div id=a></div><script>let state=''</script>",
+        |p| {
+            p.eval("const t=document.startViewTransition(()=>a.style.background='blue'); t.ready.then(()=>state='ready'); t.finished.then(()=>state='done'); 0");
+            p.until("ready", |p| p.eval("state") == "ready");
+            p.run(300);
+            assert_eq!(p.eval("getComputedStyle(document.documentElement,'::view-transition-new(card)').opacity"), "0");
+            assert_eq!(p.pixel(20, 20), [255, 0, 0]);
+            p.eval("t.skipTransition()");
+            p.until("finished", |p| p.eval("state") == "done");
+            assert_eq!(p.pixel(20, 20), [0, 0, 255]);
+            assert_eq!(p.s.paint(|_, _, i| i.memory_usage().raw_bytes), Some(0));
+        },
+    );
+}
+
+#[test]
+fn view_transition_reduced_motion_updates_without_images() {
+    let mut o = options();
+    o.reduced_motion = true;
+    with_options("<script>let state=''</script>", o, |p| {
+        p.eval("const t=document.startViewTransition(()=>document.body.style.background='red'); t.ready.then(()=>state+='ready'); t.finished.then(()=>state+='done'); 0");
+        p.until("done", |p| p.eval("state") == "readydone");
+        assert_eq!(p.pixel(20, 20), [255, 0, 0]);
+        assert_eq!(p.s.paint(|_, _, i| i.memory_usage().raw_bytes), Some(0));
+    });
+}
+
+#[test]
+fn view_transition_duplicate_after_async_update_releases_old_capture() {
+    with("<style>div{height:20px;view-transition-name:item}</style><div></div><script>let state='',resume</script>", |p| {
+        p.eval("const t=document.startViewTransition(async()=>{state='waiting';await new Promise(r=>resume=r);document.body.append(document.createElement('div'))}); t.ready.catch(e=>state=e.name); t.finished.then(()=>state+=' done'); 0");
+        p.until("old capture", |p| p.eval("state") == "waiting");
+        assert!(p.s.paint(|_, _, i| i.memory_usage().raw_bytes).unwrap() > 0);
+        p.eval("resume()");
+        p.until("invalid names", |p| p.eval("state") == "InvalidStateError done");
+        assert_eq!(p.s.paint(|_, _, i| i.memory_usage().raw_bytes), Some(0));
+    });
+}

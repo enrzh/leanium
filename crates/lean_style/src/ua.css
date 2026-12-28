@@ -9,6 +9,7 @@ input[type=hidden i] { display: none !important }
 dialog:not([open]), [popover]:not(:popover-open):not(dialog[open]) { display: none }
 
 html, body { display: block }
+:root { view-transition-name: root }
 body { margin: 8px }
 
 address, blockquote, center, dialog, div, figure, figcaption, footer, form, header, hr, legend,

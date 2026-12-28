@@ -56,6 +56,7 @@ mod screen;
 mod sheets;
 mod stage;
 mod states;
+mod transition;
 mod undo;
 pub(crate) mod view;
 mod worlds;
@@ -1487,6 +1488,7 @@ impl<'a> PageSession<'a> {
             layout: None,
             old: None,
             edited: false,
+            transition: None,
             scrolls: HashMap::new(),
             has_highlights: false,
             new_highlights: false,
@@ -2121,7 +2123,11 @@ impl<'a> PageSession<'a> {
     pub fn paint<R>(&self, f: impl FnOnce(&LayoutResult, &FontContext, &ImageStore) -> R) -> Option<R> {
         let v = &mut *self.view.borrow_mut();
         let fonts = v.fonts.get_or_insert_with(FontContext::new);
-        v.layout.as_ref().map(|l| f(l, fonts, &v.images.store))
+        let layout = v.layout.as_mut()?;
+        layout.set_transition(v.transition.as_ref().map(|t| t.images.clone()));
+        let result = f(layout, fonts, &v.images.store);
+        layout.set_transition(None);
+        Some(result)
     }
 
     /// The layout before the current one, for finding out what changed; `None`
@@ -2136,6 +2142,7 @@ impl<'a> PageSession<'a> {
     /// Viewport rectangles of the outermost `position: fixed` elements.
     pub fn fixed_boxes(&self) -> Vec<Rect> {
         let v = self.view.borrow();
+        if v.transition.is_some() { return Vec::new(); }
         let (Some(styles), Some(layout)) = (&v.styles, &v.layout) else { return Vec::new() };
         let is_fixed = |st: &lean_style::ComputedStyle| st.layout.position == lean_style::Position::Fixed;
         if !styles.styles().iter().any(|s| is_fixed(s)) {

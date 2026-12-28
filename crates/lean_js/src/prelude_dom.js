@@ -322,6 +322,7 @@
   };
   // The name of a pseudo-element that has a computed style, from a selector.
   const pseudoName = (selector) => {
+    if (/^::view-transition(?:-(?:group|image-pair|old|new)\([\w-]+\))?$/.test(selector)) return selector.slice(2);
     const { 0: whole, 1: written } = /^::?((?:[\w-]|\\[0-9a-f]{1,6}[ \t\n\f\r]?|\\[^\n\f\r0-9a-f])+)$/i.exec(selector) ?? [];
     if (whole === undefined) return null;
     const name = written.replace(/\\(?:([0-9a-f]{1,6})[ \t\n\f\r]?|(.))/gi, (_, hex, one) => {

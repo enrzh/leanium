@@ -50,7 +50,7 @@ pub(super) struct Moves {
     /// What the time in the context stands for.
     at: Instant,
     /// Without it, nothing moves.
-    is_on: bool,
+    pub(super) is_on: bool,
     /// A frame is being made: the time stays until it is ready.
     in_frame: bool,
     /// So it does until the script that has looked at something is done.

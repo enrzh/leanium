@@ -237,6 +237,8 @@ pub(crate) enum PseudoElement {
     Apart(u8),
     /// `::highlight(name)`, see [`highlight_named`].
     Highlight(u32),
+    /// Kind and interned name (None for the universal selector).
+    View(u8, Option<u32>),
     /// Parsed, not computed.
     Other,
 }
@@ -292,10 +294,37 @@ impl PseudoElement {
         }
     }
 
+    fn view(kind: &str, name: &str) -> Option<Self> {
+        let kinds = [
+            "view-transition-group",
+            "view-transition-image-pair",
+            "view-transition-old",
+            "view-transition-new",
+        ];
+        let i = kinds.iter().position(|k| kind.eq_ignore_ascii_case(k))?;
+        let number = match name {
+            "*" => None,
+            _ => match highlight_named(name) {
+                Self::Highlight(n) => Some(n),
+                _ => return None,
+            },
+        };
+        Some(Self::View(i as u8, number))
+    }
+
+    pub fn applies(self, target: Self) -> bool {
+        self == target
+            || matches!((self, target), (Self::View(a, None), Self::View(b, _)) if a == b)
+    }
+
     /// By its name without colons.
     pub fn by_name(name: &str) -> Option<Self> {
+        if let Some((kind, arg)) = name.split_once('(') {
+            return Self::view(kind, arg.strip_suffix(')')?.trim());
+        }
         let is = |s: &str| name.eq_ignore_ascii_case(s);
         Some(match () {
+            _ if is("view-transition") => Self::View(4, None),
             _ if is("before") => PseudoElement::Before,
             _ if is("after") => PseudoElement::After,
             _ if is("marker") => PseudoElement::Marker,
@@ -316,7 +345,13 @@ impl PseudoElement {
 
     /// Whether a [`StyleMap`](crate::StyleMap) has the styles for it.
     pub fn is_kept(self) -> bool {
-        !matches!(self, PseudoElement::Apart(_) | PseudoElement::Highlight(_) | PseudoElement::Other)
+        !matches!(
+            self,
+            Self::View(..)
+                | PseudoElement::Apart(_)
+                | PseudoElement::Highlight(_)
+                | PseudoElement::Other
+        )
     }
 
     /// Whether it inherits from that of the element around.
@@ -571,7 +606,6 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             "-webkit-calendar-picker-indicator",
             "details-content",
             "cue",
-            "view-transition",
             "checkmark",
             "picker-icon",
             "column",
@@ -608,15 +642,27 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             let name = input.expect_ident_cloned()?;
             return Ok(highlight_named(&name));
         }
+        if let Some(any) = PseudoElement::view(name, "*") {
+            let target = if input.try_parse(|p| p.expect_delim('*')).is_ok() {
+                any
+            } else if let Ok(arg) = input.try_parse(|p| p.expect_ident_cloned()) {
+                PseudoElement::view(name, &arg).unwrap_or(PseudoElement::Other)
+            } else {
+                input.next()?;
+                PseudoElement::Other
+            };
+            // Class filters are parsed but do not match yet.
+            if input.is_exhausted() {
+                return Ok(target);
+            }
+            while input.next().is_ok() {}
+            return Ok(PseudoElement::Other);
+        }
         const KNOWN: &[&str] = &[
             "cue",
             "cue-region",
             "picker",
             "scroll-button",
-            "view-transition-group",
-            "view-transition-image-pair",
-            "view-transition-old",
-            "view-transition-new",
             "view-transition-group-children",
         ];
         if !KNOWN.iter().any(|s| name.eq_ignore_ascii_case(s)) {

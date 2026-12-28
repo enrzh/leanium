@@ -1196,7 +1196,7 @@ impl Styler {
             let mut used = false;
             for selector in rule.selectors.slice() {
                 let pseudo = match (selector.pseudo_element().copied(), self.apart) {
-                    (Some(p), Some(apart)) if p == apart => Some(PseudoElement::Other),
+                    (Some(p), Some(apart)) if p.applies(apart) => Some(PseudoElement::Other),
                     (_, Some(_)) => continue,
                     (Some(p), None) if !p.is_kept() => continue,
                     (p, None) => p,
