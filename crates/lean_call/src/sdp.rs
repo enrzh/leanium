@@ -189,6 +189,41 @@ fn stream(medium: &mut Told, msid: &str) {
     }
 }
 
+/// Keep the offered order of negotiated video payloads until script asks for
+/// another order. Answers have the same media slots as the offer.
+pub(crate) fn offer_order(offer: &str, answer: &str) -> String {
+    let mut offered = lines(offer).filter(|l| l.starts_with("m="));
+    joined(lines(answer).map(|line| {
+        if !line.starts_with("m=") {
+            return line.into();
+        }
+        let Some(source) = offered.next() else {
+            return line.into();
+        };
+        if !line.starts_with("m=video ") {
+            return line.into();
+        }
+        let mut fields = line.split_ascii_whitespace().collect::<Vec<_>>();
+        if let Some(pts) = fields.get_mut(3..) {
+            let order = source
+                .split_ascii_whitespace()
+                .skip(3)
+                .take(128)
+                .collect::<Vec<_>>();
+            pts.sort_by_key(|pt| order.iter().position(|p| p == pt).unwrap_or(usize::MAX));
+        }
+        fields.join(" ").into()
+    }))
+}
+
+#[test]
+fn default_answer_preserves_video_order_without_adding_payloads() {
+    assert_eq!(
+        offer_order("m=video 9 X 96 97 98", "m=video 9 X 98 96"),
+        "m=video 9 X 96 98\r\n"
+    );
+}
+
 /// Puts in what script wants of each medium: whether it sends and receives, as far as the other
 /// side does its part, and what it sends. `wanted` are pairs of the name in the text and the line.
 pub fn as_wanted(text: &str, wanted: &[(String, &Line)]) -> Option<String> {
@@ -203,6 +238,7 @@ pub fn as_wanted(text: &str, wanted: &[(String, &Line)]) -> Option<String> {
         }
     }
     let mut out: Vec<std::borrow::Cow<'_, str>> = Vec::new();
+    let mut rejected = Vec::new();
     for part in parts {
         let mid = part.iter().find_map(|l| l.strip_prefix("a=mid:"));
         let Some((_, want)) = mid.and_then(|mid| wanted.iter().find(|w| w.0 == mid)) else {
@@ -211,8 +247,28 @@ pub fn as_wanted(text: &str, wanted: &[(String, &Line)]) -> Option<String> {
         };
         let mut part = part;
         if !want.codecs.is_empty() && part.first().is_some_and(|s| s.starts_with("m=video ")) {
-            let header = codecs::arrange(&mut part, &want.codecs)?;
-            out.push(header.into());
+            let original = *part.first()?;
+            if let Some(header) = codecs::arrange(&mut part, &want.codecs) {
+                out.push(header.into());
+            } else {
+                // Keep the m-line slot and its formats, outside BUNDLE.
+                let mut fields = original.split_ascii_whitespace().collect::<Vec<_>>();
+                *fields.get_mut(1)? = "0";
+                out.push(fields.join(" ").into());
+                rejected.push(mid?);
+                out.extend(
+                    part.into_iter()
+                        .filter(|l| {
+                            l.starts_with("c=")
+                                || l.starts_with("a=mid:")
+                                || l.starts_with("a=rtpmap:")
+                                || l.starts_with("a=fmtp:")
+                        })
+                        .map(Into::into),
+                );
+                out.push("a=inactive".into());
+                continue;
+            }
         }
         for line in part {
             if line.starts_with("a=msid:") || line.starts_with("a=ssrc:") && line.contains(" msid:") {
@@ -237,6 +293,22 @@ pub fn as_wanted(text: &str, wanted: &[(String, &Line)]) -> Option<String> {
                 out.push(format!("a=msid:{stream} {}", want.track).into());
             }
         }
+    }
+    if !rejected.is_empty() {
+        out.retain_mut(|line| {
+            let Some(group) = line.strip_prefix("a=group:BUNDLE ") else {
+                return true;
+            };
+            let kept = group
+                .split_ascii_whitespace()
+                .filter(|m| !rejected.contains(m))
+                .collect::<Vec<_>>();
+            if kept.is_empty() {
+                return false;
+            }
+            *line = format!("a=group:BUNDLE {}", kept.join(" ")).into();
+            true
+        });
     }
     Some(joined(out.into_iter()))
 }
@@ -295,6 +367,26 @@ mod tests {
         assert_eq!(hidden(way, None), "candidate:2 1 udp 1 198.51.100.1 9 typ srflx raddr 0.0.0.0 rport 0");
         assert_eq!(hidden(&ways[0], Some("x.local")), "candidate:1 1 udp 1 x.local 9 typ host");
         assert_eq!(hidden("raddr", Some("x")), "raddr");
+    }
+
+    #[test]
+    fn incompatible_video_leaves_audio_bundled() {
+        let text = "v=0\na=group:BUNDLE a v\nm=audio 9 X 1\na=mid:a\na=sendrecv\nm=video 9 X 96\na=mid:v\na=rtpmap:96 VP8/90000\na=sendrecv\n";
+        let video = Line {
+            codecs: vec![crate::words::Codec::H264],
+            mid: "v".into(),
+            kind: Kind::Video,
+            sends: true,
+            receives: true,
+            stream: String::new(),
+            track: String::new(),
+            layers: vec![],
+        };
+        let answer = as_wanted(text, &[("v".into(), &video)]).unwrap();
+        assert!(answer.contains("a=group:BUNDLE a\r\n"));
+        assert!(answer.contains("m=video 0 X 96"));
+        let media = told(&answer);
+        assert!(media[0].sends && media[0].receives && media[1].is_off);
     }
 
     #[test]

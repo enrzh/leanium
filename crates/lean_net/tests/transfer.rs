@@ -131,6 +131,27 @@ fn another_version_or_no_ranges_start_again() {
 }
 
 #[test]
+fn a_full_reply_leaves_the_resumed_handle_alone() {
+    let d = dir("handle");
+    let srv = file_server(b"new body".to_vec(), usize::MAX, true);
+    let old = d.join("old");
+    let new = d.join("new");
+    std::fs::write(&old, b"old").unwrap();
+    let file = std::fs::File::options().write(true).open(&old).unwrap();
+    let point = ResumePoint { received: 3, validator: "\"old\"".into(), total: Some(8) };
+    let fresh = |head: &Response, total| {
+        let out = DownloadFile::new(std::fs::File::create_new(&new).unwrap(), head, total);
+        assert_eq!(out.checkpoint().unwrap().validator, "\"v1\"");
+        Ok(out)
+    };
+    let client = Client::new(ClientConfig::default());
+    client.download_into(&Request::get(srv.url), Some((file, point)), fresh, |_| true).unwrap();
+    assert_eq!(std::fs::read(old).unwrap(), b"old");
+    assert_eq!(std::fs::read(new).unwrap(), b"new body");
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
 fn a_wrong_range_is_never_glued_on() {
     let d = dir("wrong");
     for bad in ["bytes 400-999/1000", "bytes 500-999/2000", "bytes 500-899/1000", "nonsense", "bytes 500-1099/1100"] {

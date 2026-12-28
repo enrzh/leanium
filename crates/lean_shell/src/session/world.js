@@ -221,6 +221,7 @@
         const w = waiting.get(m.n);
         waiting.delete(m.n);
         if (m.error !== undefined) w?.failed(new Error(m.error));
+        else if (w?.parts) w.done(w.parts.concat(m.value).join(''));
         else w?.done(m.value ?? undefined);
       } else if (m.do === 'event') {
         if (m.name === 'runtime.onMessage') answer(m.n, m.args);

@@ -8,7 +8,7 @@
 use lean_dom::NodeId;
 use lean_js::PermissionAsk;
 
-use super::{Command, PageSession, Update};
+use super::{PageSession, Update};
 use crate::frames::Order;
 use crate::security::WantsPermission;
 
@@ -55,7 +55,7 @@ impl PageSession<'_> {
         };
         let may = (cancel.is_some() || ask == PermissionAsk::Place) && origin.is_some() && self.input.asks.all.len() < MOST && self.is_there(node, Some(document));
         if !may {
-            return self.order(node, Order::Command(Command::Permission { number, answer: None }));
+            return self.order(node, Order::Permission(document, number, None));
         }
         let asks = &mut self.input.asks;
         asks.last = (asks.last + 1) % FRAMES;
@@ -77,8 +77,7 @@ impl PageSession<'_> {
         let asks = &mut self.input.asks.all;
         if let Some(asked) = asks.iter().position(|a| a.own == number).map(|at| asks.remove(at)) {
             if self.is_there(asked.node, Some(asked.document)) {
-                let command = Command::Permission { number: asked.number, answer: answer.clone() };
-                self.order(asked.node, Order::Command(command));
+                self.order(asked.node, Order::Permission(asked.document, asked.number, answer.clone()));
             }
         }
         true

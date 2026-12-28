@@ -123,8 +123,10 @@
         let added = '';
         for (const way of each(p.ways)) added += `a=${way}\r\n`;
         if (d.whole) added += 'a=end-of-candidates\r\n';
-        // All media go the way of the first one.
-        const first = apply(indexOf, sdp, ['\nm=']), second = first < 0 ? -1 : apply(indexOf, sdp, ['\nm=', first + 1]);
+        // Candidates belong to the BUNDLE tag, even after a rejected first section.
+        const tag = p.mid === null ? -1 : apply(indexOf, sdp, [`\na=mid:${p.mid}\r\n`]);
+        const first = tag < 0 ? apply(indexOf, sdp, ['\nm=']) : tag;
+        const second = first < 0 ? -1 : apply(indexOf, sdp, ['\nm=', first + 1]);
         sdp = second < 0 ? sdp + added : apply(cut, sdp, [0, second + 1]) + added + apply(cut, sdp, [second + 1]);
       }
       return d.made = new RTCSessionDescription({ type: d.type, sdp });
@@ -524,21 +526,20 @@
         const event = heed(l, medium);
         if (event !== null) listPush(events, event);
         if (!isOffer) {
-          l.current = directionOf(sends(l.direction) && medium.receives, receives(l.direction) && medium.sends);
+          l.current = directionOf(canSend(l) && sends(l.direction) && medium.receives, receives(l.direction) && medium.sends);
           wire(l);
         }
       }
       for (const event of each(events)) dispatch(p.object, event, true);
     };
     // The lines of an offer, as `lean_call::words` has them.
+    const canSend = l => l.kind !== 'video' || !l.codecs?.length || listIndexOf(l.codecs, CODECS.video[0]) >= 0;
     const addLine = (numbers, texts, l, mid, out, back) => {
-      const layers = l.kind === 'video' && l.limits.length > 1 ? l.limits : [];
+      out = out && canSend(l);
+      const layers = out && l.kind === 'video' && l.limits.length > 1 ? l.limits : [];
       listAdd(numbers, l.kind === 'video' ? 1 : 0, out, back, layers.length);
       if (l.kind === 'video') {
-        const codecs = out && !back ? available('video', true) : l.codecs?.length ? l.codecs : CODECS.video;
-        if (out && l.codecs?.length && listIndexOf(l.codecs, CODECS.video[0]) < 0) {
-          fail('InvalidModificationError', 'none of the preferred codecs can send video');
-        }
+        const codecs = out ? available('video', true) : l.codecs ?? [];
         listPush(numbers, codecs.length);
         for (const c of each(codecs)) listPush(numbers, c === CODECS.video[0] ? 2 : 1);
       }
@@ -701,7 +702,16 @@
       if (p.fragment === fragment) return;
       p.fragment = fragment;
       p.ways = [];
-      p.mid = lineOf(sdp, 'a=mid:');
+      const bundle = lineOf(sdp, 'a=group:BUNDLE ');
+      p.mid = bundle ? apply(split, bundle, [' ', 1])[0] : lineOf(sdp, 'a=mid:');
+      p.midIndex = 0;
+      if (bundle) {
+        let index = -1;
+        for (const line of each(apply(split, sdp, ['\n', 65536]))) {
+          if (begins(line, 'm=')) index++;
+          if (apply(trimText, line, []) === `a=mid:${p.mid}`) { p.midIndex = index; break; }
+        }
+      }
       native.task(() => {
         if (p.signaling === 'closed') return;
         p.gathering = 'gathering';
@@ -739,9 +749,14 @@
           for (const medium of each(p.told)) {
             const l = isOpen(medium) ? byMid(p, medium.mid) : undefined;
             if (l === undefined || l.stopped) continue;
+            if (rejected(d.sdp, medium.mid)) {
+              stopLine(l, true);
+              l.said = 'stopped';
+              continue;
+            }
             l.said = l.direction;
             l.saidStreams = firstStream(l);
-            l.current = directionOf(sends(l.direction) && medium.receives, receives(l.direction) && medium.sends);
+            l.current = directionOf(canSend(l) && sends(l.direction) && medium.receives, receives(l.direction) && medium.sends);
             wire(l);
           }
           agree(p, d, p.pendingRemote);
@@ -753,6 +768,15 @@
       else if (sdp !== '') fail('InvalidModificationError', 'this description was not made here');
       else if (isOffer) makeOffer(p, false, set, failed);
       else makeAnswer(p, set, failed);
+    };
+    const rejected = (sdp, mid) => {
+      let zero = false;
+      for (const line of each(apply(split, sdp, ['\n', 65536]))) {
+        const text = apply(trimText, line, []);
+        if (begins(text, 'm=')) zero = begins(text, 'm=video 0 ');
+        else if (text === `a=mid:${mid}`) return zero;
+      }
+      return false;
     };
     // Whether a description takes several qualities of a medium.
     const takesLayers = (sdp, mid) => {
@@ -1025,7 +1049,7 @@
       if (isState && p.state === state) fire(p.object, 'connectionstatechange');
     };
     const STATES = [['checking', 'connecting'], ['connected', 'connected'], ['disconnected', 'disconnected'], ['failed', 'failed'], ['disconnected', 'disconnected']];
-    const wayOf = (p, candidate) => new RTCIceCandidate({ candidate, sdpMid: p.mid, sdpMLineIndex: 0, usernameFragment: p.fragment });
+    const wayOf = (p, candidate) => new RTCIceCandidate({ candidate, sdpMid: p.mid, sdpMLineIndex: p.midIndex ?? 0, usernameFragment: p.fragment });
     const answered = (p, isGood, a, b) => {
       const { asked } = p;
       p.asked = null;

@@ -253,6 +253,7 @@ impl Birth {
                     Order::Blur => line.say(Word::Blur),
                     Order::Take => line.say(Word::Take(std::mem::take(&mut turn))),
                     Order::Command(Command::Fullscreen(answer)) => line.say(Word::Screen(answer.into())),
+                    Order::Permission(..) => {} // Resolved by Mailbox::next.
                     Order::Command(command) => {
                         let turn = std::mem::take(&mut turn);
                         if let Some(act) = ACTS.get().and_then(|write| write(&command)) {

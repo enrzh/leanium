@@ -13,6 +13,7 @@ use lean_sys::audio::Samples;
 use crate::clips;
 use crate::far::speaker::Speaker;
 use crate::media::SOUND;
+use crate::tracks::Track;
 
 /// So long after the last sound a page still counts as heard.
 const HEARD: Duration = Duration::from_secs(10);
@@ -30,7 +31,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-type Freeze = Box<dyn Fn(bool) -> bool + Send>;
+type Freeze = Box<dyn Fn(Option<bool>) -> bool + Send>;
 
 /// Of a page.
 #[derive(Default)]
@@ -42,7 +43,7 @@ pub(crate) struct WebAudio {
 impl WebAudio {
     /// Stops all contexts while the page is frozen, or lets them go on.
     pub fn suspend(&self, on: bool) {
-        lock(&self.contexts).retain(|freeze| freeze(on));
+        lock(&self.contexts).retain(|freeze| freeze(Some(on)));
     }
 
     /// Whether something is to be heard.
@@ -113,7 +114,9 @@ impl AudioHost for WebAudio {
     }
 
     fn opened(&self, freeze: Freeze) {
-        lock(&self.contexts).push(freeze);
+        let mut contexts = lock(&self.contexts);
+        contexts.retain(|old| old(None));
+        contexts.push(freeze);
     }
 
     fn heard(&self) {
@@ -127,6 +130,7 @@ impl AudioHost for WebAudio {
 #[derive(Default)]
 pub(crate) struct Tap {
     flow: Mutex<Flow>,
+    track: Option<(std::sync::Weak<Track>, u64)>,
     is_over: AtomicBool,
     /// Whether script may not know what the player plays. Silent until that is known.
     opaque: OnceLock<Arc<AtomicBool>>,
@@ -179,7 +183,29 @@ impl Flow {
     }
 }
 
+impl Drop for Tap {
+    fn drop(&mut self) {
+        if let Some((track, key)) = self.track.take() {
+            if let Some(track) = track.upgrade() {
+                track.detach(key);
+            }
+        }
+    }
+}
+
 impl Tap {
+    pub fn for_track(track: &Arc<Track>, key: u64) -> Self {
+        let mut tap = Self::default();
+        tap.track = Some((Arc::downgrade(track), key));
+        tap
+    }
+
+    pub fn clear(&self) {
+        let mut flow = lock(&self.flow);
+        flow.frames.clear();
+        flow.place = 1.0;
+    }
+
     /// See [`Tap::opaque`].
     pub fn judge(&self, opaque: &Arc<AtomicBool>) {
         let _ = self.opaque.set(opaque.clone());
@@ -321,6 +347,18 @@ impl Drop for TapSpeaker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_prunes_closed_contexts_without_changing_playback() {
+        let audio = WebAudio::default();
+        for _ in 0..100 {
+            audio.opened(Box::new(|on| {
+                assert!(on.is_none());
+                false
+            }));
+        }
+        assert_eq!(lock(&audio.contexts).len(), 1);
+    }
 
     struct Ramp(usize);
 

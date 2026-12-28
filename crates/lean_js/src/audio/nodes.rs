@@ -721,7 +721,7 @@ impl Seen {
 pub(crate) struct Stream {
     feed: Arc<dyn crate::TrackFeed>,
     phase: f64,
-    previous: f32,
+    previous: [f32; 2],
 }
 
 impl Stream {
@@ -729,7 +729,7 @@ impl Stream {
         Self {
             feed,
             phase: 0.,
-            previous: 0.,
+            previous: [0.; 2],
         }
     }
 
@@ -741,21 +741,52 @@ impl Stream {
         if !self.wanted() {
             return;
         }
-        let mut mono = Bus::default();
-        mono.add(input, false);
+        let channels = input.channels.len().min(2);
         let mut samples = Vec::new();
-        for &v in &mono.channels[0] {
-            let v = if v.is_finite() { v.clamp(-1., 1.) } else { 0. };
+        for i in 0..BLOCK {
+            let mut frame = [0.; 2];
+            for (dst, src) in frame.iter_mut().zip(&input.channels) {
+                if src[i].is_finite() {
+                    *dst = src[i].clamp(-1., 1.);
+                }
+            }
             self.phase += 48000.;
             while self.phase >= rate {
                 self.phase -= rate;
-                samples.push(v + (self.previous - v) * (self.phase / 48000.) as f32);
+                for (&v, prev) in frame.iter().zip(self.previous).take(channels) {
+                    samples.push(v + (prev - v) * (self.phase / 48000.) as f32);
+                }
             }
-            self.previous = v;
+            self.previous = frame;
         }
-        self.feed
-            .send(lean_sys::capture::Caught::Sound(samples.into()));
+        if channels == 2 {
+            self.feed.stereo(samples.into());
+        } else {
+            self.feed
+                .send(lean_sys::capture::Caught::Sound(samples.into()));
+        }
     }
+}
+
+#[test]
+fn destination_preserves_opposite_channels() {
+    struct Feed;
+    impl crate::TrackFeed for Feed {
+        fn wanted(&self) -> bool {
+            true
+        }
+        fn send(&self, piece: lean_sys::capture::Caught) {
+            assert!(matches!(piece, lean_sys::capture::Caught::Ended));
+        }
+        fn stereo(&self, samples: Arc<[f32]>) {
+            assert_eq!(samples.as_ref(), [0.5, -0.5].repeat(BLOCK));
+        }
+    }
+    let input = Bus {
+        channels: vec![[0.5; BLOCK], [-0.5; BLOCK]],
+        is_silent: false,
+    };
+    Stream::new(Arc::new(Feed)).send(&input, 48000.);
 }
 
 impl Drop for Stream {

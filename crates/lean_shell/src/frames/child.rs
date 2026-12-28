@@ -788,6 +788,7 @@ impl Page {
                     self.session.command(command, now);
                 }
             }
+            Order::Permission(..) => {} // Resolved by Mailbox::next.
             Order::Command(command) => {
                 self.focused |= matches!(command, Command::Mouse { kind: MouseKind::Down(_), .. } | Command::Key { down: true, .. } | Command::Paste { .. });
                 self.session.hold_keyboard(self.focused);

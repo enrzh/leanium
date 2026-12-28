@@ -13,7 +13,7 @@ fn element(id: u32, body: &[u8]) -> Vec<u8> {
     out
 }
 
-pub(super) fn webm() -> Vec<u8> {
+pub(super) fn webm(channels: u8) -> Vec<u8> {
     let mut out = element(
         0x1a45_dfa3,
         &[
@@ -33,17 +33,23 @@ pub(super) fn webm() -> Vec<u8> {
         ]
         .concat(),
     ));
+    let mut head = *b"OpusHead\x01\x01\x38\x01\x80\xbb\0\0\0\0\0";
+    head[9] = channels;
     let track = [
         element(0xd7, &[1]),
         element(0x73c5, &[1]),
         element(0x83, &[2]),
         element(0x86, b"A_OPUS"),
-        element(0x63a2, b"OpusHead\x01\x01\x38\x01\x80\xbb\0\0\0\0\0"),
+        element(0x63a2, &head),
         element(0x56aa, &6_500_000u32.to_be_bytes()),
         element(0x56bb, &80_000_000u32.to_be_bytes()),
         element(
             0xe1,
-            &[element(0xb5, &48000f32.to_be_bytes()), element(0x9f, &[1])].concat(),
+            &[
+                element(0xb5, &48000f32.to_be_bytes()),
+                element(0x9f, &[channels]),
+            ]
+            .concat(),
         ),
     ];
     out.extend(element(0x1654_ae6b, &element(0xae, &track.concat())));
@@ -71,7 +77,7 @@ fn words(values: &[u32]) -> Vec<u8> {
 
 const MATRIX: [u32; 9] = [65536, 0, 0, 0, 65536, 0, 0, 0, 1 << 30];
 
-fn track(video: Option<(u32, u32, &[u8])>) -> Vec<u8> {
+fn track(video: Option<(u32, u32, &[u8])>, channels: u8) -> Vec<u8> {
     let (w, h, _) = video.unwrap_or_default();
     let (id, rate, volume) = if video.is_some() {
         (1, 90000, 0)
@@ -106,11 +112,11 @@ fn track(video: Option<(u32, u32, &[u8])>) -> Vec<u8> {
         data.extend(bx(b"avcC", config));
         bx(b"avc1", &data)
     } else {
-        let mut data = words(&[0, 1, 0, 0, 0x00010010, 0, 48000 << 16]);
-        // ES descriptor, MPEG-4 audio decoder, AAC-LC at 48 kHz mono, SL.
+        let mut data = words(&[0, 1, 0, 0, u32::from(channels) << 16 | 16, 0, 48000 << 16]);
+        // ES descriptor, MPEG-4 audio decoder, AAC-LC at 48 kHz, SL.
         let mut desc = vec![0, 0, 0, 0, 3, 25, 0, 2, 0, 4, 17, 0x40, 0x15, 0, 0x10, 0];
         desc.extend(words(&[256000, 96000]));
-        desc.extend([5, 2, 0x11, 0x88, 6, 1, 2]);
+        desc.extend([5, 2, 0x11, 0x80 | (channels << 3), 6, 1, 2]);
         data.extend(bx(b"esds", &desc));
         bx(b"mp4a", &data)
     };
@@ -123,7 +129,7 @@ fn track(video: Option<(u32, u32, &[u8])>) -> Vec<u8> {
     bx(b"trak", &[bx(b"tkhd", &head), bx(b"mdia", &media)].concat())
 }
 
-pub(super) fn mp4(video: Option<(u32, u32, &[u8])>, audio: bool) -> Vec<u8> {
+pub(super) fn mp4(video: Option<(u32, u32, &[u8])>, channels: u8) -> Vec<u8> {
     let mut out = bx(b"ftyp", b"iso6\0\0\0\x01iso6isommp41");
     let mut head = words(&[0, 0, 0, 1000, 0, 65536, 0x01000000, 0, 0]);
     head.extend(words(&MATRIX));
@@ -131,11 +137,11 @@ pub(super) fn mp4(video: Option<(u32, u32, &[u8])>, audio: bool) -> Vec<u8> {
     let mut movie = bx(b"mvhd", &head);
     let mut extends = Vec::new();
     if video.is_some() {
-        movie.extend(track(video));
+        movie.extend(track(video, 0));
         extends.extend(bx(b"trex", &words(&[0, 1, 1, 0, 0, 0])));
     }
-    if audio {
-        movie.extend(track(None));
+    if channels != 0 {
+        movie.extend(track(None, channels));
         extends.extend(bx(b"trex", &words(&[0, 2, 1, 0, 0, 0])));
     }
     movie.extend(bx(b"mvex", &extends));
@@ -215,6 +221,16 @@ mod tests {
     use segments::Event;
 
     #[test]
+    fn stereo_is_declared_in_both_containers() {
+        let opus = webm(2);
+        assert!(opus.windows(10).any(|s| s == b"OpusHead\x01\x02"));
+        let aac = mp4(None, 2);
+        assert!(aac.windows(4).any(|s| s == [5, 2, 0x11, 0x90]));
+        let at = aac.windows(4).position(|s| s == b"mp4a").unwrap();
+        assert_eq!(&aac[at + 20..at + 22], &[0, 2]);
+    }
+
+    #[test]
     fn recorder_chunks_share_one_webm_header() {
         let mut parser = matroska::Parser::new(matroska::Use::Sound);
         let mut times = Vec::new();
@@ -224,7 +240,7 @@ mod tests {
             }
             true
         };
-        let mut chunk = webm();
+        let mut chunk = webm(1);
         for at in [0, 960, 1920] {
             opus(&mut chunk, at, &[0xfc, 1]);
             assert!(parser.push(std::mem::take(&mut chunk), &mut take));
@@ -244,7 +260,7 @@ mod tests {
             ],
         };
         let config = avc(&mut frame).unwrap();
-        let mut data = mp4(Some((640, 480, &config)), true);
+        let mut data = mp4(Some((640, 480, &config)), 1);
         let mut seq = 0;
         fragment(&mut data, &mut seq, 1, 0, 3000, true, &frame.bytes);
         fragment(&mut data, &mut seq, 2, 1024, 1024, true, &[1, 2, 3]);

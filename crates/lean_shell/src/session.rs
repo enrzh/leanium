@@ -109,7 +109,7 @@ use crate::fonts;
 use crate::canvas::SharedCanvases;
 use crate::images::{self, asset_fetcher, face_job, image_job, Asset, AssetFetcher, Body};
 use crate::incremental::{for_layout, Look, MANY_CHANGES};
-use crate::codestore::{PageCode, SiteCode};
+use crate::codestore::SiteCode;
 use crate::options::{Budget, LoadOptions, Viewport};
 use crate::page::{PageError, PendingFont, ResourceError};
 use crate::paper_text::Texts;
@@ -1498,11 +1498,7 @@ impl<'a> PageSession<'a> {
             services.canvases = drawn;
         }
         services.group = if third { seat.group.strangers.clone() } else { options.group.clone() };
-        services.code = match document_of(&security).filter(|_| crate::far::line().is_some()) {
-            _ if third || security.origin().is_opaque() => None,
-            Some(document) => Some(PageCode::Far(document)),
-            None => SiteCode::open(client.profile(), security.origin()).map(PageCode::Own),
-        };
+        services.code = SiteCode::for_page(client.profile(), security.origin(), third, crate::far::line().is_some());
         services.profile = Some(client.profile().clone());
         services.calls.reach(client, security.space());
         services.hiding = crate::blocker::Hiding::new(client.profile());

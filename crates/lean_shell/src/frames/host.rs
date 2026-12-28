@@ -21,7 +21,7 @@ use crate::bars::Bar;
 use crate::controls::PlayerControls;
 use crate::options::Viewport;
 use crate::script_host::Bell;
-use crate::security::Origin;
+use crate::security::{Origin, PermissionAsk, WantsPermission};
 use crate::session::{screen_told, Arrived, Command, FrameSaid, FullscreenAnswer, Navigation, SessionOptions, Supplied, Update};
 
 /// What a far frame has to say.
@@ -59,6 +59,37 @@ pub struct FarPage {
     state: Option<wire::State>,
     inner: Vec<wire::Near>,
     places: Vec<wire::Place>,
+    permissions: Permissions,
+}
+
+/// The browser echoes a request number. Keep it unique across documents in
+/// this frame, including while a reply is in flight through the process pipe.
+#[derive(Default)]
+struct Permissions {
+    last: u32,
+    pending: Vec<(u32, u64, u32)>,
+}
+
+impl Permissions {
+    fn ask(&mut self, document: u64, wish: &mut WantsPermission) -> bool {
+        self.pending.retain(|p| p.1 == document);
+        if wish.ask == PermissionAsk::StayAwake(false) {
+            let Some(i) = self.pending.iter().position(|p| p.2 == wish.number) else { return false };
+            wish.number = self.pending.swap_remove(i).0;
+            return true;
+        }
+        let Some(next) = self.last.checked_add(1).filter(|_| self.pending.len() < 64) else { return false };
+        self.last = next;
+        self.pending.push((next, document, wish.number));
+        wish.number = next;
+        true
+    }
+
+    fn answer(&mut self, number: u32, answer: Option<String>) -> Option<Order> {
+        let i = self.pending.iter().position(|p| p.0 == number)?;
+        let (_, document, original) = self.pending.swap_remove(i);
+        Some(Order::Permission(document, original, answer))
+    }
 }
 
 /// The threads of such pages.
@@ -170,7 +201,7 @@ impl FarPage {
             child::live_from(birth, size, target, arrived);
         };
         thread.spawn(lean_sys::same_job(live)).map_err(|e| e.to_string())?;
-        Ok(FarPage { group, me, mail, bell, embedding, state: None, inner: Vec::new(), places: Vec::new() })
+        Ok(FarPage { group, me, mail, bell, embedding, state: None, inner: Vec::new(), places: Vec::new(), permissions: Permissions::default() })
     }
 
     /// Input of the user, and its number, see [`PageSession::set_turn`](crate::session::PageSession::set_turn).
@@ -185,6 +216,12 @@ impl FarPage {
         }
         if turn != 0 {
             self.mail.order(Order::Turn(turn));
+        }
+        if let Command::Permission { number, answer } = command {
+            if let Some(order) = self.permissions.answer(number, answer) {
+                self.mail.order(order);
+            }
+            return;
         }
         self.mail.order(Order::Command(command));
     }
@@ -263,7 +300,18 @@ impl FarPage {
                 News::Wheel(turn, ..) => FarNews::Word(Word::Unused(turn)),
                 News::Open(to) => FarNews::Update(Update::Navigate { to, new_tab: true, replace: false }),
                 News::Files(ask, multiple, folder) => FarNews::Update(Update::Files { ask, multiple, folder }),
-                News::Permission(_, wish) => FarNews::Update(Update::Permission(wish)),
+                News::Permission(document, mut wish) => {
+                    if document != self.mail.document() {
+                        continue;
+                    }
+                    if !self.permissions.ask(document, &mut wish) {
+                        if wish.ask != PermissionAsk::StayAwake(false) {
+                            self.mail.order(Order::Permission(document, wish.number, None));
+                        }
+                        continue;
+                    }
+                    FarNews::Update(Update::Permission(wish))
+                }
                 News::Save(what) => FarNews::Update(Update::Save(what)),
                 News::Found(found) => FarNews::Update(Update::Found(found)),
                 News::Extension(said) => FarNews::Update(Update::ExtensionIn(said)),
@@ -345,6 +393,17 @@ impl Drop for FarPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_numbers_in_flight_do_not_repeat_on_navigation() {
+        let mut permissions = Permissions::default();
+        let ask = || WantsPermission { number: 1, origin: String::new(), ask: PermissionAsk::Place };
+        let (mut old, mut new) = (ask(), ask());
+        assert!(permissions.ask(5, &mut old));
+        assert!(permissions.ask(6, &mut new));
+        assert!(permissions.answer(old.number, Some("old".into())).is_none());
+        assert!(matches!(permissions.answer(new.number, None), Some(Order::Permission(6, 1, None))));
+    }
 
     #[test]
     fn a_letter_is_not_for_the_document_that_came_meanwhile() {

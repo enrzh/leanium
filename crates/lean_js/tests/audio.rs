@@ -21,7 +21,8 @@ impl AudioHost for Sounds {
         let samples: Vec<i16> = bytes.iter().map(|b| i16::from(*b) * 256).collect();
         (!samples.is_empty()).then_some(AudioClip { rate: 24_000.0, channels: 1, samples })
     }
-    fn opened(&self, _: Box<dyn Fn(bool) -> bool + Send>) {
+    fn opened(&self, freeze: Box<dyn Fn(Option<bool>) -> bool + Send>) {
+        assert!(freeze(None));
         self.opened.fetch_add(1, Ordering::SeqCst);
     }
 }

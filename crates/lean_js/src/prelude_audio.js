@@ -147,7 +147,7 @@
       const { inputs = 1, outputs = 1, most = 0, factors, count = 2, mode = 0, meaning = 0, fixed = false } = about;
       const id = lent.audioNode(context.id, node, kind, inputs, outputs, most, factors, about.worker, about.processor);
       if (id === 0 && !context.over) fail('NotSupportedError', 'there are too many nodes');
-      const known = { context, owner, id, most, inputs, outputs, count, mode, meaning, fixed, params: {} };
+      const known = { context, owner, id, most, inputs, outputs, count, mode, meaning, fixed, destinationSettings: null, params: {} };
       nodes.set(node, known);
       return known;
     };
@@ -184,6 +184,7 @@
         if (v === 0 || v > 32) fail('NotSupportedError', 'there are 1 to 32 channels');
         if (n.strict && v !== n.count) n.strict(v, n.mode);
         n.count = v;
+        if (n.destinationSettings) n.destinationSettings.channelCount = v;
         mix(this);
       }
       get channelCountMode() { return modes[need(nodes, this).mode]; }
@@ -394,10 +395,13 @@
         if (live(context).offline) throw new TypeError('a live AudioContext is required');
         the('MediaStream');
         const n = setUp(this, context, 0, { outputs: 0, mode: 2 });
+        strictly(n, 2, true);
         settle(this, options, []);
         mix(this);
         const t = internals.tracks.generated(true);
         t.destination = this;
+        t.settings.channelCount = n.count;
+        n.destinationSettings = t.settings;
         n.stream = internals.tracks.stream(undefined, [t]);
         tellNode(this, 13, t.id);
         run(n.context);

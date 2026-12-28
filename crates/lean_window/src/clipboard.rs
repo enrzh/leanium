@@ -157,7 +157,8 @@ pub fn write_rich(text: &str, html: &str) {
         text: Some(text.into()),
         html: Some(html.into()),
         ..Default::default()
-    }) {
+    }) && !cfg!(target_os = "macos")
+    {
         write(text);
     }
 }
@@ -192,7 +193,7 @@ pub fn read() -> String {
 }
 
 impl Pasteboard {
-    fn snapshot(&self, files: bool) -> Option<PasteFormats> {
+    pub(crate) fn snapshot(&self, files: bool) -> Option<PasteFormats> {
         match self.formats {
             Some(get) => get(files),
             None => Some(PasteFormats {
@@ -228,20 +229,28 @@ impl Pasteboard {
 
 /// Only a real paste key can turn local URLs into files. Send a snapshot, never
 /// a path or a handle that a different document could use later.
-pub(crate) fn paste(board: Option<&Pasteboard>, key: Key, mods: Mods) -> Command {
+pub(crate) fn snapshot(board: Option<&Pasteboard>, mods: Mods) -> PasteFormats {
     let item = match board {
         Some(board) => board.snapshot(!mods.shift),
         None => formats(!mods.shift),
     };
-    let mut item = item.unwrap_or_default();
+    item.unwrap_or_default()
+}
+
+#[cfg(test)]
+fn paste(board: Option<&Pasteboard>, key: Key, mods: Mods) -> Command {
+    prepare(snapshot(board, mods), key, mods)
+}
+
+pub(crate) fn prepare(mut item: PasteFormats, key: Key, mods: Mods) -> Command {
     let mut text = item.text.take().unwrap_or_default();
     text.truncate(text.floor_char_boundary(MAX_PASTE));
     let mut html = item
         .html
         .take()
-        .filter(|h| !mods.shift && h.len() <= MAX_PASTE - text.len())
+        .filter(|h| !mods.shift && h.len() <= MAX_PASTE)
         .map(|h| lean_dom::clean_html(&h, &|link| Some(link.to_owned())))
-        .filter(|h| h.len() <= MAX_PASTE - text.len())
+        .filter(|h| h.len() <= MAX_PASTE)
         .unwrap_or_default();
     let mut files = Vec::new();
     if !mods.shift && !item.paths.is_empty() {
@@ -270,6 +279,7 @@ pub(crate) fn paste(board: Option<&Pasteboard>, key: Key, mods: Mods) -> Command
             files.push((name, bytes.into()));
         }
     } else if !mods.shift {
+        item.convert_image(MAX_RICH);
         if let Some(png) = item.png.filter(|p| p.len() <= MAX_RICH) {
             if let Some(bytes) = lean_paint::clean_png(&png, 16 << 20) {
                 if bytes.len() + text.len() + html.len() + "image.png".len() <= MAX_RICH {
@@ -299,6 +309,21 @@ pub(crate) fn paste(board: Option<&Pasteboard>, key: Key, mods: Mods) -> Command
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_keeps_markup_beyond_one_combined_megabyte() {
+        let item = PasteFormats {
+            text: Some("a".repeat(700 << 10)),
+            html: Some("b".repeat(400 << 10)),
+            ..Default::default()
+        };
+        let Command::Paste { text, html, .. } =
+            prepare(item, Key::Text("v".into()), Mods::default())
+        else {
+            panic!()
+        };
+        assert_eq!((text.len(), html.len()), (700 << 10, 400 << 10));
+    }
 
     #[test]
     fn clipboard_file_is_only_read_for_the_key() {

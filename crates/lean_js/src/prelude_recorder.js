@@ -107,11 +107,11 @@
         timeslice >>>= 0;
         const r = of(this), s = r.stream;
         if (r.run) throw new DOMException('already recording', 'InvalidStateError');
-        let audio = 0, video = 0;
+        let audio = 0, video = 0, stereo = false;
         for (const t of each(s.tracks)) {
           if (t.state !== 'live') continue;
           if (t.sound ? audio : video) throw unsupported();
-          if (t.sound) audio = t.id;
+          if (t.sound) { audio = t.id; stereo = t.settings.channelCount === 2; }
           else video = t.id;
         }
         const available = lent.recordCodecs();
@@ -125,7 +125,7 @@
         const sound = r.total === undefined ? r.soundHint : video ? r.total / 10 : r.total;
         r.sound = audio ? Math.min(webm ? 128000 : 160000, Math.max(16000, sound >>> 0)) : 0;
         r.picture = video ? Math.min(12000000, Math.max(64000, r.total === undefined ? r.pictureHint : r.total - r.sound)) : 0;
-        const id = lent.recordStart(audio, video, webm, r.sound, r.picture, timeslice);
+        const id = lent.recordStart(audio, video, webm, r.sound, r.picture, timeslice, stereo);
         if (!id) throw unsupported();
         const count = s.tracks.size;
         const run = { __proto__: null, id, type, owner: r, state: 'recording', watch: () => {

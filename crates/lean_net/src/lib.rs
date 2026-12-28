@@ -324,7 +324,7 @@ pub use cookies::{is_public_suffix, registrable_domain, CookieContext, CookieInf
 pub use doh::DohConfig;
 pub use download::{Download, DownloadFailed, DownloadFile, DownloadProgress, Downloaded, ResumePoint};
 pub use error::NetError;
-pub use filename::{create_unique, parse_content_disposition, safe_file_name, suggested_file_name, ContentDisposition};
+pub use filename::{create_unique, parse_content_disposition, safe_file_name, suggested_file_name, with_unique_name, ContentDisposition};
 pub use login::{Challenge, LoginFor, OwnLogins};
 pub use mime::{parse_content_type, sniff_mime};
 pub use proxy::{ProxyConfig, ProxyServer};

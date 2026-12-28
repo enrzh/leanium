@@ -58,6 +58,8 @@ pub mod desktop;
 mod dragging;
 mod exchange;
 #[cfg(target_os = "macos")]
+pub mod download;
+#[cfg(target_os = "macos")]
 pub mod encode;
 mod escape;
 mod fence;

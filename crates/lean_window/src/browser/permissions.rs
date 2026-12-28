@@ -303,7 +303,10 @@ impl Browser {
             _ => self.store().permissions.of(&origin, kind),
         };
         if may != Permission::Ask {
-            let answer = self.decided(kind, may == Permission::Granted, rich);
+            if rich && may == Permission::Granted {
+                return self.read_rich(page, number);
+            }
+            let answer = self.decided(kind, may == Permission::Granted);
             return self.answer_wish(index, false, number, answer);
         }
         let waits = self.tabs.get(index).and_then(|t| t.wish.as_ref()).is_some_and(|q| q.page == page);
@@ -517,13 +520,12 @@ impl Browser {
     }
 
     /// What the page gets for what the user says.
-    fn decided(&self, kind: Kind, allowed: bool, rich: bool) -> Option<String> {
+    fn decided(&self, kind: Kind, allowed: bool) -> Option<String> {
         match (kind, allowed) {
             (Kind::Notifications, true) => Some("granted".into()),
             (Kind::Notifications, false) => Some("denied".into()),
             // See `locate`.
             (Kind::Clipboard, false) | (Kind::Place | Kind::Files | Kind::Extension | Kind::Camera | Kind::Microphone | Kind::CameraAndMicrophone, _) => None,
-            (Kind::Clipboard, true) if rich => self.options.pasteboard.as_ref()?.read_item(),
             (Kind::Clipboard, true) => {
                 let mut text = (self.options.pasteboard.as_ref()?.text)();
                 text.truncate(text.floor_char_boundary(MAX_PASTE));
@@ -640,7 +642,13 @@ impl Browser {
             });
             return true;
         }
-        let answer = self.decided(q.kind, allowed, q.rich);
+        if q.rich && allowed {
+            for number in q.numbers {
+                self.read_rich(q.page, number);
+            }
+            return true;
+        }
+        let answer = self.decided(q.kind, allowed);
         q.numbers.iter().for_each(|number| self.answer_wish(self.active, false, *number, answer.clone()));
         true
     }

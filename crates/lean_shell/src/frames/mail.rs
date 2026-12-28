@@ -96,6 +96,8 @@ pub(crate) enum Order {
     /// Input, and what else a page is told.
     Command(Command),
     Login(u64, Command),
+    /// A permission reply belongs to one document, even across a queue drain.
+    Permission(u64, u32, Option<String>),
     Size(Viewport),
     EmbedderDark(bool),
     /// Whether it is close to what the user sees.
@@ -582,7 +584,17 @@ impl Mailbox {
     }
 
     pub fn next(&self) -> Option<Order> {
-        self.lock().orders.pop_front()
+        let mut s = self.lock();
+        loop {
+            match s.orders.pop_front()? {
+                Order::Permission(document, number, answer) => {
+                    if document != 0 && document == s.document && !s.ended {
+                        return Some(Order::Command(Command::Permission { number, answer }));
+                    }
+                }
+                order => return Some(order),
+            }
+        }
     }
 
     /// Takes the last size that was asked for, waiting for one until `until`.
@@ -681,6 +693,18 @@ impl Mailbox {
 mod tests {
     use super::*;
     use crate::session::MouseKind;
+
+    #[test]
+    fn permission_replies_cannot_follow_a_navigation() {
+        let mail = Mailbox::new(Arc::default(), 0);
+        mail.set_document(1);
+        mail.order(Order::Permission(1, 7, Some("old".into())));
+        mail.set_document(2);
+        mail.order(Order::Permission(1, 7, None));
+        mail.order(Order::Permission(2, 7, Some("new".into())));
+        assert!(matches!(mail.next(), Some(Order::Command(Command::Permission { number: 7, answer: Some(a) })) if a == "new"));
+        assert!(mail.next().is_none());
+    }
 
     #[test]
     fn a_frame_that_does_not_obey() {

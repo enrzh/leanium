@@ -646,6 +646,7 @@ impl hls::Get for Arc<Web> {
             ..Carriage::default()
         };
         let (mut bytes, mut held, mut full) = (Vec::new(), HELD.share(), false);
+        let mut opaque = false;
         let (mut url, mut whole, mut wrong) = (String::new(), false, None);
         let mut take = |data: &[u8]| {
             let all = bytes.len().saturating_add(data.len());
@@ -664,7 +665,8 @@ impl hls::Get for Arc<Web> {
             &how,
             &mut |part| match part {
                 Part::Head(answer) => {
-                    if answer.tainting == Tainting::Opaque {
+                    opaque = answer.tainting == Tainting::Opaque;
+                    if opaque {
                         self.opaque.store(true, Ordering::Release);
                     }
                     let response = answer.into_internal();
@@ -697,7 +699,7 @@ impl hls::Get for Arc<Web> {
             let part = usize::try_from(from).ok().zip(to).and_then(|(from, to)| bytes.get(from..to));
             bytes = part.ok_or("the piece is not there")?.to_vec();
         }
-        Ok(hls::Answer { bytes, url, held })
+        Ok(hls::Answer { bytes, url, held, opaque })
     }
 }
 
@@ -717,7 +719,7 @@ fn list_feeder(stream: Arc<Stream>, web: Arc<Web>, shows: bool) -> (Box<dyn Feed
             }
         }
         stream.release(CLIP);
-        let text = String::from_utf8(text).ok().filter(|_| !stream.failed())?;
+        let text = hls::list_text(text, from.opaque.load(Ordering::Acquire)).filter(|_| !stream.failed())?;
         Some((text, from.url.get()?.clone()))
     });
     let (feeder, stock) = hls::Feeder::new(first, Box::new(web), shows);
@@ -1305,6 +1307,31 @@ fn obey(player: &mut Player, id: MediaId, command: Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_audio_reports_time_without_more_commands() {
+        let (news, updates) = std::sync::mpsc::channel();
+        let link = Link { news, bell: Bell::default(), frame: Arc::default() };
+        let live = Arc::<Live>::default();
+        let tracks = crate::tracks::Tracks::default();
+        tracks.feed(1, true, &Arc::default(), Box::new(|_| {}));
+        live.set(vec![tracks.get(1).unwrap()]);
+        let (to, commands) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(lean_sys::same_job(move || {
+            crate::live_play::play(&commands, &link, &live, false, MediaId(1));
+        }));
+        to.send(Command::Tap(Arc::default())).unwrap();
+        to.send(Command::Play).unwrap();
+        let mut times = Vec::new();
+        while times.len() < 2 {
+            if let (_, MediaUpdate::Time(t)) = updates.recv_timeout(Duration::from_secs(3)).unwrap() {
+                times.push(t);
+            }
+        }
+        drop(to);
+        thread.join().unwrap();
+        assert!(times[1] > times[0]);
+    }
 
     #[test]
     fn a_film_is_only_silent_without_a_sound() {

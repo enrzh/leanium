@@ -21,43 +21,10 @@ use lean_net::{BlobLimits, ClearWhat, Client, Profile, ProfileError, ProfileMode
 
 use crate::security::Origin;
 
-/// Where a document has its code caches.
-pub(crate) enum PageCode {
-    /// Here.
-    Own(SiteCode),
-    /// This is a page process, and the browser has them. It knows the document by this number.
-    Far(u32),
-}
-
-impl PageCode {
-    /// `None` if the document has none and wants none, now and later.
-    pub fn get(&mut self, key: &CodeCacheKey) -> Option<CodeCache> {
-        match self {
-            PageCode::Own(site) => Some(site.get(key)),
-            PageCode::Far(document) => crate::far::keep::code(*document, key),
-        }
-    }
-
-    pub fn put(&mut self, key: &CodeCacheKey, bytes: Vec<u8>) {
-        match self {
-            PageCode::Own(site) => site.put(key, bytes),
-            PageCode::Far(document) => crate::far::keep::put_code(*document, key, &bytes),
-        }
-    }
-
-    /// Writes down what was made. The browser does that by itself.
-    pub fn save(&mut self) {
-        if let PageCode::Own(site) = self {
-            site.save();
-        }
-    }
-}
-
 /// The caches, and the lists of what was seen. Two namespaces, so that the lists
 /// are not driven out by the caches.
 const OWN: [&str; 2] = ["code-own", "code-seen"];
-/// Those that page processes have made: they go to such processes only, as the engine
-/// does not notice everything that is wrong with bytes made on purpose.
+/// Legacy page-process blobs count towards usage but are never read.
 const FAR: [&str; 2] = ["code-far", "code-far-seen"];
 /// Where both were before. Nothing is read from there.
 const MIXED: &str = "code";
@@ -87,14 +54,14 @@ pub(crate) struct SiteCode {
 }
 
 impl SiteCode {
+    // The browser refuses code from page processes. Don't ask over synchronous IPC.
+    pub fn for_page(profile: &Profile, origin: &Origin, third: bool, remote: bool) -> Option<Self> {
+        if third || remote { None } else { Self::open(profile, origin) }
+    }
+
     /// `None` if the profile keeps nothing or the page belongs to no site.
     pub fn open(profile: &Profile, origin: &Origin) -> Option<SiteCode> {
         Self::open_in(OWN, profile, origin)
-    }
-
-    /// The same for a page process.
-    pub fn open_far(profile: &Profile, origin: &Origin) -> Option<SiteCode> {
-        Self::open_in(FAR, profile, origin)
     }
 
     fn open_in(spaces: [&'static str; 2], profile: &Profile, origin: &Origin) -> Option<SiteCode> {
@@ -134,13 +101,6 @@ impl SiteCode {
         if self.writes && len <= LIMITS.max_blob_bytes && held + len <= LIMITS.max_partition_bytes {
             self.made.push((key.to_string(), bytes));
         }
-    }
-
-    /// [`save`](Self::save) on a thread of its own, so that nobody waits for the disk.
-    pub fn save_later(&mut self) {
-        let part = SiteCode { profile: self.profile.clone(), spaces: self.spaces, site: self.site.clone(), writes: self.writes, seen: None, new: Vec::new(), made: std::mem::take(&mut self.made) };
-        // It writes when it is dropped, also if there is no thread.
-        let _ = std::thread::Builder::new().name("page code".into()).stack_size(256 << 10).spawn(move || drop(part));
     }
 
     /// Writes down what was made and seen since the last call. Errors are of no
@@ -189,4 +149,16 @@ pub fn clear_data(client: &Client, what: ClearWhat, site: Option<&str>) -> Resul
 pub(crate) fn usage(profile: &Profile) -> (u64, usize) {
     let [own, far] = [OWN, FAR].map(|spaces| profile.blob_usage(Some(spaces[0])));
     (own.allocated_bytes + far.allocated_bytes, own.blobs + far.blobs)
+}
+
+#[test]
+fn only_local_first_party_pages_get_a_cache() {
+    let dir = std::env::temp_dir().join(crate::session::random_name());
+    let profile = Profile::open(&dir).unwrap();
+    let origin = Origin::of(&lean_style::Url::parse("https://example.test/").unwrap());
+    assert!(SiteCode::for_page(&profile, &origin, false, false).is_some());
+    assert!(SiteCode::for_page(&profile, &origin, false, true).is_none());
+    assert!(SiteCode::for_page(&profile, &origin, true, false).is_none());
+    drop(profile);
+    fs::remove_dir_all(dir).unwrap();
 }

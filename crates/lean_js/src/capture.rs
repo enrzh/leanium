@@ -74,6 +74,14 @@ pub trait TrackFeed: Send + Sync {
     fn wanted(&self) -> bool;
     /// Wake an idle Web Audio graph when a consumer attaches.
     fn wakes(&self, _wake: Box<dyn Fn() + Send + Sync>) {}
+    /// Interleaved stereo from Web Audio. Mono-only consumers hear the mix.
+    fn stereo(&self, samples: Arc<[f32]>) {
+        let mono = samples
+            .chunks_exact(2)
+            .map(|p| (p[0] + p[1]) * 0.5)
+            .collect();
+        self.send(lean_sys::capture::Caught::Sound(mono));
+    }
     /// Deliver only to tracks that still exist.
     fn send(&self, piece: lean_sys::capture::Caught);
 }

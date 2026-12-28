@@ -90,6 +90,7 @@ mod panes;
 mod addresses;
 mod passwords;
 mod luggage;
+mod paste;
 mod permissions;
 mod notification;
 mod pinch;
@@ -951,6 +952,7 @@ pub struct Browser {
     menu: menu::State,
     /// The picture that is to be copied.
     copy: copy::State,
+    paste: Option<paste::Pending>,
     notices: permissions::State,
     /// The pointer that a page holds, and what one hands on.
     held: held::State,
@@ -1199,6 +1201,7 @@ impl Browser {
             scripts: hosts::Scripts::of(&options.languages),
             menu: menu::State::default(),
             copy: copy::State::default(),
+            paste: None,
             notices: permissions::State::default(),
             held: held::State::default(),
             #[cfg(target_os = "macos")]
@@ -1558,7 +1561,8 @@ impl Browser {
         }
         let laid_out = |s: &Shown| s.next.is_none() && s.asked == s.info.viewport;
         let idle = |t: &Tab| t.loading.is_none() && t.shown.as_ref().is_none_or(laid_out);
-        self.tabs.iter().all(idle)
+        self.paste.is_none()
+            && self.tabs.iter().all(idle)
             && self.resize_at.is_none()
             && self.hover_at.is_none()
             && !self.dragging.is_going()
@@ -2575,6 +2579,7 @@ impl Browser {
         let covered = self.is_covered();
         self.tend_menu();
         self.tend_copies();
+        self.tend_paste();
         self.tend_passwords(now);
         self.tend_wishes(now);
         self.tend_stage();
@@ -4265,6 +4270,13 @@ impl Browser {
         }
         let Some(at) = self.down.iter().position(|d| d.1 == *pressed) else { return };
         let (page, _) = self.down.swap_remove(at);
+        if self
+            .paste
+            .as_mut()
+            .is_some_and(|p| p.release(page, pressed, key, mods))
+        {
+            return;
+        }
         if let Some(s) = self.shown().filter(|s| s.page.id == page && (s.live.listens.keys || s.heard < s.acting)) {
             s.page.send(Command::Key { key: key.clone(), mods, down: false, paste: None });
         }
@@ -4570,11 +4582,29 @@ impl Browser {
             return self.scroll_key(key, mods, now);
         }
         // A single key and snapshot, also for pages with just a paste listener.
-        s.acting = s.page.send(match board {
-            Some(board) => clipboard::paste(board.as_ref(), key.clone(), mods),
-            None => Command::Key { key: key.clone(), mods, down: true, paste: None },
-        });
         let press = (s.page.id, key.clone());
+        if let Some(board) = board {
+            let item = clipboard::snapshot(board.as_ref(), mods);
+            if !mods.shift
+                && (item.png.is_some()
+                    || item.tiff.is_some()
+                    || !item.paths.is_empty()
+                    || item.html.is_some())
+            {
+                if !self.start_paste(press.0, item, key.clone(), mods) {
+                    return;
+                }
+            } else {
+                s.acting = s.page.send(clipboard::prepare(item, key.clone(), mods));
+            }
+        } else {
+            s.acting = s.page.send(Command::Key {
+                key: key.clone(),
+                mods,
+                down: true,
+                paste: None,
+            });
+        }
         if !self.down.contains(&press) {
             self.down.truncate(REMEMBERED - 1);
             self.down.insert(0, press);

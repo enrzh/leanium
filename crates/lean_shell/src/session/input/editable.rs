@@ -824,7 +824,9 @@ impl PageSession<'_> {
     /// What does not fit goes without markup.
     pub(super) fn put_in_clipboard(&mut self, text: String, html: String) {
         // Without an element it says no more than the text.
-        let fits = html.contains('<') && html.len() + text.len() <= lean_ipc::act::MAX_PASTE;
+        let fits = html.contains('<')
+            && html.len() <= lean_ipc::act::MAX_PASTE
+            && text.len() <= lean_ipc::act::MAX_PASTE;
         if fits {
             self.updates.push(Update::Copied(Box::new((text, html))));
         } else if !text.is_empty() {

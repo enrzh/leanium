@@ -167,7 +167,7 @@ fn what_is_under_the_pointer() {
     for answer in [None, Some("granted".to_owned()), Some(item)] {
         there_and_back(Down::Act(lean_ipc::act::Act::Permission { number: 7, answer }));
     }
-    for (what, title) in [(18, ""), (20, ""), (21, "42")] {
+    for (what, title) in [(18, ""), (20, ""), (21, "42"), (22, "1"), (23, "1"), (24, "1")] {
         there_and_back(Up::Tell(Tell::Permission { number: 7, what, title: title.into(), body: String::new() }));
     }
     let (bytes, _) = frame::encode(7, &Up::Tell(Tell::Permission { number: 7, what: 25, title: String::new(), body: String::new() }), 0).expect("fits");
@@ -565,13 +565,14 @@ fn what_is_read_aloud_and_checked_arrives() {
     there_and_back(Down::Act(image));
     there_and_back(Down::Act(paste("a".into(), "<b>a</b>".into())));
     // Both are as long as one may be.
-    there_and_back(Down::Act(paste("a".repeat(MAX_PASTE - 1), "b".into())));
+    there_and_back(Down::Act(paste("a".repeat(MAX_PASTE), "b".repeat(MAX_PASTE))));
     let text = Node { id: 2, role: Role::Text, name: "Hello".into(), metrics: vec![[0., 8., 2., 12.]; 5], ..Node::default() };
     let nodes = vec![Node { id: 1, role: Role::Page, ..Node::default() }, text];
     there_and_back(Up::Access(Tree { nodes, focus: Some(2), cut: false }));
     there_and_back(Up::Tell(Tell::Words(Some(Words { text: "a wrd".into(), ..Words::default() }))));
     there_and_back(Up::Tell(Tell::Words(None)));
     there_and_back(Up::Tell(Tell::Copied { text: "a".into(), html: "<b>a</b>".into() }));
+    there_and_back(Up::Tell(Tell::Copied { text: "a".repeat(MAX_PASTE), html: "b".repeat(MAX_PASTE) }));
 }
 
 #[test]

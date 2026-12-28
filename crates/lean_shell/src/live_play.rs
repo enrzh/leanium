@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,7 @@ struct State {
     film: Option<u64>,
     /// For each track that is heard, while it plays.
     lines: BTreeMap<u64, Arc<Loud>>,
+    playing: bool,
     volume: f32,
     tap: Option<Arc<Tap>>,
     thread: Option<Sender<Command>>,
@@ -51,14 +52,19 @@ struct ToLive(std::sync::Weak<Live>);
 impl Sink for ToLive {
     fn sound(&self, track: u64, samples: &Arc<[f32]>) {
         let Some(live) = self.0.upgrade() else { return };
-        let (line, volume, tap) = {
+        let (line, volume) = {
             let state = lock(&live.state);
-            (state.lines.get(&track).cloned(), state.volume, state.tap.clone())
+            if !state.playing {
+                return;
+            }
+            if let Some(tap) = &state.tap {
+                // Serialize writes with clearing the tap on pause.
+                return tap.put_at(samples, state.volume);
+            }
+            (state.lines.get(&track).cloned(), state.volume)
         };
-        match (line, tap) {
-            (_, Some(tap)) => tap.put_at(samples, volume),
-            (Some(line), None) => line.put(samples, volume),
-            _ => {}
+        if let Some(line) = line {
+            line.put(samples, volume);
         }
     }
 
@@ -82,6 +88,14 @@ impl Sink for ToLive {
 }
 
 impl Live {
+    fn playing(&self, on: bool) {
+        let mut state = lock(&self.state);
+        state.playing = on;
+        if let Some(tap) = state.tap.as_ref().filter(|_| !on) {
+            tap.clear();
+        }
+    }
+
     fn wake(&self) {
         if !self.is_told.swap(true, Ordering::AcqRel) {
             let thread = lock(&self.state).thread.clone();
@@ -116,6 +130,7 @@ impl Live {
 
     /// Its player is gone: the thread ends, and its tracks are left.
     pub fn end(self: &Arc<Self>) {
+        self.playing(false);
         self.set(Vec::new());
         lock(&self.state).thread = None;
     }
@@ -153,7 +168,21 @@ pub(crate) fn play(commands: &Receiver<Command>, link: &Link, live: &Arc<Live>, 
     let mut told = Instant::now();
     let place = |at: f64, since: Option<Instant>| at + since.map_or(0.0, |s| s.elapsed().as_secs_f64());
     lock(&live.state).volume = 1.0;
-    while let Ok(command) = commands.recv() {
+    loop {
+        let command = if since.is_some() {
+            match commands.recv_timeout(TELL.saturating_sub(told.elapsed())) {
+                Ok(command) => command,
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    told = Instant::now();
+                    tell(MediaUpdate::Time(place(at, since)));
+                    continue;
+                }
+            }
+        } else {
+            let Ok(command) = commands.recv() else { break };
+            command
+        };
         match command {
             Command::Fed => live.is_told.store(false, Ordering::Release),
             Command::Play => wants = true,
@@ -185,6 +214,7 @@ pub(crate) fn play(commands: &Receiver<Command>, link: &Link, live: &Arc<Live>, 
         if plays != since.is_some() {
             at = place(at, since);
             since = plays.then(Instant::now);
+            live.playing(plays);
         }
         if SOUND.load(Ordering::Relaxed) {
             live.listen(plays);
@@ -216,4 +246,27 @@ pub(crate) fn play(commands: &Receiver<Command>, link: &Link, live: &Arc<Live>, 
     }
     live.end();
     live.listen(false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lean_js::AudioTap;
+
+    #[test]
+    fn paused_live_audio_drops_old_and_incoming_samples() {
+        let live = Arc::<Live>::default();
+        let tap = Arc::<Tap>::default();
+        lock(&live.state).tap = Some(tap.clone());
+        let sink = ToLive(Arc::downgrade(&live));
+        let samples: Arc<[f32]> = vec![1.0; 128].into();
+        live.playing(true);
+        sink.sound(1, &samples);
+        assert!(tap.plays());
+        live.playing(false);
+        assert!(!tap.plays());
+        sink.sound(1, &samples);
+        live.playing(true);
+        assert!(!tap.plays());
+    }
 }

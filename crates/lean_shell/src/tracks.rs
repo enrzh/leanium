@@ -27,6 +27,14 @@ pub(crate) trait Sink: Send + Sync {
     fn sound(&self, track: u64, samples: &Arc<[f32]>) {
         let _ = (track, samples);
     }
+    /// Interleaved stereo. Existing mono sinks use the speaker mix.
+    fn stereo(&self, track: u64, samples: &Arc<[f32]>) {
+        let mono = samples
+            .chunks_exact(2)
+            .map(|p| (p[0] + p[1]) * 0.5)
+            .collect();
+        self.sound(track, &mono);
+    }
     /// The next picture.
     fn picture(&self, track: u64, picture: &Arc<Picture>) {
         let _ = (track, picture);
@@ -111,10 +119,13 @@ impl Track {
 
     /// Gives this to all who want it, under a number by which it can be taken back.
     pub fn attach(&self, key: u64, sink: Arc<dyn Sink>) {
+        let mut sinks = lock(&self.sinks);
         if self.is_over() {
+            drop(sinks);
             return sink.over(self.number);
         }
-        lock(&self.sinks).push((key, sink));
+        sinks.push((key, sink));
+        drop(sinks);
         // A newly attached recorder also needs the first black frame.
         lock(&self.shape).dark = false;
         let wake = match &*lock(&self.source) {
@@ -525,6 +536,21 @@ impl lean_js::TrackFeed for Feed {
         let _ = self.wake.set(wake.into());
     }
 
+    fn stereo(&self, samples: Arc<[f32]>) {
+        for track in self.tracks().into_iter().filter(|t| !t.is_over()) {
+            let silence: Arc<[f32]>;
+            let data = if track.is_on.load(Ordering::Relaxed) {
+                &samples
+            } else {
+                silence = vec![0.; samples.len()].into();
+                &silence
+            };
+            for sink in track.all() {
+                sink.stereo(track.number, data);
+            }
+        }
+    }
+
     fn send(&self, piece: Caught) {
         for track in self.tracks() {
             track.caught(piece.clone());
@@ -673,9 +699,10 @@ impl TrackHost for Tracks {
 
     fn tap(&self, id: u32) -> Option<Arc<dyn AudioTap>> {
         let track = self.get(id).filter(|t| t.is_sound)?;
-        let tap = Arc::<Tap>::default();
+        let key = number();
+        let tap = Arc::new(Tap::for_track(&track, key));
         tap.judge(&Arc::default());
-        track.attach(number(), Arc::new(ToTap(Arc::downgrade(&tap))));
+        track.attach(key, Arc::new(ToTap(Arc::downgrade(&tap))));
         Some(tap)
     }
 }
@@ -701,6 +728,19 @@ impl Sink for ToTap {
 mod tests {
     use super::*;
     use std::sync::mpsc::channel;
+
+    #[test]
+    fn dropping_a_tap_detaches_it() {
+        let tracks = Tracks::default();
+        tracks.feed(1, true, &Arc::default(), Box::new(|_| {}));
+        let track = tracks.get(1).unwrap();
+        for _ in 0..100 {
+            let tap = tracks.tap(1).unwrap();
+            assert!(track.is_wanted());
+            drop(tap);
+            assert!(!track.is_wanted());
+        }
+    }
 
     fn picture(width: u32, height: u32) -> Picture {
         let pixels = (0..width * height).flat_map(|i| [(i % width) as u8, (i / width) as u8, 7, 255]).collect();

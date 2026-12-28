@@ -6,8 +6,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Settings for one run. A zero track number means absent.
 #[derive(Clone, Copy)]
 pub struct Recording {
-    /// Mono sound track.
+    /// Sound track.
     pub audio: u32,
+    /// Interleaved left and right channels.
+    pub stereo: bool,
     /// Picture track.
     pub video: u32,
     /// Opus in WebM, otherwise fragmented MP4.
@@ -47,8 +49,8 @@ pub enum RecordEvent {
     End(f64, Vec<u8>, Option<&'static str>),
 }
 
-/// Returns false on overflow. The encoder must then send only End.
-pub type RecordEar = Box<dyn Fn(RecordEvent) -> bool + Send>;
+/// Returns the undelivered event on overflow. Only End may follow.
+pub type RecordEar = Box<dyn Fn(RecordEvent) -> Result<(), RecordEvent> + Send>;
 /// Dropping this handle cancels the recording.
 pub type Recorder = Box<dyn Fn(RecordCommand) + Send>;
 
@@ -56,6 +58,7 @@ pub(super) fn start(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_uint32(0);
     let options = Recording {
         audio: number(scope, &args, 0),
+        stereo: args.get(6).is_true(),
         video: number(scope, &args, 1),
         webm: args.get(2).is_true(),
         sound_rate: number(scope, &args, 3),
@@ -87,7 +90,7 @@ pub(super) fn start(scope: Scope, args: Args, mut rv: Ret) {
             && !matches!(event, RecordEvent::End(..))
         {
             pending.fetch_sub(size, Ordering::Relaxed);
-            return false;
+            return Err(event);
         }
         mail.push(Mail::Track(TrackMail::Recording(
             id,
@@ -95,7 +98,7 @@ pub(super) fn start(scope: Scope, args: Args, mut rv: Ret) {
             pending.clone(),
             size,
         )));
-        true
+        Ok(())
     };
     if let Some(recorder) = host.record(options, Box::new(ear)) {
         shared
