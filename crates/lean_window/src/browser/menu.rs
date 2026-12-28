@@ -44,6 +44,7 @@ enum Deed {
     Copy(String),
     CopyImage(Navigation),
     Search(String),
+    Translate(super::translation::Action),
     /// Puts this in the place of the word that is written wrong.
     Respell(String),
     /// What a shortcut with this letter does in the page.
@@ -179,6 +180,37 @@ fn windows_for(to: Navigation, private: bool) -> Vec<Entry> {
 }
 
 impl Browser {
+    pub(super) fn translation_menu(&mut self, rows: Vec<(String, Option<super::translation::Action>)>) {
+        let Some(id) = self.shown().map(|s| s.page.id) else { return };
+        let entries = rows.into_iter().map(|(label, action)| Entry {
+            label, usable: action.is_some(), deed: action.map_or(Deed::Nothing, Deed::Translate),
+        }).collect();
+        self.take_keyboard();
+        self.show_menu(About::Page(id), self.pointer, entries);
+    }
+
+    pub(super) fn selection_result(&mut self, result: Result<String, &str>) {
+        let Some(id) = self.shown().map(|s| s.page.id) else { return };
+        let mut entries = Vec::new();
+        let text = result.as_deref().unwrap_or_else(|e| *e);
+        let mut line = String::new();
+        for ch in text.chars().filter(|c| !c.is_control() || c.is_whitespace()) {
+            line.push(if ch.is_whitespace() { ' ' } else { ch });
+            if line.chars().count() >= LETTERS || self.toolbar.width_of(&line) >= 340.0 {
+                entries.push(Entry { label: brief(&line), usable: false, deed: Deed::Nothing });
+                line.clear();
+                if entries.len() == 8 { break }
+            }
+        }
+        if !line.is_empty() { entries.push(Entry { label: brief(&line), usable: false, deed: Deed::Nothing }); }
+        if let Ok(text) = result {
+            entries.push(Entry { label: "Copy Full Translation".into(), usable: true, deed: Deed::Copy(text) });
+        }
+        entries.push(Entry { label: "Close".into(), usable: true, deed: Deed::Nothing });
+        self.take_keyboard();
+        self.show_menu(About::Page(id), self.pointer, entries);
+    }
+
     /// The secondary button has gone down in the page in front.
     pub(super) fn await_menu(&mut self, now: Instant) {
         let page = self.shown().map(|s| s.page.id);
@@ -199,7 +231,11 @@ impl Browser {
         let guesses = self.guesses_there(page, at, &what.selected);
         let link = what.link.clone().filter(|_| self.options.windows);
         let under = under(&what);
+        let selected = (!what.selected.trim().is_empty() && super::translation::available()).then(|| what.selected.clone());
         let mut entries = entries(what, (can(-1), can(1)), guesses);
+        if let Some(text) = selected {
+            entries.push(Entry { label: "Translate Selection".into(), usable: true, deed: Deed::Translate(super::translation::Action::Selection(text)) });
+        }
         let paper = entries.iter().position(|e| e.deed == Deed::SavePaper).filter(|_| self.options.prints);
         if let Some(at) = paper {
             entries.insert(at, Entry { label: "Print\u{2026}".into(), usable: true, deed: Deed::Print });
@@ -386,6 +422,11 @@ impl Browser {
                 self.touch(now);
                 if let Some(s) = self.shown() {
                     s.page.send(Command::Respell(word));
+                }
+            }
+            Deed::Translate(action) => {
+                if matches!(about, Some(About::Page(id)) if self.shown().is_some_and(|s| s.page.id == id)) {
+                    self.translate_action(action);
                 }
             }
             Deed::Search(text) => {

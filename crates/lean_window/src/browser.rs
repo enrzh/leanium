@@ -79,6 +79,7 @@ mod lens;
 mod lost;
 mod marks;
 mod menu;
+mod translation;
 mod notices;
 mod outside;
 mod panes;
@@ -335,6 +336,7 @@ enum Kind {
 /// What a page has told about itself.
 #[derive(Default)]
 struct Live {
+    translation: translation::State,
     listens: Listens,
     cursor: Option<Cursor>,
     link: Option<String>,
@@ -1407,6 +1409,7 @@ impl Browser {
             self.resize_at,
             self.tidy_at,
             self.clear_until,
+            self.translation_at(),
             self.zoom_until,
             self.loading_at,
             self.hover_at,
@@ -2357,6 +2360,7 @@ impl Browser {
         self.house.look(self.window, now, self.tabs.iter().map(Tab::pages), || self.saved_window());
         self.keep_session(now);
         self.keep_visits(now);
+        self.tend_translation(now);
         self.tend_blocker();
         self.tend_extensions(now);
         self.tend_dev(now);
@@ -3653,6 +3657,7 @@ impl Browser {
                 self.selecting = true;
                 self.toolbar_dirty = true;
             }
+            Some(Zone::UrlBar) if self.press_translation(x) => {}
             Some(Zone::UrlBar) if self.press_refusals(x, now) => {}
             Some(Zone::UrlBar) => self.focus_address(),
             None if self.press_vault(now) => {}
@@ -4447,6 +4452,7 @@ impl Browser {
                 downloads: !self.downloads.is_empty(),
                 extensions: &extensions,
                 full: full.as_ref(),
+                translation: self.translation_label(),
                 zoom: self.zoom_notice(),
                 private: self.is_private(),
                 refused: self.refused,

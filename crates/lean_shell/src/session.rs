@@ -29,6 +29,8 @@ mod clicked;
 mod driver;
 mod edit;
 mod find;
+/// Text batches for on-device translation by the window.
+pub mod translation;
 pub(crate) mod files;
 pub(crate) mod forms;
 mod framed;
@@ -1338,6 +1340,7 @@ pub struct PageSession<'a> {
     /// scrolled by then.
     late_target: bool,
     /// The user looks for text.
+    translations: translation::Originals,
     search: Option<find::Search>,
     framed: bool,
     /// What the link to this page is about, until the page is there, and where
@@ -1569,6 +1572,7 @@ impl<'a> PageSession<'a> {
             last_entry: 0,
             met: false,
             late_target: false,
+            translations: Default::default(),
             search: None,
             framed: *framed,
             passages,
@@ -2454,7 +2458,7 @@ impl<'a> PageSession<'a> {
             services.sheet_texts() + services.parsed_sheets()
         };
         SessionMemory {
-            dom,
+            dom: dom + self.translations.memory(),
             styles: v.styles.as_ref().map_or(0, |s| s.memory_usage().total()) + css + v.look.memory_usage(),
             layout: v.layout.as_ref().map_or(0, |l| l.memory_usage()),
             images_encoded: images.encoded_bytes + self.services.borrow().paper.as_ref().map_or(0, |p| p.bytes.len()),

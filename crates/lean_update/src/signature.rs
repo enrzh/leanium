@@ -10,13 +10,14 @@ use crate::Version;
 /// The programs of the app and where they are in its `Contents`, the window first, as
 /// `tools/make-app` lays them out. They belong together: all are there, and all are signed by
 /// the same team.
-pub const PROGRAMS: [&str; 6] = [
+pub const PROGRAMS: [&str; 7] = [
     "MacOS/leanium-window",
     "MacOS/leanium-watch",
     "MacOS/leanium-page",
     "MacOS/leanium-gpu",
     "Helpers/leanium-decode",
     "Helpers/leanium-call",
+    "Helpers/leanium-translate",
 ];
 const IDENTIFIER: &str = "de.aiity.leanium";
 /// All that the system checks of an app may take so long. Whoever waits for a swap waits
@@ -109,6 +110,11 @@ mod tests {
         assert!(check(&app, version, "ABCDE12345").is_err());
         assert!(check(&app, version, "\" or true").is_err());
         assert!(is_whole(&app, Version([0, 0, 3])).is_err());
+        let translator = app.join("Contents/Helpers/leanium-translate");
+        let apart = app.join("Contents/MacOS/leanium-translate");
+        std::fs::rename(&translator, &apart).unwrap();
+        assert!(is_whole(&app, version).is_err());
+        std::fs::rename(&apart, &translator).unwrap();
         // The decoder is not where the others are.
         let (right, wrong) = (app.join("Contents/Helpers/leanium-decode"), app.join("Contents/MacOS/leanium-decode"));
         std::fs::rename(&right, &wrong).unwrap();

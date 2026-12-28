@@ -34,6 +34,7 @@ use lean_net::{CancelHandle, Client};
 use lean_sys::{current_job, Job};
 use lean_layout::{Apart, Moving, StickyBox, View};
 use lean_paint::{DeviceRect, DisplayList, RasterAssets, Rect};
+use lean_shell::session::translation::Batch;
 use lean_shell::session::{
     Arrived, Cancel, Command, FormValue, Hold, MouseKind, Navigation, Overlay, PageSession, Reply, SessionMemory, SessionOptions, Update,
 };
@@ -249,6 +250,8 @@ pub struct Sharp {
 pub type Inbox = Arc<Mutex<VecDeque<(PageId, PageEvent)>>>;
 
 enum Request {
+    ReadText(std::sync::mpsc::Sender<Batch>),
+    Translate(Option<(Batch, Vec<String>)>),
     Session(Command),
     FindLink(String),
     Part,
@@ -411,6 +414,16 @@ impl PageHandle {
     /// Answers a [`PageEvent::Dialog`]. The script goes on.
     pub fn answer(&self, number: u32, answer: Answer) {
         self.dialogs.answer(number, answer);
+    }
+
+    pub(crate) fn read_text(&self) -> std::sync::mpsc::Receiver<Batch> {
+        let (send, receive) = std::sync::mpsc::channel();
+        self.request(Request::ReadText(send));
+        receive
+    }
+
+    pub(crate) fn translate(&self, answer: Option<(Batch, Vec<String>)>) {
+        self.request(Request::Translate(answer));
     }
 
     /// Asks where the first link is whose text or `href` contains `text`.
@@ -1113,6 +1126,10 @@ impl Worker<'_, '_> {
                 let forms = self.session.form_values();
                 self.post.send(PageEvent::Parting(hold, forms));
             }
+            Request::ReadText(send) => {
+                let _ = send.send(self.session.translation_batch());
+            }
+            Request::Translate(answer) => self.session.translate_text(answer),
             Request::FindLink(text) => {
                 self.session.refresh();
                 self.flush(false);

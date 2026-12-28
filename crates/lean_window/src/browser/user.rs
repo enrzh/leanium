@@ -163,6 +163,17 @@ impl Browser {
                     (self.waker)();
                     true
                 }
+                "offers" if matches!(value, "on" | "off") => {
+                    store.settings.no_offers = value == "off";
+                    true
+                }
+                "forget-translations" if value == "yes" => {
+                    store.settings.translation_rules.clear();
+                    if self.shared.home.is_some() {
+                        self.store().settings.translation_rules.clear();
+                    }
+                    true
+                }
                 "webgl" if matches!(value, "on" | "off") => {
                     store.settings.webgl = value == "on";
                     true

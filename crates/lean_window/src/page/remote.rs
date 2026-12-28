@@ -1432,6 +1432,7 @@ pub(super) fn show(
                         fail(&mut remote, why);
                     }
                 }
+                Request::ReadText(_) | Request::Translate(_) => {}
                 Request::FindLink(text) => {
                     match remote.as_mut().map(|r| r.find_link(number, text)) {
                         Some(Ok(())) => passed = true,

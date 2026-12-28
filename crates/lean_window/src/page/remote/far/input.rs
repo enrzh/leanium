@@ -71,7 +71,7 @@ pub(in crate::page::remote) fn overtakes(requests: &VecDeque<(u64, Request)>) ->
             _ => false,
         },
         Request::Part | Request::Freeze(_) | Request::Relieve(_) | Request::Crash => true,
-        Request::FindLink(_) => false,
+        Request::ReadText(_) | Request::Translate(_) | Request::FindLink(_) => false,
     })
 }
 
