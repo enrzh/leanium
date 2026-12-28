@@ -190,10 +190,13 @@
       async getFile() {
         const { name, path } = factsOf(this);
         if (path !== undefined) {
-          const { 0: size, 1: lastModified } = own(STAT, path);
+          const stat = native.decode(own(STAT, path), 0, false);
+          const { 0: length, 1: time, 2: version } = parted(stat, ' ');
+          const size = +length, lastModified = +time;
           const bytes = new Uint8Array(size);
           for (let at = 0; at < size; at += PART) {
-            const part = own(LOAD, path, at, PART);
+            const part = own(LOAD, path, at, PART, version);
+            if (part.length !== Math.min(size - at, PART)) throw new DOMException('short read', 'NotReadableError');
             bytes.set(part, at);
             if (part.length < PART) break;
           }
@@ -273,8 +276,8 @@
       flush() { held(FLUSH, this.#open()); }
       close() {
         const id = this.#id;
-        this.#id = 0;
         if (id !== 0) held(CLOSE, id);
+        this.#id = 0;
       }
     }
     tag(FileSystemSyncAccessHandle);
@@ -355,7 +358,7 @@
     // What is written goes to a file beside, which takes the place of the other in the end.
     const put = async (state, data, at) => {
       const bytes = internals.isBlob(data) ? internals.blobBytes(data)
-        : ArrayBuffer.isView(data) || data instanceof ArrayBuffer ? bytesOf(data) : native.encode(`${data}`);
+        : ArrayBuffer.isView(data) || data instanceof ArrayBuffer ? new CallBytes(bytesOf(data)) : native.encode(`${data}`);
       if (state.isOwn) {
         writeOwn(state.swap, bytes, at);
         state.at = at + bytes.length;
@@ -363,7 +366,7 @@
       }
       const { buffer, byteOffset, length } = bytes;
       for (let i = 0; i < length; i += PIECE) {
-        await ask(`put\n${state.swap}\n${at + i}\n`, new Uint8Array(buffer, byteOffset + i, Math.min(PIECE, length - i)));
+        await ask(`put\n${state.swap}\n${at + i}\n`, new CallBytes(buffer, byteOffset + i, Math.min(PIECE, length - i)));
       }
       state.at = at + length;
     };
@@ -400,11 +403,31 @@
     class FileSystemWritableFileStream extends PageWritable {
       constructor(key, state) {
         guard(key);
+        let dropped = false;
+        const discard = async () => {
+          if (dropped) return;
+          dropped = true;
+          if (state.isOwn) held(DROP, state.swap);
+          else await ask(`drop\n${state.swap}`);
+        };
         super({
           __proto__: null,
-          write: (chunk) => written(state, chunk),
-          close: async () => (state.isOwn ? held(CLOSE, state.swap) : ask(`end\n${state.swap}`)),
-          abort: async () => (state.isOwn ? held(DROP, state.swap) : ask(`drop\n${state.swap}`)),
+          write: async (chunk) => {
+            try { await ownPromise(written(state, chunk)); }
+            catch (error) {
+              try { await ownPromise(discard()); } catch {}
+              throw error;
+            }
+          },
+          close: async () => {
+            if (!state.isOwn) return ask(`end\n${state.swap}`);
+            try { held(CLOSE, state.swap); }
+            catch (error) {
+              try { await ownPromise(discard()); } catch {}
+              throw error;
+            }
+          },
+          abort: discard,
         });
       }
       write(data) { return internals.writeOnce(this, data); }

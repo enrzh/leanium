@@ -408,11 +408,14 @@
     if (!(e instanceof HTMLElement) || apply(localNameOf, e, []) !== 'input') return;
     const { type } = e;
     if (type === 'checkbox') keep(e, 'checked', ownAttr(e, 'checked') === null);
-    else if (type === 'radio') {
-      keep(e, 'checked', false);
-      if (!e.name) return;
-      const group = (e.form ?? document).querySelectorAll(`input[type=radio i][name="${CSS.escape(e.name)}"]`);
-      for (const other of each(group)) keep(other, 'checked', false);
+  };
+  // The shell calls this before changing any checked attributes.
+  internals.beforeRadio = (e) => {
+    keep(e, 'checked', ownAttr(e, 'checked') !== null);
+    const name = ownAttr(e, 'name');
+    if (!name) return;
+    for (const other of each(e.getRootNode().querySelectorAll('input[type=radio i][checked]'))) {
+      if (ownAttr(other, 'name') === name && other.form === e.form) keep(other, 'checked', true);
     }
   };
   // What a form with `method=dialog` does instead of sending something. Whether it is one.
@@ -785,7 +788,10 @@
           keep(this, 'checked', ownAttr(this, 'checked') !== null);
           if (v && this.type === 'radio' && this.name) {
             const group = (this.form ?? document).querySelectorAll(`input[type=radio i][name="${CSS.escape(this.name)}"][checked]`);
-            for (const other of each(group)) if (other !== this) dropAttr(other, 'checked');
+            for (const other of each(group)) if (other !== this) {
+              keep(other, 'checked', true);
+              dropAttr(other, 'checked');
+            }
           }
           if ((ownAttr(this, 'checked') !== null) !== !!v) flipAttr(this, 'checked', !!v);
         },

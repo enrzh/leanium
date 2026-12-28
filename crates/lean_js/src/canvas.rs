@@ -366,6 +366,7 @@ pub(crate) struct Canvases {
     pub pending: bool,
     /// Some WebGL context has something to show.
     pub gl_pending: bool,
+    swept: u64,
 }
 
 impl Canvases {
@@ -902,16 +903,26 @@ fn pending(scope: Scope, _args: Args, _rv: Ret) {
 /// Has the prelude flush what it has. Called at the end of each task.
 pub(crate) fn finish(scope: &mut v8::PinScope) {
     let shared = ffi::shared(scope);
-    let hook = {
-        let state = shared.state.borrow();
-        if !state.canvases.pending && !state.canvases.gl_pending {
+    let (hook, sweep, draw) = {
+        let mut state = shared.state.borrow_mut();
+        let epoch = shared.heap.collections.get();
+        let sweep = state.canvases.swept != epoch;
+        let draw = state.canvases.pending || state.canvases.gl_pending;
+        if !sweep && !draw {
             return;
         }
-        state.hooks.draw.clone()
+        state.canvases.swept = epoch;
+        (state.hooks.draw.clone(), sweep, draw)
     };
     if let Some(hook) = hook {
         v8::scope!(let scope, scope);
-        event_loop::call(scope, &hook, &[]);
+        if sweep {
+            let sweep = v8::null(scope).into();
+            event_loop::call(scope, &hook, &[sweep]);
+        }
+        if draw {
+            event_loop::call(scope, &hook, &[]);
+        }
     }
     let canvases = &mut shared.state.borrow_mut().canvases;
     canvases.pending = false;

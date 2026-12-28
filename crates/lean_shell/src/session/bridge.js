@@ -160,6 +160,10 @@
       const { first: e } = take();
       if (e) internals.setCaret(e, start, end);
     },
+    beforeRadio() {
+      const { first: e } = take();
+      if (e) internals.beforeRadio(e);
+    },
     // A click of the user ends `indeterminate`, and a cancelled one brings it back.
     mixed(on) {
       const { first: e } = take();

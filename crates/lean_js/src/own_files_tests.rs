@@ -22,6 +22,9 @@ impl DatabaseStore for Store {
 
     fn commit(&mut self, changes: Vec<StoreChange>, _: bool) -> Result<(), StoreError> {
         let mut map = self.0.lock().unwrap();
+        if map.contains_key(b"fail".as_slice()) {
+            return Err(StoreError::Full);
+        }
         for change in changes {
             match change {
                 StoreChange::Put(k, v) => drop(map.insert(k, v)),
@@ -57,9 +60,10 @@ impl OwnFiles {
     }
 
     fn whole(&mut self, path: &str) -> Vec<u8> {
+        let more = self.file(path).unwrap().1.version().into_bytes();
         let mut all = Vec::new();
         loop {
-            let load = FileAsk { at: all.len() as u64, count: u32::MAX, path: path.into(), ..ask(FileDeed::Load) };
+            let load = FileAsk { more: more.clone(), at: all.len() as u64, count: u32::MAX, path: path.into(), ..ask(FileDeed::Load) };
             let Ok(FileSaid::Bytes(part)) = self.ask(load, ROOM, 0) else { panic!() };
             if part.is_empty() {
                 return all;
@@ -203,6 +207,89 @@ fn there_is_an_end_to_the_room() {
     files.opened("a", 0, 1);
     let write = |at: u64| FileAsk { handle: 1, at, more: vec![1; 60_000], ..ask(FileDeed::Write) };
     // Also as long as nothing is saved yet.
-    let fits = (0..100).take_while(|i| files.ask(write(i * 60_000), 1 << 20, 0).is_ok()).count();
+    let fits = (0..100)
+        .take_while(|i| {
+            files
+                .ask(write(i * 60_000), (1 << 20) - files.reserved(), 0)
+                .is_ok()
+        })
+        .count();
     assert!((16..=17).contains(&fits), "{fits}");
+}
+
+#[test]
+fn a_read_rejects_an_overwrite_and_a_replacement() {
+    let mut files = OwnFiles::read(Box::<Store>::default()).unwrap();
+    files.make("a", false);
+    files.opened("a", 0, 1);
+    files.put(1, 0, b"ab");
+    let version = |files: &mut OwnFiles| {
+        let stat = FileAsk {
+            path: "a".into(),
+            ..ask(FileDeed::Stat)
+        };
+        let Ok(FileSaid::Bytes(bytes)) = files.ask(stat, ROOM, 0) else {
+            panic!()
+        };
+        bytes.rsplit(|b| *b == b' ').next().unwrap().to_vec()
+    };
+    let mut load = FileAsk {
+        path: "a".into(),
+        count: 1,
+        more: version(&mut files),
+        ..ask(FileDeed::Load)
+    };
+    assert_eq!(
+        files.ask(load.clone(), ROOM, 0).unwrap(),
+        FileSaid::Bytes(vec![b'a'])
+    );
+    files.put(1, 1, b"x");
+    load.at = 1;
+    assert_eq!(files.name_of(load.clone()), "NotReadableError");
+    load.more = version(&mut files);
+    files.does(FileDeed::Close, 1, 0);
+    files.opened("a", 1, 2);
+    files.does(FileDeed::Close, 2, 0);
+    assert_eq!(files.name_of(load), "NotReadableError");
+}
+
+#[test]
+fn sparse_writes_reserve_chunks_and_failed_saves_can_be_retried() {
+    let store = Store::default();
+    let mut files = OwnFiles::read(Box::new(store.clone())).unwrap();
+    files.make("a", false);
+    files.opened("a", 0, 1);
+    let write = FileAsk {
+        handle: 1,
+        at: CHUNK - 1,
+        more: vec![7],
+        ..ask(FileDeed::Write)
+    };
+    assert!(matches!(files.ask(write.clone(), 1024, 0), Err(Fail::Full)));
+    assert_eq!(files.total(), ENTRY + 1);
+    files.ask(write.clone(), CHUNK, 0).unwrap();
+    files.ask(write, 0, 0).unwrap();
+    assert_eq!(files.total(), ENTRY + 1 + CHUNK);
+    store.0.lock().unwrap().insert(b"fail".to_vec(), vec![]);
+    let close = FileAsk {
+        handle: 1,
+        ..ask(FileDeed::Close)
+    };
+    assert!(matches!(files.ask(close, 0, 0), Err(Fail::Full)));
+    assert_eq!(files.read_at(1, CHUNK - 1, 1).unwrap(), [7]);
+    files.drop_handle(1);
+    assert!(files.handles.contains_key(&1));
+    store.0.lock().unwrap().remove(b"fail".as_slice());
+    files
+        .ask(
+            FileAsk {
+                path: "a".into(),
+                ..ask(FileDeed::Stat)
+            },
+            0,
+            0,
+        )
+        .unwrap();
+    assert!(files.handles.is_empty());
+    assert_eq!(files.whole("a").last(), Some(&7));
 }

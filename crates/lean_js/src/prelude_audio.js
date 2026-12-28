@@ -490,7 +490,7 @@
       getFrequencyResponse(frequencies, loud, phase) {
         const { rate } = need(nodes, this).context;
         const frequency = this.frequency.value * 2 ** (this.detune.value / 1200) / rate;
-        const f = lent.audioDo(12, 0, 0, listIndexOf(filters, this.type), frequency, this.Q.value, this.gain.value);
+        const f = lent.audioDo(14, 0, 0, listIndexOf(filters, this.type), frequency, this.Q.value, this.gain.value);
         respond([f[0], f[1], f[2]], [1, f[3], f[4]], rate, frequencies, loud, phase);
       },
     });
@@ -629,7 +629,7 @@
     // ----- contexts -----
 
     const later = (c, state, settled) => native.task(() => {
-      if (c.over && state !== 'closed') return;
+      if (c.over && state !== 'closed') return settled?.();
       const is = c.state !== state;
       c.state = state;
       settled?.();
@@ -640,11 +640,11 @@
       if (c.offline || c.over || c.runs || c.paused || !lent.audioDo(6, c.id, 0, 1)) return;
       c.runs = true;
       later(c, 'running', () => {
-        for (const f of each(listSplice(c.waiting, 0))) f();
+        for (const pending of each(listSplice(c.waiting, 0))) pending.resolve();
       });
     };
     const prepare = (object, rate, channels, frames) => {
-      const id = lent.audioOpen(rate, channels, frames);
+      const id = lent.audioOpen(rate, channels, frames, object);
       if (id === 0) fail('NotSupportedError', 'there are too many contexts, or none like this');
       const c = {
         object, id, rate, state: 'suspended', offline: frames > 0, frames, runs: false, paused: false, over: false,
@@ -733,11 +733,11 @@
         const c = live(this);
         c.paused = false;
         if (c.runs && c.state === 'running') return;
-        const { promise, resolve } = Promise.withResolvers();
-        listPush(c.waiting, resolve);
+        const pending = Promise.withResolvers();
+        listPush(c.waiting, pending);
         run(c);
         // One that is about to run tells these as well.
-        await promise;
+        await pending.promise;
       }
       async suspend() {
         const c = live(this);
@@ -752,6 +752,9 @@
         const c = live(this);
         c.last = lent.audioDo(9, c.id);
         c.over = true;
+        for (const pending of each(listSplice(c.waiting, 0))) {
+          pending.reject(new DOMException('the context is closed', 'InvalidStateError'));
+        }
         lent.audioDo(7, c.id);
         open.delete(c.id);
         const { promise, resolve } = Promise.withResolvers();
@@ -788,6 +791,14 @@
 
     // See `deliver` in audio/mod.rs.
     internals.audioNews = (id, what, a, b) => {
+      if (what === 4) {
+        const c = open.get(id);
+        if (c === undefined) return;
+        open.delete(id);
+        c.over = true;
+        later(c, 'closed', () => c.done.reject(new DOMException('cannot start rendering', 'OperationError')));
+        return;
+      }
       if (what >= 2) {
         const waits = decodings.get(id);
         if (waits === undefined) return;

@@ -195,7 +195,12 @@
       if (t.source && t.source.copies.delete(t) && !t.source.copies.size) stopCaptureTimer(t.source.timer);
       lent.trackStop(t.id);
       if (told) fire(t.object, 'ended');
-      for (const f of each([...each(t.over ?? [])])) f(t);
+      const refs = t.over;
+      t.over = undefined;
+      for (const ref of each(refs ?? [])) {
+        const s = ref.deref();
+        if (s !== undefined) changed(s);
+      }
     };
     const mute = (t, on) => {
       if (t.muted === on || t.state !== 'live') return;
@@ -220,13 +225,13 @@
     const put = (s, t) => {
       if (s.tracks.has(t)) return false;
       s.tracks.add(t);
-      (t.over ??= new Set()).add(s.ended ??= () => changed(s));
+      if (t.state === 'live') (t.over ??= new Set()).add(s.ended ??= new PrivateRef(s));
       changed(s);
       return true;
     };
     const take = (s, t) => {
       if (!s.tracks.delete(t)) return false;
-      t.over.delete(s.ended);
+      t.over?.delete(s.ended);
       changed(s);
       return true;
     };
@@ -291,6 +296,12 @@
     };
     // For prelude_audio.js and prelude_calls.js.
     internals.tracks = {
+      sweep() {
+        for (const { 1: t } of each(live)) {
+          if (t.over === undefined) continue;
+          for (const ref of each(t.over)) if (ref.deref() === undefined) t.over.delete(ref);
+        }
+      },
       generated(sound, source) {
         const id = lent.trackGenerated(sound);
         if (!id) throw new DOMException('cannot create another track', 'NotSupportedError');

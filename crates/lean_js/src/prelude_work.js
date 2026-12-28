@@ -196,8 +196,7 @@
         } else throw cloneError('a value in the list cannot be transferred');
       }
       const plain = [copier(OUT, seen, out)(value), out.specials];
-      listEach(after, (f) => f());
-      return { plain, buffers: out.buffers, ports };
+      return { plain, buffers: out.buffers, ports, finish: () => listEach(after, (f) => f()) };
     };
     // Takes the pipes of canvases out of `ports`, as script gets those. The canvases go into `moved`.
     const unpack = ({ 0: value, 1: specials }, ports, moved = []) => {
@@ -223,6 +222,7 @@
       if (transfer.length === 0) return { data: isPrimitive(value) ? value : copier(HERE, new Map())(value), ports: [] };
       const packed = pack(value, transfer);
       const plain = native.clone(packed.plain, packed.buffers);
+      packed.finish();
       const ports = listMap(packed.ports, (port) => new MessagePort(only, internals.takePipe(port)));
       const moved = [];
       return { data: unpack(plain, ports, moved), ports, moved };
@@ -262,17 +262,19 @@
       if (pipe.id !== 0) rare(6).startPort(pipe.id);
     };
     const sendRemote = (id, data, transfer) => {
-      const { plain, buffers, ports } = pack(data, transfer);
+      const { plain, buffers, ports, finish } = pack(data, transfer);
       const ids = listMap(ports, (port) => goRemote(internals.pipeOf(port)));
       rare(6).send(id, plain, buffers, ids);
+      finish();
       for (const port of each(ports)) internals.takePipe(port);
       for (const gone of each(ids)) remote.delete(gone);
     };
     // To the window of another frame, see `targetOf`.
     const postTo = (id, data, transfer, target) => {
-      const { plain, buffers, ports } = pack(data, transfer);
+      const { plain, buffers, ports, finish } = pack(data, transfer);
       const ids = listMap(ports, (port) => goRemote(internals.pipeOf(port)));
       rare(6).post(id, plain, buffers, ids, target);
+      finish();
       for (const port of each(ports)) internals.takePipe(port);
       for (const gone of each(ids)) remote.delete(gone);
     };
@@ -309,9 +311,10 @@
     };
     // The same for natives that take a message along: `use` gets what to give them.
     const outgoing = (data, options, use) => {
-      const { plain, buffers, ports } = pack(data, transferOf(options));
+      const { plain, buffers, ports, finish } = pack(data, transferOf(options));
       const ids = listMap(ports, (port) => goRemote(internals.pipeOf(port)));
       use(plain, buffers, ids);
+      finish();
       for (const port of each(ports)) internals.takePipe(port);
       for (const gone of each(ids)) remote.delete(gone);
     };

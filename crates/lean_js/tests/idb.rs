@@ -1589,6 +1589,10 @@ fn a_page_has_files_of_its_own() {
         const a = await dir.getFileHandle('a.txt', { create: true });
         same([a.name, a.kind, a instanceof FileSystemFileHandle, 'createSyncAccessHandle' in a, 'FileSystemSyncAccessHandle' in window],
           ['a.txt', 'file', true, false, false]);
+        const bad = await dir.getFileHandle('bad', { create: true });
+        const failed = await bad.createWritable();
+        same(await rejection(failed.write({ type: 'write' })), 'SyntaxError');
+        await bad.remove();
         const w = await a.createWritable();
         await w.write('hello ');
         await w.write(new Uint8Array([119, 111]));

@@ -186,3 +186,60 @@ fn files_are_decoded_for_the_rate_of_the_context() {
     until(&mut js, "got.length === 6");
     check(&mut js, &[("got.map(String).sort().join('|')", "2000,48000,1,0|DataCloneError|EncodingError|TypeError|called|true")]);
 }
+
+#[test]
+fn a_lowpass_passes_dc() {
+    let (mut js, _) = open();
+    run(
+        &mut js,
+        "var c = new OfflineAudioContext(1, 128, 8000), filter = c.createBiquadFilter();
+        var mag = new Float32Array(2), phase = new Float32Array(2);
+        filter.getFrequencyResponse(new Float32Array([0, 3900]), mag, phase)",
+    );
+    assert_eq!(
+        run(
+            &mut js,
+            "close(mag[0], 1) && close(phase[0], 0) && mag[1] < 0.01"
+        ),
+        "true"
+    );
+}
+
+#[test]
+fn closing_settles_pending_controls() {
+    let (mut js, _) = open();
+    run(
+        &mut js,
+        "var c = new AudioContext();
+        c.resume().then(() => note('running'), sorry);
+        c.suspend().then(() => note('paused'), sorry);
+        c.close().then(() => note('closed'), sorry)",
+    );
+    until(&mut js, "got.length === 3");
+    assert_eq!(
+        run(&mut js, "got.sort().join()"),
+        "InvalidStateError,closed,paused"
+    );
+}
+
+#[test]
+fn unused_offline_contexts_release_their_places() {
+    let (mut js, _) = open();
+    run(
+        &mut js,
+        "var kept = new OfflineAudioContext(1, 128, 8000);
+        for (let i = 0; i < 31; i++) new OfflineAudioContext(1, 128, 8000); 0",
+    );
+    js.collect_garbage();
+    js.collect_garbage();
+    assert_eq!(
+        run(&mut js, "new OfflineAudioContext(1, 128, 8000).length"),
+        "128"
+    );
+    run(
+        &mut js,
+        "kept.startRendering().then(b => note(b.length), sorry)",
+    );
+    until(&mut js, "got.length === 1");
+    assert_eq!(run(&mut js, "got.join()"), "128");
+}

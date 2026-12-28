@@ -184,7 +184,10 @@ pub(crate) struct Player {
 impl Player {
     fn run(&mut self, params: &[Param], out: &mut Bus, t: f64, frame: f64) -> bool {
         let (from, to, mut over) = self.times.part(t, frame);
-        let Some(pcm) = &self.pcm else { return over };
+        let Some(pcm) = &self.pcm else {
+            out.clear(1);
+            return over;
+        };
         out.clear(pcm.channels.len());
         if from >= to {
             return over;
@@ -679,6 +682,7 @@ pub(crate) const LOOK: usize = 32_768;
 #[derive(Debug, Default)]
 pub(crate) struct Seen {
     samples: Vec<f32>,
+    room: Option<Held>,
     at: usize,
     /// Goes up with each block.
     pub turn: u64,
@@ -693,12 +697,16 @@ impl Seen {
         (0..count).map(|i| self.samples[(self.at + 2 * LOOK - count + i) % LOOK]).collect()
     }
 
-    fn add(&mut self, input: &Bus) {
+    fn add(&mut self, input: &Bus, held: &Arc<AtomicUsize>) {
         self.turn += 1;
         if self.samples.is_empty() {
             if input.is_silent {
                 return;
             }
+            let Some(room) = Held::take(held, LOOK * 4) else {
+                return;
+            };
+            self.room = Some(room);
             self.samples.resize(LOOK, 0.0);
         }
         let mut one = Bus::default();
@@ -854,7 +862,9 @@ impl Kind {
             }
             Kind::Filter(filter) => filter.run(params, input, out, m.frame),
             Kind::Analyser(seen) => {
-                seen.lock().unwrap_or_else(PoisonError::into_inner).add(input);
+                seen.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .add(input, m.held);
                 out.clone_from(input);
             }
             Kind::Stereo => {
@@ -921,4 +931,37 @@ impl Kind {
     pub fn room(response: Option<Arc<Response>>) -> Kind {
         Kind::Convolver(response.map(|r| Box::new(Room::new(r))), 0)
     }
+}
+
+#[test]
+fn a_player_without_samples_clears_the_previous_block() {
+    let mut out = Bus {
+        channels: vec![[1.; BLOCK]; 2],
+        is_silent: false,
+    };
+    Player::default().run(&[], &mut out, 0., 1. / 8000.);
+    assert!(out.is_silent);
+    assert_eq!(out.channels, [SILENCE]);
+}
+
+#[test]
+fn analyser_storage_counts_until_released() {
+    let held = Arc::new(AtomicUsize::new(MAX_HELD - LOOK * 4));
+    let input = Bus {
+        channels: vec![[1.; BLOCK]],
+        is_silent: false,
+    };
+    let mut look = super::Look::default();
+    let seen = look.seen.clone();
+    seen.lock().unwrap().add(&input, &held);
+    assert_eq!(held.load(Ordering::Relaxed), MAX_HELD);
+    assert!(look.resize(LOOK / 2, &held).is_none());
+    assert_eq!(look.levels.capacity(), 0);
+    held.fetch_sub(LOOK * 2, Ordering::Relaxed);
+    look.resize(LOOK / 2, &held).unwrap();
+    assert_eq!(held.load(Ordering::Relaxed), MAX_HELD);
+    drop(look);
+    assert_eq!(held.load(Ordering::Relaxed), MAX_HELD - LOOK * 2);
+    drop(seen);
+    assert_eq!(held.load(Ordering::Relaxed), MAX_HELD - LOOK * 6);
 }

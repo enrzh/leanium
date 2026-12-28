@@ -172,3 +172,23 @@ fn write_permission_does_not_consult_the_pages_promise_constructor() {
     p.run("Object.defineProperty(proto, 'constructor', saved); 0");
     check(&mut p.0, &[("[reads, ...said].join()", "0,NotAllowedError")]);
 }
+
+#[test]
+fn a_write_copies_the_whole_view_and_drops_the_swap_on_error() {
+    let mut p = Page::new();
+    p.click();
+    p.run("tell(showOpenFilePicker())");
+    p.answer("open\n0", "+0 f a.txt");
+    p.run(
+        "const [file] = said[0]; said = []; const data = new Uint8Array(720003);
+        data[720001] = 1; tell(file.createWritable().then(w => w.write(data.subarray(1, -1))))",
+    );
+    p.answer("may\n0", "+granted");
+    p.answer("start\n0\n0", "+3");
+    p.run("data.fill(2)");
+    p.answer(&format!("put\n3\n0\n{}", "A".repeat(960000)), "+");
+    p.answer("put\n3\n720000\nAQ==", "-QuotaExceededError:full");
+    p.answer("drop\n3", "-UnknownError:cleanup");
+    check(&mut p.0, &[("said.join()", "QuotaExceededError")]);
+    assert!(p.1 .0.borrow().is_empty());
+}

@@ -745,3 +745,31 @@ fn shaping_changes_refresh_the_canvas_font() {
     assert!(a.small_caps && !a.kerning && a.ligatures);
     assert!(b.small_caps && b.kerning && !b.ligatures);
 }
+
+#[test]
+fn an_idle_offscreen_canvas_can_be_collected() {
+    let (mut js, _) = start();
+    run(
+        &mut js,
+        "var weak = new WeakRef(c.transferControlToOffscreen()); 0",
+    );
+    js.collect_garbage();
+    js.collect_garbage();
+    assert_eq!(run(&mut js, "weak.deref() === undefined"), "true");
+}
+
+#[test]
+fn failed_transfer_leaves_the_bitmap_and_canvas_usable() {
+    let (mut js, _) = start();
+    run(
+        &mut js,
+        "var o = c.transferControlToOffscreen(), source = new OffscreenCanvas(3, 2);
+        source.getContext('2d').fillRect(0, 0, 3, 2);
+        var b = source.transferToImageBitmap(), memory = new WebAssembly.Memory({initial: 1})",
+    );
+    check(&mut js, &[
+        ("bad(() => structuredClone([o,b], {transfer: [o,b,memory.buffer]}))", "DataCloneError"),
+        ("[o.width,b.width].join()", "8,3"),
+        ("var copy = structuredClone([o,b], {transfer: [o,b]}); [copy[0].width,copy[1].width,o.width,b.width].join()", "8,3,0,0"),
+    ]);
+}

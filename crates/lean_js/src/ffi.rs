@@ -211,6 +211,7 @@ unsafe extern "C" fn after_gc(
             &*(data as *const Heap),
         )
     };
+    heap.collections.set(heap.collections.get().wrapping_add(1));
     let whole = kind == v8::GCType::kGCTypeMarkSweepCompact;
     if whole && heap.out_of_memory.get().is_none() && heap.limit_raised.get().is_none() {
         if let Some(limit) = heap.limit_above.get() {

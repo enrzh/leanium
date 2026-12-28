@@ -481,6 +481,15 @@ fn the_caret_has_a_colour_of_its_own() {
 }
 
 #[test]
+fn radio_click_keeps_the_form_defaults() {
+    with("<form id=f><input type=radio name=r id=x checked><input type=radio name=r id=y></form><script>y.onclick=()=>{}</script>", |p| {
+        p.click_on("#y");
+        assert_eq!(p.eval("[x.defaultChecked,y.defaultChecked,x.checked,y.checked].join()"), "true,false,false,true");
+        assert_eq!(p.eval("f.reset(); [x.checked,y.checked].join()"), "true,false");
+    });
+}
+
+#[test]
 fn boxes_and_buttons_toggle() {
     let html = format!(
         "{LOG}<input type=checkbox id=c><label id=l for=c>label</label><input type=radio name=r id=x checked><input type=radio name=r id=y>

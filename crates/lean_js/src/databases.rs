@@ -337,24 +337,31 @@ impl Databases {
     /// Does something with the files of the origin, which with all databases count up to
     /// `total`. See [`OwnFiles::ask`].
     pub(crate) fn ask_files(self: &Arc<Self>, ask: FileAsk, total: u64, number: u32) -> Result<FileSaid, Fail> {
-        let left = total.saturating_sub(self.usage());
+        // Initialise before locking. The initial scan itself takes database and file locks.
+        self.usage();
+        let mut usage = lock(&self.used);
+        let used = usage.as_mut().ok_or(Fail::Gone)?;
+        let left = total.saturating_sub(*used);
         let (said, grown) = self.with_files(|files| {
             let before = files.total();
             let said = files.ask(ask, left, number);
             Ok((said, (files.total() as i64).saturating_sub(before as i64)))
         })?;
-        self.grow(grown);
+        *used = used.saturating_add_signed(grown);
         said
     }
 
     /// Whoever had this handle for a file is gone.
     pub(crate) fn drop_file(&self, number: u32) {
+        let mut usage = lock(&self.used);
         let grown = self.with_files(|files| {
             let before = files.total();
             files.drop_handle(number);
             Ok((files.total() as i64).saturating_sub(before as i64))
         });
-        self.grow(grown.unwrap_or(0));
+        if let Some(used) = usage.as_mut() {
+            *used = used.saturating_add_signed(grown.unwrap_or(0));
+        }
     }
 
     fn grow(&self, by: i64) {
@@ -933,6 +940,7 @@ pub(crate) struct Transaction {
     /// Bytes of the list of its object stores.
     scope: usize,
     grown: HashMap<u32, i64>,
+    quota: u64,
     staged: Vec<Large>,
     /// Large values of records that are gone.
     dead: Vec<Vec<u8>>,
@@ -1059,6 +1067,7 @@ impl Transaction {
             bytes: 0,
             scope: 0,
             grown: HashMap::new(),
+            quota: u64::MAX,
             staged: Vec::new(),
             dead: Vec::new(),
             meta: None,
@@ -1269,9 +1278,15 @@ impl Transaction {
         })
     }
 
-    fn room_for(&self, bytes: usize, room: Room) -> Result<(), Fail> {
+    fn room_for(&mut self, bytes: usize, room: Room) -> Result<(), Fail> {
+        self.quota = room.total;
         let grown = self.grown.values().sum::<i64>().max(0) as u64;
-        let total = self.database.all.usage() + grown + bytes as u64;
+        let total = self
+            .database
+            .all
+            .usage()
+            .saturating_add(grown)
+            .saturating_add(bytes as u64);
         // A single value counts before it is in the sum.
         if total > room.total {
             Err(Fail::Full)
@@ -1554,12 +1569,20 @@ impl Transaction {
             let data = [&version.to_be_bytes()[..], description.as_bytes()].concat();
             changes.push(StoreChange::Put(b"m".to_vec(), data));
         }
+        // Other transactions and OPFS may have spent the room since put().
+        // Charge the final record and index sizes only if the commit succeeds.
         if !changes.is_empty() {
+            let mut usage = lock(&self.database.all.used);
+            if sum > 0 && sum as u64 > self.quota.saturating_sub((*usage).unwrap_or_default()) {
+                return Err(Fail::Full);
+            }
             inner.store.commit(changes, durable)?;
+            if let Some(used) = usage.as_mut() {
+                *used = used.saturating_add_signed(sum);
+            }
         }
         self.staged.clear();
         inner.sizes = sizes;
-        self.database.all.grow(sum);
         if let Some((version, description)) = &self.meta {
             (inner.version, inner.description) = (*version, description.as_str().into());
         }
@@ -1600,4 +1623,36 @@ impl Drop for Transaction {
 
 fn damaged() -> Fail {
     Fail::Failed("a record is damaged".to_owned())
+}
+
+#[test]
+fn a_transaction_cannot_spend_space_reserved_by_a_file() {
+    use crate::own_files::FileDeed;
+
+    let all = Databases::in_memory();
+    let room = Room {
+        total: 1024,
+        changes: 4096,
+    };
+    let mut tx = Transaction::new(all.database("db").unwrap(), 1, true);
+    tx.started = true;
+    tx.put(1, b"a", vec![1; 600], &[], false, room).unwrap();
+    let file = |deed, count, more| {
+        let ask = FileAsk {
+            deed,
+            handle: 2,
+            at: 0,
+            count,
+            path: "a".into(),
+            more,
+        };
+        all.ask_files(ask, room.total, 2)
+    };
+    file(FileDeed::Find, 1, vec![]).unwrap();
+    file(FileDeed::Open, 0, vec![]).unwrap();
+    file(FileDeed::Write, 0, vec![2; 600]).unwrap();
+    assert!(matches!(tx.commit(false), Err(Fail::Full)));
+    let reserved = all.usage();
+    file(FileDeed::Close, 0, vec![]).unwrap();
+    assert_eq!(all.usage(), reserved);
 }

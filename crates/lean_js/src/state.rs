@@ -158,6 +158,8 @@ pub(crate) struct Heap {
     pub lost: Cell<bool>,
     /// Whether the machine code is about to be looked at.
     pub code_checked: Cell<bool>,
+    /// Lets each document sweep weak prelude references after a collection.
+    pub collections: Cell<u64>,
     /// The number of the run of script, see `event_loop::runs`. There is none
     /// before a prelude has asked for it.
     pub runs: OnceCell<v8::SharedRef<v8::BackingStore>>,

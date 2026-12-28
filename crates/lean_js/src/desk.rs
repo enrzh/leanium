@@ -455,7 +455,7 @@ impl Desk {
             _ => {}
         }
         let said = self.all.ask_files(ask, self.room().total, number);
-        if matches!(deed, FileDeed::Close | FileDeed::Drop) {
+        if said.is_ok() && matches!(deed, FileDeed::Close | FileDeed::Drop) {
             self.files.retain(|own| *own != handle);
         }
         Ok(match said? {
@@ -466,7 +466,6 @@ impl Desk {
             }
             FileSaid::Size(size) => DatabaseSaid::Amount(size as f64),
             FileSaid::Names(names) => DatabaseSaid::Names(names),
-            FileSaid::Stat(size, time) => DatabaseSaid::Usage(size, time),
             FileSaid::Bytes(bytes) => DatabaseSaid::Bytes(bytes),
         })
     }
