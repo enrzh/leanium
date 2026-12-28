@@ -84,7 +84,10 @@ impl<S: Fn(u64, Up) -> bool> Reading<S> {
     fn next(&mut self) -> Option<Result<Vec<u8>, String>> {
         if self.used >= TELL {
             let bytes = u32::try_from(std::mem::take(&mut self.used)).unwrap_or(u32::MAX);
-            (self.send)(self.number, Up::Flow(Flow::Taken(bytes)));
+            // Without the credit the browser can be waiting for us in wait_for.
+            if !(self.send)(self.number, Up::Flow(Flow::Taken(bytes))) {
+                return Some(Err("could not acknowledge the stream".into()));
+            }
         }
         let waits = |state: &mut State| state.pieces.is_empty() && state.end.is_none();
         let mut state = self.stream.news.wait_while(lock(&self.stream.state), waits).unwrap_or_else(PoisonError::into_inner);
@@ -208,6 +211,31 @@ mod tests {
 
     fn wait<T>(from: &Receiver<T>) -> Option<T> {
         from.recv_timeout(Duration::from_secs(10)).ok()
+    }
+
+    #[test]
+    fn a_failed_acknowledgement_does_not_wait_for_more_bytes() {
+        let streams = Arc::new(Streams::default());
+        let browser = streams.clone();
+        let send = move |number, up| match up {
+            Up::Want(_) => {
+                browser.got(number, Got::default());
+                browser.piece(number, vec![0; TELL]);
+                true
+            }
+            Up::Flow(Flow::Taken(_)) => {
+                // Even if another piece is queued, this transfer cannot finish.
+                browser.piece(number, vec![1]);
+                false
+            }
+            _ => true,
+        };
+        let want = Want { stream: true, ..Want::default() };
+        let (_, mut next) = streams.ask(1, want, &CancelHandle::new(), send).unwrap();
+        assert_eq!(next().unwrap().unwrap().len(), TELL);
+        assert!(matches!(next(), Some(Err(_))));
+        drop(next);
+        assert!(streams.get(1).is_none());
     }
 
     #[test]

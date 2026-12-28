@@ -65,7 +65,7 @@
 //! asks for is measured against what the browser has sent it.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::atomic::AtomicUsize;
@@ -152,7 +152,7 @@ const RECENT: usize = 64;
 /// that show frames of other sites. That is a window of 2880 by 1800 pixels; a larger one is
 /// filled in several rounds.
 const ROOM: usize = 24 << 20;
-/// Most bytes of what a page process prints that are passed on.
+/// Most bytes kept from the end of the page's error pipe.
 const MAX_SAID: usize = 64 << 10;
 
 /// Whether the page of this address gets a process of its own. The browser's
@@ -175,7 +175,15 @@ fn window(v: Viewport) -> Window {
 /// their storage before counts.
 fn read(mut from: Receiver, to: Outlet<(u64, Up)>, mailbox: Arc<Mailbox>, mut help: Help) {
     let mut to = Some(to);
-    while let Ok(Some(envelope)) = from.next::<FromHelper<Up>>() {
+    loop {
+        let envelope = match from.next::<FromHelper<Up>>() {
+            Ok(Some(envelope)) => envelope,
+            Err(lean_ipc::LinkError::Fault(fault)) => {
+                eprintln!("leanium-window: invalid page IPC: {fault}");
+                break;
+            }
+            _ => break,
+        };
         let size = envelope.size;
         match envelope.message {
             Sent::Own(message) => match help.take(envelope.about, message) {
@@ -202,28 +210,40 @@ fn read(mut from: Receiver, to: Outlet<(u64, Up)>, mailbox: Arc<Mailbox>, mut he
     mailbox.wake.notify_one();
 }
 
-/// Passes on what a page process prints. It gets no file of the browser for
-/// that, which may be a terminal that can be read and controlled; control
-/// characters stay behind. Reads to the end, so the process never has to wait.
-fn relay(mut from: impl Read, mut to: impl Write) {
-    let (mut buffer, mut room) = ([0u8; 1024], MAX_SAID);
+/// Drain even a noisy process. Keep the end so earlier warnings cannot
+/// crowd out a fatal panic. Never pass the pipe through to the terminal.
+fn tail(mut from: impl Read) -> VecDeque<u8> {
+    let mut buffer = [0u8; 1024];
+    let mut output = VecDeque::new();
     loop {
         let read = match from.read(&mut buffer) {
-            Ok(0) => return,
+            Ok(0) => return output,
             Ok(read) => read,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return,
+            Err(_) => return output,
         };
-        let said = buffer.get_mut(..read.min(room)).unwrap_or_default();
-        room -= said.len();
+        let said = buffer.get_mut(..read).unwrap_or_default();
         for byte in said.iter_mut() {
             if !matches!(*byte, b'\n' | b'\t' | b' '..=b'~') {
                 *byte = b'?';
             }
         }
-        // Where nobody can be told, it is still read.
-        let _ = to.write_all(said);
+        output.drain(..(output.len() + said.len()).saturating_sub(MAX_SAID));
+        output.extend(said.iter().copied());
     }
+}
+
+/// Only the location written by the panic hook, never a payload, path or native log.
+fn last_panic(output: &[u8]) -> Option<&str> {
+    output.rsplit(|b| *b == b'\n').find_map(|line| {
+        let site = std::str::from_utf8(line.strip_prefix(b"leanium-panic ")?).ok()?;
+        let (file, position) = site.split_once(':')?;
+        let (line, column) = position.split_once(':')?;
+        let name = file.strip_suffix(".rs")?;
+        let valid = !name.is_empty() && name.len() <= 100
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+        (valid && line.parse::<u32>().is_ok() && column.parse::<u32>().is_ok()).then_some(site)
+    })
 }
 
 /// Starts a program that shows pages, and greets it for as long as `wanted` says so.
@@ -240,14 +260,27 @@ pub(super) fn start_program(program: &PageProgram, instance: u32, wanted: impl F
     let zone: Vec<_> = zone.iter().map(|name| ("TZ", name.as_str())).collect();
     let starting = program.processes.start();
     let (helper, socket) = Helper::start_with(&path, &args, &zone, Some(errors.as_fd())).map_err(told)?;
-    let helper = starting.register(helper);
+    let mut helper = starting.register(helper);
     // Else the pipe would not end with the process.
     drop(errors);
     let thread = std::thread::Builder::new().name("page errors".into()).stack_size(64 << 10);
-    thread.spawn(move || relay(said, std::io::stderr())).map_err(told)?;
+    let pid = helper.id();
+    thread.spawn(lean_sys::same_job(move || {
+        let mut output = tail(said);
+        let log = output.make_contiguous();
+        if let Some(site) = last_panic(log) {
+            eprintln!("leanium-window: page process {pid} last panic at {site}");
+        }
+        if log.split(|b| *b == b'\n').any(|line| line == b"leanium-invalid-ipc") {
+            eprintln!("leanium-window: page process {pid} rejected browser IPC");
+        }
+    })).map_err(told)?;
     let (port, mut from) = lean_ipc::connect(socket, GREETING).map_err(told)?;
     let welcome = Welcome { protocol: PROTOCOL, build: BUILD, role: Role::Page, instance };
-    greet_while(&port, &mut from, &welcome, GREETING, wanted).map_err(told)?;
+    greet_while(&port, &mut from, &welcome, GREETING, wanted).map_err(|error| match error {
+        lean_ipc::LinkError::Gone => helper.disconnected(),
+        other => told(other),
+    })?;
     Ok((helper, port, from))
 }
 
@@ -378,7 +411,7 @@ impl Process {
                     Some(message) => return Ok((size, message)),
                     None => patience.renew(Instant::now()),
                 },
-                Err(RecvTimeoutError::Disconnected) => return Err("the page process has ended".into()),
+                Err(RecvTimeoutError::Disconnected) => return Err(self.helper.disconnected()),
                 Err(RecvTimeoutError::Timeout) if patience.is_over(Instant::now()) => return Err("the page process takes too long".into()),
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -418,7 +451,7 @@ impl Process {
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => return Ok(None),
-                Err(mpsc::TryRecvError::Disconnected) => return Err("the page process has ended".into()),
+                Err(mpsc::TryRecvError::Disconnected) => return Err(self.helper.disconnected()),
             }
         }
     }
@@ -1359,7 +1392,16 @@ pub(super) fn show(
                 std::thread::sleep(Duration::from_millis(5));
             }
             let heard = r.process.take().and_then(|m| match m {
-                Some((about, message)) => r.hear(about, message, post).map(|()| true),
+                Some((about, message)) => {
+                    let layout = matches!(message, Up::Laid(_));
+                    r.hear(about, message, post)?;
+                    // Painting may have filled the inbox again. Let the window and
+                    // far frames have a turn, then resume even without a new wake.
+                    if layout {
+                        mailbox.lock().news = true;
+                    }
+                    Ok(!layout)
+                }
                 None => Ok(false),
             });
             match heard {
@@ -1538,12 +1580,20 @@ mod tests {
     }
 
     #[test]
+    fn only_a_panic_location_reaches_the_window() {
+        let log = b"leanium-panic a.rs:1:2\nprivate\nleanium-panic b.rs:3:4\nleanium-panic /private/file.rs:5:6\n";
+        assert_eq!(last_panic(log), Some("b.rs:3:4"));
+        assert_eq!(last_panic(b"leanium-panic a.rs:1:2 private\n"), None);
+    }
+
+    #[test]
     fn what_a_page_prints_cannot_drive_a_terminal() {
-        let mut to = Vec::new();
-        relay(&b"ok\n\x1b]0;title\x07\r\xc2\x9b"[..], &mut to);
+        let to = tail(&b"ok\n\x1b]0;title\x07\r\xc2\x9b"[..]);
+        let to = Vec::from(to);
         assert_eq!(to, b"ok\n?]0;title????");
-        to.clear();
-        relay(std::io::repeat(b'a').take(1 << 20), &mut to);
+        let noise = std::io::repeat(b'a').take(1 << 20);
+        let mut to = tail(noise.chain(&b"\nleanium-panic late.rs:2:3\n"[..]));
         assert_eq!(to.len(), MAX_SAID);
+        assert_eq!(last_panic(to.make_contiguous()), Some("late.rs:2:3"));
     }
 }
