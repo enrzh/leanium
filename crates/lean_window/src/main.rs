@@ -988,6 +988,9 @@ impl App {
             let Some(o) = self.windows.iter_mut().find(|o| o.window.id() == id) else { continue };
             let mut own = Around { args: &self.args, proxy: &self.proxy, escape: &self.escape, runner: &mut self.runner, mods: self.mods, quitting: self.quitting };
             let (keep, at) = o.tick(&mut own)?;
+            if o.browser.take_tab_focus() {
+                o.come_forward();
+            }
             wishes.extend(o.browser.take_wish());
             thrown.extend(o.browser.take_thrown().map(|t| (id, t)));
             wake = [wake, at].into_iter().flatten().min();

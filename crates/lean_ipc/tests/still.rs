@@ -135,8 +135,27 @@ fn windows_of_pages_that_are_larger_or_smaller() {
 fn what_is_under_the_pointer() {
     use lean_ipc::act::{Tell, MAX_EXCERPT, MAX_URL};
     let link = Some("http://a.test/".to_owned());
+    let video = lean_ipc::act::Video {
+        token: 7,
+        source: link.clone(),
+        playing: true,
+        looping: false,
+        controls: false,
+        picture: true,
+    };
+    there_and_back(Down::Act(lean_ipc::act::Act::Video(
+        7,
+        lean_ipc::act::VideoAction::Loop,
+    )));
     for field in [None, Some(false), Some(true)] {
-        there_and_back(Up::Tell(Tell::Menu { link: link.clone(), image: None, selected: "words".into(), field, by: 3 }));
+        there_and_back(Up::Tell(Tell::Menu {
+            video: Some(video.clone()),
+            link: link.clone(),
+            image: None,
+            selected: "words".into(),
+            field,
+            by: 3,
+        }));
     }
     there_and_back(Up::Tell(Tell::Permission { number: 7, what: 2, title: "t".into(), body: "b".into() }));
     let text = "x".repeat(lean_ipc::act::MAX_PASTE);
@@ -149,7 +168,14 @@ fn what_is_under_the_pointer() {
     frames.push(&bytes, &mut Vec::new());
     assert!(frames.next::<Up>().is_err());
     // What is too long is cut, but no address.
-    let long = Tell::Menu { link, image: Some("a".repeat(MAX_URL + 1)), selected: "\u{e4}".repeat(MAX_EXCERPT), field: None, by: 0 };
+    let long = Tell::Menu {
+        video: None,
+        link,
+        image: Some("a".repeat(MAX_URL + 1)),
+        selected: "\u{e4}".repeat(MAX_EXCERPT),
+        field: None,
+        by: 0,
+    };
     let (bytes, _) = frame::encode(7, &Up::Tell(long), 0).expect("fits");
     let mut frames = Frames::default();
     frames.push(&bytes, &mut Vec::new());

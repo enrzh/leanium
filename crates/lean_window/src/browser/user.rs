@@ -16,6 +16,21 @@ use crate::settings::{Store, FORM, PASSWORDS};
 use crate::ui;
 use crate::urlbar::interpret;
 use crate::visits::{Match, Visits};
+mod open_tabs;
+mod queries;
+mod open_tabs;
+
+enum Choice {
+    Visit(String),
+    Switch(TabNumber),
+    Enable,
+    Search(String),
+}
+
+struct Row {
+    label: String,
+    choice: Choice,
+}
 
 /// Suggestions in the list.
 const ROWS: usize = 8;
@@ -27,7 +42,10 @@ const KEEP: Duration = Duration::from_secs(10);
 #[derive(Default)]
 pub(super) struct State {
     /// Addresses and titles that match what was typed.
-    found: Vec<(String, String)>,
+    found: Vec<Row>,
+    queries: queries::Queries,
+    raise: bool,
+    strip: Option<(usize, ui::TabRow, f32, f32, f32)>,
     /// The one that the keys or the pointer have marked.
     at: Option<usize>,
     /// The text they were found for.
@@ -47,6 +65,7 @@ impl State {
     }
 
     pub(super) fn forget(&mut self) {
+        self.queries.clear();
         self.found.clear();
         self.at = None;
         self.whole = None;
@@ -57,7 +76,10 @@ impl State {
     }
 
     pub(super) fn chosen(&self) -> Option<String> {
-        self.found.get(self.at?).map(|pair| pair.0.clone())
+        match &self.found.get(self.at?)?.choice {
+            Choice::Visit(url) => Some(url.clone()),
+            _ => None,
+        }
     }
 
     /// Where this text leads if it was completed.
@@ -144,6 +166,11 @@ impl Browser {
                     store.settings.search = Some(value.to_owned()).filter(|v| !v.is_empty());
                     true
                 }
+                "suggestions" if matches!(value, "on" | "off") => {
+                    store.settings.suggestions = Some(value == "on");
+                    (self.waker)();
+                    true
+                }
                 "start-page" => {
                     let url = interpret(value, &search);
                     let good = url.as_deref().is_none_or(|u| web(u) || u.starts_with("about:"));
@@ -191,7 +218,7 @@ impl Browser {
         if key == "default-zoom" {
             self.default_zoom = crate::zoom::percent(value);
         }
-        if key == "search" && !value.is_empty() {
+        if key == "search" && self.options.search_given && !value.is_empty() {
             self.options.search_url = value.to_owned();
         }
         self.tell(if kept { "Setting saved".into() } else { "Set until this window closes".into() });
@@ -343,7 +370,32 @@ impl Browser {
 
     /// The user has changed the text of the address bar.
     pub(super) fn suggest(&mut self) {
+        self.fill_suggestions(true);
+    }
+
+    /// A paste may be an unrecognizable secret.
+    pub(super) fn suggest_local(&mut self) {
+        self.fill_suggestions(false);
+    }
+
+    fn fill_suggestions(&mut self, typed_here: bool) {
         let typed = self.edit.text().to_owned();
+        self.user.forget();
+        self.user.typed.clone_from(&typed);
+        self.dirty = true;
+        if let Some(query) = typed.strip_prefix("@tabs ") {
+            self.user.found = self.matching_tabs(query, true);
+            return;
+        }
+        let mut rows = self.matching_tabs(&typed, false);
+        if typed_here {
+            self.prepare_query(&typed, &mut rows);
+        }
+        let limit = if self.user.queries.awaiting() {
+            ROWS - 3
+        } else {
+            ROWS
+        };
         let mut found = {
             let store = self.home_store();
             let mut found = store.bookmarks.matching(&typed, ROWS);
@@ -352,17 +404,26 @@ impl Browser {
         };
         // Bookmarks come first among the same.
         found.sort_by_key(|m| m.rank);
-        let mut rows: Vec<(String, String)> = Vec::new();
+
         for Match { url, title, .. } in found {
-            if rows.len() < ROWS && rows.iter().all(|r| r.0 != url) {
-                rows.push((url, title));
+            if rows.len() < limit
+                && !rows
+                    .iter()
+                    .any(|r| matches!(&r.choice, Choice::Visit(u) if *u == url))
+            {
+                let short: String = url.chars().take(200).collect();
+                let label = if title.is_empty() {
+                    short
+                } else {
+                    format!("{title}  –  {short}")
+                };
+                rows.push(Row {
+                    label,
+                    choice: Choice::Visit(url),
+                });
             }
         }
-        self.user.whole = None;
         self.user.found = rows;
-        self.user.typed = typed;
-        self.user.at = None;
-        self.dirty = true;
     }
 
     fn suggesting(&self) -> bool {
@@ -383,7 +444,10 @@ impl Browser {
         if !(0.0..self.list_width()).contains(&x) || y < 0.0 {
             return None;
         }
-        Some((y / ui::ROW) as usize).filter(|&row| row < self.user.found.len())
+        Some((y / ui::ROW) as usize)
+            .filter(|&row| row < ROWS)
+            .map(|row| row + self.first_row())
+            .filter(|&row| row < self.user.found.len())
     }
 
     /// The pointer has moved; true if it is on the list.
@@ -397,14 +461,50 @@ impl Browser {
     }
 
     pub(super) fn open_suggestion(&mut self, row: usize, now: Instant) {
-        if let Some(url) = self.user.found.get(row).map(|f| f.0.clone()) {
-            self.user.forget();
-            self.navigate(&url, now);
+        if row >= self.user.found.len() {
+            return;
+        }
+        let choice = self.user.found.remove(row).choice;
+        self.user.forget();
+        self.dirty = true;
+        match choice {
+            Choice::Visit(url) => self.navigate(&url, now),
+            Choice::Switch(id) => {
+                self.focused = false;
+                self.sync_address();
+                if let Some(i) = self.tabs.iter().position(|t| t.number == id) {
+                    self.user.strip = None;
+                    self.select_tab(i, now);
+                } else {
+                    self.house.find_tab(id);
+                }
+            }
+            Choice::Enable => {
+                let undecided = self.home_store().settings.suggestions.is_none();
+                if undecided && !self.is_private() {
+                    self.set("suggestions", "on");
+                }
+                self.suggest();
+            }
+            Choice::Search(term) => {
+                self.navigate(&crate::urlbar::search_for(&term, &self.search_url()), now)
+            }
         }
     }
 
     /// A key while the address bar has the keyboard; true if the list took it.
     pub(super) fn suggestion_key(&mut self, key: &Key, mods: Mods, now: Instant) -> bool {
+        if self.edit.text().starts_with("@tabs ") && *key == Key::Escape {
+            self.user.forget();
+            self.focused = false;
+            self.sync_address();
+            self.dirty = true;
+            return true;
+        }
+        if self.edit.text().starts_with("@tabs ") && *key == Key::Enter {
+            self.open_suggestion(self.user.at.unwrap_or(0), now);
+            return true;
+        }
         if !self.suggesting() || mods.shift || mods.primary() {
             return false;
         }
@@ -420,19 +520,31 @@ impl Browser {
         true
     }
 
-    /// What is in the list, and the marked entry.
+    fn first_row(&self) -> usize {
+        self.user.at.unwrap_or(0) / ROWS * ROWS
+    }
+
     pub(super) fn suggestion_rows(&self) -> Option<(Vec<String>, Option<usize>)> {
-        let row = |(url, title): &(String, String)| {
-            let url: String = url.chars().take(200).collect();
-            if title.is_empty() { url } else { format!("{title}  \u{2013}  {url}") }
-        };
-        self.suggesting().then(|| (self.user.found.iter().map(row).collect(), self.user.at))
+        let first = self.first_row();
+        self.suggesting().then(|| {
+            (
+                self.user
+                    .found
+                    .iter()
+                    .skip(first)
+                    .take(ROWS)
+                    .map(|r| r.label.clone())
+                    .collect(),
+                self.user.at.map(|i| i - first),
+            )
+        })
     }
 
     /// The list, to be drawn above the page.
     pub(super) fn suggestions(&mut self) -> Option<Above> {
-        let rows: Vec<(String, bool)> = self.suggestion_rows()?.0.into_iter().map(|r| (r, true)).collect();
-        let marked = (self.user.at.unwrap_or(usize::MAX), 0);
+        let (labels, at) = self.suggestion_rows()?;
+        let rows: Vec<_> = labels.into_iter().map(|r| (r, true)).collect();
+        let marked = (at.unwrap_or(usize::MAX), 0);
         let (pixels, size) = self.toolbar.list(&rows, marked, rows.len(), self.list_width(), self.scale);
         let px = |v: f32| (v * self.scale).round() as i32;
         Some(Above::new((px(ui::URL_X), px(self.top())), pixels, size.0))
@@ -529,4 +641,45 @@ fn the_address_bar_cannot_request_a_default_browser_change() {
     b.home_store().default_browser = Some(false);
     assert!(!b.set("default-browser", "yes"));
     assert!(!b.take_default_request());
+}
+
+#[test]
+fn only_explicit_consent_arms_the_timer_and_never_in_private() {
+    let size = (620, 400);
+    let options = super::Options {
+        search_url: "https://html.duckduckgo.com/html/?q=%s".into(),
+        ..Default::default()
+    };
+    let mut b = Browser::new(options, size, 1.0, std::sync::Arc::new(|| {}));
+    b.focus_address();
+    b.edit.set("wett");
+    b.suggest();
+    assert!(b.user.query_at().is_none());
+    assert!(matches!(
+        &b.user.found[..],
+        [Row {
+            choice: Choice::Enable,
+            ..
+        }]
+    ));
+    b.open_suggestion(0, Instant::now());
+    assert!(b.user.query_at().is_some());
+    b.suggest_local();
+    assert!(b.user.query_at().is_none());
+    let original = b.search_url();
+    assert!(b.set("search", "https://www.google.com/search?q=%s"));
+    b.suggest();
+    assert!(b.user.query_at().is_some());
+    assert!(b.set("search", ""));
+    assert_eq!(b.search_url(), original);
+    b.tend_queries(Instant::now());
+    assert!(b.user.query_at().is_none());
+    let mut private = b.house.open(super::house::Wish::fresh(true), size, 1.0);
+    private.focus_address();
+    private.edit.set("wett");
+    private.suggest();
+    assert!(private.user.query_at().is_none() && private.user.found.is_empty());
+    assert!(b.set("suggestions", "off"));
+    b.suggest();
+    assert!(b.user.query_at().is_none() && b.user.found.is_empty());
 }

@@ -241,7 +241,7 @@ impl Command {
             Command::Compose { acts, .. } => *acts,
             Command::Touch(_, touch) => matches!(touch, Touch::Press | Touch::More | Touch::Less),
             Command::Enter(..) => true,
-            Command::Respell(_) => true,
+            Command::Respell(_) | Command::Video(..) => true,
             _ => false,
         }
     }
@@ -487,6 +487,8 @@ pub enum Command {
     Spell(bool),
     /// The user has chosen this for the word at the caret.
     Respell(String),
+    /// One choice in the context menu of a video.
+    Video(u32, lean_ipc::act::VideoAction),
     /// What he wants of what plays: [`Update::Playing`].
     Stage(lean_ipc::stage::Do),
     /// The key that pastes went down, as [`Command::Key`], and the clipboard has markup too.
@@ -1842,7 +1844,11 @@ impl<'a> PageSession<'a> {
             && (self.options.world.is_some()
                 || self.engine.doc(|d| {
                     d.descendants(d.root())
-                        .any(|n| crate::controls::is_wanted(d, n))
+                        // A video without controls can still be started from its menu.
+                        .any(|n| {
+                            d.tag(n) == Some(lean_dom::atoms::VIDEO)
+                                || crate::controls::is_wanted(d, n)
+                        })
                 }))
     }
 
@@ -2629,6 +2635,7 @@ impl<'a> PageSession<'a> {
             Command::Touch(node, touch) => self.touch_node(node, touch),
             Command::Enter(node, text) => self.enter_text(node, &text),
             Command::Spell(on) => self.spell(on),
+            Command::Video(token, action) => self.video_choice(token, action),
             Command::Respell(word) => self.respell(&word),
             Command::Stage(what) => self.work_stage(what),
             Command::Leave => {

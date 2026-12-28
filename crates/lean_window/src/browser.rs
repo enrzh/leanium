@@ -1429,6 +1429,7 @@ impl Browser {
             self.house.looks_at(self.window),
             self.user.notice().map(|n| n.1),
             self.user.keeps_at(),
+            self.user.query_at(),
             self.row.wake_at(),
             self.leave_at(),
             self.wishes_at(),
@@ -2334,7 +2335,7 @@ impl Browser {
     pub fn set_title_row(&mut self, buttons: Option<(f32, f32)>) {
         let ends = buttons.map_or_else(ui::Ends::default, |(left, right)| ui::Ends::beside(left, right));
         self.is_bar = buttons.is_some();
-        if ends != self.ends {
+        if ends.left != self.ends.left || ends.right != self.ends.right {
             self.ends = ends;
             (self.dirty, self.toolbar_dirty) = (true, true);
         }
@@ -2410,6 +2411,8 @@ impl Browser {
         if self.is_pane() {
             return;
         }
+        self.tend_tab_search(now);
+        self.tend_queries(now);
         self.tend_panes(now);
         self.house.look(self.window, now, self.tabs.iter().map(Tab::pages), || self.saved_window());
         self.keep_session(now);
@@ -3727,6 +3730,7 @@ impl Browser {
             Some(Zone::Sound(i)) if self.tabs.get(i).is_some_and(|t| capture::is_capture(t.sound)) => self.end_capture(i, now),
             Some(Zone::Sound(i)) => self.mute_tab(i, now),
             Some(Zone::CloseTab(i)) => return self.close_tab(i, now),
+            Some(Zone::SearchTabs) => self.search_tabs(),
             Some(Zone::NewTab) => self.open_tab("about:newtab", false, now),
             Some(Zone::Back) => self.traverse(-1, now),
             Some(Zone::Forward) => self.traverse(1, now),
@@ -3845,6 +3849,29 @@ impl Browser {
     fn wheel(&mut self, delta: (f32, f32), notched: bool, now: Instant) {
         self.input_at.get_or_insert(now);
         if self.asked().is_some() || self.has_menu() || self.scroll_vault(delta.1) || self.is_covered() {
+            return;
+        }
+        if (0.0..ui::TABS).contains(&self.pointer.1)
+            && !self.toolbar_hidden
+            && !self.is_pane()
+            && self.fullscreen().is_none()
+        {
+            let by = if delta.0.abs() > delta.1.abs() {
+                delta.0
+            } else {
+                delta.1
+            };
+            let row = self.tab_row();
+            if by.is_finite() && by != 0.0 {
+                let step = if notched {
+                    by.signum() * ui::TAB_MIN
+                } else {
+                    by
+                };
+                self.ends
+                    .shift(self.size.0 as f32 / self.scale, row, step, None);
+            }
+            (self.dirty, self.toolbar_dirty) = (true, true);
             return;
         }
         if self.shown().is_some_and(|s| s.live.popup.is_some()) {
@@ -4218,6 +4245,7 @@ impl Browser {
             Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "o" | "\u{f8}") => self.open_cards_menu(),
             Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "t" | "\u{2020}") => self.open_front_menu(),
             Key::Text(t) if mods.primary() && !mods.alt => match t.to_lowercase().as_str() {
+                "a" if mods.shift => self.search_tabs(),
                 "l" => self.focus_address(),
                 "f" if mods.shift && cfg!(target_os = "macos") => self.toggle_toolbar(now),
                 "f" => self.start_find(),
@@ -4316,7 +4344,12 @@ impl Browser {
                 let before = self.edit.text().to_owned();
                 type_into(&mut self.edit, key, mods);
                 if self.edit.text() != before {
-                    self.suggest();
+                    if mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("v"))
+                    {
+                        self.suggest_local();
+                    } else {
+                        self.suggest();
+                    }
                     if matches!(key, Key::Text(_)) {
                         self.complete_host();
                     }

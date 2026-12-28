@@ -103,6 +103,8 @@ impl Wish {
 
 /// A window of the house.
 struct Resident {
+    tabs: Vec<(super::access::TabNumber, String, String)>,
+    select: Option<super::access::TabNumber>,
     id: u64,
     /// Its tabs as they were seen last.
     saved: SavedWindow,
@@ -454,7 +456,14 @@ impl House {
             }
         }
         kept.last_id += 1;
-        kept.windows.push(Resident { id: kept.last_id, saved: SavedWindow::default(), outside: 0, open: true });
+        kept.windows.push(Resident {
+            tabs: Vec::new(),
+            select: None,
+            id: kept.last_id,
+            saved: SavedWindow::default(),
+            outside: 0,
+            open: true,
+        });
         kept.last_id
     }
 
@@ -558,6 +567,53 @@ impl House {
     }
 
     // ----- the lists of tabs -----
+
+    pub(super) fn note_tabs(
+        &self,
+        window: u64,
+        tabs: Option<&[Tab]>,
+    ) -> Option<super::access::TabNumber> {
+        let mut kept = self.kept.borrow_mut();
+        let here = kept.windows.iter_mut().find(|w| w.id == window)?;
+        if let Some(tabs) = tabs {
+            here.tabs = tabs
+                .iter()
+                .map(|t| (t.number, t.title(), t.url().chars().take(2048).collect()))
+                .collect();
+        }
+        here.select.take()
+    }
+
+    pub(super) fn other_tabs(
+        &self,
+        window: u64,
+        mut visit: impl FnMut(super::access::TabNumber, &str, &str),
+    ) {
+        let kept = self.kept.borrow();
+        for w in kept
+            .windows
+            .iter()
+            .rev()
+            .filter(|w| w.open && w.id != window)
+        {
+            for (id, title, url) in &w.tabs {
+                visit(*id, title, url);
+            }
+        }
+    }
+
+    pub(super) fn find_tab(&self, tab: super::access::TabNumber) {
+        let mut kept = self.kept.borrow_mut();
+        if let Some(w) = kept
+            .windows
+            .iter_mut()
+            .find(|w| w.open && w.tabs.iter().any(|t| t.0 == tab))
+        {
+            w.select = Some(tab);
+            drop(kept);
+            (self.waker)();
+        }
+    }
 
     /// Tells the watcher of the tabs of a window, if it is time for that.
     pub(super) fn look(&self, window: u64, now: Instant, pages: impl Iterator<Item = [u64; 2]> + Clone, save: impl FnOnce() -> SavedWindow) {

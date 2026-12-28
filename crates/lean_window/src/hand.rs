@@ -121,6 +121,7 @@ pub fn act(command: &Command) -> Option<Act> {
         Command::Look { scale, left, top } => Act::Look { scale: *scale, left: *left, top: *top },
         Command::Block((x, y)) => Act::Block(*x, *y),
         Command::Stage(what) => Act::Stage(*what),
+        Command::Video(token, action) => Act::Video(*token, *action),
         Command::Respell(word) if word.len() <= MAX_WORD => Act::Respell(word.clone()),
         _ => return None,
     })
@@ -166,6 +167,7 @@ pub fn command(act: Act) -> Command {
         Act::Touch(node, touch) => Command::Touch(node, touch),
         Act::Enter { node, text } => Command::Enter(node, text),
         Act::Spell(on) => Command::Spell(on),
+        Act::Video(token, action) => Command::Video(token, action),
         Act::Respell(word) => Command::Respell(word),
         Act::Stage(what) => Command::Stage(what),
         Act::Look { scale, left, top } => Command::Look { scale, left, top },
@@ -230,9 +232,21 @@ pub fn tell(update: Update) -> Option<Tell> {
         Update::Copied(both) => Tell::Copied { text: both.0, html: both.1 },
         Update::Menu(menu) => {
             // All of it is in one document.
-            let by = menu.link.as_ref().or(menu.image.as_ref()).map_or(FIRST, led_by);
+            let by = menu
+                .link
+                .as_ref()
+                .or(menu.image.as_ref())
+                .or_else(|| menu.video.as_ref()?.source.as_ref())
+                .map_or(FIRST, led_by);
             let url = |to: Option<Navigation>| to.map(|t| t.url);
-            Tell::Menu { link: url(menu.link), image: url(menu.image), selected: menu.selected, field: menu.field, by }
+            Tell::Menu {
+                video: menu.video.map(|v| v.map(|t| Some(t.url))),
+                link: url(menu.link),
+                image: url(menu.image),
+                selected: menu.selected,
+                field: menu.field,
+                by,
+            }
         }
         Update::Evaluated(result) => Tell::Evaluated(result),
         Update::Console(line) => Tell::Console(line),

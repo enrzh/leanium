@@ -134,6 +134,7 @@ pub(super) struct Edit {
 /// The state of pointer and keyboard.
 #[derive(Default)]
 pub(super) struct Input {
+    video_menu: Option<(u32, NodeId)>,
     /// What frames wait for.
     pub(super) asks: super::asks::Asks,
     pub focus: Option<NodeId>,

@@ -36,6 +36,7 @@ pub const MARKS: f32 = 28.0;
 pub const ROW: f32 = 22.0;
 
 pub(crate) const TEXT: f32 = 13.0;
+pub(crate) const TAB_MIN: f32 = 88.0;
 const TAB_MAX: f32 = 220.0;
 const NEW_TAB: f32 = 34.0;
 /// The width of a pinned tab, and from which on others have a sign of sound that can be clicked.
@@ -61,6 +62,8 @@ pub enum Zone {
     CloseTab(usize),
     /// The plus after the last tab.
     NewTab,
+    /// Searches this profile’s open tabs.
+    SearchTabs,
     /// Back.
     Back,
     /// Forward.
@@ -347,6 +350,8 @@ pub struct Ends {
     pub left: f32,
     /// From the right one.
     pub right: f32,
+    /// Horizontal offset of the tabs in CSS pixels.
+    pub scroll: f32,
 }
 
 /// So much of the strip is always free, to move the window with, if that has no other bar.
@@ -355,7 +360,11 @@ const FREE: f32 = 60.0;
 impl Default for Ends {
     /// Those of a strip under the bar of the system.
     fn default() -> Ends {
-        Ends { left: 4.0, right: 4.0 }
+        Ends {
+            left: 4.0,
+            right: 4.0,
+            scroll: 0.0,
+        }
     }
 }
 
@@ -363,17 +372,41 @@ impl Ends {
     /// Those of a strip that is the bar of the window, whose buttons take so much of it at the
     /// left or at the right.
     pub fn beside(left: f32, right: f32) -> Ends {
-        Ends { left: left.max(4.0), right: right.max(0.0) + FREE }
+        Ends {
+            left: left.max(4.0),
+            right: right.max(0.0) + FREE,
+            scroll: 0.0,
+        }
     }
 
-    /// Tabs become as narrow as it takes for all of them to be there.
+    fn limit(self, width: f32) -> f32 {
+        (width - self.right - 2.0 * NEW_TAB).max(self.left)
+    }
+
+    fn buttons(self, width: f32, row: TabRow) -> f32 {
+        self.tab(width, row, row.tabs).0.min(self.limit(width))
+    }
+
+    pub(crate) fn shift(&mut self, width: f32, row: TabRow, delta: f32, reveal: Option<usize>) {
+        let right = self.limit(width);
+        let max = (self.tab(width, row, row.tabs).0 + self.scroll - right).max(0.0);
+        let by = reveal.map_or(delta, |i| {
+            let (x, w) = self.tab(width, row, i);
+            (x + w - right).max(0.0).min(x - self.left)
+        });
+        self.scroll = (self.scroll + by).clamp(0.0, max);
+    }
+
     /// The width of a pinned one, and of another.
     fn tab_widths(self, width: f32, row: TabRow) -> (f32, f32) {
-        let room = (width - self.left - NEW_TAB - self.right).max(0.0);
+        let room = self.limit(width) - self.left;
         let pinned = row.pinned.min(row.tabs);
-        let small = (room / row.tabs.max(1) as f32).clamp(1.0, PINNED);
+        let small = PINNED;
         let rest = room - small * pinned as f32;
-        (small, (rest / (row.tabs - pinned).max(1) as f32).clamp(1.0, TAB_MAX))
+        (
+            small,
+            (rest / (row.tabs - pinned).max(1) as f32).clamp(TAB_MIN, TAB_MAX),
+        )
     }
 
     /// Where a tab begins, and how wide it is. The one after the last is where the row ends.
@@ -381,9 +414,12 @@ impl Ends {
         let (small, wide) = self.tab_widths(width, row);
         let pinned = row.pinned.min(row.tabs);
         if index < pinned {
-            (self.left + index as f32 * small, small)
+            (self.left - self.scroll + index as f32 * small, small)
         } else {
-            (self.left + pinned as f32 * small + (index - pinned) as f32 * wide, wide)
+            (
+                self.left - self.scroll + pinned as f32 * small + (index - pinned) as f32 * wide,
+                wide,
+            )
         }
     }
 
@@ -391,7 +427,7 @@ impl Ends {
     fn index_at(self, width: f32, row: TabRow, x: f32) -> Option<usize> {
         let (small, wide) = self.tab_widths(width, row);
         let pinned = row.pinned.min(row.tabs);
-        let from = x - self.left;
+        let from = x - self.left + self.scroll;
         let among = (from - pinned as f32 * small) / wide;
         (from >= 0.0).then(|| if among < 0.0 { ((from / small) as usize).min(pinned.saturating_sub(1)) } else { pinned.saturating_add(among as usize) })
     }
@@ -414,6 +450,17 @@ pub fn zone_at(width: f32, ends: Ends, row: impl Into<TabRow>, x: f32, y: f32) -
         return None;
     }
     if y < TABS {
+        if x < ends.left {
+            return None;
+        }
+        let buttons = ends.buttons(width, row);
+        if x >= buttons {
+            return if x < buttons + NEW_TAB {
+                Some(Zone::NewTab)
+            } else {
+                (x < buttons + 2.0 * NEW_TAB).then_some(Zone::SearchTabs)
+            };
+        }
         let i = ends.index_at(width, row, x)?;
         if i < row.tabs {
             let (from, w) = ends.tab(width, row, i);
@@ -424,7 +471,7 @@ pub fn zone_at(width: f32, ends: Ends, row: impl Into<TabRow>, x: f32, y: f32) -
                 Zone::Tab(i)
             });
         }
-        return (x < ends.tab(width, row, row.tabs).0 + NEW_TAB).then_some(Zone::NewTab);
+        return None;
     }
     if y >= HEIGHT {
         return None;
@@ -452,7 +499,8 @@ pub fn place_of(zone: Zone, width: f32, ends: Ends, row: impl Into<TabRow>, down
             Rect::new(x + w - 42.0, 11.0, if w >= SIGNED { 18.0 } else { 0.0 }, 18.0)
         }
         Zone::CloseTab(i) => Rect::new(tab(i).0 + tab(i).1 - 24.0, 11.0, 18.0, 18.0),
-        Zone::NewTab => Rect::new(tab(row.tabs).0 + 3.0, 5.0, 26.0, 26.0),
+        Zone::SearchTabs => Rect::new(ends.buttons(width, row) + NEW_TAB + 3.0, 5.0, 26.0, 26.0),
+        Zone::NewTab => Rect::new(ends.buttons(width, row) + 3.0, 5.0, 26.0, 26.0),
         Zone::Back => button(0.0),
         Zone::Forward => button(1.0),
         Zone::Reload => button(2.0),
@@ -694,8 +742,13 @@ impl Toolbar {
         }
 
         let row = TabRow { tabs: s.tabs.len(), pinned: s.pinned };
+        let end = s.ends.limit(w);
+        l.push_clip_rect(Rect::new(s.ends.left, 0.0, end - s.ends.left, TABS));
         for (i, title) in s.tabs.iter().enumerate() {
             let (from, tw) = s.ends.tab(w, row, i);
+            if from + tw <= s.ends.left || from >= end {
+                continue;
+            }
             let r = Rect::new(from, 5.0, tw, TABS - 5.0);
             let over = matches!(s.hover, Some(Zone::Tab(h) | Zone::Sound(h) | Zone::CloseTab(h)) if h == i);
             let radii = CornerRadii {
@@ -746,6 +799,12 @@ impl Toolbar {
                 self.centered(&mut l, "×", 15.0, cross, ink);
             }
         }
+        l.pop_clip();
+        let search = place_of(Zone::SearchTabs, w, s.ends, row, s.downloads);
+        if s.hover == Some(Zone::SearchTabs) {
+            l.fill_rounded_rect(search, CornerRadii::uniform(13.0), hover);
+        }
+        self.centered(&mut l, "⌄", 18.0, search, ink);
         let plus = place_of(Zone::NewTab, w, s.ends, row, s.downloads);
         if s.hover == Some(Zone::NewTab) {
             l.fill_rounded_rect(plus, CornerRadii::uniform(13.0), hover);
@@ -1218,8 +1277,9 @@ mod tests {
         assert_eq!(at(120.0, 50.0), Some(Zone::Site));
         assert_eq!(at(500.0, 50.0), Some(Zone::UrlBar));
         assert_eq!(at(500.0, HEIGHT), None);
-        // Many tabs shrink and lose their cross.
+        // Even a crowded strip keeps the cross.
         assert_eq!(zone_at(400.0, Ends::default(), 10, 4.0 + 35.0, 10.0), Some(Zone::Tab(0)));
+        assert_eq!(zone_at(400.0, Ends::default(), 10, TAB_MIN, 10.0), Some(Zone::CloseTab(0)));
     }
 
     #[test]
@@ -1236,7 +1296,15 @@ mod tests {
                 assert_eq!(tab_at(width, Ends::default(), row, r.x + r.width / 2.0), i, "{width}");
             }
             assert!(place(Zone::NewTab).right() <= width);
-            assert_eq!(gap_at(width, Ends::default(), row, width), 4);
+            assert_eq!(
+                gap_at(
+                    width,
+                    Ends::default(),
+                    row,
+                    place(Zone::Tab(3)).right() + 1.0
+                ),
+                4
+            );
         }
         let sign = place_of(Zone::Sound(2), 1000.0, Ends::default(), row, false);
         assert!(sign.width > 0.0 && sign.right() <= place_of(Zone::CloseTab(2), 1000.0, Ends::default(), row, false).x);
@@ -1255,8 +1323,15 @@ mod tests {
                 assert_eq!(at(plus.x + 13.0), Some(Zone::NewTab), "{tabs}");
                 assert!(plus.right() <= width - ends.right && at(width - ends.right + 1.0).is_none(), "{tabs} in {width}");
                 assert!(width - ends.right + 1.0 < width - 50.0);
-                let last = place_of(Zone::Tab(tabs - 1), width, ends, tabs, false);
-                assert_eq!(at(last.x + last.width * 0.3), Some(Zone::Tab(tabs - 1)));
+                let mut moved = ends;
+                moved.shift(width, tabs.into(), 0.0, Some(tabs - 1));
+                let last = place_of(Zone::Tab(tabs - 1), width, moved, tabs, false);
+                assert!(last.width >= 88.0 && last.right() <= moved.limit(width) + 0.01);
+                assert_eq!(
+                    zone_at(width, moved, tabs, last.x + 8.0, 10.0),
+                    Some(Zone::Tab(tabs - 1))
+                );
+                assert_eq!(at(plus.x + NEW_TAB + 10.0), Some(Zone::SearchTabs));
             }
         }
         // The bar below does not move.

@@ -1020,8 +1020,8 @@ impl Remote<'_> {
             Tell::Copied { text, html } => {
                 std::mem::take(&mut self.copies).then(|| Update::Copied(Box::new((text, html))))?
             }
-            Tell::Menu { link, image, selected, field, by } => {
-                Update::Menu(Box::new(menu::judged(&self.process.documents, by, link, image, selected, field)))
+            Tell::Menu { link, image, video, selected, field, by } => {
+                Update::Menu(Box::new(menu::judged(&self.process.documents, by, link, image, video, selected, field)))
             }
             Tell::Evaluated(result) => {
                 self.evals = self.evals.checked_sub(1)?;
@@ -1092,7 +1092,7 @@ impl Remote<'_> {
     fn note(&mut self, number: u64, command: &Command) {
         let presses = match command {
             Command::Mouse { kind: MouseKind::Down(_), .. } | Command::Compose { acts: true, .. } => true,
-            Command::Touch(_, Touch::Press | Touch::More | Touch::Less) | Command::Enter(..) | Command::Respell(_) => true,
+            Command::Touch(_, Touch::Press | Touch::More | Touch::Less) | Command::Enter(..) | Command::Respell(_) | Command::Video(..) => true,
             Command::Key { key, down: true, .. } | Command::Paste { key, .. } => *key != Key::Escape && !key.is_modifier(),
             _ => false,
         };

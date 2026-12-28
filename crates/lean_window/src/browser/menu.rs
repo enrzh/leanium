@@ -4,6 +4,7 @@
 
 use std::time::{Duration, Instant};
 
+use lean_ipc::act::VideoAction;
 use lean_paint::Rect;
 use lean_shell::download::Save;
 use lean_shell::session::{Command, Menu, Navigation};
@@ -45,6 +46,7 @@ enum Deed {
     Save(Navigation),
     Copy(String),
     CopyImage(Navigation),
+    Video(u32, VideoAction),
     Search(String),
     /// Puts this in the place of the word that is written wrong.
     Respell(String),
@@ -125,10 +127,57 @@ pub(super) fn brief(text: &str) -> String {
 }
 
 /// What is in the menu. `ways` is whether there is a page to go back and forward to.
-fn entries(what: Menu, ways: (bool, bool), guesses: Vec<String>) -> Vec<Entry> {
+fn entries(what: Menu, ways: (bool, bool), guesses: Vec<String>, german: bool) -> Vec<Entry> {
     let mut out = Vec::new();
     let mut add = |label: &str, usable: bool, deed: Deed| out.push(Entry { label: label.to_owned(), usable, deed });
-    let Menu { link, image, selected, field } = what;
+    let Menu { link, image, video, selected, field } = what;
+    if let Some(v) = video {
+        let label = |en: &'static str, de: &'static str| if german { de } else { en };
+        let action = |a| Deed::Video(v.token, a);
+        add(
+            if v.playing {
+                "Pause"
+            } else {
+                label("Play", "Wiedergeben")
+            },
+            true,
+            action(VideoAction::Play),
+        );
+        add(
+            if v.looping {
+                label("✓ Loop", "✓ Endlosschleife")
+            } else {
+                label("Loop", "Endlosschleife")
+            },
+            true,
+            action(VideoAction::Loop),
+        );
+        add(
+            if v.controls {
+                label("Hide Controls", "Steuerelemente ausblenden")
+            } else {
+                label("Show Controls", "Steuerelemente einblenden")
+            },
+            true,
+            action(VideoAction::Controls),
+        );
+        add(
+            label("Picture in Picture", "Bild im Bild"),
+            v.picture,
+            action(VideoAction::Picture),
+        );
+        let copy = v.source.as_ref().map(|to| Deed::Copy(to.url.clone()));
+        add(
+            label("Copy Video Address", "Videoadresse kopieren"),
+            copy.is_some(),
+            copy.unwrap_or(Deed::Nothing),
+        );
+        add(
+            label("Save Video", "Video speichern"),
+            v.source.is_some(),
+            v.source.map_or(Deed::Nothing, Deed::Save),
+        );
+    }
     let has_text = !selected.trim().is_empty();
     if let Some(to) = link {
         // As the browser reads it, whatever the page writes there.
@@ -203,7 +252,7 @@ impl Browser {
         let guesses = self.guesses_there(page, at, &what.selected);
         let link = what.link.clone().filter(|_| self.options.windows);
         let under = under(&what);
-        let mut entries = entries(what, (can(-1), can(1)), guesses);
+        let mut entries = entries(what, (can(-1), can(1)), guesses, self.store().german);
         let paper = entries.iter().position(|e| e.deed == Deed::SavePaper).filter(|_| self.options.prints);
         if let Some(at) = paper {
             entries.insert(at, Entry { label: "Print\u{2026}".into(), usable: true, deed: Deed::Print });
@@ -385,6 +434,14 @@ impl Browser {
             Deed::Save(to) => self.save(Save::Fetch(Navigation { download: Some(String::new()), touched: Some(now), ..to })),
             Deed::Copy(text) => clipboard::write(&text),
             Deed::CopyImage(to) => self.copy_image(to, now),
+            Deed::Video(token, action) => {
+                if !self.is_covered() {
+                    self.touch(now);
+                    if let Some(s) = self.shown() {
+                        s.page.send(Command::Video(token, action));
+                    }
+                }
+            }
             Deed::Respell(_) if self.is_covered() => {}
             Deed::Respell(word) => {
                 self.touch(now);
@@ -449,7 +506,16 @@ mod tests {
     use super::*;
 
     fn labels(what: Menu) -> Vec<String> {
-        entries(what, (true, false), vec!["word".into()]).into_iter().map(|e| if e.usable { e.label } else { format!("({})", e.label) }).collect()
+        entries(what, (true, false), vec!["word".into()], false)
+            .into_iter()
+            .map(|e| {
+                if e.usable {
+                    e.label
+                } else {
+                    format!("({})", e.label)
+                }
+            })
+            .collect()
     }
 
     #[test]
@@ -474,6 +540,38 @@ mod tests {
         assert_eq!(labels(Menu { field: Some(true), ..Menu::default() }), ["word", "Undo", "Redo", "(Cut)", "(Copy)", "Paste", "Select All"]);
         let all = labels(Menu { selected, field: Some(false), ..Menu::default() });
         assert_eq!(all[..6], ["(Undo)", "(Redo)", "(Cut)", "Copy", "(Paste)", "Select All"]);
+    }
+
+    #[test]
+    fn video_menu_without_controls() {
+        let video = lean_ipc::act::Video {
+            token: 4,
+            source: Some(Navigation::to("https://a.test/v")),
+            playing: false,
+            looping: false,
+            controls: false,
+            picture: true,
+        };
+        let mut menu = Menu {
+            video: Some(video),
+            ..Menu::default()
+        };
+        assert_eq!(
+            labels(menu.clone()),
+            [
+                "Play",
+                "Loop",
+                "Show Controls",
+                "Picture in Picture",
+                "Copy Video Address",
+                "Save Video"
+            ]
+        );
+        menu.video.as_mut().unwrap().source = None;
+        let items = entries(menu, (false, false), vec![], true);
+        assert_eq!(items[0].label, "Wiedergeben");
+        assert_eq!(items[3].deed, Deed::Video(4, VideoAction::Picture));
+        assert!(!items[4].usable && !items[5].usable);
     }
 
     #[test]

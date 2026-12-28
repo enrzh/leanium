@@ -36,6 +36,8 @@ pub(crate) const FORM: &str = "https://settings.leanium.invalid/";
 pub(crate) struct Settings {
     /// Search engine; `%s` stands for the search term.
     pub search: Option<String>,
+    /// Whether typing may be sent to the search provider.
+    pub suggestions: Option<bool>,
     /// Opened when the window starts without anything else to show.
     pub start_page: Option<String>,
     pub restore_tabs: bool,
@@ -59,6 +61,13 @@ impl Settings {
         }
         if let Some(percent) = self.default_zoom {
             out.push_str(&format!("default-zoom {percent}\n"));
+        }
+        if let Some(on) = self.suggestions {
+            out.push_str(if on {
+                "suggestions on\n"
+            } else {
+                "suggestions off\n"
+            });
         }
         if self.restore_tabs {
             out.push_str("restore-tabs on\n");
@@ -84,6 +93,9 @@ impl Settings {
         }
         for (key, value) in lines.filter_map(|l| l.split_once(' ')) {
             match key {
+                "suggestions" if matches!(value, "on" | "off") => {
+                    s.suggestions = Some(value == "on")
+                }
                 "search" => s.search = Some(value.to_owned()).filter(|v| v.contains("%s")),
                 "start-page" => s.start_page = Some(value.to_owned()),
                 "default-zoom" => s.default_zoom = crate::zoom::percent(value),
@@ -264,10 +276,21 @@ impl Store {
         let on = if s.restore_tabs { " checked" } else { "" };
         let apart = if s.page_processes.unwrap_or(PAGE_PROCESSES) { " checked" } else { "" };
         let webgl = if s.webgl { " checked" } else { "" };
+        let suggest = if s.suggestions == Some(true) {
+            " checked"
+        } else {
+            ""
+        };
+        let label = if self.german {
+            "Eingaben für Vorschläge an die Suchmaschine senden"
+        } else {
+            "Send typing to the search engine for suggestions"
+        };
         let bar = if s.bookmark_bar { " checked" } else { "" };
         data_url(&format!(
             "<!doctype html><meta charset=utf-8><title>Settings</title>{STYLE}<main><h1>Settings</h1>\
              <form method=get action=\"{FORM}\">{}{}{zoom}\
+             <p><input type=hidden name=suggestions value=off><label><input type=checkbox name=suggestions value=on{suggest}> {label}</label></p>\
              <p><input type=hidden name=restore-tabs value=off>\
              <label><input type=checkbox name=restore-tabs value=on{on}> Open the last tabs again</label></p>\
              <p><input type=hidden name=bookmark-bar value=off>\
@@ -350,6 +373,7 @@ mod tests {
     #[test]
     fn settings_come_back() {
         let s = Settings {
+            suggestions: Some(true),
             search: Some("https://s.test/?q=%s".into()),
             start_page: Some("https://a.test/".into()),
             restore_tabs: true,

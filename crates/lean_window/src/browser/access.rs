@@ -50,6 +50,7 @@ const STAR: u64 = 15;
 const MARKS: u64 = 16;
 const MORE_MARKS: u64 = 17;
 const SITE: u64 = 18;
+const SEARCH_TABS: u64 = 19;
 const QUESTION: u64 = 20;
 const ANSWERS: u64 = 21;
 const DIALOG: u64 = 30;
@@ -406,6 +407,17 @@ impl Browser {
                 p.button(strip, id + 2, &format!("{what} {title}"), place(Zone::Sound(i)), true);
             }
         }
+        p.button(
+            strip,
+            SEARCH_TABS,
+            if self.store().german {
+                "Tabs durchsuchen"
+            } else {
+                "Search tabs"
+            },
+            place(Zone::SearchTabs),
+            true,
+        );
         p.button(strip, NEW_TAB, "New Tab", place(Zone::NewTab), true);
         let history = self.tab().map(|t| (t.history.position(), &t.history));
         let can = |d| history.is_some_and(|(at, h)| h.offset(at, d).is_some());

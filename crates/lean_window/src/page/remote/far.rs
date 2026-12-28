@@ -1196,13 +1196,22 @@ impl Far {
                 to.touched = frame.pressed.take().filter(|_| pressed);
                 Update::Navigate { to, new_tab, replace }
             }
-            Tell::Menu { link, image, selected, field, by } => {
+            Tell::Menu {
+                link,
+                image,
+                video: _,
+                selected,
+                field,
+                by,
+            } => {
                 frame.menu.take().filter(|at| at.elapsed() < ACTIVATION)?;
                 // A text belongs to no document that is named.
                 if link.is_some() || image.is_some() {
                     documents.get_in(frame.room, by)?;
                 }
-                Update::Menu(Box::new(menu::judged(documents, by, link, image, selected, field)))
+                Update::Menu(Box::new(menu::judged(
+                    documents, by, link, image, None, selected, field,
+                )))
             }
             Tell::Outside { url, by } => {
                 let judge = documents.get_in(frame.room, by).filter(|j| j.may_open_tabs())?;
