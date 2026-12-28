@@ -104,6 +104,9 @@ pub fn act(command: &Command) -> Option<Act> {
         Command::Access(on) => Act::Access(*on),
         Command::Touch(node, touch) => Act::Touch(*node, *touch),
         Command::Enter(node, text) if text.len() <= MAX_PASTE => Act::Enter { node: *node, text: text.clone() },
+        Command::Service(old, text) if text.len() <= lean_ipc::favor::SERVICE_LIMIT && old.text.len() <= lean_ipc::favor::SERVICE_LIMIT => {
+            Act::Service(old.clone(), text.clone())
+        }
         Command::Spell(on) => Act::Spell(*on),
         Command::Paste { key, mods, text, html } => {
             let (key, mods, text) = (key_out(key), bits(*mods), text.clone());
@@ -165,6 +168,7 @@ pub fn command(act: Act) -> Command {
         Act::Access(on) => Command::Access(on),
         Act::Touch(node, touch) => Command::Touch(node, touch),
         Act::Enter { node, text } => Command::Enter(node, text),
+        Act::Service(old, text) => Command::Service(old, text),
         Act::Spell(on) => Command::Spell(on),
         Act::Respell(word) => Command::Respell(word),
         Act::Stage(what) => Command::Stage(what),

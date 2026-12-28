@@ -64,12 +64,16 @@ struct Bench {
 
 impl Bench {
     fn new(page_processes: bool) -> Bench {
+        Self::with_language(page_processes, Vec::new())
+    }
+
+    fn with_language(page_processes: bool, languages: Vec<String>) -> Bench {
         let (tx, wake) = channel();
         let waker = Arc::new(move || {
             let _ = tx.send(());
         });
         let page_program = page_processes.then(|| env!("CARGO_BIN_EXE_leanium-page").into());
-        let options = Options { page_processes, page_program, ..Options::default() };
+        let options = Options { page_processes, page_program, languages, ..Options::default() };
         Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake }
     }
 
@@ -284,4 +288,42 @@ fn what_can_be_pressed_says_so() {
     let reading = t.b.reading().unwrap();
     assert!(reading.find("Button", "Back").unwrap().1.is(state::DISABLED));
     assert!(reading.find("Button", "Close").unwrap().1.is(state::PRESSABLE));
+}
+
+#[test]
+fn selection_round_trips_through_the_page_and_services() {
+    both(|t, at| {
+        t.open(&format!("{at}/spell"));
+        t.b.read_aloud(true);
+        let id = t.part("TextArea", "");
+        t.b.reader_enters(id, "Hello\nWelt", Instant::now());
+        t.part("TextArea", "Welt");
+        assert!(t.b.reader_wants(id, Touch::Select(6, 10), Instant::now()));
+        t.until("selected second line", |t| t.b.service_selection().is_some_and(|(_, s)| s.text == "Welt"));
+        t.until("the range in the tree", |t| t.b.reading().unwrap().focused().is_some_and(|(_, n)| n.selection == Some([6, 10])));
+        let tree = Tree::new(t.b.reading().unwrap().update(), true);
+        let field = tree.state().focus_in_tree();
+        assert_eq!(field.document_start().forward_to_word_start().to_global_utf16_index(), 6);
+        assert_eq!(field.line_range_from_index(1).unwrap().text(), "Welt");
+        assert_eq!(field.text_selection().unwrap().text(), "Welt");
+        let selected = t.b.service_selection().unwrap();
+        t.b.service_replace(selected, "World".into(), Instant::now());
+        t.part("TextArea", "World");
+    });
+}
+
+#[test]
+fn address_selection_in_both_languages() {
+    for (language, name) in [("de-DE", "Adresse und Suche"), ("en-US", "Address and search")] {
+        let mut t = Bench::with_language(false, vec![language.into()]);
+        t.b.read_aloud(true);
+        t.b.open_tab("about:newtab", false, Instant::now());
+        let id = t.part("TextField", name);
+        t.b.reader_enters(id, "grüße world", Instant::now());
+        assert!(t.b.reader_wants(id, Touch::Select(5, 0), Instant::now()));
+        let selected = t.b.service_selection().unwrap();
+        assert_eq!(selected.1.text, "grüße");
+        t.b.service_replace(selected, "hello".into(), Instant::now());
+        t.part("TextField", "hello world");
+    }
 }

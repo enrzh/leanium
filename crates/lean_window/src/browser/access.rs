@@ -6,8 +6,10 @@
 //! time something is different, a few times a second at most. What somebody does with a part
 //! comes to [`Browser::reader_wants`], which does what a click there would do, with the same
 //! precautions.
-//!
-//! SEAM: the caret and the letters of a field are not told, only its text.
+#[cfg(target_os = "macos")]
+mod runs;
+#[cfg(target_os = "macos")]
+mod attributes;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -219,6 +221,14 @@ impl Parts {
         }
     }
 
+    fn field(&mut self, edit: &crate::urlbar::LineEdit) {
+        self.say(edit.text());
+        if let Some(n) = self.0.last_mut().filter(|n| n.value == edit.text()) {
+            n.states |= state::TEXT;
+            n.selection = Some(edit.access_selection());
+        }
+    }
+
     fn button(&mut self, parent: u32, id: u64, name: &str, area: Rect, usable: bool) {
         self.add(parent, id, Role::Button, name, area);
         self.set(true, if usable { state::PRESSABLE } else { state::DISABLED });
@@ -412,25 +422,32 @@ impl Browser {
         p.button(bar, BACK, "Back", place(Zone::Back), can(-1));
         p.button(bar, FORWARD, "Forward", place(Zone::Forward), can(1));
         p.button(bar, RELOAD, if self.loading() { "Stop" } else { "Reload" }, place(Zone::Reload), true);
+        let de = self.options.languages.first().is_some_and(|l| l.split('-').next() == Some("de"));
         let field = place(Zone::UrlBar);
         let width = w - right;
         let mut focus = None;
         match &self.find {
             Some(f) => {
-                p.add(bar, ADDRESS, Role::SearchField, "Find in page", field);
+                p.add(bar, ADDRESS, Role::SearchField, if de { "Auf Seite suchen" } else { "Find in page" }, field);
                 p.set(true, state::FOCUSABLE | state::PRESSABLE | state::WRITABLE);
-                p.say(f.edit.text());
+                p.field(&f.edit);
                 focus = f.focused.then_some(ADDRESS);
                 p.add(bar, STANDING, Role::Status, "", field);
                 p.0.last_mut().into_iter().for_each(|n| n.live = Live::Polite);
                 let says = ui::standing(&ui::FindState { edit: &f.edit, focused: f.focused, found: f.found });
                 p.say(&says);
-                p.button(bar, END_FIND, "End search", Rect::new(field.right() - 28.0, field.y, 28.0, field.height), true);
+                p.button(
+                    bar,
+                    END_FIND,
+                    if de { "Suche beenden" } else { "End search" },
+                    Rect::new(field.right() - 28.0, field.y, 28.0, field.height),
+                    true,
+                );
             }
             None => {
-                p.add(bar, ADDRESS, Role::TextField, "Address and search", field);
+                p.add(bar, ADDRESS, Role::TextField, if de { "Adresse und Suche" } else { "Address and search" }, field);
                 p.set(true, state::FOCUSABLE | state::PRESSABLE | state::WRITABLE);
-                p.say(self.edit.text());
+                p.field(&self.edit);
                 focus = focus.or(self.focused.then_some(ADDRESS));
                 if let Some(says) = self.refusals_aloud().filter(|_| self.bar_question().is_none()) {
                     let wide = ui::REFUSALS.min(field.width);
@@ -488,10 +505,10 @@ impl Browser {
         let dialog = p.add(0, DIALOG, Role::AlertDialog, &format!("{} says", d.origin), d.all);
         p.set(true, state::MODAL);
         p.add(dialog, MESSAGE, Role::Text, d.message, d.all);
-        if let Some((area, text)) = d.field {
+        if let Some((area, _)) = d.field {
             p.add(dialog, FIELD, Role::TextField, "Answer", area);
             p.set(true, state::FOCUSABLE | state::WRITABLE);
-            p.say(text);
+            p.field(&self.asked()?.edit);
         }
         if let Some((area, on)) = d.stop {
             p.add(dialog, STOP, Role::CheckBox, "Stop this page from opening dialogs", area);
@@ -599,6 +616,26 @@ impl Browser {
         }
         if let Some(number) = id.checked_sub(PAGE).and_then(|n| u32::try_from(n).ok()) {
             self.touch_page(number, touch, now);
+            return true;
+        }
+        if let Touch::Select(anchor, caret) = touch {
+            if id == FIELD {
+                if let Some(a) = self.asked_mut().filter(|a| a.takes_text()) {
+                    a.edit.access_select(anchor, caret);
+                    self.dirty = true;
+                }
+            } else if id == ADDRESS && self.asked().is_none() && self.fullscreen().is_none() {
+                if let Some(f) = &mut self.find {
+                    f.focused = true;
+                    f.edit.access_select(anchor, caret);
+                } else {
+                    if !self.focused {
+                        self.focus_address();
+                    }
+                    self.edit.access_select(anchor, caret);
+                }
+                self.toolbar_dirty = true;
+            }
             return true;
         }
         if touch != Touch::Press && !(touch == Touch::Focus && id == ADDRESS) {
@@ -768,14 +805,15 @@ impl Reading {
 mod for_system {
     use lean_ipc::access::{self, state, Role as Own, Touch};
     use lean_sys::accesskit::{
-        Action, ActionData, ActionRequest, AriaCurrent, HasPopup, Invalid, Live, Node, NodeId, Rect, Role, Toggled, TreeId, TreeInfo, TreeUpdate,
+        Action, ActionData, ActionRequest, Live, Node, NodeId, Rect, Role, Toggled, TreeId, TreeInfo, TreeUpdate,
     };
 
     use super::{Reading, PAGE, WINDOW};
 
     fn role(own: Own) -> Role {
         match own {
-            Own::Group | Own::Definition => Role::Group,
+            Own::Definition => Role::Definition,
+            Own::Group | Own::Superscript | Own::Subscript => Role::Group,
             Own::Text => Role::Label,
             Own::Page => Role::RootWebArea,
             Own::Heading => Role::Heading,
@@ -851,6 +889,20 @@ mod for_system {
             Own::Frame => Role::Iframe,
             Own::Document => Role::Document,
             Own::Application => Role::Application,
+            Own::Feed => Role::Feed,
+            Own::TreeGrid => Role::TreeGrid,
+            Own::GridCell => Role::GridCell,
+            Own::RowGroup => Role::RowGroup,
+            Own::Marquee => Role::Marquee,
+            Own::Emphasis => Role::Emphasis,
+            Own::Strong => Role::Strong,
+            Own::Insertion => Role::ContentInsertion,
+            Own::Deletion => Role::ContentDeletion,
+            Own::Mark => Role::Mark,
+            Own::Time => Role::Time,
+            Own::Comment => Role::Comment,
+            Own::Suggestion => Role::Suggestion,
+
         }
     }
 
@@ -900,14 +952,9 @@ mod for_system {
         if is(state::EXPANDABLE) {
             n.set_expanded(is(state::EXPANDED));
         }
-        if is(state::INVALID) {
-            n.set_invalid(Invalid::True);
-        }
-        if is(state::POPUP) {
-            n.set_has_popup(HasPopup::Menu);
-        }
-        if is(state::CURRENT) {
-            n.set_aria_current(AriaCurrent::True);
+        super::attributes::apply(&mut n, own);
+        if is(state::SILENT) || is(state::BUSY) {
+            n.set_live(Live::Off);
         }
         let flags: [(u32, fn(&mut Node)); 6] = [
             (state::DISABLED, Node::set_disabled),
@@ -953,13 +1000,24 @@ mod for_system {
     /// What is in a page, whose numbers begin with `base`, at `at` in the window (device px).
     fn page_nodes(out: &mut Vec<(NodeId, Node)>, b: &super::Below, base: u64, at: [f32; 4]) {
         let nodes = &b.tree.nodes;
+        let labels = super::attributes::atomic(nodes);
+        let ids: std::collections::HashSet<_> = nodes.iter().map(|n| n.id).collect();
         for (i, (own, list)) in nodes.iter().zip(children(nodes, base)).enumerate() {
             let (dx, dy) = if own.is(state::FIXED) { (0.0, 0.0) } else { b.scroll };
             let (dx, dy) = (dx + b.aside.0, dy + b.aside.1);
             let [x, y, w, h] = own.area;
             // The page itself is where it is seen.
             let area = if i == 0 { at } else { [(x - dx) * b.density + at[0], (y - dy) * b.density + at[1], w * b.density, h * b.density] };
-            out.push((NodeId(base | u64::from(own.id)), node(own, area, list)));
+            let mut item = node(own, area, list);
+            super::attributes::relations(&mut item, own, base, &ids);
+            if let Some(label) = &labels[i] {
+                if !label.is_empty() {
+                    item.set_label(label.as_str());
+                }
+            } else if i > 0 && labels.get(own.parent as usize).is_some_and(Option::is_some) && own.live == access::Live::Off {
+                item.set_live(Live::Off);
+            }
+            super::runs::append(out, base | u64::from(own.id), own, item);
         }
     }
 
@@ -982,7 +1040,7 @@ mod for_system {
                 if i == 0 {
                     n.set_role(Role::Window);
                 }
-                out.push((NodeId(u64::from(own.id)), n));
+                super::runs::append(&mut out, u64::from(own.id), own, n);
             }
             if let Some(b) = &self.page {
                 // It has what is below the bars.
@@ -1011,6 +1069,9 @@ mod for_system {
     /// What of a part somebody wants, if it is something that the window knows.
     pub fn wanted(request: &ActionRequest) -> Option<(u64, ReaderWish)> {
         let what = match (request.action, &request.data) {
+            (Action::SetTextSelection, Some(ActionData::SetTextSelection(range))) => {
+                ReaderWish::Touch(super::runs::select(request.target_node.0, range)?)
+            }
             (Action::Click, _) => ReaderWish::Touch(Touch::Press),
             (Action::Focus, _) => ReaderWish::Touch(Touch::Focus),
             (Action::ScrollIntoView, _) => ReaderWish::Touch(Touch::Show),

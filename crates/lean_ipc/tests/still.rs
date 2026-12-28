@@ -280,7 +280,7 @@ fn favors_and_deeds_arrive_as_sent() {
     there_and_back(Up::Favor(Favor::List(Some(list))));
     there_and_back(Up::Favor(Favor::List(None)));
     let area = [1.0, 2.0, 3.0, 4.0];
-    let marks = Marks { fixed: true, caret: Some(area), caret_ink: [1, 2, 3, 4], ink: [5, 6, 7], ring: None, selection: vec![area], found: vec![area; 3], found_now: vec![area], composed: Vec::new(), bars: Vec::new(), players: Vec::new() };
+    let marks = Marks { service: Some(lean_ipc::favor::ServiceText { text: "Grüße".into(), field: Some(1), ends: [1,0,1,7] }), fixed: true, caret: Some(area), caret_ink: [1, 2, 3, 4], ink: [5, 6, 7], ring: None, selection: vec![area], found: vec![area; 3], found_now: vec![area], composed: Vec::new(), bars: Vec::new(), players: Vec::new() };
     let bar = ScrollMark { style: lean_ipc::favor::BarStyle { thin: true, colors: Some([123, 456]), hide_vertical: false, hide_horizontal: true }, area, clip: area, content: 900.0, offset: 12.5, vertical: true, both: false, wide: true, dark: false, fixed: true, held: false, age: 40 };
     let player = PlayerMark { area, fixed: false, playing: true, at: 1.5, duration: 60.0, volume: 0.5 };
     there_and_back(Up::Favor(Favor::Marks(Marks { bars: vec![bar; 2], players: vec![player], ..Marks::default() })));
@@ -516,6 +516,9 @@ fn words_about_far_frames() {
 
 #[test]
 fn what_is_read_aloud_and_checked_arrives() {
+    let selected = lean_ipc::favor::ServiceText { text: "Grüße".into(), field: Some(1), ends: [1, 0, 1, 7] };
+    there_and_back(Down::Act(Act::Service(selected, "Hello".into())));
+    there_and_back(Down::Act(Act::Touch(1, Touch::Select(5, 0))));
     for act in [Act::Access(true), Act::Touch(9, Touch::Press), Act::Touch(9, Touch::Show), Act::Touch(9, Touch::More), Act::Touch(9, Touch::Less), Act::Enter { node: 9, text: "\u{e4}b\n".into() }, Act::Spell(false), Act::Respell("word".into())] {
         there_and_back(Down::Act(act));
     }

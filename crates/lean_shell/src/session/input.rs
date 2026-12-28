@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 mod access;
+mod services;
 mod caret;
 mod drag;
 pub(super) use drag::Drags;
@@ -96,6 +97,8 @@ pub struct Popup {
 /// Marks drawn over the page. They move without a layout.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Overlay {
+    /// Selected plain text for Services.
+    pub service: Option<lean_ipc::favor::ServiceText>,
     /// The rectangles are relative to the viewport, not to the page.
     pub fixed: bool,
     /// The caret in the focused text field.
@@ -2104,6 +2107,7 @@ impl PageSession<'_> {
         let host = self.host_now().map(|h| h.node);
         let mut out = Overlay::default();
         out.selection = self.selection_marks();
+        out.service = self.service_text();
         let selects = !out.selection.is_empty();
         if self.input.marks.is_styled && !self.has_chosen() {
             // The page paints those itself.

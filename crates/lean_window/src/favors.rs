@@ -182,6 +182,7 @@ fn long(url: &str, name: String, by: u32) -> Outgoing {
 pub fn marks(o: &Overlay) -> Marks {
     let all = |v: &[Rect]| v.iter().map(area).collect();
     Marks {
+        service: o.service.clone(),
         fixed: o.fixed,
         caret: o.caret.as_ref().map(area),
         caret_ink: o.caret_ink,
@@ -241,6 +242,7 @@ pub fn overlay(m: Marks) -> Overlay {
         PlayerControls::of(rect(p.area), p.fixed, playing)
     };
     Overlay {
+        service: m.service,
         fixed: m.fixed,
         caret: m.caret.map(rect),
         caret_ink: m.caret_ink,
@@ -418,6 +420,7 @@ mod tests {
     fn marks_come_back_as_they_were() {
         let r = |x| Rect::new(x, 2.0, 3.0, 4.0);
         let from = Overlay {
+            service: None,
             fixed: true,
             caret: Some(r(1.0)),
             caret_ink: [1, 2, 3, 4],

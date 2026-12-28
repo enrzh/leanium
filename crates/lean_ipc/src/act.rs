@@ -95,6 +95,8 @@ pub enum Act {
     /// He writes this into the field of this number in place of what is there, or gives a slider
     /// this value.
     Enter { node: u32, text: String },
+    /// A plain-text Service returned a replacement.
+    Service(crate::favor::ServiceText, String),
     /// The words of the edited field are checked, or not: [`Tell::Words`].
     Spell(bool),
     /// The user has chosen this for the word at the caret.
@@ -352,6 +354,11 @@ impl Act {
                 to.u32(*node);
                 to.text(cut(text, MAX_PASTE));
             }
+            Act::Service(old, text) => {
+                to.u8(93);
+                old.write(to);
+                to.text(cut(text, crate::favor::SERVICE_LIMIT));
+            }
             Act::Spell(on) => {
                 to.u8(42);
                 to.bool(*on);
@@ -436,6 +443,7 @@ impl Act {
             40 => Act::Access(from.bool()?),
             41 => Act::Touch(from.u32()?, Touch::read(from)?),
             75 => Act::Enter { node: from.u32()?, text: text(from, MAX_PASTE)? },
+            93 => Act::Service(crate::favor::ServiceText::read(from)?, text(from, crate::favor::SERVICE_LIMIT)?),
             42 => Act::Spell(from.bool()?),
             43 => Act::Respell(text(from, MAX_WORD)?),
             44 => {

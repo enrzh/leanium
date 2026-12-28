@@ -49,6 +49,7 @@ impl ActionHandler for Wanted {
 /// The accessibility tree of a window. It costs nothing until somebody asks for it. It has
 /// to go before the window does.
 pub struct WindowReader {
+    services: crate::mac_app::services::Services,
     adapter: SubclassingAdapter,
     asked: Rc<Cell<bool>>,
     wanted: Rc<RefCell<Vec<ActionRequest>>>,
@@ -77,7 +78,19 @@ impl WindowReader {
         let (activation, action) = (Asked { asked: asked.clone(), wake: wake.clone() }, Wanted { wanted: wanted.clone(), wake });
         // SAFETY: a live `NSView`, on the main thread. The adapter keeps it.
         let adapter = unsafe { SubclassingAdapter::new(view.as_ptr(), activation, action) };
-        Some(WindowReader { adapter, asked, wanted })
+        // SAFETY: the adapter retains the view while Services is installed.
+        let services = crate::mac_app::services::Services::new(unsafe { view.cast::<AnyObject>().as_ref() });
+        Some(WindowReader { services, adapter, asked, wanted })
+    }
+
+    /// Publish a changed selection, invalidating any outstanding Service.
+    pub fn service_selection(&self, text: &str, editable: bool) {
+        self.services.update(text, editable);
+    }
+
+    /// Take a replacement from the Service pasteboard once.
+    pub fn service_reply(&self) -> Option<String> {
+        self.services.take()
     }
 
     /// Whether somebody has asked for the tree since the window is there.

@@ -9,7 +9,7 @@ use winit::event_loop::EventLoopProxy;
 use winit::window::Window;
 
 /// Tells VoiceOver and the like what is in the window, from the moment they ask.
-pub struct Reader(WindowReader);
+pub struct Reader(WindowReader, Option<(u64, lean_ipc::favor::ServiceText)>);
 
 impl Reader {
     /// For a window that was not shown yet.
@@ -22,7 +22,7 @@ impl Reader {
         if reader.is_none() {
             eprintln!("leanium-window: VoiceOver will not find what is in the window");
         }
-        reader.map(Reader)
+        reader.map(|reader| Reader(reader, None))
     }
 
     /// The window has the keyboard, or not.
@@ -33,6 +33,15 @@ impl Reader {
     /// Does what was asked for, and tells what is new. Returns false if the window is to be
     /// closed.
     pub fn serve(&mut self, browser: &mut Browser, now: Instant) -> bool {
+        let selected = browser.service_selection();
+        if self.1 != selected {
+            let (text, editable) = selected.as_ref().map_or(("", false), |(_, s)| (s.text.as_str(), s.field.is_some()));
+            self.0.service_selection(text, editable);
+            self.1 = selected;
+        }
+        if let (Some(text), Some(old)) = (self.0.service_reply(), self.1.as_ref()) {
+            browser.service_replace(old.clone(), text, now);
+        }
         if !self.0.is_asked() {
             return true;
         }

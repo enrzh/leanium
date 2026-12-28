@@ -60,6 +60,7 @@ pub use spelling::{Checker, WhenChecked};
 pub use stage::{Stage, StageTools};
 
 mod access;
+mod services;
 mod asks;
 mod blink;
 mod blocker;
