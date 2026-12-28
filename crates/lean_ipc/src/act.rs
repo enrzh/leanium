@@ -7,6 +7,8 @@
 //! list, not from the page.
 
 use crate::access::{Touch, Words, MAX_WORD};
+use crate::address::Address;
+use crate::wire::Wire;
 use crate::drag::{self, Drag, Start};
 use crate::favor::{area_in, area_out, Area, Picked};
 use crate::fresh::NewField;
@@ -140,6 +142,8 @@ pub enum Act {
     Fragment(String),
     /// The answer to [`Tell::Permission`] of this number; `None` if it is refused.
     Permission { number: u32, answer: Option<String> },
+    /// One chosen address for this focus.
+    FillAddress(u32, Box<Address>),
     /// The user has released this name and password for the field with this number,
     /// see [`Tell::LoginField`].
     Fill { field: u32, name: String, password: Secret },
@@ -248,6 +252,10 @@ pub enum Tell {
     /// clipboard, 1 to show notifications, 2 to show this one, 3 to put `body` on the
     /// clipboard, which is at most [`MAX_PASTE`] long. 18 and 19 read and write a rich item.
     Permission { number: u32, what: u8, title: String, body: String },
+    /// Address sent by a form.
+    Address(Box<Address>),
+    /// A field for a postal address.
+    AddressField(Option<Field>),
     /// A name and a password were sent somewhere. For which site is not for the page
     /// to say.
     Login { name: String, password: Secret },
@@ -400,6 +408,11 @@ impl Act {
                 to.text(name);
                 to.text(password.expose());
             }
+            Act::FillAddress(field, address) => {
+                to.u8(84);
+                to.u32(*field);
+                address.write(to);
+            }
             Act::FillNew { field, password } => {
                 to.u8(60);
                 to.u32(*field);
@@ -532,6 +545,7 @@ impl Act {
             13 => Act::Fragment(text(from, MAX_URL)?),
             15 => Act::Permission { number: from.u32()?, answer: from.option(|from| text(from, MAX_RICH))? },
             14 => Act::Fill { field: from.u32()?, name: text(from, MAX_NAME)?, password: secret(from)? },
+            84 => Act::FillAddress(from.u32()?, Box::new(Address::read(from)?)),
             60 => Act::FillNew { field: from.u32()?, password: secret(from)? },
             40 => Act::Access(from.bool()?),
             41 => Act::Touch(from.u32()?, Touch::read(from)?),
@@ -707,8 +721,12 @@ impl Tell {
                 to.text(name);
                 to.text(password.expose());
             }
-            Tell::LoginField(field) => {
-                to.u8(16);
+            Tell::Address(address) => {
+                to.u8(84);
+                address.write(to);
+            }
+            Tell::LoginField(field) | Tell::AddressField(field) => {
+                to.u8(if matches!(self, Tell::AddressField(_)) { 85 } else { 16 });
                 to.option(field.as_ref(), |to, f| {
                     to.u32(f.number);
                     area_out(to, &f.area);
@@ -830,7 +848,11 @@ impl Tell {
                 Tell::Permission { number, what, title: text(from, MAX_NOTICE)?, body: text(from, longest(what))? }
             }
             15 => Tell::Login { name: text(from, MAX_NAME)?, password: secret(from)? },
-            16 => Tell::LoginField(from.option(|from| Ok(Field { number: from.u32()?, area: area_in(from)?, fixed: from.bool()?, led: from.bool()? }))?),
+            84 => Tell::Address(Box::new(Address::read(from)?)),
+            tag @ (16 | 85) => {
+                let field = from.option(|from| Ok(Field { number: from.u32()?, area: area_in(from)?, fixed: from.bool()?, led: from.bool()? }))?;
+                if tag == 85 { Tell::AddressField(field) } else { Tell::LoginField(field) }
+            }
             60 => Tell::NewField(from.option(|from| NewField::read(from).map(Box::new))?),
             40 => Tell::Words(from.option(Words::read)?),
             50 => Tell::Drag(Start::read(from)?),

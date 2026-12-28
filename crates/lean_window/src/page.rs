@@ -198,6 +198,8 @@ pub struct LayoutInfo {
 
 /// What a page reports.
 pub enum PageEvent {
+    /// Current address and typed text for encrypted session recovery.
+    Drafts(String, Vec<u8>),
     /// It is no page but a file, or nothing if that is `None`: what was there
     /// stays.
     NoPage(Option<Offer>),
@@ -576,7 +578,8 @@ fn fetch(shared: &Shared, to: &Navigation, storage: TabStorage, viewport: Viewpo
     options.load.dialogs = dialogs.clone();
     // Extensions that look at requests hear of this one, too.
     options.load.page = post.id;
-    let own = shared.home().store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).page(to);
+    let addresses = shared.home.is_none() && shared.client.profile().keeps_secrets();
+    let own = shared.home().store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).page(to, addresses);
     let special = own.or_else(|| pages::builtin(&to.url)).map(Navigation::to);
     match Arrived::ask(&shared.client, special.as_ref().unwrap_or(to), options.clone(), CancelHandle::new()) {
         Ok(Reply::Page(page)) => Some((*page, false)),
@@ -638,6 +641,8 @@ fn run(
     // A page that script has made goes where that of its maker would.
     let address = if to.url.starts_with("blob:") { arrived.judge().url().to_owned() } else { to.url.clone() };
     if (shared.page_processes || own) && !failed && remote::wants(&address) {
+        // The discard protocol has no way to request the stricter restart checks.
+        let forms = forms.into_iter().filter(|v| !v.is_draft()).collect();
         let result = remote::show(
             shared, arrived, to, viewport, visible, forms, mailbox, cancel, dialogs, &post, fonts,
             storage, ahead,
@@ -670,6 +675,13 @@ fn run(
     };
     let _open = shared.pages.clone();
     let mut session = session;
+    let drafts = !builtin && shared.home.is_none() && shared.client.profile().is_encrypted()
+        && !session.security().origin().is_opaque() && to.post.is_none()
+        && (first.starts_with("https://") || first.starts_with("http://"));
+    let forms = forms.into_iter().filter(|v| !builtin && first == to.url && (!v.is_draft() || drafts)).collect();
+    if drafts {
+        session.enable_drafts();
+    }
     let bell = mailbox.clone();
     // Workers and other pages have sent something.
     session.set_waker(Arc::new(move || {
@@ -931,7 +943,8 @@ impl Worker<'_, '_> {
             let behind = shown != self.laid.id || self.laid.scene.is_behind();
             let blocked = self.blocked(shown, now);
             let animates = self.session.wants_animation();
-            let wake = self.session.wake_at(now);
+            let drafts = self.session.drafts_due().filter(|_| self.later.is_empty());
+            let wake = self.session.wake_at(now).into_iter().chain(drafts).min();
             let due = wake.is_some_and(|t| t <= now);
             // When frames take too long, timers still get their turn.
             let turn = !(self.framed && due);
@@ -1228,6 +1241,12 @@ impl Worker<'_, '_> {
                     self.restick();
                 }
                 self.post.send(PageEvent::Update(command, update));
+            }
+        }
+        // Deliver the matching SameDocument update before its draft.
+        if self.later.is_empty() {
+            if let Some(bytes) = self.session.take_drafts() {
+                self.post.send(PageEvent::Drafts(self.session.url().to_owned(), bytes));
             }
         }
     }

@@ -131,6 +131,7 @@ pub(crate) struct Store {
     pub permissions: Permissions,
     pub shelved: Shelved,
     pub passwords: Passwords,
+    pub addresses: crate::addresses::Addresses,
     pub filters: Arc<Filters>,
     pub extensions: Arc<Extensions>,
     /// None if this program cannot have any.
@@ -148,6 +149,8 @@ fn edited(url: &str) -> Option<String> {
     pairs.next().map(|(_, value)| value.into_owned())
 }
 
+/// The browser draws saved addresses over this empty document.
+pub(crate) const ADDRESSES: &str = "about:addresses";
 /// The page with the saved logins.
 pub(crate) const PASSWORDS: &str = "about:passwords";
 
@@ -179,6 +182,7 @@ impl Store {
             permissions: Permissions::load(profile),
             shelved: Shelved::load(profile),
             passwords: Passwords::load(profile),
+            addresses: crate::addresses::Addresses::load(profile),
             filters: Filters::of(profile),
             // The house puts them there, as they need the languages of the user.
             extensions: Arc::default(),
@@ -200,6 +204,11 @@ impl Store {
     pub fn session(&self, profile: &Profile) -> Option<Saved> {
         let bytes = profile.read_own("session", MAX_SESSION)?;
         let mut saved = Saved::receive(&bytes[..]);
+        if !profile.is_encrypted() {
+            for tab in &mut saved.tabs {
+                tab.history.clear();
+            }
+        }
         // What was crashes then does not count now.
         saved.crashes.clear();
         Some(saved.with_addresses())
@@ -207,7 +216,7 @@ impl Store {
 
     /// The pages that this makes. Only the user opens them: what a page leads
     /// to has an initiator, and stays empty.
-    pub fn page(&self, to: &Navigation) -> Option<String> {
+    pub fn page(&self, to: &Navigation, allow_addresses: bool) -> Option<String> {
         if to.initiator.is_some() {
             None
         } else if to.url.eq_ignore_ascii_case("about:bookmarks") {
@@ -217,7 +226,10 @@ impl Store {
         } else if crate::visits::is_history(&to.url) {
             Some(self.visits.page(timestamp(), &to.url, self.german))
         } else if to.url.eq_ignore_ascii_case("about:settings") {
-            Some(self.settings_page())
+            Some(if allow_addresses { self.settings_page() } else { self.settings_html("") })
+        } else if to.url.eq_ignore_ascii_case(ADDRESSES) {
+            let title = if self.german { "Adressen" } else { "Addresses" };
+            Some(data_url(&format!("<!doctype html><meta charset=utf-8><title>{title}</title>")))
         } else if to.url.eq_ignore_ascii_case(PASSWORDS) {
             // The window draws what is in it, see `browser/vault.rs`.
             Some(data_url("<!doctype html><meta charset=utf-8><title>Passwords</title>"))
@@ -251,6 +263,10 @@ impl Store {
     }
 
     fn settings_page(&self) -> String {
+        self.settings_html(&self.address_list())
+    }
+
+    fn settings_html(&self, addresses: &str) -> String {
         let s = &self.settings;
         let field = |label: &str, name: &str, value: Option<&str>, hint: &str| {
             format!(
@@ -274,6 +290,11 @@ impl Store {
             zoom.push_str(&format!("<option value={step}{selected}>{step}%</option>"));
         }
         zoom.push_str("</select></label></p>");
+        let restore = if self.german {
+            "Letzte Tabs wieder öffnen. In verschlüsselten Profilen bleiben auch der Tab-Verlauf und geeignete Texteingaben erhalten."
+        } else {
+            "Reopen the last tabs. Encrypted profiles also keep each tab’s history and eligible text entries."
+        };
         let on = if s.restore_tabs { " checked" } else { "" };
         let apart = if s.page_processes.unwrap_or(PAGE_PROCESSES) { " checked" } else { "" };
         let webgl = if s.webgl.unwrap_or(lean_shell::WEBGL_SUPPORTED) { " checked" } else { "" };
@@ -293,7 +314,7 @@ impl Store {
              <form method=get action=\"{FORM}\">{}{}{zoom}\
              <p><input type=hidden name=suggestions value=off><label><input type=checkbox name=suggestions value=on{suggest}> {label}</label></p>\
              <p><input type=hidden name=restore-tabs value=off>\
-             <label><input type=checkbox name=restore-tabs value=on{on}> Open the last tabs again</label></p>\
+             <label><input type=checkbox name=restore-tabs value=on{on}> {restore}</label></p>\
              <p><input type=hidden name=bookmark-bar value=off>\
              <label><input type=checkbox name=bookmark-bar value=on{bar}> Bookmark bar</label></p>\
              <p><input type=hidden name=page-processes value=off>\
@@ -304,8 +325,13 @@ impl Store {
             field("Search engine", "search", s.search.as_deref(), "default; else https://host/?q=%s"),
             field("Start page", "start-page", s.start_page.as_deref(), "new tab"),
             self.browser_section() + &self.permissions.list(),
-            self.updates.as_ref().map(|u| u.section()).unwrap_or_default() + &self.filters.section() + &self.extensions.section() + &self.password_list() + &self.bookmark_list() + &self.visit_list(),
+            self.updates.as_ref().map(|u| u.section()).unwrap_or_default() + &self.filters.section() + &self.extensions.section() + addresses + &self.password_list() + &self.bookmark_list() + &self.visit_list(),
         ))
+    }
+
+    fn address_list(&self) -> String {
+        let (title, open) = if self.german { ("Adressen", "Adressen verwalten") } else { ("Addresses", "Manage addresses") };
+        format!("<h2>{title}</h2><form method=get action=\"{FORM}\"><button name=addresses value=open>{open}</button></form>")
     }
 
     fn bookmark_list(&self) -> String {
@@ -372,6 +398,15 @@ mod tests {
     }
 
     #[test]
+    fn restart_explanation_in_both_languages() {
+        let mut store = Store::default();
+        for (german, label) in [(true, "Tab-Verlauf"), (false, "Encrypted%20profiles")] {
+            store.german = german;
+            assert!(store.settings_page().contains(label));
+        }
+    }
+
+    #[test]
     fn settings_come_back() {
         let s = Settings {
             suggestions: Some(true),
@@ -431,6 +466,18 @@ mod tests {
     }
 
     #[test]
+    fn address_settings_are_localized_and_private_windows_hide_them() {
+        let mut store = Store::default();
+        for (german, label) in [(true, "Adressen verwalten"), (false, "Manage addresses")] {
+            store.german = german;
+            assert!(store.address_list().contains(label));
+            let to = Navigation::to("about:settings");
+            assert!(store.page(&to, true).unwrap().contains("name=addresses"));
+            assert!(!store.page(&to, false).unwrap().contains("name=addresses"));
+        }
+    }
+
+    #[test]
     fn no_page_has_a_saved_login() {
         let dir = std::env::temp_dir().join(format!("lean_window-settings-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -438,9 +485,13 @@ mod tests {
         let mut store = Store::load(&profile);
         assert!(store.passwords.save(&profile, "https://a.test", "somebody", &lean_ipc::secret::Secret::new("made up")));
         assert!(store.passwords.never_ask(&profile, "https://b.test"));
-        for url in ["about:passwords", "about:settings", "about:bookmarks", "ABOUT:Passwords"] {
-            let page = store.page(&Navigation::to(url)).unwrap();
-            for secret in ["a.test", "b.test", "somebody", "made"] {
+        let mut a = lean_ipc::address::Address::default();
+        a.set(lean_ipc::address::Part::Street, "PostalTest");
+        a.set(lean_ipc::address::Part::City, "TestTown");
+        assert!(store.addresses.change(&profile, None, Some(&a)));
+        for url in ["about:addresses", "about:passwords", "about:settings", "about:bookmarks", "ABOUT:Passwords"] {
+            let page = store.page(&Navigation::to(url), true).unwrap();
+            for secret in ["PostalTest", "TestTown", "a.test", "b.test", "somebody", "made"] {
                 assert!(!page.contains(secret), "{url} {secret}");
             }
         }

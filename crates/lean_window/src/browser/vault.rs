@@ -500,6 +500,7 @@ impl Browser {
     /// The pointer has moved. Returns whether it is over this page, which nobody else is
     /// told of.
     pub(super) fn point_at_vault(&mut self) -> bool {
+        if self.pointer.1 >= self.top() && self.address_input() { return true; }
         if self.pointer.1 < self.top() || self.vault().is_none() {
             return false;
         }
@@ -513,6 +514,7 @@ impl Browser {
 
     /// The primary button went down. Returns whether that was for this page.
     pub(super) fn press_vault(&mut self, now: Instant) -> bool {
+        if self.address_press() { return true; }
         if self.pointer.1 < self.top() || self.vault().is_none() {
             return false;
         }
@@ -524,6 +526,7 @@ impl Browser {
 
     /// Returns whether the wheel was for this page.
     pub(super) fn scroll_vault(&mut self, by: f32) -> bool {
+        if self.address_scroll(by) { return true; }
         let Some(height) = self.vault().map(|v| self.vault_places(v).height) else { return false };
         let room = self.size.1 as f32 / self.scale - self.top();
         if let Some(v) = self.vault_mut().filter(|v| v.card.is_none()) {
@@ -535,13 +538,17 @@ impl Browser {
 
     /// Whether one types into something of this page.
     pub(super) fn vault_takes_text(&self) -> bool {
-        !self.in_field() && self.vault().is_some_and(|v| v.focus.is_text())
+        !self.in_field() && (self.address_input() || self.vault().is_some_and(|v| v.focus.is_text()))
     }
 
     /// Text of an input method. Returns whether it was for this page.
     pub(super) fn vault_text(&mut self, text: &str, done: bool) -> bool {
         if self.in_field() {
             return false;
+        }
+        if self.address_input() {
+            if done { self.address_key(&Key::Text(text.into()), Mods::default(), false); }
+            return true;
         }
         let Some(v) = self.vault_mut() else { return false };
         if done {
@@ -571,6 +578,7 @@ impl Browser {
 
     /// A key for the page. Returns whether it is this one.
     pub(super) fn vault_key(&mut self, key: &Key, mods: Mods, again: bool, now: Instant) -> bool {
+        if self.address_key(key, mods, again) { return true; }
         let Some(v) = self.vault() else { return false };
         let (focus, has_card) = (v.focus, v.card.is_some());
         let view = (self.size.1 as f32 / self.scale - self.top() - 40.0).max(ENTRY);
@@ -824,6 +832,7 @@ impl Browser {
 
     /// The page, to be drawn above the empty one.
     pub(super) fn vault_picture(&self) -> Option<Above> {
+        if let Some(picture) = self.address_picture() { return Some(picture); }
         let v = self.vault()?;
         let (w, h) = (self.size.0 as f32 / self.scale, (self.size.1 as f32 / self.scale - self.top()).max(1.0));
         let p = self.vault_places(v);
@@ -1042,8 +1051,6 @@ fn draw_control(t: &Toolbar, l: &mut DisplayList, c: &Control, r: Rect, v: &Vaul
         return t.centered(l, c.label, TEXT, r, ink);
     }
     l.fill_rounded_rect(r, radius, t.colors.surface);
-    let (room, middle) = (r.width - 16.0, r.y + r.height / 2.0);
-    l.push_clip_rect(Rect::new(r.x + 6.0, r.y, room + 4.0, r.height));
     let dots;
     let (text, caret, selected) = match (&v.card, c.deed) {
         (Some(Card::Edit { password, .. }), Deed::Password) => {
@@ -1054,13 +1061,19 @@ fn draw_control(t: &Toolbar, l: &mut DisplayList, c: &Control, r: Rect, v: &Vaul
         (Some(Card::Edit { name, .. }), Deed::Name) => (name.text(), name.caret(), name.selection()),
         _ => (v.search.text(), v.search.caret(), v.search.selection()),
     };
+    draw_line(t, l, r, focused, text, caret, selected, c.deed == Deed::Search);
+}
+
+pub(super) fn draw_line(t: &Toolbar, l: &mut DisplayList, r: Rect, focused: bool, text: &str, caret: usize, selected: std::ops::Range<usize>, search: bool) {
+    let (room, middle) = ((r.width - 16.0).max(0.0), r.y + r.height / 2.0);
+    l.push_clip_rect(Rect::new(r.x + 6.0, r.y, room + 4.0, r.height));
     let to = |end: usize| t.width_of(text.get(..end).unwrap_or(text));
     let at = to(caret);
     let x = r.x + 8.0 - (at - room).max(0.0);
     if focused && !selected.is_empty() {
         l.fill_rect(Rect::new(x + to(selected.start), r.y + 5.0, to(selected.end) - to(selected.start), r.height - 10.0), t.colors.selected);
     }
-    if text.is_empty() && c.deed == Deed::Search {
+    if text.is_empty() && search {
         t.text(l, "Search", TEXT, x, middle, t.colors.faint);
     }
     t.text(l, text, TEXT, x, middle, t.colors.ink);

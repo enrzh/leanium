@@ -60,6 +60,13 @@ fn serve() -> String {
             }
             let path = String::from_utf8_lossy(&got).split(' ').nth(1).unwrap_or("").to_owned();
             let body = match path.as_str() {
+                "/address" => "<!doctype html><title>checkout</title><style>*{margin:0;border:0;padding:0}input,button{display:block;width:300px;height:40px}</style>
+                    <form action=/in method=post><input name=name id=u><input name=street id=v><input name=city id=w><button>go</button></form>
+                    <script>for(const k of ['input','focusin']) addEventListener(k,()=>document.title='focusin|'+[u.value,v.value,w.value].join('|'),true)</script>".into(),
+                "/frame" => "<!doctype html><style>*{margin:0;border:0}</style><iframe src=/child></iframe>
+                    <script>onmessage = e => document.title = e.data</script>".into(),
+                "/foreign" => format!("{LOGIN}<script>for(const k of ['focusin','input']) addEventListener(k,()=>parent.postMessage('foreign|'+p.value,'*'),true)</script>"),
+                "/child" => format!("{LOGIN}<script>addEventListener('input',()=>parent.document.title=u.value+'|'+p.value,true)</script>"),
                 "/in" => "<title>in</title>in".to_owned(),
                 "/new" => SIGN_UP.to_owned(),
                 "/script" => format!("{LOGIN}{LEADS}"),
@@ -222,6 +229,45 @@ fn a_password_is_saved_and_comes_back_after_a_click() {
         t.login(at, "me", "made-up-2");
         assert_eq!(t.b.password_question(), Some((at, "me", true)));
         assert!(!String::from_utf8_lossy(&t.b.saved().to_bytes()).contains("made-up"));
+    });
+}
+
+#[test]
+fn a_frame_gets_a_login_only_by_choice() {
+    both("frame", |t, at| {
+        t.login(at, "me", SECRET);
+        assert!(t.b.answer_password(Answer::Save));
+        t.open(&format!("{at}/frame"));
+        t.click(20.0, HEIGHT + 60.0);
+        t.until("the embedded login", |t| t.names().is_some());
+        assert_eq!(t.names(), Some(vec!["me".to_owned()]));
+        assert!(!t.b.title().contains(SECRET));
+        let place = t.b.password_offer().unwrap().1;
+        t.click(place.x + 10.0, place.y + ROW * 1.5);
+        t.until("the chosen login", |t| t.b.title() == format!("me|{SECRET}"));
+    });
+}
+
+#[test]
+fn a_frame_loses_the_offer_on_navigation_to_another_origin() {
+    both("frame-away", |t, at| {
+        let other = serve();
+        t.login(at, "me", SECRET);
+        assert!(t.b.answer_password(Answer::Save));
+        t.open(&format!("{at}/frame"));
+        t.click(20.0, HEIGHT + 60.0);
+        t.until("the offer", |t| t.names().is_some());
+        let place = t.b.password_offer().unwrap().1;
+        t.b.eval(&format!("document.querySelector('iframe').src='{other}/foreign'"));
+        t.until("the old offer to disappear", |t| t.names().is_none());
+        t.quiet();
+        t.click(20.0, HEIGHT + 60.0);
+        t.until("focus in the new frame", |t| t.b.title().starts_with("foreign|"));
+        t.quiet();
+        assert_eq!(t.names(), None);
+        t.click(place.x + 10.0, place.y + ROW * 1.5);
+        t.quiet();
+        assert_eq!(t.b.title(), "foreign|");
     });
 }
 
@@ -489,4 +535,74 @@ fn a_new_password_is_not_lost_with_its_page() {
         private.field(1);
         assert_eq!(private.names(), None);
     });
+}
+
+fn submit_address(t: &mut Bench, at: &str) {
+    t.open(&format!("{at}/address"));
+    for (line, value) in [(0, "Ada"), (1, "Oak Road"), (2, "Bonn")] {
+        t.field(line);
+        t.typed(value);
+    }
+    assert!(t.b.question_text().is_none());
+    t.key("enter");
+    t.until("submitted", |t| t.b.title() == "in" && t.b.complete());
+    t.quiet();
+}
+
+#[test]
+fn address_requires_save_and_fill_choices_and_can_be_edited_and_deleted() {
+    both("address", |t, at| {
+        for yes in [false, true] {
+            submit_address(t, at);
+            assert!(t.b.question_text().unwrap().contains("Oak Road"));
+            assert!(!t.dir.join("secret-addresses").exists());
+            let (en, de) = if yes { ("Yes", "Ja") } else { ("No", "Nein") };
+            let (x, y) = t.b.question_place(en).or_else(|| t.b.question_place(de)).unwrap();
+            t.click(x, y);
+            assert_eq!(t.dir.join("secret-addresses").exists(), yes);
+        }
+        t.open("about:addresses");
+        t.typed("X");
+        t.key("enter");
+        t.open(&format!("{at}/address"));
+        t.field(0);
+        assert_eq!(t.names(), Some(vec!["AdaX Oak Road Bonn".into()]));
+        t.key("down");
+        t.quiet();
+        assert_eq!(t.b.title(), "focusin|||");
+        t.key("enter");
+        t.until("address filled", |t| t.b.title() == "focusin|AdaX|Oak Road|Bonn");
+        t.open("about:addresses");
+        for _ in 0..2 {
+            t.click(520.0, HEIGHT + 60.0);
+            t.quiet();
+        }
+        t.open(&format!("{at}/address"));
+        t.field(0);
+        assert!(t.names().is_none());
+    });
+}
+
+#[test]
+fn address_capture_is_off_in_private_windows() {
+    let mut t = Bench::new("address-private", false, false);
+    let at = serve();
+    submit_address(&mut t, &at);
+    let (x, y) = t.b.question_place("Yes").or_else(|| t.b.question_place("Ja")).unwrap();
+    t.click(x, y);
+    let private = t.b.house().open(lean_window::Wish::fresh(true), SIZE, 1.0);
+    let _ordinary = std::mem::replace(&mut t.b, private);
+    assert!(t.b.is_private());
+    t.open(&format!("{at}/address"));
+    t.field(0);
+    assert!(t.names().is_none());
+    t.typed("Other");
+    t.field(1);
+    t.typed("New Road");
+    t.field(2);
+    t.typed("Bonn");
+    t.key("enter");
+    t.until("submitted", |t| t.b.title() == "in" && t.b.complete());
+    t.quiet();
+    assert!(t.b.question_text().is_none());
 }

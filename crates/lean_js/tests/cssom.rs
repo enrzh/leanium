@@ -70,6 +70,7 @@ fn rules_of_all_kinds() {
             ("[r[2].name, r[3].conditionText, r[4].containerName, r[4].containerQuery].join('|')", "x.y|(top: 0)|box|(width > 1px)"),
             ("[r[5].name, r[5].length, r[5].findRule('to,50%'), r[5].findRule('50%, to').keyText, r[5][0]].join('|')", "k|2||50%, 100%|"),
             ("r[5].appendRule('10% { left: 0 }'); r[5].deleteRule('from'); [...r[5].cssRules].map((k) => k.keyText).join('|')", "50%, 100%|10%"),
+            ("first = r[5].findRule('10%'); r[5].appendRule('10% { left: 1px }'); r[5].deleteRule('10%'); r[5].findRule('10%') === first", "true"),
             ("[r[7].name, r[7].syntax, r[7].inherits, r[7].initialValue, r[8].prefix, r[8].namespaceURI].join('|')", "--x|<length>|false|1px|svg|http://s"),
             // What has no interface here is not lost when others change.
             ("s.deleteRule(0); st.textContent.includes('@counter-style c { system: fixed; symbols: a }')", "true"),

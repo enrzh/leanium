@@ -1123,11 +1123,15 @@ impl PageSession<'_> {
                 let new_tab = match self.goal(&name) {
                     Goal::Window(id) => {
                         let to = self.navigation(url, post, None, true);
+                        self.address_sent(form);
                         return self.lead(id, to);
                     }
                     goal => goal == Goal::NewTab,
                 };
                 if new_tab || self.may_leave_for(&url, by.unwrap_or(form)) {
+                    if !new_tab || !self.security.policies().iter().any(|p| p.sandboxes("allow-popups")) {
+                        self.address_sent(form);
+                    }
                     self.navigate(url, post, new_tab, false, None, true);
                 }
             }
@@ -1214,6 +1218,7 @@ impl PageSession<'_> {
 
     pub(super) fn reset_form(&mut self, form: NodeId) {
         let mut nodes = self.engine.doc(|d| forms::controls(d, form));
+        self.reset_drafts(&nodes);
         self.services.borrow_mut().files.reset(&nodes);
         self.acquit(&nodes);
         nodes.extend(nodes.clone().into_iter().flat_map(|n| self.engine.doc(|d| forms::options(d, n))));
@@ -1342,6 +1347,7 @@ impl PageSession<'_> {
         if old != to {
             self.input.composing = None;
             self.input.hosted.leave();
+            self.input.logins.left_field();
             self.focus_left(old);
             self.rewind_field();
             self.move_in_form(old, to);
@@ -1803,6 +1809,7 @@ impl PageSession<'_> {
         } else {
             self.set_value(node, Some(&value));
         }
+        self.note_draft(node, if kind_of == TextKind::Password { "" } else { &value });
         self.login_typed(node, kind_of);
         self.tell_caret();
         (self.input.seeks_caret, self.input.follows_caret) = (true, true);

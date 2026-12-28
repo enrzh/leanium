@@ -10,7 +10,8 @@ impl Browser {
             return;
         }
         let german = self.home_store().german;
-        let rows = self.downloads.numbers().into_iter().zip(self.downloads.rows());
+        let (numbers, rows) = self.downloads.panel();
+        let rows = numbers.into_iter().zip(rows);
         let mut entries: Vec<Entry> = rows
             .flat_map(|(number, row)| {
                 let name = brief(&row.name);

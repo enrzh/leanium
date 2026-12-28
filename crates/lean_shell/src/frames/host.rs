@@ -249,6 +249,7 @@ impl FarPage {
         for news in self.mail.take_news() {
             out.push(match news {
                 News::Hover(cursor, link) => FarNews::Update(Update::Hover { cursor, link }),
+                News::Login(..) => continue,
                 News::Popup(popup) => FarNews::Update(Update::Popup(popup)),
                 News::Menu(menu) => FarNews::Update(Update::Menu(menu)),
                 News::Clipboard(text) => FarNews::Update(Update::Clipboard(text)),

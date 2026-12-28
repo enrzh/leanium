@@ -80,6 +80,7 @@ pub(super) struct Question {
 struct Offer {
     page: PageId,
     field: u32,
+    address: bool,
     origin: String,
     /// Their numbers in the store, and their names.
     rows: Vec<(u64, String)>,
@@ -105,6 +106,10 @@ pub(super) struct Made {
 /// The entry of the list that stands for a new password; the store never gives this number.
 const NEW: u64 = 0;
 const NEW_NAME: &str = "Use a new strong password";
+
+fn login_heading(german: bool) -> &'static str {
+    if german { "Passwörter für " } else { "Passwords for " }
+}
 
 impl Offer {
     /// How many are in sight.
@@ -283,7 +288,7 @@ impl Browser {
     /// When the next question has waited long enough, or a password is to leave the clipboard.
     pub(super) fn passwords_at(&self) -> Option<Instant> {
         let questions = self.tabs.iter().filter_map(|t| t.question.as_ref()).map(|q| q.until);
-        questions.chain(self.passwords.copied.as_ref().map(|c| c.1 + COPIED)).chain(self.vault_at()).min()
+        questions.chain(self.tabs.iter().flat_map(|t| t.addresses.iter().map(|q| q.until))).chain(self.passwords.copied.as_ref().map(|c| c.1 + COPIED)).chain(self.vault_at()).min()
     }
 
     /// Brings the question and the list up to date with the pages.
@@ -301,12 +306,16 @@ impl Browser {
                 t.question = Some(Question { origin: m.origin, name: String::new(), password: m.password, update: false, replaces: None, until, since: None });
                 gone = true;
             }
+            let count = t.addresses.len();
+            t.addresses.retain(|q| now < q.until && is_on_site(at, &q.origin));
+            gone |= count != t.addresses.len();
             gone |= t.question.take_if(|q| now >= q.until || !is_on_site(at, &q.origin)).is_some();
         }
         self.toolbar_dirty |= gone;
         self.tend_offer(now);
         self.tend_copy(now);
         self.tend_vault(now);
+        self.tend_addresses();
         self.tend_files();
     }
 
@@ -327,7 +336,7 @@ impl Browser {
     /// The field in front that could get a login: its page, number, origin and place in the
     /// window, and whether the user has led the keyboard there. The origin is what the browser
     /// knows, see `page/remote.rs`.
-    fn login_place(&self) -> Option<(PageId, u32, &str, Rect, bool)> {
+    fn login_place(&self) -> Option<(PageId, u32, &str, Rect, bool, bool)> {
         let free = self.in_front
             && self.fullscreen().is_none()
             && self.asked().is_none()
@@ -336,11 +345,23 @@ impl Browser {
             && !self.is_covered()
             && !self.listing;
         let s = self.shown().filter(|s| free && s.used && s.live.popup.is_none())?;
-        let f = s.live.new_password.as_ref().map(|n| &n.field).or(s.live.login.as_ref())?;
-        let r = self.on_screen(f.rect, f.fixed);
+        let login = s.live.new_password.as_ref().map(|n| &n.field).or(s.live.login.as_ref());
+        let f = login.or(s.live.address_field.as_ref().filter(|_| !self.is_private()))?;
+        let mut r = self.on_screen(f.rect, f.fixed);
+        if s.live.login.is_some() && s.live.new_password.is_none() {
+            // A choice must show the entire origin, including scheme and port.
+            let heading = login_heading(self.home_store().german);
+            let width = self.toolbar.width_of(heading) + self.toolbar.width_of(&f.origin) + 20.0;
+            if width > WIDTH.1.min(self.size.0 as f32 / self.scale) {
+                return None;
+            }
+            if r.width >= LEAST.0 && r.x + r.width > 0.0 {
+                r.width = r.width.max(width);
+            }
+        }
         let (w, h) = (self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale);
         let seen = r.width >= LEAST.0 && r.height >= LEAST.1 && r.x < w && r.x + r.width > 0.0 && r.y < h && r.y + r.height > self.top();
-        (seen && self.passwords.done != Some((s.page.id, f.number))).then_some((s.page.id, f.number, f.origin.as_str(), r, f.led))
+        (seen && self.passwords.done != Some((s.page.id, f.number))).then_some((s.page.id, f.number, f.origin.as_str(), r, f.led, login.is_none()))
     }
 
     /// Where a list is for a field: below it, or above, but never over the bars.
@@ -353,16 +374,16 @@ impl Browser {
     }
 
     fn tend_offer(&mut self, now: Instant) {
-        let Some((page, field, origin, at, led)) = self.login_place().map(|(p, f, o, r, l)| (p, f, o.to_owned(), r, l)) else {
+        let Some((page, field, origin, at, led, address)) = self.login_place().map(|(p, f, o, r, l, a)| (p, f, o.to_owned(), r, l, a)) else {
             return self.close_offer();
         };
-        let is_it = |o: &Offer| o.page == page && o.field == field && o.origin == origin;
+        let is_it = |o: &Offer| o.page == page && o.field == field && o.origin == origin && o.address == address;
         if !self.passwords.offer.as_ref().is_some_and(is_it) {
             self.close_offer();
             if !allowed(&origin) {
                 return;
             }
-            let rows = self.offered(&origin);
+            let rows = if address { self.home_store().addresses.rows(self.home_profile()) } else { self.offered(&origin) };
             if rows.is_empty() {
                 // Not to try again each time to make one that this field does not take.
                 if self.shown().is_some_and(|s| s.live.new_password.is_some()) {
@@ -371,7 +392,7 @@ impl Browser {
                 return;
             }
             let place = self.offer_rect(at, rows.len().min(ROWS));
-            self.passwords.offer = Some(Offer { page, field, origin, rows, marked: None, top: 0, place, since: now, led });
+            self.passwords.offer = Some(Offer { page, field, origin, address, rows, marked: None, top: 0, place, since: now, led });
             self.dirty = true;
             return;
         }
@@ -495,10 +516,16 @@ impl Browser {
     /// The user has chosen a login: the one moment at which a page gets a password. All is
     /// checked once more with what the browser knows of the page now.
     fn release_login(&mut self, row: usize) -> bool {
-        let same = self.login_place().zip(self.passwords.offer.as_ref()).is_some_and(|(at, o)| at.0 == o.page && at.1 == o.field && at.2 == o.origin);
-        let chosen = self.passwords.offer.as_ref().filter(|_| same).and_then(|o| Some((o.rows.get(row)?.0, o.field, o.origin.clone())));
+        let same = self.login_place().zip(self.passwords.offer.as_ref()).is_some_and(|(at, o)| at.0 == o.page && at.1 == o.field && at.2 == o.origin && at.5 == o.address);
+        let chosen = self.passwords.offer.as_ref().filter(|_| same).and_then(|o| Some((o.rows.get(row)?.0, o.field, o.origin.clone(), o.address)));
         self.end_offer();
-        let Some((id, field, origin)) = chosen.filter(|c| allowed(&c.2)) else { return false };
+        let Some((id, field, origin, address)) = chosen.filter(|c| allowed(&c.2)) else { return false };
+        if address {
+            let Some(a) = self.home_store().addresses.get(self.home_profile(), id) else { return false };
+            let Some(s) = self.shown() else { return false };
+            s.page.send(Command::FillAddress(field, Box::new(a)));
+            return true;
+        }
         if id == NEW {
             return self.release_new(field, origin);
         }
@@ -515,7 +542,11 @@ impl Browser {
     /// The list, to be drawn above the page.
     pub(super) fn offer_picture(&self) -> Option<Above> {
         let o = self.passwords.offer.as_ref()?;
-        let head = if o.rows.iter().all(|r| r.0 == NEW) { "New password for " } else { "Passwords for " };
+        let head = if o.address {
+            if self.home_store().german { "Adresse für " } else { "Address for " }
+        } else if o.rows.iter().all(|r| r.0 == NEW) {
+            if self.home_store().german { "Neues Passwort für " } else { "New password for " }
+        } else { login_heading(self.home_store().german) };
         let room = o.place.width - 14.0 - self.toolbar.width_of(head);
         let mut rows = vec![(format!("{head}{}", self.toolbar.end_of(&o.origin, room)), false)];
         rows.extend(o.rows.iter().skip(o.top).take(ROWS).map(|r| {
@@ -635,6 +666,12 @@ mod tests {
     use super::*;
     use crate::clipboard::Pasteboard;
     use crate::Options;
+
+    #[test]
+    fn login_heading_in_both_languages() {
+        assert_eq!(login_heading(true), "Passwörter für ");
+        assert_eq!(login_heading(false), "Passwords for ");
+    }
 
     #[test]
     fn a_question_stays_on_its_site() {

@@ -372,7 +372,7 @@ impl Message for Down {
     }
 
     fn is_secret(&self) -> bool {
-        matches!(self, Down::Act(Act::Fill { .. } | Act::FillNew { .. }))
+        matches!(self, Down::Act(Act::FillAddress(..) | Act::Fill { .. } | Act::FillNew { .. }))
     }
 
     fn write(&self, to: &mut Writer) {
@@ -678,7 +678,7 @@ impl Message for Up {
     }
 
     fn is_secret(&self) -> bool {
-        matches!(self, Up::Tell(Tell::Login { .. }))
+        matches!(self, Up::Tell(Tell::Address(_) | Tell::Login { .. }))
     }
 
     fn write(&self, to: &mut Writer) {

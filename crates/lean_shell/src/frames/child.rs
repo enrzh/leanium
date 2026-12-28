@@ -783,6 +783,11 @@ impl Page {
     fn obey(&mut self, order: Order, state: &mut State, now: Instant) {
         self.weighed = false;
         match order {
+            Order::Login(document, command) => {
+                if document == self.number && self.focused && state.going.is_none() && !self.mail.is_led() {
+                    self.session.command(command, now);
+                }
+            }
             Order::Command(command) => {
                 self.focused |= matches!(command, Command::Mouse { kind: MouseKind::Down(_), .. } | Command::Key { down: true, .. } | Command::Paste { .. });
                 self.session.hold_keyboard(self.focused);
@@ -909,6 +914,16 @@ impl Page {
                         self.ask(to, state.inline.clone(), now.maker.clone(), Step::Same);
                     }
                     Update::Hover { cursor, link } => self.mail.news(News::Hover(cursor, link)),
+                    Update::LoginField(field) => {
+                        let (dx, dy) = self.session.scroll();
+                        self.mail.news(News::Login(self.number, field.map(|mut f| {
+                            if !f.fixed {
+                                f.rect.x -= dx;
+                                f.rect.y -= dy;
+                            }
+                            f
+                        })));
+                    }
                     Update::Popup(popup) => {
                         let (dx, dy) = self.session.scroll();
                         self.mail.news(News::Popup(popup.map(|mut p| {

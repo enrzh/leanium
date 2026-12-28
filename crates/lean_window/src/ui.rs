@@ -56,6 +56,8 @@ const ESCAPE: &str = "fills the screen. Press Esc to leave.";
 pub enum Zone {
     /// The sign of sound of a tab: silences it, or no more.
     Sound(usize),
+    /// The group heading at its first tab.
+    Group(usize),
     /// A tab.
     Tab(usize),
     /// The cross on a tab.
@@ -161,12 +163,38 @@ impl Icon {
     }
 }
 
+/// Extra information for each visible slot of the tab strip.
+#[derive(Clone, Copy, Default)]
+pub struct Decoration {
+    /// This slot folds a group.
+    pub header: bool,
+    /// Group colour, if any.
+    pub color: Option<u8>,
+    /// Part of the selection.
+    pub selected: bool,
+}
+
+/// Menu names and colours of tab groups.
+pub(crate) const GROUP_COLORS: &[(&str, &str, [u8; 3])] = &[
+    ("Grey", "Grau", [95, 99, 104]),
+    ("Blue", "Blau", [25, 99, 195]),
+    ("Red", "Rot", [191, 44, 35]),
+    ("Yellow", "Gelb", [166, 112, 0]),
+    ("Green", "Grün", [21, 117, 55]),
+    ("Pink", "Rosa", [187, 39, 114]),
+    ("Purple", "Lila", [127, 54, 194]),
+    ("Cyan", "Türkis", [0, 115, 135]),
+    ("Orange", "Orange", [184, 75, 0]),
+];
+
 /// What the toolbar shows.
 pub struct State<'a> {
     /// Where the tabs begin and end.
     pub ends: Ends,
     /// Tab titles.
     pub tabs: &'a [String],
+    /// Selection and grouping in the same order.
+    pub decorations: &'a [Decoration],
     /// How many of them are pinned; those come first.
     pub pinned: usize,
     /// Whether each is heard.
@@ -214,6 +242,8 @@ pub struct State<'a> {
 pub enum Asks {
     /// Whether to save a password.
     Password(AskState),
+    /// Save this submitted address, in the language of the window.
+    Address(String, bool),
     /// Whether a page may do something.
     Permission(WishState),
 }
@@ -254,6 +284,14 @@ pub struct WishState {
     pub wants: String,
     /// The same where there is little room.
     pub short: String,
+}
+
+pub(crate) fn address_labels(german: bool) -> (&'static str, &'static str) {
+    if german { ("Ja", "Nein") } else { ("Yes", "No") }
+}
+
+pub(crate) fn address_room(width: f32) -> f32 {
+    (wish_answers(width)[0].2 - question_x(width) - 18.0).max(0.0)
 }
 
 /// The answers to that, from where to where they are.
@@ -493,7 +531,7 @@ pub fn place_of(zone: Zone, width: f32, ends: Ends, row: impl Into<TabRow>, down
     let tab = |i| ends.tab(width, row, i);
     let button = |i: f32| Rect::new(8.0 + i * BUTTON + 1.0, TABS + 5.0, 30.0, 30.0);
     match zone {
-        Zone::Tab(i) => Rect::new(tab(i).0, 5.0, tab(i).1, TABS - 5.0),
+        Zone::Tab(i) | Zone::Group(i) => Rect::new(tab(i).0, 5.0, tab(i).1, TABS - 5.0),
         Zone::Sound(i) => {
             let (x, w) = tab(i);
             Rect::new(x + w - 42.0, 11.0, if w >= SIGNED { 18.0 } else { 0.0 }, 18.0)
@@ -756,10 +794,39 @@ impl Toolbar {
                 bottom_right: (0.0, 0.0),
                 ..CornerRadii::uniform(8.0f32.min(tw / 2.0))
             };
+            let decoration = s.decorations.get(i).copied().unwrap_or_default();
+            let color = decoration.color.map(|n| {
+                let [r, g, b] = GROUP_COLORS[usize::from(n) % GROUP_COLORS.len()].2;
+                Color::rgb(r, g, b)
+            });
+            if decoration.header {
+                let badge = Rect::new(r.x + 3.0, r.y + 2.0, (tw - 6.0).max(0.0), r.height - 4.0);
+                l.fill_rounded_rect(badge, CornerRadii::uniform(7.0), color.unwrap_or(c.accent));
+                l.push_clip_rect(badge);
+                self.text(
+                    &mut l,
+                    title,
+                    12.0,
+                    r.x + 8.0,
+                    r.y + r.height / 2.0,
+                    Color::WHITE,
+                );
+                l.pop_clip();
+                continue;
+            }
             if i == s.active {
                 l.fill_rounded_rect(r, radii, c.surface);
-            } else if over {
+            } else if over || decoration.selected {
                 l.fill_rounded_rect(r, radii, hover);
+            }
+            if decoration.selected {
+                l.fill_rect(
+                    Rect::new(from + 4.0, 3.0, (tw - 8.0).max(0.0), 3.0),
+                    c.accent,
+                );
+            }
+            if let Some(color) = color {
+                l.fill_rect(Rect::new(from, TABS - 3.0, tw, 3.0), color);
             }
             let ink = if i == s.active { c.ink } else { ink };
             let close = tw >= 60.0;
@@ -869,6 +936,18 @@ impl Toolbar {
             let rest = Rect::new(from, field.y, field.right() - from, field.height);
             match asks {
                 Asks::Password(asks) => self.question(&mut l, asks, rest),
+                Asks::Address(text, german) => {
+                    let width = rest.right() + 8.0;
+                    let room = address_room(width);
+                    let labels = address_labels(*german);
+                    self.text(&mut l, &self.start_of(text, room), TEXT, rest.x + 8.0, rest.y + 15.0, self.colors.ink);
+                    for (yes, _, from, to) in wish_answers(width) {
+                        if yes && room < 100.0 { continue; }
+                        let r = Rect::new(from, rest.y + 4.0, to - from, 22.0);
+                        l.fill_rounded_rect(r, CornerRadii::uniform(11.0), self.colors.field);
+                        self.centered(&mut l, if yes { labels.0 } else { labels.1 }, 12.0, r, self.colors.ink);
+                    }
+                }
                 Asks::Permission(wish) => self.wish(&mut l, wish, rest),
             }
             l.fill_rect(Rect::new(0.0, high - 1.0, w, 1.0), c.strip);
@@ -1416,6 +1495,7 @@ mod tests {
         let state = State {
             ends: Ends::default(),
             tabs: &["One".into(), "Two".into()],
+            decorations: &[],
             icons: &[None, None],
             active: 1,
             back: true,

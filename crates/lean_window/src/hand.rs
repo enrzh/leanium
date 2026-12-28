@@ -95,6 +95,7 @@ pub fn act(command: &Command) -> Option<Act> {
         Command::Travel { url, state } => Act::Travel { url: url.clone(), state: *state },
         Command::Fragment(fragment) => Act::Fragment(fragment.clone()),
         Command::Permission { number, answer } => Act::Permission { number: *number, answer: answer.clone() },
+        Command::FillAddress(field, address) => Act::FillAddress(*field, address.clone()),
         Command::Fill { field, name, password } if name.len() <= MAX_NAME && password.expose().len() <= MAX_PASSWORD => {
             Act::Fill { field: *field, name: name.clone(), password: password.clone() }
         }
@@ -160,6 +161,7 @@ pub fn command(act: Act) -> Command {
         Act::Leave => Command::Leave,
         Act::Travel { url, state } => Command::Travel { url, state },
         Act::Fragment(fragment) => Command::Fragment(fragment),
+        Act::FillAddress(field, address) => Command::FillAddress(field, address),
         Act::Fill { field, name, password } => Command::Fill { field, name, password },
         Act::FillNew { field, password } => Command::FillNew { field, password },
         Act::Permission { number, answer } => Command::Permission { number, answer },
@@ -279,6 +281,8 @@ pub fn tell(update: Update) -> Option<Tell> {
             Tell::Permission { number: wish.number, what, title, body }
         }
         // Whose they are the browser knows itself.
+        Update::Address(_, address) => Tell::Address(address),
+        Update::AddressField(field) => Tell::AddressField(field.map(|f| field_out(&f))),
         Update::Login(l) if l.name.len() <= MAX_NAME && l.password.expose().len() <= MAX_PASSWORD => {
             Tell::Login { name: l.name, password: l.password }
         }

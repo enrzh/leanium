@@ -46,6 +46,8 @@ pub(super) struct State {
     found: Vec<Row>,
     queries: queries::Queries,
     raise: bool,
+    pub(super) pasted: bool,
+    pub(super) slots: Option<(usize, usize, ui::TabRow, usize)>,
     strip: Option<(usize, ui::TabRow, f32, f32, f32)>,
     /// The one that the keys or the pointer have marked.
     at: Option<usize>,
@@ -294,6 +296,12 @@ impl Browser {
             }
             return true;
         }
+        if pairs.iter().any(|p| p.0 == "addresses" && p.1 == "open") {
+            if !self.is_private() {
+                self.load(index, Navigation::to(crate::settings::ADDRESSES), Kind::New, now);
+            }
+            return true;
+        }
         if pairs.iter().any(|p| p.0 == "passwords" && p.1 == "open") {
             self.load(index, Navigation::to(PASSWORDS), Kind::New, now);
             return true;
@@ -371,11 +379,13 @@ impl Browser {
 
     /// The user has changed the text of the address bar.
     pub(super) fn suggest(&mut self) {
-        self.fill_suggestions(true);
+        self.user.pasted &= !self.edit.text().is_empty();
+        self.fill_suggestions(!self.user.pasted);
     }
 
     /// A paste may be an unrecognizable secret.
     pub(super) fn suggest_local(&mut self) {
+        self.user.pasted = !self.edit.text().is_empty();
         self.fill_suggestions(false);
     }
 
@@ -667,6 +677,13 @@ fn only_explicit_consent_arms_the_timer_and_never_in_private() {
     assert!(b.user.query_at().is_some());
     b.suggest_local();
     assert!(b.user.query_at().is_none());
+    b.edit_key(&Key::Text("e".into()), Mods::default(), Instant::now());
+    assert!(b.user.query_at().is_none());
+    b.edit_key(&Key::Backspace, Mods::default(), Instant::now());
+    assert!(b.user.query_at().is_none());
+    b.edit.select_all();
+    b.edit_key(&Key::Text("wind".into()), Mods::default(), Instant::now());
+    assert!(b.user.query_at().is_some());
     let original = b.search_url();
     assert!(b.set("search", "https://www.google.com/search?q=%s"));
     b.suggest();

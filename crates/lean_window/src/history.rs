@@ -22,24 +22,29 @@ pub struct Entry {
     /// The page that led here. Going back does not turn the visit into one
     /// that the user asked for.
     pub initiator: Option<Initiator>,
+    /// POST responses must not be reconstructed as ordinary visits.
+    pub posted: bool,
+    /// Bounded text entered in this document, for encrypted session recovery.
+    pub drafts: std::sync::Arc<[u8]>,
 }
 
 /// A list of entries and the current position in it.
 #[derive(Clone, Debug, Default)]
 pub struct History {
-    entries: Vec<Entry>,
+    // When each entry was added, for the shared recovery cutoff.
+    entries: Vec<(Entry, std::time::Instant)>,
     at: usize,
 }
 
 impl History {
     /// The current entry; `None` before the first page.
     pub fn current(&self) -> Option<&Entry> {
-        self.entries.get(self.at)
+        self.get(self.at)
     }
 
     /// The current entry, for updating title and scroll offset.
     pub fn current_mut(&mut self) -> Option<&mut Entry> {
-        self.entries.get_mut(self.at)
+        self.entries.get_mut(self.at).map(|(entry, _)| entry)
     }
 
     /// Position of the current entry.
@@ -49,7 +54,29 @@ impl History {
 
     /// The entry at a position.
     pub fn get(&self, index: usize) -> Option<&Entry> {
-        self.entries.get(index)
+        self.entries.get(index).map(|(entry, _)| entry)
+    }
+
+    pub(crate) fn recoverable(
+        &self,
+        index: usize,
+        cleared: Option<std::time::Instant>,
+    ) -> Option<&Entry> {
+        let (entry, added) = self.entries.get(index)?;
+        cleared.is_none_or(|t| *added > t).then_some(entry)
+    }
+
+    /// Only a new entry for the same document and URL can reuse its draft.
+    pub(crate) fn same_draft(
+        &self,
+        document: u64,
+        url: &str,
+        cleared: Option<std::time::Instant>,
+    ) -> std::sync::Arc<[u8]> {
+        self.recoverable(self.at, cleared)
+            .filter(|e| e.document == document && e.url == url)
+            .map(|e| e.drafts.clone())
+            .unwrap_or_default()
     }
 
     /// Number of entries.
@@ -67,7 +94,7 @@ impl History {
         if !self.entries.is_empty() {
             self.entries.truncate(self.at + 1);
         }
-        self.entries.push(entry);
+        self.entries.push((entry, std::time::Instant::now()));
         if self.entries.len() > MAX_ENTRIES {
             self.entries.remove(0);
         }
@@ -79,7 +106,7 @@ impl History {
         if index < self.entries.len() {
             self.at = index;
         }
-        self.entries.get(index)
+        self.get(index)
     }
 
     /// Whether there is an entry `delta` steps from `from`.
@@ -101,7 +128,21 @@ mod tests {
             document: 0,
             state: 0,
             initiator: None,
+            posted: false,
+            drafts: Default::default(),
         }
+    }
+
+    #[test]
+    fn replacing_state_keeps_only_the_matching_draft() {
+        let mut h = History::default();
+        let mut e = entry("https://example.test/a");
+        e.document = 7;
+        e.drafts = b"hello".as_slice().into();
+        h.push(e);
+        assert_eq!(&*h.same_draft(7, "https://example.test/a", None), b"hello");
+        assert!(h.same_draft(7, "https://example.test/b", None).is_empty());
+        assert!(h.same_draft(8, "https://example.test/a", None).is_empty());
     }
 
     #[test]

@@ -219,6 +219,7 @@ impl Birth {
             }
             while let Some(order) = mail.next() {
                 match order {
+                    Order::Login(..) => {}
                     Order::Go(target) => state.lead(*target),
                     Order::Size(size) => {
                         state.size = Some(size);
