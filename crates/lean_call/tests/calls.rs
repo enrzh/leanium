@@ -378,6 +378,36 @@ fn a_server_passes_on_by_tcp_where_nothing_else_works() {
 }
 
 #[test]
+fn vp8_only_offer_can_be_received_but_not_sent() {
+    let (mut a, mut b) = (side(true), side(true));
+    let line = Line {
+        mid: String::new(),
+        kind: Kind::Video,
+        sends: true,
+        receives: true,
+        stream: "s".into(),
+        track: "t".into(),
+        layers: vec![],
+        codecs: vec![Codec::Vp8],
+    };
+    a.call.send(Order::Offer {
+        restart: false,
+        data: false,
+        lines: vec![line],
+    });
+    b.call.send(Order::Remote {
+        is_offer: true,
+        text: a.text(),
+    });
+    let video = b.until("video", |n| match n {
+        News::Told(all) => all.iter().find(|t| t.kind == "video").cloned(),
+        News::Failed(why) => panic!("{why}"),
+        _ => None,
+    });
+    assert!(video.sends && !video.receives);
+}
+
+#[test]
 fn each_peer_can_order_the_video_payloads() {
     let (mut a, mut b) = (side(true), side(true));
     let video = |mid, codecs| Line {

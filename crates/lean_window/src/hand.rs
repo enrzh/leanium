@@ -107,7 +107,7 @@ pub fn act(command: &Command) -> Option<Act> {
         Command::Spell(on) => Act::Spell(*on),
         Command::Paste { key, mods, text, html, files } => {
             let (key, mods, text) = (key_out(key), bits(*mods), text.clone());
-            if text.len().saturating_add(html.len()) <= MAX_PASTE {
+            if text.len() <= MAX_PASTE && html.len() <= MAX_PASTE {
                 Act::Paste { key, mods, text, html: html.clone(), files: files.clone() }
             } else {
                 Act::Key { key, mods, down: true, paste: Some(text) }

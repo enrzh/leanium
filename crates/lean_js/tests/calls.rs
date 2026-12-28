@@ -381,6 +381,39 @@ fn candidates_use_kept_methods_and_private_parts() {
 }
 
 #[test]
+fn sending_video_only_offers_the_encoder() {
+    let (mut js, net) = open();
+    run(
+        &mut js,
+        "var p=new RTCPeerConnection(); p.addTransceiver('video'); p.createOffer().catch(sorry)",
+    );
+    rest(&mut js);
+    let said = net.said.lock().unwrap();
+    assert_eq!(
+        said.iter().find(|w| w.what == 4).unwrap().numbers,
+        [0, 0, 1, 1, 1, 1, 0, 1, 2]
+    );
+}
+
+#[test]
+fn receiving_without_preferences_preserves_transport_order() {
+    for reset in ["", "v.setCodecPreferences(RTCRtpReceiver.getCapabilities('video').codecs); v.setCodecPreferences([]);"] {
+        let (mut js, net) = open();
+        run(&mut js, "var p=new RTCPeerConnection(), v=p.addTransceiver('video',{direction:'recvonly'})");
+        if !reset.is_empty() {
+            run(&mut js, reset);
+        }
+        run(&mut js, "p.createOffer().catch(sorry)");
+        rest(&mut js);
+        let said = net.said.lock().unwrap();
+        assert_eq!(
+            said.iter().find(|w| w.what == 4).unwrap().numbers,
+            [0, 0, 1, 1, 0, 1, 0, 0]
+        );
+    }
+}
+
+#[test]
 fn video_preferences_are_copied_and_validated() {
     let (mut js, net) = open();
     run(&mut js, "var p = new RTCPeerConnection(), v = p.addTransceiver('video', {direction:'recvonly'}), codecs = RTCRtpReceiver.getCapabilities('video').codecs.reverse(); v.setCodecPreferences(codecs); codecs.reverse()");

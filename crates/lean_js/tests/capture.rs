@@ -71,9 +71,9 @@ impl TrackHost for Way {
             "record {} {} {}",
             options.audio, options.video, options.slice
         ));
-        ear(E::Start);
+        let _ = ear(E::Start);
         Some(Box::new(move |command| {
-            ear(match command {
+            let _ = ear(match command {
                 C::Pause => E::Pause,
                 C::Resume => E::Resume,
                 C::Flush => E::Data(0., vec![1, 2]),
@@ -131,6 +131,12 @@ impl JsHost for Host {
     fn now(&mut self) -> f64 {
         0.0
     }
+    fn image_size(&mut self, _: lean_dom::NodeId) -> Option<(u32, u32)> {
+        Some((20, 10))
+    }
+    fn image_is_readable(&mut self, _: lean_dom::NodeId) -> bool {
+        false
+    }
     fn draws_canvas(&mut self) -> bool {
         true
     }
@@ -153,9 +159,19 @@ impl JsHost for Host {
 }
 
 fn open() -> (JsRuntime, Arc<Room>) {
+    configured(JsConfig::default())
+}
+
+fn configured(config: JsConfig) -> (JsRuntime, Arc<Room>) {
     let room = Arc::<Room>::default();
     let doc = lean_dom::parse_html(b"<p>", None);
-    let mut js = JsRuntime::new(JsConfig::default(), Box::new(Host(room.clone())), doc, "https://example.com/").unwrap();
+    let mut js = JsRuntime::new(
+        config,
+        Box::new(Host(room.clone())),
+        doc,
+        "https://example.com/",
+    )
+    .unwrap();
     run(&mut js, "var got = [], note = (v) => { got.push(v) }, sorry = (e) => { got.push(e.name) }, take = () => { const all = got.join(); got = []; return all }, md = navigator.mediaDevices;");
     (js, room)
 }
@@ -363,12 +379,40 @@ fn recorder_events_and_combined_tracks() {
 }
 
 #[test]
+fn unchanged_canvas_is_read_once_per_stream() {
+    let (mut js, room) = open();
+    run(&mut js, "var c=document.createElement('canvas'), x=c.getContext('2d'), t=c.captureStream(0).getTracks()[0]; t.requestFrame(); t.requestFrame(); x.fillRect(0,0,1,1); t.requestFrame()");
+    assert_eq!(room.said(), "frame 300x150 frame 300x150");
+}
+
+#[test]
+fn taint_mutes_until_reset() {
+    let (mut js, room) = open();
+    check(&mut js, &[
+        ("var c=document.createElement('canvas'), x=c.getContext('2d'), t=c.captureStream(0).getTracks()[0], u=t.clone(); x.drawImage(document.createElement('img'),0,0); t.requestFrame(); t.muted && u.muted && u.readyState", "live"),
+        ("c.width=64; t.requestFrame(); t.muted || u.muted", "false"),
+    ]);
+    assert_eq!(room.said(), "copy 1 2 frame 64x150");
+}
+
+#[test]
+fn failed_capture_timer_releases_track() {
+    let mut config = JsConfig::default();
+    config.limits.timers = 1;
+    let (mut js, room) = configured(config);
+    run(&mut js, "setInterval(()=>{},100000); try { document.createElement('canvas').captureStream() } catch (_) {}");
+    assert_eq!(room.said(), "stop 1");
+}
+
+#[test]
 fn recorder_canvas_and_audio_destination_need_no_device() {
     let (mut js, room) = open();
     check(&mut js, &[
         ("var c=document.createElement('canvas'); c.width=64; c.height=40; c.getContext('2d').fillRect(1,1,2,2); var s=c.captureStream(0), t=s.getVideoTracks()[0]; t instanceof CanvasCaptureMediaStreamTrack && t.canvas===c", "true"),
         ("t.requestFrame(); t.stop(); s.active", "false"),
         ("var ac=new AudioContext(), d=ac.createMediaStreamDestination(); d instanceof MediaStreamAudioDestinationNode && d.numberOfOutputs===0 && d.stream.getAudioTracks()[0].kind", "audio"),
+        ("var a=d.stream.getAudioTracks()[0]; a.getSettings().channelCount", "2"),
+        ("d.channelCount=1; a.getSettings().channelCount", "1"),
         ("d.stream.getTracks()[0].stop(); ac.close(); d.stream.active", "false"),
     ]);
     assert_eq!(room.said(), "frame 64x40 stop 1 stop 2");

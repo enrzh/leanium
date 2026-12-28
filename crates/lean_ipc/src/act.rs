@@ -112,7 +112,7 @@ pub enum Act {
     Spell(bool),
     /// The user has chosen this for the word at the caret.
     Respell(String),
-    /// The paste key with text and markup up to [`MAX_PASTE`], and files up to
+    /// The paste key with text and markup each up to [`MAX_PASTE`], and files up to
     /// [`MAX_RICH`] including text, markup and names.
     Paste {
         key: Key,
@@ -154,7 +154,7 @@ pub enum Tell {
     WheelDefault,
     /// The clipboard is to get this.
     Clipboard(String),
-    /// The same with the markup for it. Both together are at most [`MAX_PASTE`] long.
+    /// The same with the markup for it. Each is at most [`MAX_PASTE`] long.
     Copied { text: String, html: String },
     /// The answer to [`Act::Eval`].
     Evaluated(Result<String, String>),
@@ -394,7 +394,7 @@ impl Act {
                 let text = cut(text, MAX_PASTE);
                 to.text(text);
                 // A part of it would be something else.
-                let html = if html.len() <= MAX_PASTE - text.len() {
+                let html = if html.len() <= MAX_PASTE {
                     html.as_str()
                 } else {
                     ""
@@ -487,7 +487,7 @@ impl Act {
             44 => {
                 let key = Key { code: from.u8()?, f: from.u8()?, text: text(from, MAX_TITLE)? };
                 let (mods, words) = (from.u8()?, text(from, MAX_PASTE)?);
-                let html = text(from, MAX_PASTE - words.len())?;
+                let html = text(from, MAX_PASTE)?;
                 let count = usize::from(from.u8()?);
                 if count > MAX_PASTED_FILES {
                     return Err(Fault::Value("clipboard files"));
@@ -564,7 +564,11 @@ impl Tell {
                 to.u8(44);
                 let text = cut(text, MAX_PASTE);
                 to.text(text);
-                to.text(if text.len() + html.len() <= MAX_PASTE { html.as_str() } else { "" });
+                to.text(if html.len() <= MAX_PASTE {
+                    html.as_str()
+                } else {
+                    ""
+                });
             }
             Tell::Evaluated(result) => {
                 to.u8(7);
@@ -702,7 +706,7 @@ impl Tell {
             6 => Tell::Clipboard(text(from, MAX_PASTE)?),
             44 => {
                 let copied = text(from, MAX_PASTE)?;
-                let html = text(from, MAX_PASTE - copied.len())?;
+                let html = text(from, MAX_PASTE)?;
                 Tell::Copied { text: copied, html }
             }
             7 => {

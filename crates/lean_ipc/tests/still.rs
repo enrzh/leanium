@@ -527,7 +527,7 @@ fn what_is_read_aloud_and_checked_arrives() {
     there_and_back(Down::Act(image));
     there_and_back(Down::Act(paste("a".into(), "<b>a</b>".into())));
     // Both are as long as one may be.
-    there_and_back(Down::Act(paste("a".repeat(MAX_PASTE - 1), "b".into())));
+    there_and_back(Down::Act(paste("a".repeat(MAX_PASTE), "b".repeat(MAX_PASTE))));
     let text = Node { id: 2, role: Role::Text, name: "Hello".into(), ..Node::default() };
     let nodes = vec![Node { id: 1, role: Role::Page, ..Node::default() }, text];
     there_and_back(Up::Access(Tree { nodes, focus: Some(2), cut: false }));

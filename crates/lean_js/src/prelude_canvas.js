@@ -1251,11 +1251,11 @@
         return false;
       },
       getContext: (canvas, type, options) => contextOf(canvas, type, options, CanvasRenderingContext2D),
-      capture(canvas, track) {
+      capture(canvas, track, last = 0) {
         flush();
         const c = contexts.get(canvas);
         c?.present?.();
-        if (c) lent.canvasFrame(c.id, track);
+        if (c) return lent.canvasFrame(c.id, track, last);
       },
       toDataURL(canvas, type, quality) {
         const file = encoded(canvas, type, quality);

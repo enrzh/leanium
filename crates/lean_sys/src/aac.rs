@@ -392,6 +392,10 @@ mod none {
         pub fn open() -> Option<OpusEncoder> {
             None
         }
+        /// No stereo encoder either.
+        pub fn stereo(_webm: bool) -> Option<Self> {
+            None
+        }
         /// No AAC encoder either.
         pub fn aac() -> Option<Self> {
             None
@@ -725,9 +729,10 @@ mod mac {
         }
     }
 
-    /// Makes mono 48 kHz packets of Opus, or AAC-LC for MP4 recordings.
+    /// Makes 48 kHz packets of Opus, or AAC-LC for MP4 recordings.
     pub struct OpusEncoder {
         frames: usize,
+        channels: u32,
         api: &'static Api,
         converter: Handle,
         /// Of the last two calls, as for the decoder.
@@ -755,9 +760,10 @@ mod mac {
                 return NO_MORE;
             }
             feed.given = true;
-            *count = feed.size / 4;
+            *count = feed.size / (4 * feed.channels);
             (*list).count = 1;
-            (buffer.channels, buffer.size, buffer.data) = (1, feed.size, feed.data.cast_mut().cast());
+            (buffer.channels, buffer.size, buffer.data) =
+                (feed.channels, feed.size, feed.data.cast_mut().cast());
         }
         0
     }
@@ -768,25 +774,34 @@ mod mac {
 
         /// `None` if the system has none.
         pub fn open() -> Option<OpusEncoder> {
-            Self::packet_encoder(code(b"opus"), Self::FRAMES)
+            Self::packet_encoder(code(b"opus"), Self::FRAMES, 1)
         }
 
         /// MPEG-4 AAC-LC, 1024 samples per packet.
         pub fn aac() -> Option<Self> {
-            Self::packet_encoder(code(b"aac "), 1024)
+            Self::packet_encoder(code(b"aac "), 1024, 1)
         }
 
-        fn packet_encoder(id: u32, frames: usize) -> Option<Self> {
+        /// Two interleaved channels of Opus for WebM or AAC-LC for MP4.
+        pub fn stereo(webm: bool) -> Option<Self> {
+            if webm {
+                Self::packet_encoder(code(b"opus"), Self::FRAMES, 2)
+            } else {
+                Self::packet_encoder(code(b"aac "), 1024, 2)
+            }
+        }
+
+        fn packet_encoder(id: u32, frames: usize, channels: u32) -> Option<Self> {
             let api = api()?;
             // Native floats, packed.
             let from = Format {
                 rate: 48000.0,
                 id: code(b"lpcm"),
                 flags: 1 | 8,
-                bytes_per_packet: 4,
+                bytes_per_packet: 4 * channels,
                 frames_per_packet: 1,
-                bytes_per_frame: 4,
-                channels: 1,
+                bytes_per_frame: 4 * channels,
+                channels,
                 bits: 32,
                 reserved: 0,
             };
@@ -794,7 +809,7 @@ mod mac {
                 rate: 48000.0,
                 id,
                 frames_per_packet: frames as u32,
-                channels: 1,
+                channels,
                 ..Format::default()
             };
             let mut converter = null_mut();
@@ -802,6 +817,7 @@ mod mac {
             let status = unsafe { (api.new)(&from, &to, &mut converter) };
             (status == 0 && !converter.is_null()).then(|| OpusEncoder {
                 frames,
+                channels,
                 api,
                 converter,
                 samples: Default::default(),
@@ -817,7 +833,7 @@ mod mac {
 
         /// The next packet of 960 (Opus) or 1024 (AAC) samples. `None` if there is none yet, as at the beginning.
         pub fn encode(&mut self, samples: &[f32]) -> Option<Vec<u8>> {
-            if samples.len() != self.frames {
+            if samples.len() != self.frames * self.channels as usize {
                 return None;
             }
             self.samples.swap(0, 1);
@@ -825,10 +841,24 @@ mod mac {
             held.clear();
             held.extend_from_slice(samples);
             let size = (held.len() * 4) as u32;
-            let mut feed = Feed { data: held.as_ptr().cast(), size, channels: 1, given: false, packet: Packet { start: 0, frames: 0, size: 0 } };
+            let mut feed = Feed {
+                data: held.as_ptr().cast(),
+                size,
+                channels: self.channels,
+                given: false,
+                packet: Packet {
+                    start: 0,
+                    frames: 0,
+                    size: 0,
+                },
+            };
             let mut list = BufferList {
                 count: 1,
-                buffers: [Buffer { channels: 1, size: self.scratch.len() as u32, data: self.scratch.as_mut_ptr().cast() }],
+                buffers: [Buffer {
+                    channels: self.channels,
+                    size: self.scratch.len() as u32,
+                    data: self.scratch.as_mut_ptr().cast(),
+                }],
             };
             let mut packets = 1u32;
             let mut packet = Packet { start: 0, frames: 0, size: 0 };

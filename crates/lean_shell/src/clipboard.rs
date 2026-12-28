@@ -8,15 +8,18 @@ use lean_sys::PasteFormats;
 /// Strip active content on both sides of the system clipboard.
 fn clean(item: &mut PasteFormats) -> Option<()> {
     let mut size = item.text.as_ref().map_or(0, String::len);
+    if size > MAX_PASTE {
+        return None;
+    }
     if let Some(html) = &mut item.html {
         if html.len() > MAX_PASTE {
             return None;
         }
         *html = lean_dom::clean_html(html, &|url| Some(url.to_owned()));
+        if html.len() > MAX_PASTE {
+            return None;
+        }
         size = size.saturating_add(html.len());
-    }
-    if size > MAX_PASTE {
-        return None;
     }
     if let Some(png) = &mut item.png {
         if png.len() > MAX_RICH {
@@ -30,6 +33,7 @@ fn clean(item: &mut PasteFormats) -> Option<()> {
 
 /// Answer a granted read. File URLs are never among the representations.
 pub fn answer(mut item: PasteFormats) -> Option<String> {
+    item.convert_image(MAX_RICH);
     clean(&mut item)?;
     let fields = [
         item.text.as_deref().map(str::as_bytes),
@@ -66,6 +70,18 @@ pub fn written(words: &str) -> Option<PasteFormats> {
     };
     clean(&mut item)?;
     Some(item)
+}
+
+#[test]
+fn text_and_markup_have_independent_limits() {
+    let item = PasteFormats {
+        text: Some("a".repeat(700 << 10)),
+        html: Some("b".repeat(400 << 10)),
+        ..Default::default()
+    };
+    let copy = written(&answer(item).unwrap()).unwrap();
+    assert_eq!(copy.html.unwrap().len(), 400 << 10);
+    assert_eq!(copy.text.unwrap().len(), 700 << 10);
 }
 
 #[test]

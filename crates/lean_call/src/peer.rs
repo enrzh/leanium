@@ -137,7 +137,11 @@ fn config() -> str0m::RtcConfig {
 }
 
 fn direction(line: &Line) -> Direction {
-    match (line.sends, line.receives) {
+    negotiated_direction(line.sends, line.receives)
+}
+
+fn negotiated_direction(sends: bool, receives: bool) -> Direction {
+    match (sends, receives) {
         (true, true) => Direction::SendRecv,
         (true, false) => Direction::SendOnly,
         (false, true) => Direction::RecvOnly,
@@ -565,7 +569,24 @@ impl Peer {
             }
             Order::Remote { is_offer, text } => {
                 let news = match self.remote(is_offer, &text) {
-                    Ok(()) => News::Told(sdp::told(&text)),
+                    Ok(()) => {
+                        let mut media = sdp::told(&text);
+                        // Only H.264 can leave our encoder. Use the same negotiated
+                        // payloads as frame(), including profile compatibility.
+                        for line in media.iter_mut().filter(|l| l.kind == "video" && l.receives) {
+                            line.receives = self
+                                .mids
+                                .inner(&line.mid)
+                                .and_then(|mid| self.rtc.media(Mid::from(mid)))
+                                .is_some_and(|m| {
+                                    self.rtc.codec_config().params().iter().any(|p| {
+                                        p.spec().codec == Coded::H264
+                                            && m.remote_pts().contains(&p.pt())
+                                    })
+                                });
+                        }
+                        News::Told(media)
+                    }
                     Err(why) => News::Failed(why),
                 };
                 self.voice.say(news);
@@ -714,6 +735,20 @@ impl Peer {
         let Some(text) = sdp::as_wanted(&text, &wanted) else {
             return News::Failed("no common video codec".into());
         };
+        if self.pending.is_none() {
+            for medium in sdp::told(&text).into_iter().filter(|m| m.kind == "video") {
+                let Some(mid) = self.mids.inner(&medium.mid).map(Mid::from) else {
+                    continue;
+                };
+                if medium.is_off {
+                    self.rtc.sdp_api().stop_media(mid);
+                } else {
+                    self.rtc
+                        .sdp_api()
+                        .set_direction(mid, negotiated_direction(medium.sends, medium.receives));
+                }
+            }
+        }
         let (text, _) = sdp::without_candidates(&text);
         News::Text(text, mids)
     }
@@ -731,7 +766,7 @@ impl Peer {
             let answer = self.rtc.sdp_api().accept_offer(offer);
             let answer = answer.map(|a| a.to_sdp_string()).map_err(|e| e.to_string());
             self.settle(true);
-            self.text = answer?;
+            self.text = sdp::offer_order(&inner, &answer?);
         } else {
             let answer = SdpAnswer::from_sdp_string(&inner).map_err(|e| e.to_string())?;
             match self.pending.take() {

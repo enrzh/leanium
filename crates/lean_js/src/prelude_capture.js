@@ -130,7 +130,7 @@
       clone() {
         const t = need(tracks, this);
         const id = t.state === 'live' ? lent.trackCopy(t.id) : 0;
-        const copy = made({ __proto__: null, ...t, over: undefined, id, name: newId(), settings: { __proto__: null, ...t.settings }, state: id === 0 ? 'ended' : 'live', object: null });
+        const copy = made({ __proto__: null, ...t, over: undefined, id, name: newId(), settings: t.destination ? t.settings : { __proto__: null, ...t.settings }, state: id === 0 ? 'ended' : 'live', object: null });
         if (id !== 0 && !t.enabled) lent.trackEnable(id, false);
         return copy.object;
       }
@@ -304,18 +304,25 @@
         if (rate < 0) throw new DOMException('negative frame rate', 'NotSupportedError');
         rate = Math.min(rate, 60);
         canvas2d().capture(canvas, 0);
-        const source = { __proto__: null, canvas, rate, copies: new Set(), timer: 0, frame() {
+        const source = { __proto__: null, canvas, rate, copies: new Set(), timer: 0, last: 0, frame() {
           for (const t of each(source.copies)) {
-            try { canvas2d().capture(canvas, t.id); }
-            catch {
-              for (const copy of each([...each(source.copies)])) finish(copy, true);
+            const revision = canvas2d().capture(canvas, t.id, source.last);
+            if (typeof revision === 'number') source.last = revision;
+            const muted = revision === false;
+            if (t.muted !== muted) {
+              for (const copy of each([...each(source.copies)])) mute(copy, muted);
             }
             break;
           }
         } };
         const t = internals.tracks.generated(false, source);
-        if (rate) source.timer = captureTimer(source.frame, Math.min(2147483647, Math.ceil(1000 / rate)));
-        return internals.tracks.stream(undefined, [t]);
+        try {
+          if (rate) source.timer = captureTimer(source.frame, Math.min(2147483647, Math.ceil(1000 / rate)));
+          return internals.tracks.stream(undefined, [t]);
+        } catch (error) {
+          finish(t, false);
+          throw error;
+        }
       },
       of: (object) => tracks.get(object),
       firstSound(stream) {

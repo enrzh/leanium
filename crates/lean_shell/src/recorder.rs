@@ -29,7 +29,7 @@ pub(crate) fn codecs() -> u32 {
 }
 
 enum Input {
-    Sound(Arc<[f32]>),
+    Sound(Arc<[f32]>, bool),
     Picture(Arc<Picture>),
     Control(RecordCommand),
 }
@@ -53,7 +53,14 @@ impl Sink for Incoming {
         if samples.len() > 48000 {
             self.failed.store(true, Ordering::Release);
         } else {
-            self.put(Input::Sound(samples.clone()));
+            self.put(Input::Sound(samples.clone(), false));
+        }
+    }
+    fn stereo(&self, _: u64, samples: &Arc<[f32]>) {
+        if samples.len() > 96000 || samples.len() % 2 != 0 {
+            self.failed.store(true, Ordering::Release);
+        } else {
+            self.put(Input::Sound(samples.clone(), true));
         }
     }
     fn picture(&self, _: u64, picture: &Arc<Picture>) {
@@ -117,12 +124,12 @@ pub(crate) fn start(tracks: &Tracks, options: Recording, ear: RecordEar) -> Opti
         let mut writer = Writer::new(options);
         let failure = writer.run(begin, &input, &recv, &cancelled, &ear).err();
         if !cancelled.load(Ordering::Acquire) {
-            let bytes = if writer.ready {
-                writer.bytes
-            } else {
-                Vec::new()
-            };
-            ear(RecordEvent::End(writer.timecode, bytes, failure));
+            let drained = writer.finish().err();
+            let _ = ear(RecordEvent::End(
+                writer.timecode,
+                writer.bytes,
+                failure.or(drained),
+            ));
         }
     };
     std::thread::Builder::new()
@@ -162,6 +169,7 @@ struct Writer {
     ready: bool,
     bytes: Vec<u8>,
     timecode: f64,
+    elapsed: Duration,
 }
 
 impl Writer {
@@ -177,17 +185,33 @@ impl Writer {
             ready: options.video == 0,
             bytes: Vec::new(),
             timecode: 0.,
+            elapsed: Duration::ZERO,
         }
     }
 
     fn flush(&mut self, ear: &RecordEar, at: Duration) -> Result {
+        // A delayed camera cannot hold up audio. Establish an AVC configuration
+        // with a black keyframe only when the first delivery actually needs it.
+        if !self.ready && self.audio.is_some() && self.submitted > 0 {
+            self.picture(
+                &Picture {
+                    width: 640,
+                    height: 480,
+                    pixels: [0, 0, 0, 255].repeat(640 * 480),
+                },
+                0,
+            )?;
+        }
         self.write_frame(ticks(at));
         let bytes = if self.ready {
             std::mem::take(&mut self.bytes)
         } else {
             Vec::new()
         };
-        if !ear(RecordEvent::Data(self.timecode, bytes)) {
+        if let Err(event) = ear(RecordEvent::Data(self.timecode, bytes)) {
+            if let RecordEvent::Data(_, bytes) = event {
+                self.bytes = bytes;
+            }
             return Err(FAILED);
         }
         self.timecode = at.as_secs_f64() * 1000.;
@@ -204,7 +228,9 @@ impl Writer {
     ) -> Result {
         let opt = self.options;
         if opt.audio != 0 {
-            let mut audio = if opt.webm {
+            let mut audio = if opt.stereo {
+                OpusEncoder::stereo(opt.webm)
+            } else if opt.webm {
                 OpusEncoder::open()
             } else {
                 OpusEncoder::aac()
@@ -214,16 +240,16 @@ impl Writer {
             self.audio = Some(audio);
             if self.ready {
                 self.bytes = if opt.webm {
-                    container::webm()
+                    container::webm(self.channels())
                 } else {
-                    container::mp4(None, true)
+                    container::mp4(None, self.channels())
                 };
             }
         }
         let slice = Duration::from_millis(u64::from(opt.slice.max(10)));
         let mut paused = None;
         let mut last = Duration::ZERO;
-        if !ear(RecordEvent::Start) {
+        if ear(RecordEvent::Start).is_err() {
             return Err(FAILED);
         }
         loop {
@@ -239,6 +265,7 @@ impl Writer {
                 Err(_) => return Err(FAILED),
             };
             let at = paused.unwrap_or(now).saturating_duration_since(origin);
+            self.elapsed = at;
             if matches!(piece, Some(Input::Picture(_))) {
                 input.pictures.fetch_sub(1, Ordering::Relaxed);
             }
@@ -246,7 +273,7 @@ impl Writer {
                 Some(Input::Control(command)) => match command {
                     RecordCommand::Pause => {
                         paused = Some(now);
-                        if !ear(RecordEvent::Pause) {
+                        if ear(RecordEvent::Pause).is_err() {
                             return Err(FAILED);
                         }
                     }
@@ -256,7 +283,7 @@ impl Writer {
                                 .checked_add(now.saturating_duration_since(start))
                                 .ok_or(FAILED)?;
                         }
-                        if !ear(RecordEvent::Resume) {
+                        if ear(RecordEvent::Resume).is_err() {
                             return Err(FAILED);
                         }
                     }
@@ -265,20 +292,41 @@ impl Writer {
                         last = at;
                     }
                     RecordCommand::Stop(error) => {
-                        self.finish(at)?;
+                        self.pad_to(at, 0)?;
                         return error.map_or(Ok(()), Err);
                     }
                 },
-                Some(Input::Sound(samples)) if paused.is_none() => self.sound(&samples, false)?,
+                Some(Input::Sound(samples, stereo)) if paused.is_none() => {
+                    let frames = samples.len() / if stereo { 2 } else { 1 };
+                    self.pad_to(at, frames)?;
+                    if stereo == opt.stereo {
+                        self.sound(&samples, false)?;
+                    } else {
+                        // The destination may change channel count mid-recording.
+                        let converted: Vec<f32> = if stereo {
+                            samples
+                                .chunks_exact(2)
+                                .map(|p| (p[0] + p[1]) * 0.5)
+                                .collect()
+                        } else {
+                            samples.iter().flat_map(|&v| [v, v]).collect()
+                        };
+                        self.sound(&converted, false)?;
+                    }
+                }
                 Some(Input::Picture(frame)) if paused.is_none() => {
                     self.picture(&frame, ticks(at))?
                 }
                 _ => {}
             }
+            // Keep long outages bounded while video or timer ticks continue.
+            // Leave room for the largest input block still in flight.
+            if paused.is_none() && opt.audio != 0 {
+                self.pad_to(at, 48000)?;
+            }
             if opt.slice != u32::MAX
                 && paused.is_none()
                 && at.saturating_sub(last) >= slice
-                && self.ready
                 && !self.bytes.is_empty()
             {
                 self.flush(ear, at)?;
@@ -287,18 +335,61 @@ impl Writer {
         }
     }
 
+    fn channels(&self) -> u8 {
+        if self.options.audio == 0 {
+            0
+        } else if self.options.stereo {
+            2
+        } else {
+            1
+        }
+    }
+
+    // Audio arrives at the end of a block. Allow 2 ms of jitter;
+    // never subtract samples or count time spent paused.
+    fn pad_to(&mut self, at: Duration, incoming: usize) -> Result {
+        if self.audio.is_none() {
+            return Ok(());
+        }
+        let target = (at.as_secs_f64() * 48000.) as u64;
+        let mut missing = target
+            .saturating_sub(incoming as u64)
+            .saturating_sub(self.submitted);
+        if missing <= 96 {
+            return Ok(());
+        }
+        // Bound catch-up even after a machine sleep.
+        if missing > 60 * 48000 {
+            return Err(FAILED);
+        }
+        let silence = [0.; 4096];
+        while missing != 0 {
+            let n = missing.min(2048);
+            self.sound(&silence[..n as usize * usize::from(self.channels())], false)?;
+            missing -= n;
+            if self.bytes.len() > MAX_BYTES {
+                return Err(FAILED);
+            }
+        }
+        Ok(())
+    }
+
     fn sound(&mut self, samples: &[f32], end: bool) -> Result {
+        let channels = usize::from(self.channels()).max(1);
         let Some(audio) = self.audio.as_mut() else {
             return Ok(());
         };
         let frames = if self.options.webm { 960 } else { 1024 };
         self.samples.extend(samples);
-        self.submitted = self.submitted.saturating_add(samples.len() as u64);
+        self.submitted = self
+            .submitted
+            .saturating_add((samples.len() / channels) as u64);
         // Flush the partial packet and delayed samples of AudioConverter.
         if end && self.submitted > 0 {
-            self.samples.resize(self.samples.len() + frames * 8, 0.);
+            self.samples
+                .resize(self.samples.len() + frames * channels * 8, 0.);
         }
-        let mut chunks = self.samples.chunks_exact(frames);
+        let mut chunks = self.samples.chunks_exact(frames * channels);
         for step in &mut chunks {
             if let Some(packet) = audio.encode(step) {
                 if self.options.webm {
@@ -359,6 +450,7 @@ impl Writer {
                 pending: None,
             });
         }
+        let channels = self.channels();
         let video = self.video.as_mut().ok_or(FAILED)?;
         let resized = tracks::shrunk(p, video.size);
         let time = time.max(video.next);
@@ -381,10 +473,7 @@ impl Writer {
             if !coded.is_key || config.is_empty() {
                 return Err(FAILED);
             }
-            let mut header = container::mp4(
-                Some((video.size.0, video.size.1, &config)),
-                self.audio.is_some(),
-            );
+            let mut header = container::mp4(Some((video.size.0, video.size.1, &config)), channels);
             header.append(&mut self.bytes);
             self.bytes = header;
             self.ready = true;
@@ -415,16 +504,16 @@ impl Writer {
         }
     }
 
-    fn finish(&mut self, at: Duration) -> Result {
-        self.sound(&[], true)?;
-        self.write_frame(ticks(at));
+    fn finish(&mut self) -> Result {
+        let drained = self.sound(&[], true);
+        self.write_frame(ticks(self.elapsed));
         if !self.ready && self.audio.is_some() {
-            let mut header = container::mp4(None, true);
+            let mut header = container::mp4(None, self.channels());
             header.append(&mut self.bytes);
             self.bytes = header;
             self.ready = true;
         }
-        Ok(())
+        drained
     }
 }
 
@@ -439,11 +528,71 @@ mod tests {
     #[cfg(target_os = "macos")]
     use lean_sys::capture::Caught;
 
+    fn mixed() -> Recording {
+        Recording {
+            audio: 1,
+            stereo: true,
+            video: 2,
+            webm: false,
+            sound_rate: 96000,
+            picture_rate: 500000,
+            slice: 20,
+        }
+    }
+
+    #[test]
+    fn rejected_delivery_keeps_bytes_for_end() {
+        let mut writer = Writer::new(Recording {
+            video: 0,
+            ..mixed()
+        });
+        writer.bytes = vec![1, 2, 3];
+        let full: RecordEar = Box::new(Err);
+        assert!(writer.flush(&full, Duration::from_secs(1)).is_err());
+        writer.finish().unwrap();
+        assert_eq!(writer.bytes, [1, 2, 3]);
+        assert_eq!(writer.timecode, 0.);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn missing_camera_still_delivers_audio_and_drains_on_failure() {
+        let mut writer = Writer::new(mixed());
+        writer.audio = OpusEncoder::stereo(false);
+        assert!(writer.audio.is_some());
+        writer.sound(&[0.5, -0.5].repeat(9600), false).unwrap();
+        let mut early = Writer::new(mixed());
+        early.audio = OpusEncoder::stereo(false);
+        early.sound(&[0.5, -0.5].repeat(4800), false).unwrap();
+        early.finish().unwrap();
+        assert!(early.bytes.windows(4).any(|s| s == b"mdat"));
+        let full: RecordEar = Box::new(Err);
+        assert!(writer.flush(&full, Duration::from_millis(200)).is_err());
+        assert!(writer.ready);
+        assert!(writer.bytes.windows(4).any(|s| s == b"avcC"));
+        assert!(writer.bytes.windows(4).any(|s| s == b"mp4a"));
+        assert_eq!(writer.submitted, 9600);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn delayed_and_missing_audio_use_video_clock() {
+        let mut writer = Writer::new(mixed());
+        writer.audio = OpusEncoder::stereo(false);
+        writer.pad_to(Duration::from_millis(120), 960).unwrap();
+        assert_eq!(writer.submitted, 4800);
+        writer.sound(&[0.5, -0.5].repeat(960), false).unwrap();
+        writer.pad_to(Duration::from_millis(220), 960).unwrap();
+        assert_eq!(writer.submitted, 9600);
+        assert!(writer.samples.iter().all(|v| *v == 0.));
+    }
+
     #[test]
     fn recorder_limits_the_input_and_releases_tracks() {
         let tracks = Tracks::default();
         let feed = tracks.generated(1, false, Box::new(|_| {})).unwrap();
         let options = Recording {
+            stereo: false,
             audio: 0,
             video: 1,
             webm: false,
@@ -457,10 +606,10 @@ mod tests {
                 webm: true,
                 ..options
             },
-            Box::new(|_| true)
+            Box::new(|_| Ok(()))
         )
         .is_none());
-        let control = start(&tracks, options, Box::new(|_| true)).unwrap();
+        let control = start(&tracks, options, Box::new(|_| Ok(()))).unwrap();
         assert!(feed.wanted());
         drop(control);
         assert!(!feed.wanted());
@@ -493,6 +642,7 @@ mod tests {
         let tracks = Tracks::default();
         let mic = tracks.generated(1, true, Box::new(|_| {})).unwrap();
         let options = Recording {
+            stereo: false,
             audio: 1,
             video: 0,
             webm: true,
@@ -501,7 +651,12 @@ mod tests {
             slice: u32::MAX,
         };
         let (send, recv) = std::sync::mpsc::channel();
-        let control = start(&tracks, options, Box::new(move |e| send.send(e).is_ok())).unwrap();
+        let control = start(
+            &tracks,
+            options,
+            Box::new(move |e| send.send(e).map_err(|e| e.0)),
+        )
+        .unwrap();
         let next = || recv.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(matches!(next(), RecordEvent::Start));
         let second = Caught::Sound((0..48000).map(|i| (i as f32 * 0.05).sin() * 0.2).collect());
@@ -543,6 +698,7 @@ mod tests {
             let audio = tracks.generated(1, true, Box::new(|_| {})).unwrap();
             let video = tracks.generated(2, false, Box::new(|_| {})).unwrap();
             let options = Recording {
+                stereo: false,
                 audio: 1,
                 video: if webm { 0 } else { 2 },
                 webm,
@@ -551,7 +707,12 @@ mod tests {
                 slice: 20,
             };
             let (send, recv) = std::sync::mpsc::channel();
-            let control = start(&tracks, options, Box::new(move |e| send.send(e).is_ok())).unwrap();
+            let control = start(
+                &tracks,
+                options,
+                Box::new(move |e| send.send(e).map_err(|e| e.0)),
+            )
+            .unwrap();
             let next = || recv.recv_timeout(Duration::from_secs(10)).unwrap();
             assert!(matches!(next(), RecordEvent::Start));
             let frame = Arc::new(Picture {

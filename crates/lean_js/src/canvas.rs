@@ -349,6 +349,7 @@ struct Surface {
     saved: Vec<Matrix>,
     /// Was drawn on since `canvasFresh` asked.
     fresh: bool,
+    revision: u32,
 }
 
 impl Surface {
@@ -379,6 +380,7 @@ impl Canvases {
     pub fn mark(&mut self, id: u32) {
         if let Some(surface) = self.get(id) {
             surface.fresh = true;
+            surface.revision = surface.revision.wrapping_add(1);
         }
     }
 
@@ -557,6 +559,21 @@ impl Drawing<'_> {
         // The size may have changed with a command among these.
         if let Some(surface) = self.canvases.get(self.current) {
             surface.fresh = true;
+            if commands.iter().any(|c| {
+                matches!(
+                    c,
+                    CanvasCommand::Reset { .. }
+                        | CanvasCommand::FillRect(_)
+                        | CanvasCommand::StrokeRect(_)
+                        | CanvasCommand::ClearRect(_)
+                        | CanvasCommand::Fill { .. }
+                        | CanvasCommand::Stroke(_)
+                        | CanvasCommand::Text { .. }
+                        | CanvasCommand::Image { .. }
+                )
+            }) {
+                surface.revision = surface.revision.wrapping_add(1);
+            }
             let host = &mut *ffi::shared(scope).host.borrow_mut();
             host.canvas_draw(CanvasId(self.current), commands);
         }
@@ -628,6 +645,7 @@ impl Drawing<'_> {
                 CanvasCommand::Transform(surface.transform)
             }
             code::RESET => {
+                surface.tainted = false;
                 surface.transform = IDENTITY;
                 surface.saved = Vec::new();
                 surface.outline.clear();
@@ -1022,6 +1040,7 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
         transform: IDENTITY,
         saved: Vec::new(),
         fresh: true,
+        revision: 1,
     });
     rv.set_uint32(id.0);
 }
@@ -1100,14 +1119,32 @@ fn pixels(isolate: &v8::Isolate, id: u32, area: [i64; 4]) -> Vec<u8> {
 
 /// Check origin cleanliness even before a track has a consumer. Read the
 /// actual surface size, never dimensions supplied by a page getter.
-fn frame(scope: Scope, args: Args, _: Ret) {
+fn frame(scope: Scope, args: Args, mut rv: Ret) {
     use lean_sys::capture::{Caught, Picture};
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
     let track = args.get(1).uint32_value(scope).unwrap_or(0);
-    if !may_read(scope, id) || track == 0 {
+    if track == 0 {
+        may_read(scope, id);
         return;
     }
+    let last = args.get(2).uint32_value(scope).unwrap_or(0);
     let shared = ffi::shared(scope);
+    let Some((tainted, revision)) = shared
+        .state
+        .borrow_mut()
+        .canvases
+        .get(id)
+        .map(|s| (s.tainted, s.revision))
+    else {
+        return;
+    };
+    if tainted {
+        rv.set_bool(false);
+        return;
+    }
+    if last == revision {
+        return;
+    }
     let Some(feed) = crate::capture::feed(shared, track).filter(|f| f.wanted()) else {
         return;
     };
@@ -1117,6 +1154,7 @@ fn frame(scope: Scope, args: Args, _: Ret) {
         return;
     }
     let pixels = pixels(scope, id, [0, 0, width.into(), height.into()]);
+    rv.set_uint32(revision);
     feed.send(Caught::Picture(std::sync::Arc::new(Picture {
         width,
         height,

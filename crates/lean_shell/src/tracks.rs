@@ -27,6 +27,14 @@ pub(crate) trait Sink: Send + Sync {
     fn sound(&self, track: u64, samples: &Arc<[f32]>) {
         let _ = (track, samples);
     }
+    /// Interleaved stereo. Existing mono sinks use the speaker mix.
+    fn stereo(&self, track: u64, samples: &Arc<[f32]>) {
+        let mono = samples
+            .chunks_exact(2)
+            .map(|p| (p[0] + p[1]) * 0.5)
+            .collect();
+        self.sound(track, &mono);
+    }
     /// The next picture.
     fn picture(&self, track: u64, picture: &Arc<Picture>) {
         let _ = (track, picture);
@@ -526,6 +534,21 @@ impl lean_js::TrackFeed for Feed {
 
     fn wakes(&self, wake: Box<dyn Fn() + Send + Sync>) {
         let _ = self.wake.set(wake.into());
+    }
+
+    fn stereo(&self, samples: Arc<[f32]>) {
+        for track in self.tracks().into_iter().filter(|t| !t.is_over()) {
+            let silence: Arc<[f32]>;
+            let data = if track.is_on.load(Ordering::Relaxed) {
+                &samples
+            } else {
+                silence = vec![0.; samples.len()].into();
+                &silence
+            };
+            for sink in track.all() {
+                sink.stereo(track.number, data);
+            }
+        }
     }
 
     fn send(&self, piece: Caught) {

@@ -149,8 +149,20 @@ pub struct PasteFormats {
     pub html: Option<String>,
     /// Image representation.
     pub png: Option<Vec<u8>>,
+    /// An image awaiting conversion outside the window thread.
+    pub tiff: Option<Vec<u8>>,
     /// Local files, never passed to script by path.
     pub paths: Vec<std::path::PathBuf>,
+}
+
+impl PasteFormats {
+    /// Resolve a TIFF fallback on the thread processing the snapshot.
+    pub fn convert_image(&mut self, _limit: usize) {
+        #[cfg(target_os = "macos")]
+        if let Some(tiff) = self.tiff.take() {
+            self.png = formats::convert(&tiff, _limit);
+        }
+    }
 }
 
 /// No system pasteboard here.
@@ -193,11 +205,17 @@ mod formats {
         autoreleasepool(|_| unsafe {
             let board: Option<Object> = msg_send![class, generalPasteboard];
             let Some(board) = board else { return false };
-            let _: isize = msg_send![&*board, clearContents];
+            let Some(items) = AnyClass::get(c"NSPasteboardItem") else {
+                return false;
+            };
+            let Some(array) = AnyClass::get(c"NSArray") else {
+                return false;
+            };
+            let item: Object = msg_send![items, new];
             for (kind, value) in [("public.html", html), ("public.utf8-plain-text", text)] {
                 if let Some(value) = value {
                     let ok: bool =
-                        msg_send![&*board, setString: &*string(value), forType: &*string(kind)];
+                        msg_send![&*item, setString: &*string(value), forType: &*string(kind)];
                     if !ok {
                         return false;
                     }
@@ -209,9 +227,131 @@ mod formats {
                 };
                 let blob: Option<Object> = msg_send![data, dataWithBytes: bytes.as_ptr().cast::<std::ffi::c_void>(), length: bytes.len()];
                 let Some(blob) = blob else { return false };
-                return msg_send![&*board, setData: &*blob, forType: &*string("public.png")];
+                let ok: bool = msg_send![&*item, setData: &*blob, forType: &*string("public.png")];
+                if !ok {
+                    return false;
+                }
             }
-            true
+            let prepared: Object = msg_send![array, arrayWithObject: &*item];
+            let before: isize = msg_send![&*board, changeCount];
+            let Some(old) = backup(&board, items) else {
+                return false;
+            };
+            let current: isize = msg_send![&*board, changeCount];
+            if before != current {
+                return false;
+            }
+            let cleared: isize = msg_send![&*board, clearContents];
+            publish(&*prepared, &*old, |values, restoring| {
+                let current: isize = msg_send![&*board, changeCount];
+                if current != cleared {
+                    return false;
+                }
+                if restoring {
+                    // A previous item may have been restricted to this Mac.
+                    let count: usize = msg_send![values, count];
+                    if count == 0 {
+                        return true;
+                    }
+                    let _: isize = msg_send![&*board, prepareForNewContentsWithOptions: 1usize];
+                }
+                msg_send![&*board, writeObjects: values]
+            })
+        })
+    }
+
+    // Items obtained from a pasteboard belong to it. Materialize independent
+    // copies before clearing, including representations unknown to the browser.
+    unsafe fn backup(board: &AnyObject, class: &AnyClass) -> Option<Object> {
+        // SAFETY: retained NSPasteboardItems, NSArray indices below count, and
+        // immutable NSData values retained by setData:forType:.
+        unsafe {
+            let saved: Object = msg_send![AnyClass::get(c"NSMutableArray")?, array];
+            let entries: Option<Object> = msg_send![board, pasteboardItems];
+            let Some(entries) = entries else {
+                return Some(saved);
+            };
+            let count: usize = msg_send![&*entries, count];
+            if count > 64 {
+                return None;
+            }
+            let mut left = 64usize << 20;
+            for i in 0..count {
+                let old: Object = msg_send![&*entries, objectAtIndex: i];
+                let copy: Object = msg_send![class, new];
+                let types: Object = msg_send![&*old, types];
+                let n: usize = msg_send![&*types, count];
+                if n > 64 {
+                    return None;
+                }
+                for j in 0..n {
+                    let kind: Object = msg_send![&*types, objectAtIndex: j];
+                    let data: Option<Object> = msg_send![&*old, dataForType: &*kind];
+                    let data = data?;
+                    let length: usize = msg_send![&*data, length];
+                    left = left.checked_sub(length)?;
+                    let ok: bool = msg_send![&*copy, setData: &*data, forType: &*kind];
+                    if !ok {
+                        return None;
+                    }
+                }
+                let _: () = msg_send![&*saved, addObject: &*copy];
+            }
+            Some(saved)
+        }
+    }
+
+    fn publish<T>(new: &T, old: &T, mut write: impl FnMut(&T, bool) -> bool) -> bool {
+        if write(new, false) {
+            return true;
+        }
+        write(old, true);
+        false
+    }
+
+    #[test]
+    fn failed_publication_restores_previous_items() {
+        let mut writes = Vec::new();
+        assert!(!publish(&1, &2, |v, restoring| {
+            writes.push((*v, restoring));
+            *v == 2
+        }));
+        assert_eq!(writes, [(1, false), (2, true)]);
+    }
+
+    unsafe fn bytes(data: &AnyObject, limit: usize) -> Option<Vec<u8>> {
+        // SAFETY: the retained NSData owns length bytes for this copy.
+        unsafe {
+            let length: usize = msg_send![data, length];
+            let ptr: *const std::ffi::c_void = msg_send![data, bytes];
+            if length == 0 || length > limit.min(isize::MAX as usize) || ptr.is_null() {
+                return None;
+            }
+            Some(std::slice::from_raw_parts(ptr.cast::<u8>(), length).to_vec())
+        }
+    }
+
+    pub(super) fn convert(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
+        if !super::tiff_fits(raw) {
+            return None;
+        }
+        // SAFETY: NSData copies the slice. The bitmap is private to this worker.
+        autoreleasepool(|_| unsafe {
+            let data = AnyClass::get(c"NSData")?;
+            let tiff: Option<Object> = msg_send![data, dataWithBytes: raw.as_ptr().cast::<std::ffi::c_void>(), length: raw.len()];
+            let empty: objc2::rc::Allocated<AnyObject> =
+                msg_send![AnyClass::get(c"NSBitmapImageRep")?, alloc];
+            let rep: Option<Object> = msg_send![empty, initWithData: &*tiff?];
+            let rep = rep?;
+            let w: isize = msg_send![&*rep, pixelsWide];
+            let h: isize = msg_send![&*rep, pixelsHigh];
+            if w <= 0 || h <= 0 || w.checked_mul(h)? > 16 << 20 {
+                return None;
+            }
+            let options: Object = msg_send![AnyClass::get(c"NSDictionary")?, dictionary];
+            let png: Option<Object> =
+                msg_send![&*rep, representationUsingType: 4usize, properties: &*options];
+            bytes(&*png?, limit)
         })
     }
 
@@ -268,41 +408,12 @@ mod formats {
                 item.text = text("public.utf8-plain-text");
                 item.html = text("public.html");
                 let png: Option<Object> = msg_send![&*board, dataForType: &*string("public.png")];
-                let png = png.or_else(|| {
+                if let Some(png) = png {
+                    item.png = bytes(&png, image_limit);
+                } else {
                     let tiff: Option<Object> =
                         msg_send![&*board, dataForType: &*string("public.tiff")];
-                    let tiff = tiff?;
-                    let length: usize = msg_send![&*tiff, length];
-                    let ptr: *const std::ffi::c_void = msg_send![&*tiff, bytes];
-                    if length == 0 || length > 64 << 20 || ptr.is_null() {
-                        return None;
-                    }
-                    if !super::tiff_fits(std::slice::from_raw_parts(ptr.cast::<u8>(), length)) {
-                        return None;
-                    }
-                    let empty: objc2::rc::Allocated<AnyObject> =
-                        msg_send![AnyClass::get(c"NSBitmapImageRep")?, alloc];
-                    let rep: Option<Object> = msg_send![empty, initWithData: &*tiff];
-                    let rep = rep?;
-                    let w: isize = msg_send![&*rep, pixelsWide];
-                    let h: isize = msg_send![&*rep, pixelsHigh];
-                    if w <= 0 || h <= 0 || w.checked_mul(h)? > 16 << 20 {
-                        return None;
-                    }
-                    let options: Object = msg_send![AnyClass::get(c"NSDictionary")?, dictionary];
-                    // NSBitmapImageFileTypePNG.
-                    msg_send![&*rep, representationUsingType: 4usize, properties: &*options]
-                });
-                if let Some(png) = png {
-                    let length: usize = msg_send![&*png, length];
-                    let ptr: *const std::ffi::c_void = msg_send![&*png, bytes];
-                    if length > 0
-                        && length <= image_limit.min(isize::MAX as usize)
-                        && !ptr.is_null()
-                    {
-                        item.png =
-                            Some(std::slice::from_raw_parts(ptr.cast::<u8>(), length).to_vec());
-                    }
+                    item.tiff = tiff.and_then(|data| bytes(&data, 64 << 20));
                 }
             }
             let after: isize = msg_send![&*board, changeCount];
