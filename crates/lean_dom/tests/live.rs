@@ -39,6 +39,17 @@ fn points(doc: &Document, r: RangeId) -> (Boundary, Boundary) {
 }
 
 #[test]
+fn a_range_inside_a_comment_excludes_following_text() {
+    let (doc, _) = body("<p><!--note-->outside</p>");
+    let comment = text(&doc, "note");
+    let range = StaticRange {
+        start: at(comment, 1),
+        end: at(comment, 3),
+    };
+    assert_eq!(doc.range_text(&range), "");
+}
+
+#[test]
 fn ranges_follow_the_tree() {
     let (mut doc, body) = body("<p>one</p><p>two</p><p>three</p>");
     let ps: Vec<NodeId> = doc.children(body).collect();

@@ -2239,6 +2239,8 @@
       dispatch(target, new (the('FocusEvent'))(name, { bubbles, composed: true, relatedTarget }), true);
     }
   };
+  const onPage = (e) => e.isConnected && e.getRootNode({ composed: true }) === document;
+  const canFocus = (e) => focusable(e) && !apply(isOne, e, [':disabled, input[type=hidden i]']) && !isInert(e);
   const focusable = (e) => ownAttr(e, 'tabindex') !== null || e.isContentEditable
     || (/^(input|button|select|textarea)$/.test(e.localName) && !e.disabled)
     || (/^(a|area)$/.test(e.localName) && ownAttr(e, 'href') !== null)
@@ -2251,7 +2253,7 @@
     native.focused(0, null);
     if (old !== null) {
       focusEvents(old, ['blur', 'focusout'], to);
-      if (native.focused(0) !== null || (to !== null && !to.isConnected)) return;
+      if (native.focused(0) !== null || (to !== null && !onPage(to))) return;
     }
     if (to === null) return;
     native.focused(0, to);
@@ -2274,10 +2276,10 @@
       const root = native.shadowRoot(this, true);
       if (root?.delegatesFocus) {
         // Not if the focus is in there already.
-        if (!root.activeElement) listFind([...each(root.querySelectorAll('*'))], (e) => focusable(e) && !isInert(e))?.focus();
+        if (!root.activeElement) listFind([...each(root.querySelectorAll('*'))], canFocus)?.focus();
         return;
       }
-      if (this.isConnected && focusable(this) && !isInert(this)) moveFocus(this);
+      if (onPage(this) && canFocus(this)) moveFocus(this);
     },
     blur() { if (native.focused(0) === this) moveFocus(null); },
     get dataset() { return datasetOf(this); },
@@ -2329,18 +2331,29 @@
   }
   // Elements whose `click` runs. A listener that calls it again has no effect.
   const clicking = atWork(() => new Set());
+  const runClick = (element, action) => {
+    const active = clicking();
+    if (active.has(element) || apply(isOne, element, [':disabled'])) return;
+    active.add(element);
+    try {
+      apply(action, element, []);
+    } finally {
+      active.delete(element);
+    }
+  };
   const clickOn = function () {
     const type = this.localName === 'input' ? this.type : '';
     const old = readControl(this, 'checked');
     const mixed = type === 'checkbox' && internals.isMixed(this);
     if (mixed) internals.setMixed(this, false);
     if (type === 'checkbox') writeControl(this, 'checked', !old);
-    if (type === 'radio') writeControl(this, 'checked', true);
+    const previous = type === 'radio' ? setChecked(this, true) : null;
     const event = new (the('PointerEvent'))('click', { bubbles: true, cancelable: true, composed: true });
     const kept = dispatch(this, event, false);
     if (type === 'checkbox' || type === 'radio') {
       if (!kept) {
-        writeControl(this, 'checked', old);
+        if (previous && listIndexOf(radioGroup(this), previous) >= 0) setChecked(previous, true);
+        else writeControl(this, 'checked', old);
         if (mixed) internals.setMixed(this, true);
       } else if (readControl(this, 'checked') !== old) {
         dispatch(this, new Event('input', { bubbles: true, composed: true }), true);
@@ -2385,15 +2398,7 @@
     get offsetTop() { return native.offset(this, true); },
     get offsetLeft() { return native.offset(this, false); },
     get offsetParent() { return native.offsetParent(this); },
-    click() {
-      if (this.disabled || clicking().has(this)) return;
-      clicking().add(this);
-      try {
-        apply(clickOn, this, []);
-      } finally {
-        clicking().delete(this);
-      }
-    },
+    click() { runClick(this, clickOn); },
     attachInternals() {
       const definition = definitions.get(this.localName);
       if (!definition || definition.disabled.has('internals') || internalsOf.has(this)) {
@@ -2408,7 +2413,10 @@
   const formNames = [];
   const formOwner = (element) => {
     const id = ownAttr(element, 'form');
-    return id ? element.getRootNode().getElementById?.(id) ?? null : element.closest('form');
+    if (id === null) return apply(closestAncestor, element, ['form']);
+    if (!id || !element.isConnected) return null;
+    const candidate = element.getRootNode().getElementById?.(id);
+    return candidate instanceof HTMLElement && apply(localNameOf, candidate, []) === 'form' ? candidate : null;
   };
   // `validity` of an element: `flags()` is what is wrong now.
   const validities = new WeakMap();
@@ -2615,16 +2623,20 @@
           if (observeElsewhere(this, 'MutationObserver', this.#callback, target, options)) return;
           throw new TypeError("parameter 1 is not of type 'Node'");
         }
-        const filter = options.attributeFilter;
-        const attributes = options.attributes ?? (filter !== undefined || options.attributeOldValue !== undefined);
-        const data = options.characterData ?? options.characterDataOldValue !== undefined;
-        if (!options.childList && !attributes && !data) {
+        const { attributeFilter, attributeOldValue, attributes = attributeFilter !== undefined || attributeOldValue !== undefined,
+          characterData: data, characterDataOldValue, childList, subtree } = options ?? {};
+        const characterData = data === undefined ? characterDataOldValue !== undefined : data;
+        if (!attributes && (attributeOldValue || attributeFilter !== undefined)
+            || !characterData && characterDataOldValue) {
+          throw new TypeError('the requested mutation type is disabled');
+        }
+        if (!childList && !attributes && !characterData) {
           throw new TypeError("The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.");
         }
-        const bits = (options.childList ? 1 : 0) | (attributes ? 2 : 0) | (data ? 4 : 0)
-          | (options.subtree ? 8 : 0) | (options.attributeOldValue ? 16 : 0)
-          | (options.characterDataOldValue ? 32 : 0);
-        native.observe(this.#id, target, bits, filter && listMap([...each(filter)], String));
+        const bits = (childList ? 1 : 0) | (attributes ? 2 : 0) | (characterData ? 4 : 0)
+          | (subtree ? 8 : 0) | (attributeOldValue ? 16 : 0) | (characterDataOldValue ? 32 : 0);
+        const filter = attributeFilter === undefined ? undefined : listMap([...each(pageSequence(attributeFilter))], (v) => `${v}`);
+        native.observe(this.#id, target, bits, filter);
         mutationObservers.set(this.#id, { observer: this, callback: this.#callback });
       }
       disconnect() {
@@ -2987,6 +2999,7 @@
     if (!state) return;
     if (kind === 2) {
       attributeChanged(element, state, name, old, native.attributeNS(element, space, name, 0), space);
+      if (space === null && name === 'form' && state.formAssociated) followForm(element, state);
       if (space === null && name === 'disabled' && state.formAssociated && (old === null) === (ownAttr(element, name) !== null)) {
         apply(state.formDisabled ?? Object, element, [old === null]);
       }

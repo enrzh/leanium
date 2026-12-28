@@ -1629,7 +1629,14 @@ fn put_text<'s>(
 
 fn is_connected(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = this(&args) else { return };
-    rv.set_bool(ffi::shared(scope).state.borrow_mut().is_connected(node));
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    // The index tracks the active page. Windowless documents are also roots
+    // for Node.isConnected, but must stay out of that index.
+    let connected = state.is_connected(node);
+    if connected || state.inert.is_empty() {
+        return rv.set_bool(connected);
+    }
+    rv.set_bool(state.is_document(state.doc.composed_root_node(node)));
 }
 
 fn has_child_nodes(scope: Scope, args: Args, mut rv: Ret) {
@@ -3330,7 +3337,7 @@ fn set_timer<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, mut rv: Ret, repeat: 
             f
         }
     };
-    let Some(delay) = args.get(1).number_value(scope) else {
+    let Some(delay) = args.get(1).int32_value(scope) else {
         return;
     };
     let call = Call {
@@ -3348,7 +3355,7 @@ fn set_timer<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, mut rv: Ret, repeat: 
     let id = shared
         .queues
         .borrow_mut()
-        .set_timer(call, delay, repeat, now);
+        .set_timer(call, f64::from(delay), repeat, now);
     rv.set_uint32(id);
 }
 

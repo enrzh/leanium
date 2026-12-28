@@ -181,7 +181,9 @@
       }
       static parse(url, base = undefined) {
         if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
-        return URL.canParse(url, base) ? new URL(url, base) : null;
+        url = `${url}`;
+        if (base !== undefined) base = `${base}`;
+        return native.url(url, base) === null ? null : new URL(url, base);
       }
       static createObjectURL(blob) {
         const url = `blob:${ownOrigin}/${newUuid()}`;
@@ -721,7 +723,10 @@
     // A request or response body: bytes, a stream, or null, with its type.
     const makeBody = (body) => {
       if (body === undefined || body === null) return { bytes: null, type: null };
-      if (isA('ReadableStream', body)) return { stream: body, type: null };
+      if (isA('ReadableStream', body)) {
+        if (internals.isLocked(body) || internals.isDisturbed(body)) throw new TypeError('body stream already read');
+        return { stream: body, type: null };
+      }
       if (internals.isBlob(body)) return { bytes: internals.blobBytes(body), type: body.type || null };
       if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return { bytes: bytesOf(body).slice(), type: null };
       if (isA('URLSearchParams', body)) {
@@ -747,6 +752,8 @@
       constructor(key, body) { guardHeir(key); this.#body = body; }
       static {
         internals.bodyOf = (b) => b.#body;
+        // Only tee an inherited stream after all request checks passed.
+        internals.inheritBody = (b, from) => { b.#body = internals.cloneBody(from); };
         internals.cloneBody = (b) => {
           const body = b.#body;
           if (b.bodyUsed || body.stream?.locked) throw new TypeError('body stream already read');
@@ -846,8 +853,10 @@
         if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
         init = init ?? {};
         const from = typeof input === 'object' && input !== null && #url in input ? input : null;
-        const hasBody = init.body !== undefined && init.body !== null;
-        const body = !hasBody && from ? internals.cloneBody(from) : makeBody(init.body);
+        const supplied = init.body;
+        const hasBody = supplied !== undefined && supplied !== null;
+        const inherited = !hasBody && from ? internals.bodyOf(from) : null;
+        const body = inherited ?? makeBody(supplied);
         super(heir, body);
         const url = from ? from.#url : native.resolve(`${input}`);
         if (url === null) throw new TypeError(`Failed to parse URL from ${input}`);
@@ -867,6 +876,10 @@
           referrerPolicy: oneOf('referrerPolicy', REFERRER_POLICIES, init.referrerPolicy, old.referrerPolicy ?? ''),
           signal: init.signal === undefined ? old.signal : init.signal,
         };
+        const duplex = oneOf('duplex', ['half'], init.duplex, undefined);
+        if (!inherited && body.stream && (!duplex || options.keepalive || mode === 'no-cors')) {
+          throw new TypeError('a streaming request requires duplex half, CORS or same-origin mode, and no keepalive');
+        }
         if (options.cache === 'only-if-cached' && mode !== 'same-origin') {
           throw new TypeError("'only-if-cached' needs the mode 'same-origin'");
         }
@@ -884,12 +897,15 @@
         if (mode === 'no-cors' && !['GET', 'HEAD', 'POST'].includes(this.#method)) {
           throw new TypeError(`the method '${method}' needs CORS`);
         }
-        if ((this.#method === 'GET' || this.#method === 'HEAD') && hasBody) {
+        if ((this.#method === 'GET' || this.#method === 'HEAD') && body.bytes !== null) {
           throw new TypeError('Request with GET/HEAD method cannot have body.');
         }
         this.#headers = internals.headers(init.headers, mode === 'no-cors' ? 'request-no-cors' : 'request', from?.#headers);
         if (body.type && !this.#headers.has('content-type')) this.#headers.set('content-type', body.type);
-        if (from && !hasBody && cloning !== run()) internals.use(from);
+        if (inherited) {
+          internals.inheritBody(this, from);
+          if (cloning !== run()) internals.use(from);
+        }
       }
       static {
         internals.requestOptions = (r) => r.#options;

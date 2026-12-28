@@ -1005,11 +1005,35 @@ impl State {
 /// Disabled itself or by a `fieldset` around it.
 fn is_disabled(doc: &Document, el: NodeId) -> bool {
     use lean_dom::atoms as a;
-    doc.attr(el, a::DISABLED).is_some()
-        || (doc.tag(el) != Some(a::OPTION)
-            && doc
-                .ancestors(el)
-                .any(|n| doc.tag(n) == Some(a::FIELDSET) && doc.attr(n, a::DISABLED).is_some()))
+    let disabled = |n| doc.attr(n, a::DISABLED).is_some();
+    if disabled(el) {
+        return true;
+    }
+    match doc.tag(el) {
+        Some(a::OPTION) => {
+            return doc
+                .parent(el)
+                .is_some_and(|p| doc.tag(p) == Some(a::OPTGROUP) && disabled(p))
+        }
+        Some(a::OPTGROUP) => return false,
+        _ => {}
+    }
+    let mut child = el;
+    for ancestor in doc.ancestors(el) {
+        if doc.tag(ancestor) == Some(a::FIELDSET) && disabled(ancestor) {
+            // Only the first legend exempts its descendants.
+            if doc.tag(child) != Some(a::LEGEND)
+                || doc
+                    .children(ancestor)
+                    .find(|&n| doc.tag(n) == Some(a::LEGEND))
+                    != Some(child)
+            {
+                return true;
+            }
+        }
+        child = ancestor;
+    }
+    false
 }
 
 const NO: u32 = 0;

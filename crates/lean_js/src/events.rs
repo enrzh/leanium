@@ -1597,10 +1597,8 @@ fn pointer(scope: Scope, args: Args, mut rv: Ret) {
     };
     let shared = ffi::shared(scope);
     let all = &mut *shared.pointers.borrow_mut();
-    let unused = all.0.is_empty();
     let Some(p) = all.0.get_mut(&id) else {
-        // A host that does not tell about pointers has none to name.
-        if what != 0 && !unused {
+        if what != 0 {
             throw_dom(scope, "NotFoundError", "there is no such pointer");
         }
         return rv.set_bool(false);

@@ -151,6 +151,19 @@ impl Page<'_> {
 const LOG: &str = "<script>const log=[];const note=(...a)=>log.push(a.join(':'));</script>";
 
 #[test]
+fn script_click_respects_the_fieldset_and_ignores_reentry() {
+    with(
+        "<fieldset disabled><legend><button>ok</button></legend><button>no</button></fieldset><script>0</script>",
+        |p| {
+            assert_eq!(
+                p.eval("const [a,b] = document.querySelectorAll('button'); let n = 0; a.onclick = () => { if (++n === 1) a.click() }; b.onclick = () => n++; a.click(); b.click(); n"),
+                "1"
+            );
+        },
+    );
+}
+
+#[test]
 fn a_button_counts() {
     with(
         "<button id=b>+</button><p id=n>0</p><script>let n=0;b.onclick=()=>{n+=1;document.getElementById('n').textContent='count '+n}</script>",

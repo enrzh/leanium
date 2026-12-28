@@ -1210,7 +1210,7 @@
       I.at(event, path[i], i ? 3 : 2);
       if (i === 0) {
         invoke(event, target, type, true, I, on);
-        if (I.stoppedNow(event)) break;
+        if (I.stopped(event)) break;
       }
       invoke(event, path[i], type, false, I, on);
     }
@@ -1763,15 +1763,15 @@
     // The host has the entries. Without one that does, there is only that of
     // the page itself.
     class History {
-      #length = 1;
       constructor(key) { guard(key); }
-      get length() { return rare(8).historyLength() ?? this.#length; }
+      get length() { return rare(8).historyLength() ?? steps.list.length; }
       get state() { return historyState; }
       scrollRestoration = 'auto';
       #change(state, url, replace) {
         const { clone } = work();
         const copy = clone(state, []).data;
-        const given = url === undefined || url === null ? href : native.resolve(`${url}`);
+        const text = url == null ? '' : `${url}`;
+        const given = text === '' ? href : native.resolve(text);
         const to = given === null ? null : withoutDirective(given);
         const type = replace ? 'replace' : 'push';
         const asked = internals.navigation;
@@ -1789,8 +1789,8 @@
         enter(to, replace, copy, asked?.state());
         asked?.entered(type, from);
       }
-      pushState(state, title, url) { this.#change(state, url, false); this.#length++; }
-      replaceState(state, title, url) { this.#change(state, url, true); }
+      pushState(state, title, url) { need(arguments, 2); this.#change(state, url, false); }
+      replaceState(state, title, url) { need(arguments, 2); this.#change(state, url, true); }
       back() { rare(8).historyGo(-1); }
       forward() { rare(8).historyGo(1); }
       go(delta) {

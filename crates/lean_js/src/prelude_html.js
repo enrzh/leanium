@@ -60,11 +60,7 @@
     };
     const missing = (e, type, value) => {
       if (type === 'radio') {
-        const name = ownAttr(e, 'name');
-        if (!name) return ownAttr(e, 'required') !== null && !e.checked;
-        const { form } = e;
-        const group = listFilter([...each(e.getRootNode().querySelectorAll('input[type="radio" i]'))], (x) => ownAttr(x, 'name') === name && x.form === form);
-        if (listIndexOf(group, e) < 0) listPush(group, e);
+        const group = radioGroup(e);
         return listSome(group, (x) => ownAttr(x, 'required') !== null) && !listSome(group, (x) => x.checked);
       }
       if (ownAttr(e, 'required') === null) return false;
@@ -176,10 +172,7 @@
     },
   };
   const formOf = {
-    get form() {
-      const id = ownAttr(this, 'form');
-      return id ? this.getRootNode().getElementById?.(id) ?? null : this.closest('form');
-    },
+    get form() { return formOwner(this); },
   };
   const labelled = {
     get labels() {
@@ -192,15 +185,17 @@
   // The controls of a form in the order of the tree, also those that are
   // elsewhere and name it.
   // By the functions of the browser: what a page has put in their place is not asked.
-  const { querySelectorAll: within, matches: isOne } = Element.prototype;
+  const { querySelectorAll: within, matches: isOne, closest: closestAncestor } = Element.prototype;
   const controlsOf = (form) => {
     const kinds = ['button, fieldset, input:not([type=image i]), object, output, select, textarea', ...each(formNames)];
     const id = form.id;
+    const named = id !== '' && form.isConnected && form.getRootNode().getElementById(id) === form;
     const all = [];
     for (const e of each(apply(within, form, [kinds.join()]))) {
-      if (ownAttr(e, 'form') === null || ownAttr(e, 'form') === id) listPush(all, e);
+      const owner = ownAttr(e, 'form');
+      if (owner === null ? formOwner(e) === form : named && owner === id) listPush(all, e);
     }
-    if (id === '' || !form.isConnected) return all;
+    if (!named) return all;
     const others = listFilter([...each(form.getRootNode().querySelectorAll(`[form="${CSS.escape(id)}"]`))], (e) => !form.contains(e) && apply(isOne, e, [kinds.join()]));
     if (others.length === 0) return all;
     return listSort([...each(all), ...each(others)], (a, b) => (a.compareDocumentPosition(b) & 4 ? -1 : 1));
@@ -266,6 +261,32 @@
     let all = initial.get(element);
     if (all === undefined) initial.set(element, (all = { __proto__: null }));
     if (!(key in all)) all[key] = value;
+  };
+  // Radios can belong to a form outside their ancestors. Both the tree
+  // and the form owner must agree, including for radios without an owner.
+  const radioGroup = (e) => {
+    const name = ownAttr(e, 'name');
+    if (!name) return [e];
+    const form = formOwner(e);
+    const all = e.getRootNode().querySelectorAll('input[type=radio i]');
+    const group = listFilter([...each(all)], (x) => ownAttr(x, 'name') === name && formOwner(x) === form);
+    if (listIndexOf(group, e) < 0) listPush(group, e);
+    return group;
+  };
+  const setChecked = (e, checked) => {
+    const was = ownAttr(e, 'checked') !== null;
+    keep(e, 'checked', was);
+    let previous;
+    if (checked && e.type === 'radio') {
+      for (const other of each(radioGroup(e))) {
+        if (other === e || ownAttr(other, 'checked') === null) continue;
+        previous = other;
+        keep(other, 'checked', true);
+        dropAttr(other, 'checked');
+      }
+    }
+    if (was !== checked) flipAttr(e, 'checked', checked);
+    return previous;
   };
   const urlPart = (proto, names) => {
     for (const name of each(names)) {
@@ -412,9 +433,7 @@
     if (type === 'checkbox') keep(e, 'checked', ownAttr(e, 'checked') === null);
     else if (type === 'radio') {
       keep(e, 'checked', false);
-      if (!e.name) return;
-      const group = (e.form ?? document).querySelectorAll(`input[type=radio i][name="${CSS.escape(e.name)}"]`);
-      for (const other of each(group)) keep(other, 'checked', false);
+      for (const other of each(radioGroup(e))) keep(other, 'checked', false);
     }
   };
   // What a form with `method=dialog` does instead of sending something. Whether it is one.
@@ -781,14 +800,7 @@
         get defaultValue() { return initialText(this); },
         set defaultValue(v) { putAttr(this, 'value', v); },
         get checked() { return ownAttr(this, 'checked') !== null; },
-        set checked(v) {
-          keep(this, 'checked', ownAttr(this, 'checked') !== null);
-          if (v && this.type === 'radio' && this.name) {
-            const group = (this.form ?? document).querySelectorAll(`input[type=radio i][name="${CSS.escape(this.name)}"][checked]`);
-            for (const other of each(group)) if (other !== this) dropAttr(other, 'checked');
-          }
-          if ((ownAttr(this, 'checked') !== null) !== !!v) flipAttr(this, 'checked', !!v);
-        },
+        set checked(v) { setChecked(this, !!v); },
         get defaultChecked() { return initial.get(this)?.checked ?? ownAttr(this, 'checked') !== null; },
         set defaultChecked(v) {
           const was = initial.get(this);

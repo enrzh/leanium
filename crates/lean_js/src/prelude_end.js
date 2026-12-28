@@ -61,8 +61,7 @@
         idle.delete(id);
         // Each is a task.
         native.task(step);
-        const didTimeout = late && now >= end;
-        f(makeRecord('IdleDeadline', { didTimeout, end }));
+        f(makeRecord('IdleDeadline', { didTimeout: late, end: late ? now : end }));
         return;
       }
       idling = idle.size > 0;

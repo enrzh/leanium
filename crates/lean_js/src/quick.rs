@@ -182,7 +182,11 @@ pub(crate) fn set_text_content(q: Quick) -> Answer {
 pub(crate) fn is_connected(q: Quick) -> Answer {
     let node = q.node()?;
     let state = q.shared().state.try_borrow().ok()?;
-    q.set_bool(state.index.known_connected(node)?);
+    let connected = state.index.known_connected(node)?;
+    if !connected && !state.inert.is_empty() {
+        return None;
+    }
+    q.set_bool(connected);
     Some(())
 }
 

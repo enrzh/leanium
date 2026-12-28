@@ -157,7 +157,7 @@
       if (popoverKind(element) === 0) throw new DOMException('the element has no popover attribute', 'NotSupportedError');
       const kind = kindOf(element);
       if ((kind > MODAL) === open) return false;
-      if (!element.isConnected) throw new DOMException('the element is not in the document', 'InvalidStateError');
+      if (!onPage(element)) throw new DOMException('the element is not in the document', 'InvalidStateError');
       if (kind === MODAL || (open && element.localName === 'dialog' && element.open)) throw new DOMException('the element is an open dialog', 'InvalidStateError');
       return true;
     };
@@ -238,7 +238,7 @@
     const plainDialogs = () => {
       const all = new Set();
       for (const dialog of each(shownDialogs)) {
-        if (dialog.isConnected && dialog.open) all.add(dialog);
+        if (onPage(dialog) && dialog.open) all.add(dialog);
         else shownDialogs.delete(dialog);
       }
       for (const dialog of each(document.querySelectorAll('dialog[open]'))) all.add(dialog);
@@ -250,9 +250,9 @@
         if ((now === MODAL) === modal) return;
         throw new DOMException('the dialog is open already', 'InvalidStateError');
       }
-      if (modal && !dialog.isConnected) throw new DOMException('the dialog is not in the document', 'InvalidStateError');
+      if (modal && !onPage(dialog)) throw new DOMException('the dialog is not in the document', 'InvalidStateError');
       if (now > MODAL) throw new DOMException('the dialog is an open popover', 'InvalidStateError');
-      if (!beforeToggle(dialog, true, source) || dialog.open || (modal && (!dialog.isConnected || kindOf(dialog) !== 0))) return;
+      if (!beforeToggle(dialog, true, source) || dialog.open || (modal && (!onPage(dialog) || kindOf(dialog) !== 0))) return;
       queueToggle(dialog, true, source);
       putAttr(dialog, 'open', '');
       if (modal) native.setTop(dialog, MODAL);
