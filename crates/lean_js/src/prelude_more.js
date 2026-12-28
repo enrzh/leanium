@@ -26,13 +26,21 @@
       });
     }
     if (name === 'HTMLOptionsCollection') define(cls.prototype, internals.optionsMembers);
+    if (!parent && name !== 'TextTrackCueList') define(cls.prototype, {
+      get length() { return recordOf(this, name).length; },
+    });
+    if (name === 'DataTransferItemList') define(cls.prototype, {
+      add(data, type = undefined) { need(arguments, 1); return recordOf(this, name).add(data, type); },
+      remove(index) { need(arguments, 1); recordOf(this, name).remove(index >>> 0); },
+      clear() { recordOf(this, name).clear(); },
+    });
     if (name === 'DOMStringList') define(cls.prototype, { contains(s) { return listIndexOf(this, `${s}`) >= 0; } });
     // `map` and `filter` return plain arrays.
     if (forms) defineProperty(cls, Symbol.species, { __proto__: null, value: Array });
     return cls;
   };
   lazy('StyleSheetList CSSRuleList FileList DataTransferItemList DOMRectList TouchList TextTrackList TextTrackCueList '
-    + 'HTMLOptionsCollection HTMLFormControlsCollection RadioNodeList DOMStringList SVGTransformList', listClass);
+    + 'HTMLOptionsCollection HTMLFormControlsCollection RadioNodeList DOMStringList', listClass);
   // No inline PDF viewer. Both legacy lists stay empty, even after refresh.
   lazy('PluginArray MimeTypeArray', (name) => {
     const cls = illegal(name);
@@ -47,16 +55,66 @@
   });
   // Those of the window. Their lists are native, so none is made with `asList`.
   assign(values, { NodeList, HTMLCollection, HTMLAllCollection });
-  const asList = (name, array) => setPrototypeOf(array, the(name).prototype);
+  const asList = (name, array) => {
+    if (name === 'FileList' || name === 'StyleSheetList' || name === 'DOMRectList'
+        || name === 'DOMStringList' || name === 'TouchList') {
+      const result = makeRecord(name, { length: array.length });
+      listEach(array, (value, i) => defineProperty(result, i, { __proto__: null, value, enumerable: true }));
+      return result;
+    }
+    setPrototypeOf(array, the(name).prototype);
+    // Sheets edit their rule arrays in place.
+    if (name === 'CSSRuleList') saveRecord(array, name, { get length() { return array.length; } });
+    return array;
+  };
+
+  // Read-only indexed properties backed by a changing list. Never hand the
+  // backing array to script, even when it replaces Proxy or an iterator.
+  const ListProxy = window.Proxy;
+  const indexedView = (name, read, data) => {
+    const index = (key) => typeof key === 'string' && apply(regexpExec, /^(?:0|[1-9]\d{0,8})$/, [key]);
+    const view = new ListProxy(create(the(name).prototype), {
+      __proto__: null,
+      get(target, key, self) {
+        if (!index(key)) return Reflect.get(target, key, self);
+        const items = read();
+        return +key < items.length ? items[key] : undefined;
+      },
+      has: (target, key) => index(key) ? +key < read().length : Reflect.has(target, key),
+      defineProperty: (target, key, d) => !index(key) && Reflect.defineProperty(target, key, d),
+      deleteProperty: (target, key) => index(key) ? +key >= read().length : Reflect.deleteProperty(target, key),
+      preventExtensions: () => false,
+      getOwnPropertyDescriptor(target, key) {
+        if (!index(key)) return getOwnPropertyDescriptor(target, key);
+        const items = read();
+        if (+key < items.length) return { __proto__: null, value: items[key], enumerable: true, configurable: true };
+      },
+      ownKeys(target) {
+        const items = read(), keys = [];
+        for (let i = 0; i < items.length; i++) listPush(keys, '' + i);
+        for (const key of each(ownKeys(target))) listPush(keys, key);
+        return keys;
+      },
+    });
+    return saveRecord(view, name, data);
+  };
 
   // Interfaces of objects that only the engine makes. `what` is the parent, if
   // that is not Object.
   values.EventTarget = EventTarget;
   for (const { 0: names, 1: parent } of each([
-    ['ResizeObserverSize IdleDeadline TimeRanges'],
+    ['TimeRanges'],
     ['PerformanceLongTaskTiming PerformanceEventTiming LayoutShift', 'PerformanceEntry'],
   ])) lazy(names, (name) => illegal(name, parent && the(parent)));
 
+  lazy('ResizeObserverSize', (name) => illegal(name, null, 'inlineSize blockSize'));
+  lazy('IdleDeadline', (name) => {
+    const cls = illegal(name, null, 'didTimeout');
+    define(cls.prototype, {
+      timeRemaining() { return Math.max(0, recordOf(this, name).end - native.now()); },
+    });
+    return cls;
+  });
   lazy('ResizeObserverEntry', (name) => illegal(name, null,
     'target contentRect contentBoxSize borderBoxSize devicePixelContentBoxSize'));
   lazy('Touch', () => {
@@ -171,6 +229,7 @@
     const read = (object) => {
       const data = recordOf(object, name);
       const text = ownAttr(data.element, data.name);
+      if (data.name === 'orient') return text === 'auto' ? 1 : text === 'auto-start-reverse' ? 0 : 2;
       return text === null ? data.initial : listIndexOf(data.words, text) + 1;
     };
     define(cls.prototype, {
@@ -210,7 +269,7 @@
     svgProperties(proto, 'preserveAspectRatio', 'PreserveAspectRatio', local);
   };
   const svgHref = (proto, local) => svgProperties(proto, 'href', 'String', local);
-  lazy('SVGAnimatedLength SVGAnimatedRect SVGAnimatedPreserveAspectRatio',
+  lazy('SVGAnimatedLength SVGAnimatedRect SVGAnimatedPreserveAspectRatio SVGAnimatedAngle',
     (name) => illegal(name, null, 'baseVal animVal'));
   const svgFloat = window.parseFloat;
   const svgWrite = (data, value) => {
@@ -236,28 +295,16 @@
     });
     return cls;
   });
-  lazy('SVGLength', (name) => {
-    const cls = illegal(name);
-    const text = (data) => ownAttr(data.element, data.name) ?? '0';
-    const unit = (s) => apply(regexpExec, /(%|em|ex|px|cm|mm|in|pt|pc)\s*$/, [s])?.[1] ?? '';
-    const units = ['-', '', '%', 'em', 'ex', 'px', 'cm', 'mm', 'in', 'pt', 'pc'];
-    define(cls.prototype, {
-      get unitType() { return listIndexOf(units, unit(text(recordOf(this, name)))); },
-      get value() { return svgFloat(text(recordOf(this, name))) || 0; },
-      set value(v) { svgWrite(recordOf(this, name), +v); },
-      get valueInSpecifiedUnits() { return svgFloat(text(recordOf(this, name))) || 0; },
-      set valueInSpecifiedUnits(v) {
-        const data = recordOf(this, name);
-        svgWrite(data, +v + unit(text(data)));
-      },
-      get valueAsString() { return text(recordOf(this, name)); },
-      set valueAsString(v) { svgWrite(recordOf(this, name), v); },
-    });
-    return cls;
-  });
   lazy('SVGRect SVGPreserveAspectRatio', (name) => {
     const cls = illegal(name);
     const rect = name === 'SVGRect';
+    if (!rect) {
+      constants(cls, 'SVG_PRESERVEASPECTRATIO_UNKNOWN SVG_PRESERVEASPECTRATIO_NONE SVG_PRESERVEASPECTRATIO_XMINYMIN '
+        + 'SVG_PRESERVEASPECTRATIO_XMIDYMIN SVG_PRESERVEASPECTRATIO_XMAXYMIN SVG_PRESERVEASPECTRATIO_XMINYMID '
+        + 'SVG_PRESERVEASPECTRATIO_XMIDYMID SVG_PRESERVEASPECTRATIO_XMAXYMID SVG_PRESERVEASPECTRATIO_XMINYMAX '
+        + 'SVG_PRESERVEASPECTRATIO_XMIDYMAX SVG_PRESERVEASPECTRATIO_XMAXYMAX');
+      constants(cls, 'SVG_MEETORSLICE_UNKNOWN SVG_MEETORSLICE_MEET SVG_MEETORSLICE_SLICE');
+    }
     const aligns = ['', 'none', 'xMinYMin', 'xMidYMin', 'xMaxYMin', 'xMinYMid', 'xMidYMid',
       'xMaxYMid', 'xMinYMax', 'xMidYMax', 'xMaxYMax'];
     const read = (data) => {
@@ -290,7 +337,7 @@
   const transformNames = ['', 'matrix', 'translate', 'scale', 'rotate', 'skewX', 'skewY'];
   // The text of a transform, and who wants to know when it is another one.
   let transformText;
-  let watchTransform;
+  let watchTransform, detachedTransform;
   lazy('SVGTransform', () => {
     const newMatrix = (init) => new (the('DOMMatrix'))(init);
     class SVGTransform {
@@ -301,9 +348,19 @@
       }
       static {
         transformText = (t) => t.#text;
+        detachedTransform = (t) => {
+          if (t.#changed === null) return t;
+          const copy = new SVGTransform(only);
+          copy.#type = t.#type;
+          copy.#angle = t.#angle;
+          copy.#text = t.#text;
+          copy.#matrix = newMatrix(t.#matrix);
+          return copy;
+        };
         watchTransform = (t, changed) => { t.#changed = changed; };
       }
       #set(type, angle, numbers, make) {
+        if (this.#changed === only) throw new DOMException('read only', 'NoModificationAllowedError');
         if (!listEvery(numbers, Number.isFinite)) throw new TypeError('the value is not a finite number');
         this.#type = type;
         this.#angle = angle;
@@ -367,8 +424,37 @@
     }
     return out;
   };
+  lazy('SVGAnimatedTransformList', (name) => illegal(name, null, 'baseVal animVal'));
+  lazy('SVGTransformList', (name) => {
+    const cls = illegal(name);
+    const data = (self) => recordOf(self, name);
+    define(cls.prototype, {
+      get length() { return data(this).numberOfItems; },
+      get numberOfItems() { return data(this).numberOfItems; },
+      [iterator]: listIterator,
+      getItem(i) { need(arguments, 1); return data(this).getItem(i); },
+      clear() { data(this).clear(); },
+      initialize(t) { need(arguments, 1); return data(this).initialize(t); },
+      appendItem(t) { need(arguments, 1); return data(this).appendItem(t); },
+      insertItemBefore(t, i) { need(arguments, 2); return data(this).insertItemBefore(t, i); },
+      replaceItem(t, i) { need(arguments, 2); return data(this).replaceItem(t, i); },
+      removeItem(i) { need(arguments, 1); return data(this).removeItem(i); },
+      createSVGTransformFromMatrix(m) { need(arguments, 1); data(this); return newTransform(m ?? {}); },
+      consolidate() { return data(this).consolidate(); },
+    });
+    return cls;
+  });
   const transformList = (element, attribute = 'transform') => {
-    const list = asList('SVGTransformList', []);
+    const attributes = svgCache(element);
+    if (attributes[attribute]) return attributes[attribute];
+    let base, animated;
+    return attributes[attribute] = makeRecord('SVGAnimatedTransformList', {
+      get baseVal() { return base ??= transformItems(element, attribute, false); },
+      get animVal() { return animated ??= transformItems(element, attribute, true); },
+    });
+  };
+  const transformItems = (element, attribute, readonly) => {
+    const list = [];
     let text;
     const write = () => {
       text = listMap(list, (t) => transformText(t)).join(' ');
@@ -377,11 +463,11 @@
     // Not from a list that the attribute no longer has.
     const changed = () => { if ((ownAttr(element, attribute) ?? '') === text) write(); };
     const put = (all) => {
-      listEach(list, (t) => watchTransform(t, null));
+      if (!readonly) listEach(list, (t) => watchTransform(t, null));
       list.length = 0;
       listEach(all, (t) => {
         listPush(list, t);
-        watchTransform(t, changed);
+        watchTransform(t, readonly ? only : changed);
       });
     };
     // The attribute may be another one by now.
@@ -402,31 +488,41 @@
     };
     // Changes a copy, and gives back the one it is about.
     const edit = (t, change) => {
-      transformText(t);
       read();
+      if (!detachedTransform) throw new InvocationError('Expected an SVGTransform');
+      if (listIndexOf(list, t) < 0) t = detachedTransform(t);
       const all = listFilter(list, (other) => other !== t);
-      change(all);
+      change(all, t);
       put(all);
       write();
       return t;
     };
-    read();
-    define(list, {
+    // Read through to the attribute even for indexed access after setAttribute.
+    const current = () => { read(); return list; };
+    const queries = {
       get numberOfItems() { read(); return list.length; },
       getItem: (i) => list[at(i)],
+    };
+    if (readonly) {
+      const deny = () => { throw new DOMException('read only', 'NoModificationAllowedError'); };
+      return indexedView('SVGTransformList', current, assign(queries, {
+        clear: deny, initialize: deny, appendItem: deny, insertItemBefore: deny,
+        replaceItem: deny, removeItem: deny, consolidate: deny,
+      }));
+    }
+    return indexedView('SVGTransformList', current, assign(queries, {
       clear: () => { put([]); write(); },
-      initialize: (t) => edit(t, (all) => { all.length = 0; listPush(all, t); }),
-      appendItem: (t) => edit(t, (all) => { listPush(all, t); }),
-      insertItemBefore: (t, i) => edit(t, (all) => { listSplice(all, Math.min(i >>> 0, all.length), 0, t); }),
+      initialize: (t) => edit(t, (all, item) => { all.length = 0; listPush(all, item); }),
+      appendItem: (t) => edit(t, (all, item) => { listPush(all, item); }),
+      insertItemBefore: (t, i) => edit(t, (all, item) => { listSplice(all, Math.min(i >>> 0, all.length), 0, item); }),
       replaceItem: (t, i) => {
         const old = list[at(i)];
-        return old === t ? t : edit(t, (all) => { listSplice(all, listIndexOf(all, old), 1, t); });
+        return old === t ? t : edit(t, (all, item) => { listSplice(all, listIndexOf(all, old), 1, item); });
       },
       removeItem: (i) => {
         const old = list[at(i)];
         return edit(old, () => {});
       },
-      createSVGTransformFromMatrix: (m) => newTransform(m ?? {}),
       consolidate: () => {
         read();
         if (list.length === 0) return null;
@@ -435,8 +531,7 @@
         write();
         return t;
       },
-    });
-    return { baseVal: list, animVal: list };
+    }));
   };
   // What the shell knows about a shape or a text of a drawing.
   const svgQuery = (el, question) => native.computed(el, '-lean-svg ' + question);
@@ -493,6 +588,9 @@
       viewAttributes(p, 'svg');
       define(p, {
         createSVGPoint() { return newPoint(); },
+        createSVGNumber() { checkElement(this, svgSpace, 'svg'); return makeRecord('SVGNumber', { value: 0 }); },
+        createSVGLength() { checkElement(this, svgSpace, 'svg'); return makeRecord('SVGLength', { text: '0' }); },
+        createSVGAngle() { checkElement(this, svgSpace, 'svg'); return makeRecord('SVGAngle', { text: '0' }); },
         createSVGRect() { return newRect(); },
         createSVGTransform() { return newTransform(); },
         createSVGTransformFromMatrix(m) { return newTransform(m ?? {}); },
@@ -525,7 +623,27 @@
       keyword(p, 'crossOrigin', shares, null, 'anonymous');
     },
     SVGForeignObjectElement(p) { lengths(p, box, 'foreignObject'); },
-    SVGMarkerElement(p) { lengths(p, 'refX refY markerWidth markerHeight', 'marker'); viewAttributes(p, 'marker'); },
+    SVGMarkerElement(p) {
+      lengths(p, 'refX refY markerWidth markerHeight', 'marker');
+      viewAttributes(p, 'marker');
+      svgEnum(p, 'markerUnits', 'userSpaceOnUse strokeWidth', 2);
+      constants(p.constructor, 'SVG_MARKERUNITS_UNKNOWN SVG_MARKERUNITS_USERSPACEONUSE SVG_MARKERUNITS_STROKEWIDTH');
+      constants(p.constructor, 'SVG_MARKER_ORIENT_UNKNOWN SVG_MARKER_ORIENT_AUTO SVG_MARKER_ORIENT_ANGLE');
+      const marker = (el) => checkElement(el, svgSpace, 'marker');
+      define(p, {
+        get orientType() {
+          return svgCache(marker(this)).orientType ??= makeRecord('SVGAnimatedEnumeration',
+            { element: this, name: 'orient', words: ['auto', '0'] });
+        },
+        get orientAngle() { return svgAttribute(marker(this), 'orient', 'Angle'); },
+        setOrientToAuto() { putAttr(marker(this), 'orient', 'auto'); },
+        setOrientToAngle(angle) {
+          need(arguments, 1);
+          recordOf(angle, 'SVGAngle');
+          putAttr(marker(this), 'orient', angle.valueAsString);
+        },
+      });
+    },
     SVGClipPathElement(p) {
       svgUnits(p, 'clipPathUnits', 1);
       define(p, { get transform() { return transformList(checkElement(this, svgSpace, 'clipPath')); } });
@@ -554,7 +672,16 @@
       svgUnits(p, 'primitiveUnits', 1);
     },
     SVGStopElement(p) { svgProperties(p, 'offset', 'Number', 'stop'); },
-    SVGTextPathElement(p) { svgHref(p, 'textPath'); lengths(p, 'startOffset', 'textPath'); },
+    SVGTextPathElement(p) {
+      svgHref(p, 'textPath');
+      lengths(p, 'startOffset', 'textPath');
+      svgEnum(p, 'method', 'align stretch');
+      svgEnum(p, 'spacing', 'auto exact', 2);
+      svgEnum(p, 'side', 'left right');
+      constants(p.constructor, 'TEXTPATH_METHODTYPE_UNKNOWN TEXTPATH_METHODTYPE_ALIGN TEXTPATH_METHODTYPE_STRETCH');
+      constants(p.constructor, 'TEXTPATH_SPACINGTYPE_UNKNOWN TEXTPATH_SPACINGTYPE_AUTO TEXTPATH_SPACINGTYPE_EXACT');
+      constants(p.constructor, 'TEXTPATH_SIDETYPE_UNKNOWN TEXTPATH_SIDETYPE_LEFT TEXTPATH_SIDETYPE_RIGHT');
+    },
     SVGGradientElement(p) {
       svgHref(p);
       svgUnits(p, 'gradientUnits', 2);
@@ -600,6 +727,7 @@
     },
     SVGScriptElement(p) { svgHref(p, 'script'); string(p, 'type'); },
     MathMLElement(p) {
+      bool(p, 'autofocus');
       define(p, focusMembers);
       inlineStyle(p, mathSpace);
       defineHandlers([p], apply(split, native.handlerNames(), [' ']), (self) => checkElement(self, mathSpace));
@@ -1008,7 +1136,7 @@
     class DataTransfer {
       #data = new Map();
       #files = [];
-      #list;
+      #list; #view; #current;
       // 0: only the types can be seen, 1: all can be read, 2: and changed.
       #access = 2;
       #effect = 'none'; #allowed = 'none';
@@ -1054,6 +1182,7 @@
           t.#image = null;
           t.#setFiles([]);
           t.#access = 0;
+          t.#current = undefined;
           return all;
         };
       }
@@ -1077,11 +1206,9 @@
         ...each(listMap(this.#files, (file) => new Item(only, file.type, undefined, this.#access === 0 ? true : file)))];
       }
       get items() {
-        const list = asList('DataTransferItemList', this.#items());
-        // Again as things are now, after a change.
-        const renew = () => listSplice(list, 0, list.length, ...each(this.#items()));
-        const hidden = (name, value) => defineProperty(list, name, { value });
-        hidden('add', (data, type) => {
+        if (this.#view) return this.#view;
+        const read = () => this.#current ??= this.#items();
+        const add = (data, type) => {
           if (this.#access !== 2) return null;
           if (internals.isFile(data)) this.#setFiles([...each(this.#files), data]);
           else {
@@ -1090,31 +1217,43 @@
             if (this.#data.has(type)) throw new DOMException('there is data of this type', 'NotSupportedError');
             this.#data.set(type, `${data}`);
           }
-          renew();
-          return listFind(list, (item) => (internals.isFile(data) ? item.getAsFile() === data : item.type === type && item.kind === 'string'));
-        });
-        hidden('remove', (i) => {
+          this.#current = undefined;
+          const items = read();
+          return items[internals.isFile(data) ? items.length - 1 : this.#data.size - 1];
+        };
+        const remove = (i) => {
           if (this.#access !== 2) throw new DOMException('the data cannot be changed', 'InvalidStateError');
           const texts = [...each(this.#data.keys())];
           if (i < texts.length) this.#data.delete(texts[i]);
           else this.#setFiles(listFilter(this.#files, (_, k) => k !== i - texts.length));
-          renew();
-        });
-        hidden('clear', () => {
+          this.#current = undefined;
+        };
+        const clear = () => {
           if (this.#access !== 2) return;
           this.#data.clear();
           this.#setFiles([]);
-          renew();
+          this.#current = undefined;
+        };
+        return this.#view = indexedView('DataTransferItemList', read, {
+          get length() { return read().length; }, add, remove, clear,
         });
-        return list;
       }
       static #type(type) {
         type = `${type}`.toLowerCase();
         return type === 'text' ? 'text/plain' : type === 'url' ? 'text/uri-list' : type;
       }
       getData(type) { return this.#access === 0 ? '' : this.#data.get(DataTransfer.#type(type)) ?? ''; }
-      setData(type, text) { if (this.#access === 2) this.#data.set(DataTransfer.#type(type), `${text}`); }
-      clearData(type) { if (this.#access !== 2) return; if (type === undefined) this.#data.clear(); else this.#data.delete(DataTransfer.#type(type)); }
+      setData(type, text) {
+        if (this.#access !== 2) return;
+        this.#data.set(DataTransfer.#type(type), `${text}`);
+        this.#current = undefined;
+      }
+      clearData(type) {
+        if (this.#access !== 2) return;
+        if (type === undefined) this.#data.clear();
+        else this.#data.delete(DataTransfer.#type(type));
+        this.#current = undefined;
+      }
       setDragImage(image, x, y) {
         if (arguments.length < 3) throw new TypeError('setDragImage takes an element and a place in it');
         if (!(image instanceof Element)) throw new TypeError('the image is not an element');

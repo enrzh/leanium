@@ -62,7 +62,7 @@
         // Each is a task.
         native.task(step);
         const didTimeout = late && now >= end;
-        f(as('IdleDeadline', { didTimeout, timeRemaining: () => Math.max(0, end - native.now()) }));
+        f(makeRecord('IdleDeadline', { didTimeout, end }));
         return;
       }
       idling = idle.size > 0;

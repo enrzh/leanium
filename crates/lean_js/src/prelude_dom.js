@@ -277,7 +277,7 @@
     };
     const CSSStyleProperties = heirOf('CSSStyleProperties');
     fill(CSSStyleProperties, cssNames());
-    defineProperty(CSSStyleProperties.prototype, 'cssFloat', property('float'));
+    defineProperty(CSSStyleDeclaration.prototype, 'cssFloat', property('float'));
     const CSSPageDescriptors = heirOf('CSSPageDescriptors');
     fill(CSSPageDescriptors, 'margin margin-top margin-right margin-bottom margin-left size page-orientation marks bleed'.split(' '));
     const CSSFontFaceDescriptors = heirOf('CSSFontFaceDescriptors');
@@ -583,7 +583,7 @@
       }
     }
     constants(CSSRule, '- STYLE_RULE CHARSET_RULE IMPORT_RULE MEDIA_RULE FONT_FACE_RULE PAGE_RULE KEYFRAMES_RULE '
-      + 'KEYFRAME_RULE MARGIN_RULE NAMESPACE_RULE COUNTER_STYLE_RULE SUPPORTS_RULE');
+      + 'KEYFRAME_RULE MARGIN_RULE NAMESPACE_RULE COUNTER_STYLE_RULE SUPPORTS_RULE - FONT_FEATURE_VALUES_RULE');
 
     // A new rule for a list, or an exception.
     const insert = (rules, text, index, parent, sheet, nests) => {
@@ -715,6 +715,7 @@
       },
     });
     cls('CSSKeyframesRule', CSSRule, {
+      [Symbol.iterator]() { return apply(A.values, rulesOf(of(this)), []); },
       get name() { return of(this).prelude; },
       set name(v) { of(this).prelude = `${v}`; changed(of(this)); },
       get cssRules() { return rulesOf(of(this)); },
@@ -1208,6 +1209,8 @@
   });
 
   // Sixteen numbers in column order, as `matrix3d()` lists them.
+  const matrixArrayType = getOwnPropertyDescriptor(getPrototypeOf(CallBytes.prototype), Symbol.toStringTag).get;
+  const matrixArrayLength = getOwnPropertyDescriptor(getPrototypeOf(CallBytes.prototype), 'length').get;
   const makeMatrix = () => {
     const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
     const from2d = ({ 0: a, 1: b, 2: c, 3: d, 4: e, 5: f }) => [a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, e, f, 0, 1];
@@ -1270,6 +1273,32 @@
       return m;
     };
     const axis = { a: 0, b: 1, c: 4, d: 5, e: 12, f: 13 };
+    const fromArray = (cls, array, type) => {
+      if (apply(matrixArrayType, array, []) !== type) throw new InvocationError('Expected ' + type);
+      const n = apply(matrixArrayLength, array, []);
+      if (n !== 6 && n !== 16) throw new InvocationError('Expected 6 or 16 numbers');
+      const values = [];
+      for (let i = 0; i < n; i++) listPush(values, array[i]);
+      return new cls(each(values));
+    };
+    const fromMatrix = (cls, m) => {
+      if (m == null || m instanceof DOMMatrixReadOnly) return new cls(m);
+      if (typeof m !== 'object' && typeof m !== 'function') throw new InvocationError('Expected a matrix');
+      const values = listMap(identity, (_, i) => {
+        const value = m[`m${(i >> 2) + 1}${i % 4 + 1}`];
+        return value === undefined ? undefined : +value;
+      });
+      for (const key of each(ownKeys(axis))) {
+        const entry = m[key];
+        if (entry === undefined) continue;
+        const i = axis[key], value = +entry;
+        if (values[i] !== undefined && !Object.is(values[i], value)) throw new InvocationError('Conflicting matrix entries');
+        values[i] = value;
+      }
+      const result = new cls(each(listMap(values, (v, i) => v ?? identity[i])));
+      if (m.is2D && !result.is2D) throw new InvocationError('Expected a 2D matrix');
+      return result;
+    };
     class DOMMatrixReadOnly {
       #m = identity;
       constructor(init = undefined) {
@@ -1287,16 +1316,9 @@
         return matrix.#m[i];
       }
       static put(matrix, i, v) { matrix.#m = matrix.#m.with(i, +v); }
-      static fromMatrix(m) {
-        if (m == null || m instanceof DOMMatrixReadOnly) return new this(m);
-        const result = new this();
-        const flat = from2d([m.a ?? m.m11 ?? 1, m.b ?? m.m12 ?? 0, m.c ?? m.m21 ?? 0, m.d ?? m.m22 ?? 1, m.e ?? m.m41 ?? 0, m.f ?? m.m42 ?? 0]);
-        const deep = [2, 3, 6, 7, 8, 9, 10, 11, 14, 15];
-        result.#m = m.is2D === true ? flat : listMap(flat, (v, i) => (listIndexOf(deep, i) < 0 ? v : +(m[`m${(i >> 2) + 1}${i % 4 + 1}`] ?? v)));
-        return result;
-      }
-      static fromFloat32Array(m) { return new this(m); }
-      static fromFloat64Array(m) { return new this(m); }
+      static fromMatrix(m = {}) { return fromMatrix(DOMMatrixReadOnly, m); }
+      static fromFloat32Array(m) { return fromArray(DOMMatrixReadOnly, m, 'Float32Array'); }
+      static fromFloat64Array(m) { return fromArray(DOMMatrixReadOnly, m, 'Float64Array'); }
       get is2D() { return listEvery([2, 3, 6, 7, 8, 9, 11, 14], (i) => !this.#m[i]) && this.#m[10] === 1 && this.#m[15] === 1; }
       get isIdentity() { return listEvery(this.#m, (v, i) => v === identity[i]); }
       multiply(other) { return DOMMatrixReadOnly.#of(times(this.#m, DOMMatrix.fromMatrix(other).#m)); }
@@ -1372,6 +1394,9 @@
     delete DOMMatrixReadOnly.setMatrixValue;
     class DOMMatrix extends DOMMatrixReadOnly {
       #mutable;
+      static fromMatrix(m = {}) { return fromMatrix(DOMMatrix, m); }
+      static fromFloat32Array(m) { return fromArray(DOMMatrix, m, 'Float32Array'); }
+      static fromFloat64Array(m) { return fromArray(DOMMatrix, m, 'Float64Array'); }
       static check(m) {
         if (typeof m !== 'object' || m === null || !(#mutable in m)) badReceiver();
       }
@@ -1497,23 +1522,29 @@
     tag(Attr);
     // A snapshot; it does not follow later changes.
     class NamedNodeMap {
-      #element;
+      #element; #length;
       constructor(key, element) {
         guard(key);
         this.#element = element;
         const names = element.getAttributeNames();
         listEach(names, (name, i) => { this[i] = new Attr(only, element, name, ''); });
-        defineProperty(this, 'length', { value: names.length });
+        this.#length = names.length;
         for (const name of each(names)) {
           if (!(name in this)) defineProperty(this, name, { value: this.getNamedItem(name), configurable: true });
         }
       }
       item(i) { return this[i] ?? null; }
+      get length() { return this.#length; }
       getNamedItem(name) { return this.#element.getAttributeNode(name); }
-      getNamedItemNS(ns, name) { return this.#element.getAttributeNode(name); }
+      getNamedItemNS(ns, name) { need(arguments, 2); return this.#element.getAttributeNodeNS(ns, name); }
       setNamedItem(attr) { return this.#element.setAttributeNode(attr); }
       setNamedItemNS(attr) { return this.#element.setAttributeNode(attr); }
-      removeNamedItem(name) { return this.#element.removeAttributeNode(this.getNamedItem(name)); }
+      #remove(attr) {
+        if (!attr) throw new DOMException('the attribute does not exist', 'NotFoundError');
+        return this.#element.removeAttributeNode(attr);
+      }
+      removeNamedItem(name) { need(arguments, 1); return this.#remove(this.getNamedItem(name)); }
+      removeNamedItemNS(ns, name) { need(arguments, 2); return this.#remove(this.getNamedItemNS(ns, name)); }
     }
     define(NamedNodeMap.prototype, { [Symbol.iterator]: A.values });
     tag(NamedNodeMap);
@@ -1947,6 +1978,7 @@
     define(prototype, { moveBefore(node, child) { rare(5).moveBefore(this, node, child); } });
   }
 
+  reflect.string(Element.prototype, 'elementTiming');
   const { matches } = Element.prototype;
   define(Element.prototype, {
     get attributes() { return new (the('NamedNodeMap'))(only, this); },
@@ -2129,7 +2161,7 @@
       });
     words('ariaControlsElements=aria-controls ariaDescribedByElements=aria-describedby ariaDetailsElements=aria-details '
       + 'ariaErrorMessageElements=aria-errormessage ariaFlowToElements=aria-flowto ariaLabelledByElements=aria-labelledby '
-      + 'ariaOwnsElements=aria-owns', (name, attribute) => {
+      + 'ariaOwnsElements=aria-owns ariaActionsElements=aria-actions', (name, attribute) => {
       accessor(proto, name,
         function get() {
           const now = named(this, attribute);
@@ -2283,6 +2315,7 @@
   inlineStyle(SVGElement.prototype, svgSpace);
 
   reflect.string(HTMLElement.prototype, 'title lang accessKey');
+  reflect.bool(SVGElement.prototype, 'autofocus');
   reflect.bool(HTMLElement.prototype, 'inert autofocus');
   {
     const { keyword } = reflect;
@@ -2761,11 +2794,11 @@
     }
     tag(IntersectionObserver);
     const resizeEntry = (target, { 0: left, 1: top, 2: width, 3: height }, border, vertical) => {
-      const size = (w, h) => freeze([as('ResizeObserverSize',
+      const size = (w, h) => freeze([makeRecord('ResizeObserverSize',
         vertical ? { inlineSize: h, blockSize: w } : { inlineSize: w, blockSize: h })]);
       return makeRecord('ResizeObserverEntry', {
         target, contentRect: new DOMRectReadOnly(left, top, width, height),
-        borderBoxSize: freeze([as('ResizeObserverSize', { inlineSize: border[0], blockSize: border[1] })]),
+        borderBoxSize: freeze([makeRecord('ResizeObserverSize', { inlineSize: border[0], blockSize: border[1] })]),
         contentBoxSize: size(width, height),
         devicePixelContentBoxSize: size(Math.round(width * pixelRatio), Math.round(height * pixelRatio)),
       });
@@ -3796,6 +3829,12 @@
     get lastModified() { return new Date(timeOrigin).toLocaleString('en-US'); },
     get visibilityState() { return inert.has(this) ? 'hidden' : 'visible'; },
     get hidden() { return inert.has(this); },
+    get webkitHidden() { return inert.has(this); },
+    get webkitVisibilityState() { return inert.has(this) ? 'hidden' : 'visible'; },
+    get rootElement() {
+      const root = this.documentElement;
+      return root?.namespaceURI === svgSpace && root.localName === 'svg' ? root : null;
+    },
     get fullscreenElement() { return fullscreenIn(this); },
     get pointerLockElement() { return seenIn(pointerLock.made?.element() ?? null, this); },
     get fullscreen() { return fullscreenIn(this) !== null; },
@@ -4074,6 +4113,7 @@
       constructor(key) { super(); guard(key); }
     }
     tag(FontFaceSet);
+    defineHandlers([FontFaceSet.prototype], ['loading', 'loadingdone', 'loadingerror']);
     const fonts = new FontFaceSet(only);
     const fontSet = new Set();
     let came = [];

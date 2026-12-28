@@ -48,6 +48,7 @@ pub(crate) static PRELUDE: v8::OneByteConst = v8::String::create_external_onebyt
         include_str!("prelude_net.js"),
         include_str!("prelude_streams.js"),
         include_str!("prelude_more.js"),
+        include_str!("prelude_svg_units.js"),
         include_str!("prelude_work.js"),
         include_str!("prelude_canvas.js"),
         include_str!("prelude_webgl.js"),

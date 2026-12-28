@@ -74,17 +74,18 @@
     // An element -> the state before the `toggle` event that waits.
     const toggles = new WeakMap();
     const openness = (open) => (open ? 'open' : 'closed');
-    const queueToggle = (element, open) => {
+    const queueToggle = (element, open, source = null) => {
       if (toggles.has(element)) {
         // One event for all changes.
         toggles.get(element)[1] = open;
+        toggles.get(element)[2] = source;
         return;
       }
-      const entry = [!open, open];
+      const entry = [!open, open, source];
       toggles.set(element, entry);
       native.task(() => {
         toggles.delete(element);
-        dispatch(element, new (the('ToggleEvent'))('toggle', { oldState: openness(entry[0]), newState: openness(entry[1]) }), true);
+        dispatch(element, new (the('ToggleEvent'))('toggle', { oldState: openness(entry[0]), newState: openness(entry[1]), source: entry[2] }), true);
       });
     };
     // Script has written or removed `open` of a <details>, which `was` open or not. Of those
@@ -99,8 +100,8 @@
         if (other !== details && ownAttr(other, 'name') === name) dropAttr(other, 'open');
       }
     };
-    const beforeToggle = (element, open) => dispatch(element, new (the('ToggleEvent'))('beforetoggle', {
-      cancelable: open, oldState: openness(!open), newState: openness(open),
+    const beforeToggle = (element, open, source = null) => dispatch(element, new (the('ToggleEvent'))('beforetoggle', {
+      cancelable: open, source, oldState: openness(!open), newState: openness(open),
     }), true);
 
     // ----- the top layer -----
@@ -161,7 +162,7 @@
       return true;
     };
     const hiding = atWork(() => new Set());
-    const hidePopover = (element, focus, events = true) => {
+    const hidePopover = (element, focus, events = true, source = null) => {
       if (kindOf(element) <= MODAL) return;
       // Those that it has opened go first.
       const list = autoPopovers();
@@ -171,7 +172,7 @@
       if (events && !hiding().has(element)) {
         hiding().add(element);
         try {
-          beforeToggle(element, false);
+          beforeToggle(element, false, source);
         } finally {
           hiding().delete(element);
         }
@@ -179,7 +180,7 @@
       }
       native.setTop(element, 0);
       openers.delete(element);
-      queueToggle(element, false);
+      queueToggle(element, false, source);
       if (focus) giveBack(element);
       else before.delete(element);
     };
@@ -194,7 +195,7 @@
     };
     const showPopover = (element, opener) => {
       if (!canToggle(element, true)) return;
-      if (!beforeToggle(element, true) || !canToggle(element, true)) return;
+      if (!beforeToggle(element, true, opener) || !canToggle(element, true)) return;
       const kind = popoverKind(element);
       if (kind === AUTO) {
         hideAbove(popoverAround(autoPopovers(), element, opener), false, true);
@@ -206,7 +207,7 @@
       native.setTop(element, kind, opener);
       const old = takeFocus(element, false);
       if (first && kind === AUTO && old) before.set(element, old);
-      queueToggle(element, true);
+      queueToggle(element, true, opener);
     };
     define(HTMLElement.prototype, {
       showPopover(options) { showPopover(this, options?.source); },
@@ -214,7 +215,7 @@
       togglePopover(options) {
         const force = typeof options === 'object' && options !== null ? options.force : options;
         const open = kindOf(this) > MODAL;
-        if (open && force !== true) this.hidePopover();
+        if (open && force !== true) hidePopover(this, true, true, options?.source);
         else if (!open && force !== false) showPopover(this, options?.source);
         else canToggle(this, !open);
         return kindOf(this) > MODAL;
@@ -243,7 +244,7 @@
       for (const dialog of each(document.querySelectorAll('dialog[open]'))) all.add(dialog);
       return listFilter([...each(all)], (dialog) => kindOf(dialog) === 0);
     };
-    const showDialog = (dialog, modal) => {
+    const showDialog = (dialog, modal, source = null) => {
       const now = kindOf(dialog);
       if (dialog.open) {
         if ((now === MODAL) === modal) return;
@@ -251,8 +252,8 @@
       }
       if (modal && !dialog.isConnected) throw new DOMException('the dialog is not in the document', 'InvalidStateError');
       if (now > MODAL) throw new DOMException('the dialog is an open popover', 'InvalidStateError');
-      if (!beforeToggle(dialog, true) || dialog.open || (modal && (!dialog.isConnected || kindOf(dialog) !== 0))) return;
-      queueToggle(dialog, true);
+      if (!beforeToggle(dialog, true, source) || dialog.open || (modal && (!dialog.isConnected || kindOf(dialog) !== 0))) return;
+      queueToggle(dialog, true, source);
       putAttr(dialog, 'open', '');
       if (modal) native.setTop(dialog, MODAL);
       shownDialogs.add(dialog);
@@ -260,11 +261,11 @@
       const old = takeFocus(dialog, true);
       if (old) before.set(dialog, old);
     };
-    const closeDialog = (dialog, value) => {
+    const closeDialog = (dialog, value, source = null) => {
       if (!dialog.open) return;
-      beforeToggle(dialog, false);
+      beforeToggle(dialog, false, source);
       if (!dialog.open) return;
-      queueToggle(dialog, false);
+      queueToggle(dialog, false, source);
       dropAttr(dialog, 'open');
       shownDialogs.delete(dialog);
       if (kindOf(dialog) === MODAL) native.setTop(dialog, 0);
@@ -272,8 +273,8 @@
       giveBack(dialog);
       native.task(() => dispatch(dialog, new Event('close'), true));
     };
-    const requestClose = (dialog, value) => {
-      if (dialog.open && dispatch(dialog, new Event('cancel', { cancelable: true }), true)) closeDialog(dialog, value);
+    const requestClose = (dialog, value, source = null) => {
+      if (dialog.open && dispatch(dialog, new Event('cancel', { cancelable: true }), true)) closeDialog(dialog, value, source);
     };
     dialogMembers = {
       get closedBy() { return closedByOf(this); },
@@ -314,11 +315,11 @@
         const shown = dialog && ownAttr(target, 'open') !== null;
         if (!popover) {
           if (!dialog) return true;
-          if (command === 'show-modal') { if (!shown && kind === 0) showDialog(target, true); }
-          else if (command === 'close') closeDialog(target, ownAttr(button, 'value') ?? undefined);
-          else requestClose(target, ownAttr(button, 'value') ?? undefined);
+          if (command === 'show-modal') { if (!shown && kind === 0) showDialog(target, true, button); }
+          else if (command === 'close') closeDialog(target, ownAttr(button, 'value') ?? undefined, button);
+          else requestClose(target, ownAttr(button, 'value') ?? undefined, button);
         } else if (popoverKind(target) !== 0 && !shown) {
-          if (open && /^(toggle|hide)-popover$/.test(command)) hidePopover(target, true);
+          if (open && /^(toggle|hide)-popover$/.test(command)) hidePopover(target, true, true, button);
           else if (!open && /^(toggle|show)-popover$/.test(command)) showPopover(target, button);
         }
         return true;
@@ -327,7 +328,7 @@
       if (popover === null || popoverKind(popover) === 0) return false;
       const action = apply(toLowerCase, ownAttr(button, 'popovertargetaction') ?? '', []);
       const open = kindOf(popover) > MODAL;
-      if (open && action !== 'show') hidePopover(popover, true);
+      if (open && action !== 'show') hidePopover(popover, true, true, button);
       else if (!open && action !== 'hide') showPopover(popover, button);
       return true;
     };

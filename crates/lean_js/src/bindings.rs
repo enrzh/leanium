@@ -1123,6 +1123,20 @@ fn window_functions(s: &v8::PinScope<'_, '_, ()>, global: v8::Local<v8::ObjectTe
         request_animation_frame,
     );
     add(s, global, "cancelAnimationFrame", 1, cancel_animation_frame);
+    add(
+        s,
+        global,
+        "webkitRequestAnimationFrame",
+        1,
+        request_animation_frame,
+    );
+    add(
+        s,
+        global,
+        "webkitCancelAnimationFrame",
+        1,
+        cancel_animation_frame,
+    );
 }
 
 // ----- wrappers -----

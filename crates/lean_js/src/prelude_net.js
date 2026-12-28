@@ -459,6 +459,7 @@
       }
       get name() { return this.#name; }
       get lastModified() { return this.#modified; }
+      get lastModifiedDate() { return new InputDate(this.#modified); }
       get webkitRelativePath() { return this.#path; }
       static {
         // The host's number of a file that the user has chosen.

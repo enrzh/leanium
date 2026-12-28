@@ -374,6 +374,8 @@
     return select;
   };
   internals.optionsMembers = {
+    get length() { return optionsOf(selectOf(this)).length; },
+    set length(v) { resizeOptions(selectOf(this), v >>> 0); },
     add(option, before = null) { addOption(selectOf(this), option, before); },
     remove(i) { optionsOf(selectOf(this))[i | 0]?.remove(); },
     namedItem(name) {
@@ -450,7 +452,7 @@
     __proto__: null,
     HTMLAnchorElement(p) {
       links(p, 'href');
-      string(p, 'target rel download type hreflang name ping coords charset rev shape');
+      string(p, 'target rel download type hreflang name ping coords charset rev shape hrefTranslate');
       keyword(p, 'referrerPolicy', policies);
       tokenProperty(p, 'relList', 'rel');
       urlPart(p, listSlice(URL_PARTS, 1));
@@ -464,6 +466,7 @@
       links(p, 'href');
       string(p, 'target alt coords shape rel download ping hreflang type');
       bool(p, 'noHref');
+      define(p, { toString() { return this.href; } });
       keyword(p, 'referrerPolicy', policies);
       tokenProperty(p, 'relList', 'rel');
       urlPart(p, listSlice(URL_PARTS, 1));
@@ -612,7 +615,7 @@
         get videoHeight() { return media().stateOf(this).height; },
       });
     },
-    HTMLSourceElement(p) { links(p, 'src'); string(p, 'srcset sizes media type'); },
+    HTMLSourceElement(p) { links(p, 'src'); string(p, 'srcset sizes media type'); number(p, 'width height'); },
     HTMLTrackElement(p) {
       links(p, 'src');
       string(p, 'label srclang');
@@ -675,6 +678,7 @@
           return asList('HTMLFormControlsCollection', all);
         },
         get length() { return controlsOf(this).length; },
+        [Symbol.iterator]() { return apply(A.values, controlsOf(this), []); },
         submit() { if (!internals.closesDialog(this, null) && !native.submitForm(this, null)) native.log(3, 'form submission is not supported yet'); },
         requestSubmit(submitter = null) {
           if (submitter !== null && submitter !== undefined) {
@@ -720,6 +724,7 @@
       });
     },
     HTMLInputElement(p) {
+      bool(p, 'incremental');
       string(p, 'autocomplete name placeholder pattern min max step accept alt dirName align useMap formTarget');
       links(p, 'src');
       actionOf(p, 'formAction');
