@@ -903,3 +903,27 @@ fn script_timelines_follow_the_same_boxes_as_css() {
         );
     });
 }
+
+#[test]
+fn an_observer_and_a_moving_svg_do_not_rebuild_trimmed_text() {
+    let html = format!(
+        "{LOG}<style>{SPIN} p{{text-box:trim-end cap alphabetic}}</style>
+         <svg id=icon class=spin width=20 height=20><rect width=20 height=20 /></svg>
+         <p id=near>words</p><div class=spin id=far style='margin-top:5000px'></div>
+         <script>const ro=new ResizeObserver(es=>note(es[0].target.id));ro.observe(near)</script>"
+    );
+    with(&html, |p| {
+        p.until("observer", |p| p.eval("log.length") == "1");
+        let before = p.s.rebuilt();
+        for _ in 0..5 {
+            p.eval("ro.unobserve(near);ro.observe(near);0");
+            let generation = p.s.generation();
+            p.s.animate();
+            p.s.refresh();
+            assert!(p.s.generation() <= generation + 1);
+        }
+        assert_eq!(p.s.rebuilt(), before);
+        assert_eq!(p.eval("log.length"), "6");
+        assert_eq!(p.eval("getComputedStyle(far).transform !== 'none'"), "true");
+    });
+}

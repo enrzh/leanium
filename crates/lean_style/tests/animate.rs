@@ -2100,3 +2100,30 @@ fn geometry_of_svg_moves() {
     assert!(events.iter().any(|e| e == "transitionend a r 1"), "{events:?}");
     assert_eq!(p.style("a").custom_property("--lean-svg-r"), Some("30px"));
 }
+
+#[test]
+fn a_quiet_tick_does_not_repeat_variable_damage() {
+    let mut p = Page::new("<p id=a>quiet");
+    p.tick.silent = true;
+    p.tick(5.0);
+    assert!(!p.tick.silent);
+    assert!(p.tick.changed.is_empty() && p.tick.composited.is_empty());
+}
+
+#[test]
+fn one_due_animation_does_not_hide_the_other_targets() {
+    let mut p = Page::new(
+        "<style>@keyframes fade{from{opacity:0}to{opacity:1}}
+         div{animation:fade 1s linear infinite}</style><div id=a></div><div id=b></div>",
+    );
+    p.tick(0.0);
+    p.tick(50.0);
+    let seen = std::cell::RefCell::new(Vec::new());
+    let next = p.map.next_tick(&p.cx, &|node, _| {
+        seen.borrow_mut().push(node);
+        true
+    });
+    about(next, 50.0);
+    assert!(seen.borrow().contains(&p.id("a")));
+    assert!(seen.borrow().contains(&p.id("b")));
+}

@@ -234,10 +234,16 @@ impl TextCache {
             return v;
         }
         let gap = j.gap;
-        let pair: String = if before { [' ', c] } else { [c, ' '] }.iter().collect();
+        // The same standalone letter is needed on both sides of a
+        // space. Keep it in the bounded shape cache, with the full key.
+        let mut bytes = [b' '; 5];
+        let start = usize::from(before);
+        let len = c.encode_utf8(&mut bytes[start..]).len();
+        let pair = std::str::from_utf8(&bytes[..=len]).unwrap_or("");
         let alone = pair.trim_matches(' ');
-        let width = |t: &str| total(&self.shape_now(info, false, t, fonts));
-        let v = width(&pair) - width(alone) - gap;
+        let v = total(&self.shape_now(info, false, pair, fonts))
+            - total(&self.shape(info, false, alone, fonts))
+            - gap;
         // Rounding noise is no kerning.
         let v = if v.abs() < 1e-3 || !v.is_finite() {
             0.0
@@ -478,6 +484,21 @@ mod tests {
     use super::*;
     use lean_style::ComputedStyle;
     use std::rc::Rc;
+
+    #[test]
+    fn both_sides_of_a_gap_share_the_single_letter() {
+        let fonts = crate::tests::fonts();
+        let styles = [Rc::new(ComputedStyle::default())];
+        let mut cache = TextCache::new(1);
+        let info = cache.index(0, &styles, &fonts);
+        cache.joins(info, &fonts);
+        let runs = &crate::tests::SHAPES;
+        runs.set(0);
+        for before in [true, false, true, false] {
+            cache.kern(info, 'a', before, &fonts);
+        }
+        assert_eq!(runs.get(), 3); // " a", "a", "a "
+    }
 
     /// Word by word gives the same widths as the text in one piece.
     #[test]

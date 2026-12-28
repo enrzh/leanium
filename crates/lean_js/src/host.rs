@@ -327,6 +327,8 @@ pub struct DomView<'a> {
     /// Grows with every change script makes. Answers computed for a version
     /// stay valid until it changes.
     pub version: u64,
+    /// Reading boxes for observers. False inside their script callbacks.
+    pub measuring_observers: bool,
     pub(crate) log: &'a ChangeLog,
     pub(crate) index: &'a TreeIndex,
     pub(crate) sheets: &'a AdoptedSheets,

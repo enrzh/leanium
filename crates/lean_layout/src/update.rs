@@ -314,6 +314,8 @@ pub struct Update<'a> {
     old: Size,
     /// The positions of the boxes mean nothing: they were being computed.
     unfinished: bool,
+    /// Trims depend on line structure. No unit can be exchanged.
+    paint_only: bool,
     /// Elements that were built again, with all their content.
     done: HashSet<NodeId>,
     /// `finish` must run at the end.
@@ -491,6 +493,7 @@ impl<'a> Update<'a> {
             },
             old,
             unfinished,
+            paint_only: false,
             done: HashSet::new(),
             finish: moved,
             // What does not depend on the size is remembered.
@@ -543,7 +546,16 @@ impl<'a> Update<'a> {
             return Err("vertical page");
         }
         if !self.r.tree.trims.is_empty() || crate::trims::any(self.map.styles()) {
-            return Err("trimmed lines");
+            if self.again
+                || !self.r.tree.tops.is_empty()
+                || !self.map.top_layer().is_empty()
+                || !changes
+                    .iter()
+                    .all(|c| matches!(c, Change::Style(_, d) if *d < Damage::Relayout))
+            {
+                return Err("trimmed lines");
+            }
+            self.paint_only = true;
         }
         let first = self.r.index.is_none();
         if first {
@@ -647,6 +659,9 @@ impl<'a> Update<'a> {
                 }
                 c => work.push((0, None, c)),
             }
+        }
+        if self.paint_only && !work.is_empty() {
+            return Err("trimmed lines");
         }
         if work.len() > MANY.max(live / 16) {
             return Err("many changes");
@@ -1401,6 +1416,9 @@ impl<'a> Update<'a> {
 
     /// Builds the smallest possible unit around a node again.
     fn unit(&mut self, node: NodeId) -> Result<(), Why> {
+        if self.paint_only {
+            return Err("trimmed lines");
+        }
         let mut n = node;
         let mut why = "nothing around it can be exchanged";
         loop {
@@ -3068,6 +3086,38 @@ impl<'a> Update<'a> {
         }
         let b = *self.b(id);
         let old = self.r.styles[b.style as usize].clone();
+        let relayout = damage >= Damage::Relayout;
+        if self.differs(node, id, &old, &st) || relayout && !self.stays(node) {
+            return self.unit(node);
+        }
+        // What is on the lines is another thing then.
+        let relayout = relayout || b.kind == Kind::Inline && plain(&st) != plain(&old);
+        if self.paint_only && relayout {
+            return Err("trimmed lines");
+        }
+        let lines = build::decorates(&st) || build::decorates(&old);
+        // A non-promoted animation used to append one style per frame,
+        // eventually forcing a rebuild even though no box had changed.
+        if !relayout
+            && !lines
+            && b.has(LAYER)
+            && damage == Damage::Repaint
+            && old.is_isolated() == st.is_isolated()
+            && old.holds_fixed() == st.holds_fixed()
+            && crate::apart::only_moves(&old, &st)
+        {
+            if *old != *st {
+                let item = finish::is_item(&self.r.tree, id);
+                self.finish |= finish::stacks(&old, item) != finish::stacks(&st, item)
+                    || old.rare.transform != st.rare.transform
+                    || old.rare.translate != st.rare.translate
+                    || old.rare.rotate != st.rare.rotate
+                    || old.rare.scale != st.rare.scale;
+                self.r.replace_motion(id, b.style, &old, &st);
+                self.out = self.out.max(Updated::Repainted);
+            }
+            return Ok(());
+        }
         let r = &mut *self.r;
         let known = &mut r.index.as_mut().ok_or("no index")?.styles;
         let known_before = r.styles.len();
@@ -3076,13 +3126,6 @@ impl<'a> Update<'a> {
             .or_insert_with(|| build::push_style(&mut r.styles, st.clone()));
         build::style_images(&r.styles[known_before..], self.images, &mut r.images);
 
-        let relayout = damage >= Damage::Relayout;
-        if self.differs(node, id, &old, &st) || relayout && !self.stays(node) {
-            return self.unit(node);
-        }
-        // What is on the lines is another thing then.
-        let relayout = relayout || b.kind == Kind::Inline && plain(&st) != plain(&old);
-        let lines = build::decorates(&st) || build::decorates(&old);
         if lines {
             // The element's own line is the innermost one of its text.
             let t = &self.r.tree;

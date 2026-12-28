@@ -18,6 +18,7 @@ struct Page {
     /// Of the viewport, and of the one element that scrolls.
     offsets: [[f64; 2]; 2],
     questions: usize,
+    observer_questions: usize,
     told: Vec<String>,
     errors: Vec<String>,
     /// Answers with nonsense.
@@ -80,6 +81,9 @@ impl JsHost for Layout {
     }
     fn element_layout(&mut self, view: &DomView, node: NodeId) -> Option<ElementLayout> {
         self.0.borrow_mut().questions += 1;
+        if view.measuring_observers {
+            self.0.borrow_mut().observer_questions += 1;
+        }
         if self.0.borrow().broken {
             return Some(ElementLayout {
                 bounds: [f64::NAN, f64::INFINITY, -1.0, f64::NAN],
@@ -453,4 +457,17 @@ fn elements_at_a_place() {
             ("try { document.elementFromPoint(NaN, 1) } catch (e) { e.name }", "TypeError"),
         ],
     );
+}
+
+#[test]
+fn observer_measurement_ends_before_script_runs() {
+    let (mut js, host) = start(LIST);
+    run(
+        &mut js,
+        "new ResizeObserver(() => log.push($('a').offsetWidth)).observe($('a'))",
+    );
+    assert_eq!(frame(&mut js), "100");
+    let page = host.0.borrow();
+    assert!(page.observer_questions > 0);
+    assert!(page.questions > page.observer_questions);
 }

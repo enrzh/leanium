@@ -2890,6 +2890,7 @@ impl StyleMap {
         out.composited.clear();
         out.events.clear();
         out.full = false;
+        out.silent = false;
         out.next = None;
         let Some(now) = cx.now else { return };
         if !cx.between_frames {
@@ -3209,20 +3210,19 @@ impl StyleMap {
         let all = self.animations.as_deref()?;
         let is_due = all.waiting || !all.events.is_empty() || !all.dirty.is_empty()
             || !all.deferred.is_empty();
-        if is_due || all.has_room_again() {
-            return Some(now);
-        }
-        let mut next: Option<f64> = None;
+        // The caller records which active targets it can leave out of
+        // this frame. A due target must not hide the rest of the list.
+        let mut next = (is_due || all.has_room_again()).then_some(now);
         for t in all.targets.values() {
             // Asked for once per element, and only if it matters.
             let mut seen = None;
             for a in t.animations.iter().filter_map(|i| all.at(*i)) {
                 if a.moment == Moment::IDLE && a.time(now).is_some() {
-                    return Some(now);
+                    next = Some(now);
                 }
                 let there = a.is_driven().then(|| a.at(now));
                 if there.is_some_and(|m| m.phase != a.moment.phase) {
-                    return Some(now);
+                    next = Some(now);
                 }
                 let mut is_seen = || {
                     *seen.get_or_insert_with(|| {
@@ -3236,14 +3236,15 @@ impl StyleMap {
                 };
                 // It was brought elsewhere, and somebody sees it.
                 if there.is_some_and(|m| m.progress != a.shown) && is_seen() {
-                    return Some(now);
+                    next = Some(now);
                 }
                 let active = a.moment.phase == AnimationPhase::Active;
                 let seen = active && a.state(now) == PlayState::Running && is_seen();
+                if next == Some(now) {
+                    continue;
+                }
                 if let Some(at) = a.next(now, seen, all.iteration_events) {
-                    if at <= now {
-                        return Some(now);
-                    }
+                    let at = at.max(now);
                     next = Some(next.map_or(at, |n| n.min(at)));
                 }
             }

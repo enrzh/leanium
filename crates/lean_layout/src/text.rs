@@ -154,6 +154,9 @@ pub struct TextCache {
     pub found: Vec<Stray>,
     /// Fonts, and the features to use of them.
     requests: Vec<(FontRequest, Box<[FontFeature]>)>,
+    /// Styles often differ only in color or line height. One unspaced
+    /// space advance, keyed by request (including features), size and axis.
+    last_space: Option<(u32, u32, bool, f32)>,
     /// Two generations: when `young` is full it replaces `old`.
     young: Shelf,
     old: Shelf,
@@ -230,6 +233,7 @@ impl TextCache {
             faces: Faces::default(),
             found: Vec::new(),
             requests: Vec::new(),
+            last_space: None,
             young: Shelf::default(),
             old: Shelf::default(),
             young_bytes: 0,
@@ -370,24 +374,38 @@ impl TextCache {
             // The middle of the letters is that of the line, rounded once.
             _ => (line / 2.0).floor(),
         };
-        let options = ShapeOptions {
-            orientation: match letters {
-                Letters::Upright => Orientation::Upright,
-                _ => Orientation::Along,
-            },
-            features: &features,
-            ..Default::default()
-        };
-        let space = fonts
-            .shape_with(" ", &request, size, &options)
-            .first()
-            .map_or(size / 4.0, |r| r.advance);
         let same = |r: &(FontRequest, Box<[FontFeature]>)| r.1 == features && r.0 == request;
         let known = self.requests.iter().position(same);
         let request = known.unwrap_or_else(|| {
             self.requests.push((request, features));
             self.requests.len() - 1
         }) as u32;
+        let upright = letters == Letters::Upright;
+        let space = match self.last_space {
+            Some((r, px, axis, width)) if (r, px, axis) == (request, size.to_bits(), upright) => {
+                width
+            }
+            _ => {
+                let (face, features) = &self.requests[request as usize];
+                let options = ShapeOptions {
+                    orientation: if upright {
+                        Orientation::Upright
+                    } else {
+                        Orientation::Along
+                    },
+                    features,
+                    ..Default::default()
+                };
+                #[cfg(test)]
+                crate::tests::SHAPES.set(crate::tests::SHAPES.get() + 1);
+                let width = fonts
+                    .shape_with(" ", face, size, &options)
+                    .first()
+                    .map_or(size / 4.0, |r| r.advance);
+                self.last_space = Some((request, size.to_bits(), upright, width));
+                width
+            }
+        };
         let info = FontInfo {
             request,
             size,
@@ -523,6 +541,8 @@ impl TextCache {
             features,
             ..Default::default()
         };
+        #[cfg(test)]
+        crate::tests::SHAPES.set(crate::tests::SHAPES.get() + 1);
         fonts.shape_with(text, request, size, &options)
     }
 
@@ -570,6 +590,7 @@ impl TextCache {
     }
 
     pub fn purge(&mut self) {
+        self.last_space = None;
         self.young = Shelf::default();
         self.old = Shelf::default();
         (self.young_bytes, self.old_bytes) = (0, 0);
@@ -657,4 +678,20 @@ pub fn request(t: &TextStyle) -> FontRequest {
     request.lang = t.lang.as_deref().filter(|l| shows(l)).cloned();
     crate::looks::vary(t, &mut request);
     request
+}
+
+#[test]
+fn line_height_reuses_the_space_but_font_size_does_not() {
+    let fonts = crate::tests::fonts();
+    let mut cache = TextCache::new(0);
+    let mut text = (*ComputedStyle::default().text).clone();
+    text.font_size = 16.0;
+    crate::tests::SHAPES.set(0);
+    let first = cache.measure(&text, &fonts).0;
+    text.line_height = LineHeight::Px(50.0);
+    assert_eq!(cache.measure(&text, &fonts).0.space, first.space);
+    assert_eq!(crate::tests::SHAPES.get(), 1);
+    text.font_size = 20.0;
+    cache.measure(&text, &fonts);
+    assert_eq!(crate::tests::SHAPES.get(), 2);
 }

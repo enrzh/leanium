@@ -600,6 +600,7 @@ impl State {
             sheets: &self.sheets,
             live: &self.live,
             version: self.version,
+            measuring_observers: false,
             log: &self.log,
             time: self.timeline,
             apart: crate::node::Apart { inert: &self.inert, made: &self.made, loose: &self.loose },

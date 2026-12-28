@@ -56,6 +56,8 @@ pub(super) struct Moves {
     /// So it does until the script that has looked at something is done.
     is_told: bool,
     tick: Tick,
+    /// Transforms can change intersections without moving layout boxes.
+    pub(super) transformed: u64,
     /// What scripts have not heard of yet.
     events: Vec<AnimationEvent>,
     /// When something moves next, for this layout and offset. `None` if that
@@ -88,6 +90,7 @@ impl Moves {
             in_frame: false,
             is_told: false,
             tick: Tick::default(),
+            transformed: 0,
             events: Vec::new(),
             next: Cell::new(None),
             unseen: RefCell::default(),
@@ -219,7 +222,8 @@ impl View {
         m.unseen.borrow_mut().clear();
         let next = styles.next_tick(&self.cx, &|node, damage| {
             // What needs layout can move others.
-            let seen = damage >= Damage::Relayout || self.sees(doc, styles, node);
+            let seen =
+                damage >= Damage::Relayout || !doc.is_alive(node) || self.sees(doc, styles, node);
             if !seen {
                 m.unseen.borrow_mut().insert(node);
             }
@@ -370,7 +374,7 @@ impl View {
         let cx = sheets.dress(&cx, Some(&self.states));
         let m = &mut self.moves;
         let Some(styles) = &mut self.styles else { return Some(Default::default()) };
-        let unseen = if all { HashSet::new() } else { m.unseen.take() };
+        let unseen = m.unseen.get_mut();
         m.whole = cx.now.filter(|_| all);
         styles.set_iteration_events(m.iterates);
         let is_seen = |n: NodeId, d: Damage| all || d >= Damage::Relayout || !unseen.contains(&n);
@@ -385,15 +389,31 @@ impl View {
         // What the window has no picture of is painted again.
         let mut layout = self.layout.as_mut();
         let mut moved = Vec::new();
+        let mut drawings = HashSet::new();
+        if m.tick.composited.iter().any(|c| c.transform.is_some()) {
+            m.transformed = m.transformed.wrapping_add(1);
+        }
         for c in m.tick.composited.drain(..) {
-            if !layers.follow(&c, layout.as_deref_mut(), styles) {
-                moved.push((c.node, Damage::Repaint));
+            if layers.follow(&c, layout.as_deref_mut(), styles) {
+                continue;
+            }
+            // The outer SVG's opacity and transform belong to its box.
+            // Inside it they are part of the serialized picture.
+            if let Some(svg) = doc
+                .ancestors(c.node)
+                .filter(|n| doc.tag(*n) == Some(a::SVG))
+                .last()
+            {
+                if drawings.insert(svg) {
+                    moved.push(Change::Content(svg));
+                }
+            } else {
+                moved.push(Change::Style(c.node, Damage::Repaint));
             }
         }
-        self.index.clear();
-        let result = RestyleResult { changed: moved, ..Default::default() };
-        let moved = for_layout(doc, styles, &[], &result, &[]);
-        changes.zip(moved)
+        // Layer moves preserve box indices. A subsequent layout update
+        // clears its own index, including any changed foreign content.
+        Some((changes?, moved))
     }
 
     /// The same while scripts may look at it: the layout follows when it is
@@ -417,6 +437,26 @@ impl View {
             }
             _ => None,
         };
+    }
+
+    /// Observer geometry follows the target and its flat ancestors. Other
+    /// offscreen paint cannot change these boxes. SVG parts can refer to
+    /// other elements, and a script may have changed the animation clock.
+    pub(super) fn observer_current(&self, dom: &DomView, node: NodeId) -> bool {
+        if !self.observing
+            || self.is_paused()
+            || self.moves.web.is_on
+            || self.style_version != Some(dom.version)
+            || self.layout_version != Some(dom.version)
+            || self.layout.is_none()
+        {
+            return false;
+        }
+        let unseen = self.moves.unseen.borrow();
+        !unseen.is_empty()
+            && !std::iter::once(node)
+                .chain(around(dom.document, node))
+                .any(|n| unseen.contains(&n) || dom.document.tag(n) == Some(a::SVG))
     }
 
     /// Script looks at styles: those that keep still because nobody sees them
