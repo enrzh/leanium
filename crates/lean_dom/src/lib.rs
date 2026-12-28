@@ -165,6 +165,7 @@
 #![warn(missing_docs)]
 
 mod atom;
+pub mod constraints;
 mod document;
 mod encoding;
 mod guard;

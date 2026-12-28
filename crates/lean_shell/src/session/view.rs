@@ -1415,6 +1415,19 @@ impl JsHost for LiveHost {
         has_room
     }
 
+    fn desktop_visible(&mut self) -> bool {
+        self.services.borrow().desktop_visible
+    }
+
+    fn protocol_handler(&mut self, scheme: &str, template: &str, remove: bool) {
+        let Ok(url) = lean_style::Url::parse(template) else { return };
+        if !self.services.borrow().page.security.origin().is_origin_of(&url) { return; }
+        let question = format!("Allow {} to open {scheme}: links in this tab?", url.origin().ascii_serialization());
+        if remove || matches!(self.shell.dialog(lean_js::DialogKind::Confirm, &question, ""), Some(Some(_))) {
+            self.services.borrow().web.handler(scheme, template, remove);
+        }
+    }
+
     fn dialog(&mut self, kind: lean_js::DialogKind, message: &str, default: &str) -> Option<Option<String>> {
         self.shell.dialog(kind, message, default)
     }

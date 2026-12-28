@@ -1,4 +1,7 @@
   const addSecureNavigator = (prototype) => {
+    if (internals.getPads) define(prototype, {
+      getGamepads() { checkNavigator(this); return internals.getPads(); },
+    });
     const capture = (self, constraints, success, failure) => {
       checkNavigator(self);
       if (typeof success !== 'function' || typeof failure !== 'function') throw new InvocationError('Expected callbacks');
@@ -6,6 +9,14 @@
       whenSettled(apply(internals.getUserMedia, values.mediaDevices, [constraints]), success, failure);
     };
     define(prototype, {
+      registerProtocolHandler(scheme, url) {
+        checkNavigator(this); need(arguments, 2);
+        native.protocol(`${scheme}`, `${url}`, false);
+      },
+      unregisterProtocolHandler(scheme, url) {
+        checkNavigator(this); need(arguments, 2);
+        native.protocol(`${scheme}`, `${url}`, true);
+      },
       getUserMedia(constraints, success, failure) { capture(this, constraints, success, failure); },
       webkitGetUserMedia(constraints, success, failure) { capture(this, constraints, success, failure); },
       get credentials() { checkNavigator(this); the('CredentialsContainer'); return values.credentialsContainer; },

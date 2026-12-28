@@ -169,6 +169,7 @@ const MAX_STOCKS: usize = 16;
 
 /// Lives in both the host and the script driver.
 pub(crate) struct Services {
+    pub desktop_visible: bool,
     /// What the document allows. Every host asks here, whether the page is
     /// rendered once or stays open; there is none without it.
     pub page: ScriptContext,
@@ -580,6 +581,7 @@ impl Services {
             script_fonts: ScriptFonts::default(),
             frames: Frames::default(),
             web: WebStorage::default(),
+            desktop_visible: false,
             encoding: encoding_rs::UTF_8,
             past: Past::default(),
             referrer: None,

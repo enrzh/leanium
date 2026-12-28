@@ -1162,3 +1162,18 @@ fn a_moving_picture_is_decoded_twice() {
     assert_eq!(sizes.len(), 2, "{sizes:?}");
     assert!(sizes[0] < sizes[1] / 3 && sizes[1] == 600 * 500 * 4, "{sizes:?}");
 }
+
+#[test]
+fn svg_color_matrix_desaturates_the_source() {
+    let images = ImageStore::default();
+    let id = svg(&images, r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+        <filter id="gray"><feColorMatrix type="saturate" values="0"/></filter>
+        <rect width="20" height="20" fill="red" filter="url(#gray)"/></svg>"#);
+    let mut list = DisplayList::new();
+    list.image(id, Rect::new(0., 0., 20., 20.), None, Sampling::Smooth);
+    let picture = paint_with(&list, &images, 20, 20);
+    let pixel = px(&picture, 10, 10);
+    assert!(pixel[0] > 0 && pixel[0] < 255);
+    assert_eq!(pixel[0], pixel[1]);
+    assert_eq!(pixel[1], pixel[2]);
+}

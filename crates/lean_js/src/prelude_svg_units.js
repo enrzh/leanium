@@ -110,3 +110,71 @@
     });
     return cls;
   });
+
+  // SVG filter primitives carry a list of numbers in a single attribute.
+  lazy('SVGAnimatedNumberList', (name) => illegal(name, null, 'baseVal animVal'));
+  lazy('SVGNumberList', (name) => {
+    const cls = illegal(name);
+    define(cls.prototype, {
+      get length() { return recordOf(this, name).items().length; },
+      get numberOfItems() { return recordOf(this, name).items().length; },
+      [iterator]: listIterator,
+      getItem(i) { need(arguments, 1); return recordOf(this, name).at(i); },
+      clear() { recordOf(this, name).edit('clear'); },
+      initialize(t) { need(arguments, 1); return recordOf(this, name).edit('initialize', t); },
+      appendItem(t) { need(arguments, 1); return recordOf(this, name).edit('insert', t, 0xffffffff); },
+      insertItemBefore(t, i) { need(arguments, 2); return recordOf(this, name).edit('insert', t, i); },
+      replaceItem(t, i) { need(arguments, 2); return recordOf(this, name).edit('replace', t, i); },
+      removeItem(i) { need(arguments, 1); return recordOf(this, name).edit('remove', null, i); },
+    });
+    return cls;
+  });
+  const matrixNumbers = (element, readonly) => {
+    let source, list = [];
+    const deny = () => { throw new DOMException('read only', 'NoModificationAllowedError'); };
+    const write = () => {
+      source = listMap(list, (item) => recordOf(item, 'SVGNumber').value).join(' ');
+      putAttr(element, 'values', source);
+    };
+    const make = (value) => {
+      const item = makeRecord('SVGNumber', {
+        get value() { return value; },
+        set value(v) {
+          if (readonly) deny();
+          value = v;
+          if (listIndexOf(items(), item) >= 0) write();
+        },
+      });
+      return item;
+    };
+    const items = () => {
+      const text = ownAttr(element, 'values') ?? '';
+      if (text !== source) {
+        source = text;
+        const clean = apply(trimText, text, []);
+        const parts = !clean || clean.length > 65536 ? [] : apply(split, clean, [/[\s,]+/, 1025]);
+        list = parts.length > 1024 || listSome(parts, (v) => !finiteSVG(+v)) ? [] : listMap(parts, (v) => make(+v));
+      }
+      return list;
+    };
+    const at = (i) => {
+      i >>>= 0;
+      if (i >= items().length) throw new DOMException('no such number', 'IndexSizeError');
+      return list[i];
+    };
+    const edit = (how, value, i) => {
+      if (readonly) deny();
+      i >>>= 0;
+      const item = how === 'remove' ? at(i) : how === 'clear' ? null : make(recordOf(value, 'SVGNumber').value);
+      items();
+      if (how === 'clear' || how === 'initialize') list = item ? [item] : [];
+      else if (how === 'insert') {
+        if (list.length >= 1024) throw new DOMException('too many numbers', 'QuotaExceededError');
+        listSplice(list, Math.min(i, list.length), 0, item);
+      } else if (how === 'remove') listSplice(list, i, 1);
+      else { at(i); list[i] = item; }
+      write();
+      return item;
+    };
+    return indexedView('SVGNumberList', items, { items, at, edit }, (t, i) => edit('replace', t, i));
+  };

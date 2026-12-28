@@ -2346,6 +2346,15 @@
   inlineStyle(SVGElement.prototype, svgSpace);
 
   reflect.string(HTMLElement.prototype, 'title lang accessKey');
+  define(HTMLElement.prototype, {
+    get accessKeyLabel() {
+      const keys = ownAttr(this, 'accesskey') ?? '';
+      for (const key of each(apply(split, keys, [/[\t\n\f\r ]+/]))) {
+        if (/^.$/u.test(key)) return 'Control+Option+' + key;
+      }
+      return '';
+    },
+  });
   reflect.bool(SVGElement.prototype, 'autofocus');
   reflect.bool(HTMLElement.prototype, 'inert autofocus');
   {

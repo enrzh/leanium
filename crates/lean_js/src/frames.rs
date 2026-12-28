@@ -1854,6 +1854,15 @@ fn current_value(scope: Scope, args: Args, mut rv: Ret) {
 /// of an attribute: observers and custom elements do not hear of it.
 fn set_current_value(scope: Scope, args: Args, _rv: Ret) {
     let Some(node) = node_arg(scope, args.get(0)) else { return };
+    if args.length() == 3 {
+        let error = args.get(2).is_true();
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        if error != state.doc.has_custom_error(node) {
+            state.doc.set_custom_error(node, error);
+            state.record(crate::mutation::MutationRecord::Attribute { element: node, name: lean_dom::atoms::VALUE });
+        }
+        return;
+    }
     let text = args.get(1);
     let text = if text.is_null_or_undefined() { None } else { to_text(scope, text) };
     let state = &mut *ffi::shared(scope).state.borrow_mut();
@@ -2178,6 +2187,8 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add_native(s, natives, "maySteer", may_steer);
     add_native(s, natives, "openWindow", open_window);
     add_native(s, natives, "dialog", dialog);
+    add_native(s, natives, "desktop", crate::desktop::device);
+    add_native(s, natives, "protocol", crate::protocol::change);
     add_native(s, natives, "submitForm", submit_form);
     add_native(s, natives, "historyGo", history_go);
     add_native(s, natives, "historyPush", history_push);

@@ -3150,3 +3150,22 @@ fn nothing_goes_on_among_last_words() {
         });
     }
 }
+
+#[test]
+fn link_prefetch_obeys_the_client_budget_and_csp() {
+    let w = world(|r| match r.url.ends_with("/future") {
+        true => html("Cache-Control: max-age=60", "next"),
+        false => html(if r.url.ends_with("/blocked") { "Content-Security-Policy: connect-src 'none'" } else { "" },
+            "<link rel=prefetch href=/future><link rel=prefetch href=/future>"),
+    });
+    let server = w.outside.addr;
+    for (limit, path, expected) in [(0, "/", 0), (2, "/blocked", 0), (2, "/", 1)] {
+        let client = Arc::new(Client::new(ClientConfig {
+            max_preconnect_origins: limit,
+            test_resolver: Some(Arc::new(move |_, _| Some(vec![server]))),
+            ..ClientConfig::default()
+        }));
+        visit(&client, &Navigation::to(&format!("http://a.test{path}")), |_| ());
+        assert_eq!(w.outside.take().iter().filter(|r| r.url.ends_with("/future")).count(), expected);
+    }
+}

@@ -269,3 +269,13 @@ fn arbitrary_markup_never_panics() {
         serialize(&d, d.root());
     }
 }
+
+#[test]
+fn processing_instructions_in_html_fragments_keep_their_target() {
+    let mut doc = parse_html(b"<!doctype html><div></div>", None);
+    let host = find(&doc, "div");
+    let nodes = doc.parse_fragment(host, "<?note key='value'><!--note-->");
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(doc.instruction_target(nodes[0]), Some("note"));
+    assert_eq!(doc.instruction_target(nodes[1]), None);
+}

@@ -895,6 +895,8 @@
   const hear = (type, passive) => {
     heard[type] = passive ? 1 : 2;
     native.listened(0, type, !passive);
+    if (type === 'deviceorientation' || type === 'deviceorientationabsolute' || type === 'devicemotion') internals.noSensor?.(type);
+    if (type === 'gamepadconnected' || type === 'gamepaddisconnected') internals.watchPads?.();
   };
   // Listeners for these are passive at the root unless they say otherwise.
   const passiveTypes = { __proto__: null, wheel: true, mousewheel: true, touchstart: true, touchmove: true };

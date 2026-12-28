@@ -169,6 +169,7 @@
       message = `${message}`.replace(/\r\n?/g, '\n');
       if (message === '') validation().complaints.delete(this);
       else validation().complaints.set(this, message);
+      native.setCurrentValue(this, null, message !== '');
     },
   };
   const formOf = {
@@ -518,7 +519,7 @@
       keyword(p, 'fetchPriority', 'high low auto', 'auto');
       keyword(p, 'crossOrigin', shares, null, 'anonymous');
       bool(p, 'disabled');
-      tokenProperty(p, 'relList', 'rel', ['stylesheet', 'preload', 'modulepreload', 'icon', 'alternate']);
+      tokenProperty(p, 'relList', 'rel', ['stylesheet', 'preload', 'modulepreload', 'icon', 'alternate', 'preconnect', 'prefetch', 'dns-prefetch']);
       tokenProperty(p, 'sizes', 'sizes');
       accessor(p, 'sheet', function get() { return /\bstylesheet\b/i.test(this.rel) ? sheetOf(this) : null; });
     },

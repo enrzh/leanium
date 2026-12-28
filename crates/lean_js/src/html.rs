@@ -146,6 +146,7 @@ const FOREIGN: &[(&str, &str, &str)] = &[
     ("SVGImageElement", GRAPHICS, "image"),
     ("SVGForeignObjectElement", GRAPHICS, "foreignObject"),
     ("SVGFilterElement", PLAIN, "filter"),
+    ("SVGFEColorMatrixElement", PLAIN, "feColorMatrix"),
     ("SVGStyleElement", PLAIN, "style"),
     ("SVGScriptElement", PLAIN, "script"),
     ("SVGSwitchElement", GRAPHICS, "switch"),

@@ -13,7 +13,7 @@ const PIECE: usize = 256 << 10;
 
 /// Whether a file is one for here, by its first bytes.
 pub(crate) fn is_ours(bytes: &[u8]) -> bool {
-    bytes.starts_with(&matroska::MARK) || bytes.starts_with(&ogg::MARK)
+    bytes.starts_with(&matroska::MARK) || bytes.starts_with(&ogg::MARK) && !crate::webm::ogg_flac(bytes)
 }
 
 pub(crate) struct Clip {

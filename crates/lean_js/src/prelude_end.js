@@ -203,6 +203,11 @@
       (parts.protocol === 'about:' && (safe === true || trustedOrigin(ownOrigin))) ||
       (parts.protocol === 'blob:' && trustedOrigin(parts.origin));
     secureContext = credentialsEnabled = trusted && (safe ?? listEvery(ancestorOrigins(), trustedOrigin));
+    if (secureContext) desktopEvents();
+    if (native.desktop(0)) {
+      if (secureContext) installPads();
+      installSpeech();
+    }
     if (!credentialsEnabled) {
       delete window.Credential;
       delete window.CredentialsContainer;

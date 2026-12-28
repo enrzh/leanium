@@ -30,7 +30,12 @@ const MAX_TRIES: u32 = 8;
 
 /// Whether a file is one of WebM, Matroska or Ogg. Waits for its first bytes.
 pub(crate) fn is_ours(stream: &Stream) -> bool {
-    begins(stream, &MARK) || begins(stream, &ogg::MARK)
+    begins(stream, &MARK) || begins(stream, &ogg::MARK) && !stream.exact(SOUND,0,33).is_some_and(|b| ogg_flac(&b))
+}
+
+/// The mapping header occupies one packet on the first page.
+pub(crate) fn ogg_flac(bytes: &[u8]) -> bool {
+    bytes.get(26..33) == Some(b"\x01\x33\x7fFLAC")
 }
 
 pub(crate) fn begins(stream: &Stream, mark: &[u8]) -> bool {

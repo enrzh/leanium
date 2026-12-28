@@ -91,6 +91,9 @@ pub(crate) fn can_play_type(mime: &str) -> MediaSupport {
         .filter_map(|p| p.split_once('='))
         .find(|(name, _)| name.trim().eq_ignore_ascii_case("codecs"))
         .map(|(_, value)| value.trim().trim_matches('"').to_ascii_lowercase());
+    if matches!(essence.as_str(), "audio/ogg" | "application/ogg") && codecs.as_deref() == Some("flac") {
+        return MediaSupport::Probably;
+    }
     if let Some(answer) = codecs::webm(&essence, codecs.as_deref()) {
         return answer;
     }
@@ -115,7 +118,7 @@ pub(crate) fn can_play_type(mime: &str) -> MediaSupport {
         _ => return MediaSupport::No,
     };
     match codecs {
-        None if essence == "audio/mpeg" => MediaSupport::Probably,
+        None if matches!(essence.as_str(), "audio/mpeg" | "audio/flac" | "audio/x-flac") => MediaSupport::Probably,
         None => MediaSupport::Maybe,
         Some(list)
             if list.split(',').all(|c| {
@@ -1341,7 +1344,9 @@ mod tests {
         assert_eq!(says("audio/mp4; codecs=\"mp4a.40.2\""), mac);
         assert_eq!(says("audio/ogg"), mac);
         assert_eq!(says("audio/ogg; codecs=opus"), mac);
-        assert!(!says("audio/ogg; codecs=vp9") && !says("audio/ogg; codecs=flac") && !says("video/ogg"));
+        assert_eq!(says("audio/ogg; codecs=flac"), mac);
+        assert_eq!(says("audio/flac"), mac);
+        assert!(!says("audio/ogg; codecs=vp9") && !says("video/ogg"));
         assert_eq!(says("video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\""), mac);
         assert!(!says("video/mp4; codecs=\"hvc1\""));
         assert!(!says("audio/mp4; codecs=\"avc1.42E01E\""));

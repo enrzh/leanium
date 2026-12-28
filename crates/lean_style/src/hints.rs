@@ -125,13 +125,14 @@ pub(crate) fn hint_key(link: bool, doc: &Document, id: NodeId, key: &mut String)
         key.push_str(value);
         key.push('\0');
     };
+    let space = doc.namespace(id) == Some(Namespace::MathMl) && doc.tag_name(id) == Some("mspace");
     let is_svg = doc.namespace(id) == Some(Namespace::Svg);
     for attr in doc.attrs(id) {
         if attr.namespace != Namespace::None {
             continue;
         }
         let name = doc.atom_str(attr.name);
-        if relevant(tag, attr.name) || is_svg && SVG.contains(&name) {
+        if space && matches!(name, "width" | "height" | "depth") || relevant(tag, attr.name) || is_svg && SVG.contains(&name) {
             add(name, attr.value);
         }
     }
@@ -181,6 +182,18 @@ impl HintContext {
         if let Some(l) = doc.attr(id, a::LANG) {
             let l = l.trim();
             b.push(Value::Lang((!l.is_empty()).then(|| Rc::new(l.into()))));
+        }
+        if doc.namespace(id) == Some(Namespace::MathMl) && doc.tag_name(id) == Some("mspace") {
+            if let Some(width) = doc.attr_by_name(id, "width") {
+                b.add("width", width);
+            }
+            let height = doc.attr_by_name(id, "height").unwrap_or("0px");
+            b.add("height", height);
+            if let Some(depth) = doc.attr_by_name(id, "depth") {
+                b.add("height", &format!("calc({height} + {depth})"));
+                b.add("vertical-align", &format!("calc(0px - {depth})"));
+            }
+            return b.finish();
         }
         if doc.namespace(id) == Some(Namespace::Svg) {
             for name in SVG {

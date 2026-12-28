@@ -417,6 +417,7 @@ pub struct Document {
     /// Inputs that were for a password and say something else now, see
     /// [`Document::holds_password`].
     unmasked: HashSet<NodeId>,
+    custom_errors: HashSet<NodeId>,
     /// Made with the first shadow root.
     pub(crate) shadow: Option<Box<ShadowStore>>,
     /// Made with the first range or iterator.
@@ -492,6 +493,7 @@ impl Document {
             targets: HashMap::new(),
             typed: HashMap::new(),
             unmasked: HashSet::new(),
+            custom_errors: HashSet::new(),
             shadow: None,
             followers: None,
             names: HashMap::new(),
@@ -1588,6 +1590,19 @@ impl Document {
         self.attr(id, self.peek_atom(name)?)
     }
 
+    /// Whether setCustomValidity supplied a nonempty message.
+    pub fn has_custom_error(&self, id: NodeId) -> bool {
+        self.custom_errors.contains(&id)
+    }
+
+    /// Keep the message in script and invalidate selectors only on transitions.
+    pub fn set_custom_error(&mut self, id: NodeId, on: bool) {
+        let changed = if on { self.custom_errors.insert(id) } else { self.custom_errors.remove(&id) };
+        if changed {
+            self.log(MutationKind::AttributeChanged, id, None, atoms::VALUE);
+        }
+    }
+
     /// What is in an `<input>`: what the user or script has put there, else what the markup
     /// says. The first is a state of its own as the HTML standard has it: attribute selectors
     /// and the serializer see only the default, in the attribute `value`.
@@ -2359,6 +2374,7 @@ impl Document {
         if !self.typed.is_empty() {
             self.typed.remove(&id);
         }
+        self.custom_errors.remove(&id);
         if !self.unmasked.is_empty() {
             self.unmasked.remove(&id);
         }
@@ -2445,6 +2461,7 @@ impl Document {
                 + entry(self.typed.capacity(), size_of::<(NodeId, Box<str>)>())
                 + self.typed.values().map(|v| v.len()).sum::<usize>()
                 + entry(self.unmasked.capacity(), size_of::<NodeId>())
+                + entry(self.custom_errors.capacity(), size_of::<NodeId>())
                 + entry(self.names.capacity(), size_of::<((NodeId, Atom), RareName)>())
                 + self.followers.as_ref().map_or(0, |l| l.bytes())
                 + self.shadow.as_ref().map_or(0, |s| s.bytes()),

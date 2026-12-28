@@ -115,6 +115,8 @@ fn density(c: &Candidate, slot: f32) -> f32 {
 
 /// An image or a font on its way.
 pub(crate) enum Asset {
+    /// Speculative GET. Only the partitioned HTTP cache keeps its response.
+    Prefetch,
     /// A picture, by its [key](crate::pictures::key).
     Image(String),
     /// A file that drawings in the document refer to, by URL without fragment.
@@ -598,7 +600,7 @@ pub(crate) fn load_images(
                     return;
                 }
             },
-            Asset::EarlyFont(_) | Asset::ScriptFont { .. } | Asset::Drawing(_) | Asset::Icon(_) => false,
+            Asset::EarlyFont(_) | Asset::ScriptFont { .. } | Asset::Drawing(_) | Asset::Prefetch | Asset::Icon(_) => false,
         };
         *in_flight += 1;
         if known {
@@ -675,7 +677,7 @@ pub(crate) fn load_images(
             early_images.remove(url);
         }
         match asset {
-            Asset::EarlyFont(_) | Asset::ScriptFont { .. } | Asset::Icon(_) => {}
+            Asset::EarlyFont(_) | Asset::ScriptFont { .. } | Asset::Prefetch | Asset::Icon(_) => {}
             Asset::Drawing(url) => match result {
                 Ok(body) => drop(images.drawings.borrow_mut().arrived(&url, &body.bytes)),
                 Err(why) => fail(&url, ResourceKind::Image, why),

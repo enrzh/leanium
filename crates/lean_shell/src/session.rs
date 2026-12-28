@@ -1881,6 +1881,7 @@ impl<'a> PageSession<'a> {
             let what = if world.own { "own" } else { "begin" };
             hooks.push(("world", vec![text(what), text(&world.text)]));
         }
+        services.borrow_mut().desktop_visible = self.visible;
         services.borrow_mut().referrer = Some(self.referrer.clone());
         let around_js = around.cloned();
         let input = DriverInput {
@@ -1976,7 +1977,7 @@ impl<'a> PageSession<'a> {
                     }
                 }
                 Asset::EarlyFont(url) => self.assets.early.flies(url),
-                Asset::Font { .. } | Asset::ScriptFont { .. } | Asset::Drawing(_) | Asset::Icon(_) => {}
+                Asset::Font { .. } | Asset::ScriptFont { .. } | Asset::Drawing(_) | Asset::Prefetch | Asset::Icon(_) => {}
             }
             self.fetch(asset, job);
         }
@@ -3781,6 +3782,7 @@ impl<'a> PageSession<'a> {
             self.assets.in_flight = self.assets.in_flight.saturating_sub(1);
             match asset {
                 Asset::Image(url) => self.image_arrived(url, result),
+                Asset::Prefetch => {}
                 Asset::Icon(url) => self.icon_arrived(&url, result),
                 Asset::Drawing(url) => {
                     let Ok(body) = result else { continue };
@@ -4068,6 +4070,7 @@ impl<'a> PageSession<'a> {
             return;
         }
         self.visible = on;
+        self.services.borrow_mut().desktop_visible = on;
         self.view.borrow_mut().glides.allowed = on;
         self.set_playing(on);
         self.frozen = false;

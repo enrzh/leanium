@@ -278,6 +278,7 @@ impl House {
             cookie_jar: Some(cookies.clone()),
             // Each idle connection holds 256 KB of buffers.
             max_idle_connections: 6,
+            max_preconnect_origins: if private || options.private { 0 } else { ClientConfig::default().max_preconnect_origins },
             // Some sites set a cookie with every file.
             cache_set_cookie_responses: true,
             profile: Some(profile),

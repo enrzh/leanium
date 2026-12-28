@@ -123,6 +123,7 @@ fn holds_up_the_parser(doc: &Document, script: NodeId) -> bool {
 #[derive(Default)]
 pub(crate) struct Warm {
     hosts: Vec<Url>,
+    dns: HashSet<String>,
     seen: HashSet<String>,
     /// How many files were sent for.
     sent: usize,
@@ -152,7 +153,7 @@ pub(crate) fn look(
     cx: &StyleContext,
     opts: &LoadOptions,
 ) -> Vec<(Asset, Job)> {
-    let Warm { hosts, seen, sent, scripted } = warm;
+    let Warm { hosts, dns, seen, sent, scripted } = warm;
     let connected = hosts.len();
     let mut announce = |url: &Url| {
         if hosts.len() < MAX_HOSTS && may_connect(page, url) && hosts.iter().all(|h| h.origin() != url.origin()) {
@@ -169,7 +170,7 @@ pub(crate) fn look(
             Some(a::LINK) => {
                 let rel = doc.attr(node, a::REL).unwrap_or("").to_ascii_lowercase();
                 let has = |name| rel.split_ascii_whitespace().any(|r| r == name);
-                if !(has("preconnect") || has("dns-prefetch") || has("preload") || has("modulepreload")) {
+                if !client.allows_hints() || !(has("prefetch") || has("preconnect") || has("dns-prefetch") || has("preload") || has("modulepreload")) {
                     continue;
                 }
                 if doc.attr(node, a::MEDIA).is_some_and(|m| !MediaQueryList::parse(m).matches(cx)) {
@@ -180,7 +181,20 @@ pub(crate) fn look(
                     continue;
                 }
                 let Some(url) = doc.attr(node, a::HREF).and_then(|h| resolve_url(Some(base), h)) else { continue };
-                announce(&url);
+                if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some()
+                    || !security.would_allow(CspUse::Connect, url.as_str()) || !may_connect(page, &url) {
+                    continue;
+                }
+                if has("prefetch") && !*scripted && jobs.len() < room && url.origin() == page.origin()
+                    && url != *page && seen.insert(format!("prefetch {url}")) {
+                    let request = SubresourceRequest::of_element(url.clone(), Destination::Connect, doc, node);
+                    jobs.push((Asset::Prefetch, Job { request, max_bytes: opts.max_image_bytes.min(2 << 20), timeout: opts.request_timeout }));
+                }
+                if has("preconnect") || has("preload") || has("modulepreload") {
+                    announce(&url);
+                } else if has("dns-prefetch") && dns.len() < MAX_HOSTS && dns.insert(url.origin().ascii_serialization()) {
+                    preconnect(client, security, &url, 0);
+                }
             }
             Some(a::IMG) if opts.load_images && jobs.len() < room => {
                 let lazy = doc.attr(node, a::LOADING).is_some_and(|l| l.trim().eq_ignore_ascii_case("lazy"));
@@ -226,7 +240,7 @@ impl Early {
         match &asset {
             Asset::EarlyFont(url) => self.fonts.flies(url),
             Asset::Image(url) => self.images.push(url.clone()),
-            Asset::Font { .. } | Asset::ScriptFont { .. } | Asset::Drawing(_) | Asset::Icon(_) => {}
+            Asset::Font { .. } | Asset::ScriptFont { .. } | Asset::Drawing(_) | Asset::Prefetch | Asset::Icon(_) => {}
         }
         self.in_flight += 1;
         self.fetcher.submit(asset, job);

@@ -689,6 +689,18 @@
     SVGRadialGradientElement(p) { lengths(p, 'cx cy r fx fy fr', 'radialGradient'); },
     SVGViewElement(p) { viewAttributes(p, 'view'); },
     SVGSymbolElement(p) { viewAttributes(p, 'symbol'); },
+    SVGFEColorMatrixElement(p) {
+      lengths(p, box, 'feColorMatrix');
+      svgProperties(p, 'result', 'String', 'feColorMatrix');
+      accessor(p, 'in1', function get() { return svgAttribute(checkElement(this, svgSpace, 'feColorMatrix'), 'in', 'String'); });
+      accessor(p, 'values', function get() {
+        const element = checkElement(this, svgSpace, 'feColorMatrix');
+        return svgCache(element).values ??= makeRecord('SVGAnimatedNumberList',
+          { baseVal: matrixNumbers(element, false), animVal: matrixNumbers(element, true) });
+      });
+      svgEnum(p, 'type', 'matrix saturate hueRotate luminanceToAlpha');
+      constants(p.constructor, 'SVG_FECOLORMATRIX_TYPE_UNKNOWN SVG_FECOLORMATRIX_TYPE_MATRIX SVG_FECOLORMATRIX_TYPE_SATURATE SVG_FECOLORMATRIX_TYPE_HUEROTATE SVG_FECOLORMATRIX_TYPE_LUMINANCETOALPHA');
+    },
     SVGFilterElement(p) {
       lengths(p, box, 'filter');
       svgHref(p, 'filter');
