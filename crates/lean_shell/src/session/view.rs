@@ -1390,7 +1390,7 @@ impl JsHost for LiveHost {
             // The session sends for what is missing.
             let own = &mut services.script_fonts;
             for face in found.iter().filter(|f| !f.here).filter_map(|f| rules.get(f.rule)) {
-                own.request(face);
+                own.request(face, rules);
             }
             services.canvas_fonts.is_new = true;
             services.script_fonts.waits.push(number);
