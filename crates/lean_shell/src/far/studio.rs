@@ -89,9 +89,9 @@ impl Studio {
                     lock(&self.sheets).insert(id, (sheet, each));
                 }
             }
-            StudioNews::Picture(id, slot, width, height) => {
+            StudioNews::Picture(id, slot, width, height, serial) => {
                 let picture = self.picture(id, slot, width, height);
-                self.say(StudioAct::Taken(id, slot));
+                self.say(StudioAct::Taken(id, slot, serial));
                 if let (Some(track), Some(picture)) = (track(id), picture) {
                     track.see(&Arc::new(picture));
                 }

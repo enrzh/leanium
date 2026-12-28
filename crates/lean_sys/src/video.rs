@@ -31,7 +31,7 @@ pub fn decodes(codec: Codec) -> bool {
 /// The longest side and the area of the pictures that are given out, and of
 /// those that are decoded.
 const MAX_SIDE: u32 = 8192;
-const MAX_AREA: u64 = 4096 * 2304;
+pub(crate) const MAX_AREA: u64 = 4096 * 2304;
 
 /// Whether pictures of this size are given out.
 pub fn fits(width: u32, height: u32) -> bool {

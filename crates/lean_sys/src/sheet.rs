@@ -90,7 +90,7 @@ pub(crate) mod imp {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::ptr::{self, NonNull};
-    use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     /// Memory at an address, given back when this is dropped.
     #[derive(Debug)]
@@ -129,36 +129,57 @@ pub(crate) mod imp {
         /// Copies from byte `at` on. The caller has seen to it that it is all there.
         pub fn read(&self, at: usize, into: &mut [u8]) {
             assert!(at.checked_add(into.len()).is_some_and(|end| end <= self.len));
-            let from = self.at.as_ptr().cast::<u8>().wrapping_add(at);
-            // Four bytes at a time if they lie well, which rows of pixels do.
-            let words = if from.cast::<u32>().is_aligned() { into.len() / 4 } else { 0 };
-            let (four, rest) = into.split_at_mut(words * 4);
-            for (i, to) in four.chunks_exact_mut(4).enumerate() {
-                // SAFETY: inside of the memory, as was checked, and aligned. What another process writes meanwhile may
-                // give any value, but an atomic load has one.
-                let word = unsafe { &*from.cast::<AtomicU32>().add(i) }.load(Ordering::Relaxed);
-                to.copy_from_slice(&word.to_ne_bytes());
+            if at % 4 == 0 && into.len() % 4 == 0 {
+                for (i, dst) in into.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    *dst = self.word(at + 4 * i).load(Ordering::Relaxed).to_ne_bytes();
+                }
+                return;
             }
-            for (i, to) in rest.iter_mut().enumerate() {
-                // SAFETY: as above.
-                *to = unsafe { &*from.cast::<AtomicU8>().add(words * 4 + i) }.load(Ordering::Relaxed);
+            let mut offset = at;
+            let mut rest = into;
+            while !rest.is_empty() {
+                let first = offset % 4;
+                let n = (4 - first).min(rest.len());
+                let (head, tail) = rest.split_at_mut(n);
+                let word = self.word(offset).load(Ordering::Relaxed).to_ne_bytes();
+                head.copy_from_slice(&word[first..first + n]);
+                rest = tail;
+                offset += n;
             }
         }
 
+        // Even a single byte uses the same atomic width as an aligned pixel.
+        fn word(&self, offset: usize) -> &AtomicU32 {
+            assert!(offset < self.len && self.len % 4 == 0);
+            // SAFETY: mmap is page aligned and the whole word lies in this mapping.
+            unsafe { &*self.at.as_ptr().cast::<AtomicU32>().add(offset / 4) }
+        }
+
         /// The other way. The caller has seen to it that there is room.
-        pub fn write(&self, at: usize, bytes: &[u8]) {
+        pub fn write(&self, mut at: usize, mut bytes: &[u8]) {
             assert!(self.writes && at.checked_add(bytes.len()).is_some_and(|end| end <= self.len));
-            let to = self.at.as_ptr().cast::<u8>().wrapping_add(at);
-            let words = if to.cast::<u32>().is_aligned() { bytes.len() / 4 } else { 0 };
-            let (four, rest) = bytes.split_at(words * 4);
-            for (i, from) in four.as_chunks::<4>().0.iter().enumerate() {
-                // SAFETY: inside of memory that can be written, as was checked, and aligned; others only see it
-                // through atomic loads.
-                unsafe { &*to.cast::<AtomicU32>().add(i) }.store(u32::from_ne_bytes(*from), Ordering::Relaxed);
+            if at % 4 == 0 && bytes.len() % 4 == 0 {
+                for (i, src) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                    self.word(at + 4 * i).store(u32::from_ne_bytes(*src), Ordering::Relaxed);
+                }
+                return;
             }
-            for (i, from) in rest.iter().enumerate() {
-                // SAFETY: as above.
-                unsafe { &*to.cast::<AtomicU8>().add(words * 4 + i) }.store(*from, Ordering::Relaxed);
+            while !bytes.is_empty() {
+                let first = at % 4;
+                let n = (4 - first).min(bytes.len());
+                let (head, tail) = bytes.split_at(n);
+                let word = self.word(at);
+                if let Ok(full) = <[u8; 4]>::try_from(head) {
+                    word.store(u32::from_ne_bytes(full), Ordering::Relaxed);
+                } else {
+                    let _ = word.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                        let mut value = old.to_ne_bytes();
+                        value[first..first + n].copy_from_slice(head);
+                        Some(u32::from_ne_bytes(value))
+                    });
+                }
+                at += n;
+                bytes = tail;
             }
         }
     }
@@ -270,6 +291,10 @@ mod tests {
             assert!(pen.write(at, bytes) && sheet.read(at, &mut got));
             assert_eq!(got, bytes);
         }
+        assert!(pen.write(0, b"abcdefgh") && pen.write(3, b"XY"));
+        let mut got = [0; 8];
+        assert!(sheet.read(0, &mut got));
+        assert_eq!(&got, b"abcXYfgh");
         assert!(!pen.write(SHEET_PAGE - 1, b"xy") && !pen.write(usize::MAX, b"x"));
     }
 

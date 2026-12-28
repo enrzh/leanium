@@ -18,7 +18,7 @@ use objc2::{msg_send, sel};
 
 use super::{camera, lock, Caught, Fault, Tell, Wish};
 
-/// The picker is there for so long at most.
+/// How long a page waits. Only the system can finish the dialog.
 const PATIENCE: Duration = Duration::from_secs(300);
 /// How often it is looked whether the page still wants it.
 const LOOK: Duration = Duration::from_millis(200);
@@ -83,25 +83,27 @@ pub(super) struct Filter(Retained<AnyObject>);
 unsafe impl Send for Filter {}
 
 /// Who waits for the picker. One at a time.
-static WAITS: Mutex<Option<Sender<Option<Filter>>>> = Mutex::new(None);
+static WAITS: Mutex<Option<(Sender<Option<Filter>>, Use)>> = Mutex::new(None);
 /// Streams that run, and choices under way: as long as there is one the picker is active.
 static USED: AtomicUsize = AtomicUsize::new(0);
 
 fn answer(filter: Option<Filter>) {
-    if let Some(waits) = lock(&WAITS).take() {
+    let pending = lock(&WAITS).take();
+    if let Some((waits, _active)) = pending {
         let _ = waits.send(filter);
     }
 }
 
 /// `contentSharingPicker:didUpdateWithFilter:forStream:`
-extern "C-unwind" fn chosen(_: *mut AnyObject, _: Sel, _: *mut AnyObject, filter: *mut AnyObject, _: *mut AnyObject) {
+extern "C-unwind" fn chosen(_: *mut AnyObject, _: Sel, _: *mut AnyObject, filter: *mut AnyObject, stream: *mut AnyObject) {
+    if !stream.is_null() { return; }
     // SAFETY: the filter lives during the call; this keeps it.
     answer(unsafe { Retained::retain(filter) }.map(Filter));
 }
 
 /// `contentSharingPicker:didCancelForStream:`
-extern "C-unwind" fn cancelled(_: *mut AnyObject, _: Sel, _: *mut AnyObject, _: *mut AnyObject) {
-    answer(None);
+extern "C-unwind" fn cancelled(_: *mut AnyObject, _: Sel, _: *mut AnyObject, stream: *mut AnyObject) {
+    if stream.is_null() { answer(None); }
 }
 
 /// `contentSharingPickerStartDidFailWithError:`
@@ -196,26 +198,28 @@ impl Drop for Use {
 pub(super) fn choose(stop: &AtomicBool) -> Result<Filter, Fault> {
     class(c"SCContentSharingPicker").ok_or(Fault::Missing)?;
     let (tell, told) = channel();
-    {
-        let mut waits = lock(&WAITS);
-        if waits.is_some() {
-            return Err(Fault::Busy);
-        }
-        *waits = Some(tell);
-    }
-    let _use = Use::begin();
+    reserve(tell)?;
     on_main(present);
+    // Dropping the receiver abandons only this request. The system still owns
+    // the dialog and its slot until the terminal callback.
     let end = Instant::now() + PATIENCE;
-    loop {
+    while !stop.load(Ordering::Acquire) && Instant::now() < end {
         match told.recv_timeout(LOOK) {
-            Ok(filter) => return filter.ok_or(Fault::Denied),
-            Err(RecvTimeoutError::Timeout) if !stop.load(Ordering::Acquire) && Instant::now() < end => {}
-            Err(_) => {
-                lock(&WAITS).take();
-                return Err(Fault::Denied);
-            }
+            Ok(filter) if !stop.load(Ordering::Acquire) && Instant::now() < end => return filter.ok_or(Fault::Denied),
+            Err(RecvTimeoutError::Timeout) => continue,
+            _ => break,
         }
     }
+    Err(Fault::Denied)
+}
+
+fn reserve(tell: Sender<Option<Filter>>) -> Result<(), Fault> {
+    let mut waits = lock(&WAITS);
+    if waits.is_some() {
+        return Err(Fault::Busy);
+    }
+    *waits = Some((tell, Use::begin()));
+    Ok(())
 }
 
 /// Who gets the pictures of a delegate, by its address. It is there as long as its stream.
@@ -232,7 +236,8 @@ extern "C-unwind" fn caught(this: *mut AnyObject, _: Sel, _: *mut AnyObject, sam
 
 /// `stream:didStopWithError:`, also if the user ends it by the system.
 extern "C-unwind" fn stopped(this: *mut AnyObject, _: Sel, _: *mut AnyObject, _: *mut AnyObject) {
-    if let Some(tell) = lock(&TELLS).get(&(this as usize)).cloned() {
+    let tell = lock(&TELLS).get(&(this as usize)).cloned();
+    if let Some(tell) = tell {
         tell.end();
     }
 }
@@ -259,7 +264,8 @@ fn delegate() -> Option<Retained<AnyObject>> {
 fn fitted(has: (f64, f64), wants: (u32, u32)) -> (usize, usize) {
     let wants = (if wants.0 == 0 { USUAL.0 } else { wants.0 }, if wants.1 == 0 { USUAL.1 } else { wants.1 });
     let has = if has.0 >= 1.0 && has.1 >= 1.0 { has } else { (f64::from(USUAL.0), f64::from(USUAL.1)) };
-    let scale = (f64::from(wants.0) / has.0).min(f64::from(wants.1) / has.1).min(1.0);
+    let area = (crate::video::MAX_AREA as f64 / (has.0 * has.1)).sqrt();
+    let scale = (f64::from(wants.0.min(4096)) / has.0).min(f64::from(wants.1.min(4096)) / has.1).min(area).min(1.0);
     let side = |s: f64| ((s * scale).clamp(32.0, 4096.0) as usize) & !1;
     (side(has.0), side(has.1))
 }
@@ -341,7 +347,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn abandoned_dialog_stays_reserved_until_answered() {
+        let (first, gone) = channel();
+        reserve(first).unwrap();
+        drop(gone);
+        let (next, receive) = channel();
+        assert!(matches!(reserve(next.clone()), Err(Fault::Busy)));
+        answer(None);
+        reserve(next).unwrap();
+        assert!(receive.try_recv().is_err());
+        answer(None);
+        assert!(receive.recv().unwrap().is_none());
+    }
+
+    #[test]
     fn a_screen_fits_into_what_is_wanted() {
+        assert_eq!(fitted((5120.0, 5120.0), (4096, 4096)), (3072, 3072));
         assert_eq!(fitted((3840.0, 2160.0), (0, 0)), (1920, 1080));
         assert_eq!(fitted((801.0, 601.0), (0, 0)), (800, 600));
         assert_eq!(fitted((2000.0, 1000.0), (1000, 1000)), (1000, 500));

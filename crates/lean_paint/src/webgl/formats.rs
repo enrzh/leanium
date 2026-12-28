@@ -296,13 +296,18 @@ impl Format {
             }
         };
         let [r, g, b, a] = each;
+        let depth = match self.internal {
+            DEPTH_COMPONENT32F | DEPTH32F_STENCIL8 => 32,
+            _ if self.pixels == Pixels::Depth16 => 16,
+            _ => 24,
+        };
         match self.base {
             RGBA => [r, g, b, a, 0, 0],
             RGB => [r, g, b, 0, 0, 0],
             RG => [r, g, 0, 0, 0, 0],
             RED => [r, 0, 0, 0, 0, 0],
-            DEPTH_COMPONENT => [0, 0, 0, 0, if self.pixels == Pixels::Depth16 { 16 } else { 24 }, 0],
-            DEPTH_STENCIL => [0, 0, 0, 0, 24, 8],
+            DEPTH_COMPONENT => [0, 0, 0, 0, depth, 0],
+            DEPTH_STENCIL => [0, 0, 0, 0, depth, 8],
             STENCIL_INDEX8 => [0, 0, 0, 0, 0, 8],
             _ => [0; 6],
         }
@@ -365,5 +370,13 @@ mod tests {
         for f in [PLAIN, FLOATS, HALVES, SIZED].into_iter().flatten() {
             assert!(f.blank().is_none_or(|b| b.len() == f.pixels.bytes() as usize), "{f:?}");
         }
+    }
+}
+
+#[test]
+fn depth_bits_follow_the_requested_format() {
+    let rights = Rights { is_two: true, extensions: 0 };
+    for (name, bits) in [(DEPTH_COMPONENT16, 16), (DEPTH_COMPONENT24, 24), (DEPTH_COMPONENT32F, 32), (DEPTH24_STENCIL8, 24), (DEPTH32F_STENCIL8, 32)] {
+        assert_eq!(rights.sized(name).unwrap().bits()[4], bits);
     }
 }

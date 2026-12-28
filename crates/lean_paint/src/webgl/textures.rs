@@ -1,5 +1,7 @@
 //! The calls about textures.
 
+use std::borrow::Cow;
+
 use lean_sys::metal::{Spot, MAX_LAYERS, MAX_SIDE, MAX_SOLID};
 use lean_sys::shader::Form;
 
@@ -100,11 +102,11 @@ impl Context {
     }
 
     /// The bytes that a call has: those of script, or a part of the buffer for pixels, from the byte at `offset` on.
-    fn given(&mut self, data: Data, mode: u32, offset: f64) -> Outcome<Option<Vec<u8>>> {
+    fn given(&mut self, data: Data, mode: u32, offset: f64) -> Outcome<Option<Cow<'_, [u8]>>> {
         if mode != 2 {
             check(self.s.buffers[UNPACK_PLACE] == 0 || matches!(data, Data::None), INVALID_OPERATION)?;
             return Ok(match data {
-                Data::Bytes(bytes) => Some(bytes),
+                Data::Bytes(bytes) => Some(Cow::Owned(bytes)),
                 _ => None,
             });
         }
@@ -112,8 +114,25 @@ impl Context {
         let buffer = self.objects.buffers.get(&id).and_then(|b| b.data.as_ref()).ok_or(INVALID_OPERATION)?;
         self.gpu.settle(buffer).map_err(refused)?;
         check(offset >= 0.0, INVALID_VALUE)?;
-        // Only what is taken is copied further, see the callers.
-        buffer.bytes().get(offset as usize..).map(|b| Some(b.to_vec())).ok_or(INVALID_OPERATION)
+        let rest = buffer.bytes().get(offset as usize..).ok_or(INVALID_OPERATION)?;
+        Ok(Some(Cow::Borrowed(rest)))
+    }
+
+    fn packed_bytes(&mut self, data: Data, mode: u32, offset: f64, need: usize) -> Outcome<Vec<u8>> {
+        check(need <= MOST_WAITING.saturating_sub(self.waiting.get()), OUT_OF_MEMORY)?;
+        match self.given(data, mode, offset)?.ok_or(INVALID_VALUE)? {
+            Cow::Owned(bytes) => {
+                check(bytes.len() == need, INVALID_VALUE)?;
+                Ok(bytes)
+            }
+            Cow::Borrowed(rest) => {
+                let part = rest.get(..need).ok_or(INVALID_VALUE)?;
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(need).map_err(|_| OUT_OF_MEMORY)?;
+                bytes.extend_from_slice(part);
+                Ok(bytes)
+            }
+        }
     }
 
     /// `texImage2D`: target, level, internal format, width, height, border, format, type, mode, offset. Mode 1 is for whole
@@ -127,14 +146,11 @@ impl Context {
         let to = self.rights().image(a.u(2), format, kind)?;
         self.texture(goal.form)?;
         check(goal.form != Form::Solid || !to.is_depth(), INVALID_OPERATION)?;
-        let place = match self.given(data, mode, a.f(9 + n))? {
-            Some(bytes) => {
-                let pixels = pixels::unpack(to, format, kind, size, &bytes, &self.s.unpack, mode == 1).ok_or(INVALID_OPERATION)?;
-                drop(bytes);
-                self.memory(pixels)?
-            }
-            None => Place::Zero,
-        };
+        let (unpack, budget) = (self.s.unpack, MOST_WAITING.saturating_sub(self.waiting.get()));
+        let pixels = self.given(data, mode, a.f(9 + n))?
+            .map(|bytes| pixels::unpack(to, format, kind, size, &bytes, &unpack, mode == 1, deep, budget))
+            .transpose()?;
+        let place = pixels.map(|bytes| self.memory(bytes)).transpose()?.unwrap_or(Place::Zero);
         self.put_image(goal, size, to, place)
     }
 
@@ -156,8 +172,10 @@ impl Context {
         self.rights().takes(format, kind)?;
         let (own, part) = self.part(goal, at, size)?;
         check(own.takes.contains(&(format, kind)), INVALID_OPERATION)?;
+        let (unpack, budget) = (self.s.unpack, MOST_WAITING.saturating_sub(self.waiting.get()));
         let bytes = self.given(data, mode, a.f(n + 3))?.ok_or(INVALID_VALUE)?;
-        let pixels = pixels::unpack(own, format, kind, part.1, &bytes, &self.s.unpack, mode == 1).ok_or(INVALID_OPERATION)?;
+        let pixels = pixels::unpack(own, format, kind, part.1, &bytes, &unpack, mode == 1, deep, budget)?;
+        drop(bytes);
         self.patch(goal, part, own, &pixels)
     }
 
@@ -184,8 +202,15 @@ impl Context {
         if matches!(image.place, Place::Zero) {
             let blank = image.format.blank().unwrap_or(vec![0; one]);
             let count = width.checked_mul(height).and_then(|n| n.checked_mul(image.deep as usize)).ok_or(OUT_OF_MEMORY)?;
-            check(count.saturating_mul(one) <= MOST_WAITING, OUT_OF_MEMORY)?;
-            image.place = Place::Memory(Waiting::new(blank.repeat(count), &waiting).ok_or(OUT_OF_MEMORY)?);
+            let need = count.checked_mul(one).ok_or(OUT_OF_MEMORY)?;
+            check(need <= MOST_WAITING.saturating_sub(waiting.get()), OUT_OF_MEMORY)?;
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(need).map_err(|_| OUT_OF_MEMORY)?;
+            bytes.resize(need, 0);
+            if blank.iter().any(|b| *b != 0) {
+                for pixel in bytes.chunks_exact_mut(blank.len()) { pixel.copy_from_slice(&blank); }
+            }
+            image.place = Place::Memory(Waiting::new(bytes, &waiting).ok_or(OUT_OF_MEMORY)?);
         }
         if let Place::Memory(memory) = &mut image.place {
             let lines = pixels.chunks_exact(w as usize * one).enumerate();
@@ -238,11 +263,7 @@ impl Context {
         check(goal.form != Form::Solid, INVALID_OPERATION)?;
         self.texture(goal.form)?;
         let need = format.pixels.size(size[0], size[1]).saturating_mul(size[2] as usize);
-        let mut bytes = self.given(data, a.u(7), a.f(8))?.ok_or(INVALID_VALUE)?;
-        if a.u(7) == 2 {
-            bytes.truncate(need);
-        }
-        check(bytes.len() == need, INVALID_VALUE)?;
+        let bytes = self.packed_bytes(data, a.u(7), a.f(8), need)?;
         let place = self.memory(bytes)?;
         self.put_image(goal, size, format, place)
     }
@@ -254,11 +275,7 @@ impl Context {
         let (own, part) = self.part(goal, [a.i(2), a.i(3), a.i(4)], [a.i(5), a.i(6), a.i(7)])?;
         check(own == format, INVALID_OPERATION)?;
         let need = format.pixels.size(part.1[0], part.1[1]).saturating_mul(part.1[2] as usize);
-        let mut bytes = self.given(data, a.u(9), a.f(10))?.ok_or(INVALID_VALUE)?;
-        if a.u(9) == 2 {
-            bytes.truncate(need);
-        }
-        check(bytes.len() == need, INVALID_VALUE)?;
+        let bytes = self.packed_bytes(data, a.u(9), a.f(10), need)?;
         self.patch(goal, part, format, &bytes)
     }
 

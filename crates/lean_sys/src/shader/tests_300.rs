@@ -16,6 +16,14 @@ fn program(vertex: &str, fragment: &str, writes: Wanted) -> Result<Linked, Strin
     })
 }
 
+#[test]
+fn varying_interpolation_must_agree() {
+    let v = "flat out float x; void main() { x = 1.0; gl_Position = vec4(0.0); }";
+    let f = "smooth in float x; out vec4 c; void main() { c = vec4(x); }";
+    assert!(program(v, f, Wanted::default()).unwrap_err().contains("interpolation"));
+    made(&v.replace("flat ", ""), f);
+}
+
 const NOTHING: &str = "void main() { gl_Position = vec4(0.0); }";
 
 fn made(vertex: &str, fragment: &str) -> Linked {

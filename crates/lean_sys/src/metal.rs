@@ -40,6 +40,7 @@ use crate::sheet::{imp::Map, MAX_SHEET, SHEET_PAGE};
 use crate::Trouble;
 
 mod pixels;
+mod plane;
 pub use pixels::Pixels;
 
 type Object = Retained<AnyObject>;
@@ -821,7 +822,7 @@ pub enum Refused {
 
 /// Whether anything of what was drawn was seen.
 pub struct Query {
-    buffer: Buffer,
+    buffer: Rc<Buffer>,
     /// Passes that it had.
     passes: usize,
     /// The last work that writes to it.
@@ -867,8 +868,8 @@ pub struct Gpu {
     work: u64,
     /// Work of vertices, and the second in which it was asked for.
     vertices: (Instant, u64),
-    /// The query that is open: its buffer, the passes that it had, and the last work with one.
-    watch: Option<(Object, usize, u64)>,
+    /// The open query and the number of visibility slots in use.
+    watch: Option<(Rc<Buffer>, usize)>,
     lost: bool,
 }
 
@@ -1687,12 +1688,19 @@ impl Gpu {
     ) -> Result<Object, Refused> {
         let (width, height, samples) = target.size().ok_or(Refused::Wrong)?;
         let drawn = target.colors.iter().flatten().count().max(1) as u64;
+        let visible = into.is_none() && depth.is_none() && stencil.is_none() && clears.iter().all(Option::is_none);
+        if visible && self.watch.as_ref().is_some_and(|w| w.1 == PLACES) {
+            self.finish()?;
+            if let Some((buffer, passes)) = &mut self.watch {
+                // A positive result is final. Otherwise every slot is zero and can be reused.
+                *passes = if buffer.bytes().iter().any(|b| *b != 0) { PLACES + 1 } else { 0 };
+            }
+        }
         self.step(ENCODER, u64::from(width) * u64::from(height) * u64::from(samples) * drawn)?;
         self.end();
         let commands = self.commands()?;
         let class = class(c"MTLRenderPassDescriptor").ok_or(Refused::Memory)?;
         let action = |clears: bool| if clears { 2usize } else { 1usize };
-        let now = self.sent + 1;
         // SAFETY: setters of the descriptor with pictures that can be drawn on, levels and slices that they have,
         // and numbers that they know: 1 is to load and to store, 2 to clear, 3 to store both. The commands keep the pictures.
         let encoder: Option<Object> = unsafe {
@@ -1734,16 +1742,15 @@ impl Gpu {
                     let () = msg_send![&*a, setClearStencil: stencil.unwrap_or(0) & 0xff];
                 }
             }
-            if let Some((buffer, passes, last)) = self.watch.as_mut().filter(|_| into.is_none()) {
-                let () = msg_send![&*d, setVisibilityResultBuffer: &**buffer];
+            if let Some((buffer, passes)) = self.watch.as_mut().filter(|w| visible && w.1 < PLACES) {
+                let () = msg_send![&*d, setVisibilityResultBuffer: &*buffer.object];
                 *passes += 1;
-                *last = now;
             }
             msg_send![&*commands, renderCommandEncoderWithDescriptor: &*d]
         };
         let encoder = encoder.ok_or(Refused::Memory)?;
         self.encoder = Some(Encoder::Draw(encoder.clone(), target.key()));
-        if let Some((_, passes, _)) = self.watch.as_ref().filter(|w| into.is_none() && w.1 <= PLACES) {
+        if let Some((_, passes)) = self.watch.as_ref().filter(|w| visible && w.1 <= PLACES) {
             // SAFETY: the pass has the buffer, which has 8 bytes at each place. 1 is to say only whether.
             let () = unsafe { msg_send![&*encoder, setVisibilityResultMode: 1usize, offset: (passes - 1) * 8] };
         }
@@ -1752,7 +1759,7 @@ impl Gpu {
 
     /// Something that finds out whether anything is seen.
     pub fn query(&mut self) -> Result<Query, Refused> {
-        Ok(Query { buffer: self.buffer(PLACES * 8)?, passes: 0, last: 0 })
+        Ok(Query { buffer: Rc::new(self.buffer(PLACES * 8)?), passes: 0, last: 0 })
     }
 
     /// Looks at what is drawn from now on. The query must not have been used before, and there is one at a time.
@@ -1761,15 +1768,16 @@ impl Gpu {
             return Err(Refused::Wrong);
         }
         self.end();
-        self.watch = Some((query.buffer.object.clone(), 0, 0));
+        self.watch = Some((query.buffer.clone(), 0));
         Ok(())
     }
 
     /// Ends what [`begin`](Self::begin) has begun with the same query.
     pub fn stop(&mut self, query: &mut Query) {
-        let Some((buffer, passes, last)) = self.watch.take() else { return };
+        let Some((buffer, passes)) = self.watch.take() else { return };
         self.end();
-        if Retained::as_ptr(&buffer) == Retained::as_ptr(&query.buffer.object) {
+        if Rc::ptr_eq(&buffer, &query.buffer) {
+            let last = self.mark();
             (query.passes, query.last) = (passes, last);
             query.buffer.used.set(last);
             query.buffer.written.set(last);
@@ -1779,8 +1787,8 @@ impl Gpu {
     /// What a query found, if its work is done.
     pub fn answer(&self, query: &Query) -> Option<bool> {
         let is_done = self.owns(&query.buffer) && query.last <= self.progress.done();
-        // With too many passes it is not known, and what may be seen counts as seen.
-        is_done.then(|| query.passes > PLACES || query.buffer.bytes().iter().any(|b| *b != 0))
+        if self.watch.as_ref().is_some_and(|w| Rc::ptr_eq(&w.0, &query.buffer)) { return None; }
+        is_done.then(|| query.buffer.bytes().iter().any(|b| *b != 0))
     }
 
     /// The number of the work that has all that was asked for so far, for [`is_done`](Self::is_done).
@@ -1798,7 +1806,12 @@ impl Gpu {
         if colors.iter().flatten().flatten().chain(&depth).any(|v| !v.is_finite()) {
             return Err(Refused::Wrong);
         }
-        autoreleasepool(|_| self.pass(target, colors, depth, stencil).map(drop))
+        autoreleasepool(|_| {
+            self.pass(target, colors, depth, stencil)?;
+            // A subsequent draw needs a pass with its own visibility slot.
+            if self.watch.is_some() { self.end(); }
+            Ok(())
+        })
     }
 
     /// The work of a draw on an area of so many pixels, as far as it can be known before, or an error if it is
@@ -1828,6 +1841,16 @@ impl Gpu {
     /// Draws. Every vertex that is read has to be in its buffer.
     pub fn draw(&mut self, d: &Draw) -> Result<(), Refused> {
         self.run(d, None)
+    }
+
+    /// Draws an internal clear or copy outside the current visibility query.
+    pub fn draw_internal(&mut self, d: &Draw) -> Result<(), Refused> {
+        let Some(watch) = self.watch.take() else { return self.draw(d) };
+        self.end();
+        let result = self.draw(d);
+        self.end();
+        self.watch = Some(watch);
+        result
     }
 
     /// Writes what the vertices make into the buffer `to`, from byte `at` on, a multiple of 4, and at most `len` bytes. It is
@@ -1891,13 +1914,14 @@ impl Gpu {
             }
         }
         // What is cut off is not drawn; Metal wants the rest to be in the target.
-        let [x, y, w, h] = d.scissor;
+        let [x, y, w, h] = if capture.is_some() { [0, 0, 1, 1] } else { d.scissor };
         let (right, bottom) = (x.saturating_add(w).min(width), y.saturating_add(h).min(height));
         if right <= x || bottom <= y {
             return Ok(());
         }
-        let [vx, vy, vw, vh, near, far] = d.viewport;
-        let sane = d.viewport.iter().all(|v| v.is_finite() && v.abs() <= 32768.0) && d.bias.iter().chain(&d.blend_color).all(|v| v.is_finite());
+        let viewport = if capture.is_some() { [0.0, 0.0, 1.0, 1.0, 0.0, 1.0] } else { d.viewport };
+        let [vx, vy, vw, vh, near, far] = viewport;
+        let sane = viewport.iter().all(|v| v.is_finite() && v.abs() <= 32768.0) && d.bias.iter().chain(&d.blend_color).all(|v| v.is_finite());
         if !sane || !(0.0..=1.0).contains(&near) || !(0.0..=1.0).contains(&far) {
             return Err(Refused::Wrong);
         }

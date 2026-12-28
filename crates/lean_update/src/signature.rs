@@ -123,3 +123,11 @@ mod tests {
         assert!(is_whole(&app, version).is_err());
     }
 }
+
+#[test]
+fn signing_instructions_name_the_helpers_outside_macos() {
+    let instructions = include_str!("../../../tools/UPDATES.md");
+    for path in PROGRAMS.iter().filter(|p| p.starts_with("Helpers/")) {
+        assert!(instructions.contains(&format!("Contents/{path}")), "{path}");
+    }
+}

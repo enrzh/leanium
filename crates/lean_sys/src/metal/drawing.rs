@@ -200,6 +200,7 @@ fn instances_and_captures() {
     let mut scene = Scene::new(&linked, plan, Target::default());
     scene.sources = &sources;
     scene.shape = Shape::Points;
+    scene.size = 0; // Empty viewport and scissor do not suppress feedback.
     scene.instances = 4;
     // Room for six of the eight, after two that stay as they are.
     scene.run(&mut gpu, 2, Some((0, &mut to, 8, 48))).unwrap();
@@ -296,10 +297,15 @@ fn a_query_says_whether_something_was_seen() {
         let mut query = gpu.query().unwrap();
         gpu.begin(&query).unwrap();
         assert_eq!(gpu.begin(&query), Err(Refused::Wrong));
-        // Two passes.
+        // Fill more than a buffer with empty passes after the draw.
         Scene::new(&linked, setup(&[Pixels::Rgba8]), Target::color(&one, FIRST)).run(&mut gpu, count, None).unwrap();
         gpu.read(&one, FIRST, [0, 0, 1, 1]).unwrap();
         gpu.clear(&Target::color(&one, FIRST), &[Some([0.0; 4]); COLORS], None, None).unwrap();
+        autoreleasepool(|_| {
+            for _ in 0..=PLACES {
+                gpu.pass(&Target::color(&one, FIRST), &[None; COLORS], None, None).unwrap();
+            }
+        });
         gpu.stop(&mut query);
         let mark = gpu.mark();
         assert!(!gpu.is_done(mark) && gpu.answer(&query).is_none());

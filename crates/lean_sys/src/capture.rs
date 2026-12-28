@@ -157,7 +157,7 @@ enum Word {
 
 /// What a device gives its pieces to.
 #[derive(Clone)]
-struct Tell(SyncSender<Word>);
+struct Tell(SyncSender<Word>, Arc<AtomicBool>);
 
 impl Tell {
     fn tell(&self, piece: Caught) {
@@ -168,8 +168,9 @@ impl Tell {
     /// Nothing more comes.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn end(&self) {
-        // Its thread empties the queue until it has gone.
-        let _ = self.0.send(Word::Piece(Caught::Ended));
+        // Wake a sleeping receiver. A full queue already guarantees a wakeup.
+        self.1.store(true, Ordering::Release);
+        self.tell(Caught::Ended);
     }
 }
 
@@ -420,11 +421,12 @@ pub fn open(wish: &Wish, ear: Ear) -> Result<Running, Fault> {
 
 /// The thread of a device: it turns it on, hands on what comes, and turns it off.
 fn run(hub: &Arc<Hub>, words: &Receiver<Word>) {
+    let ended = Arc::new(AtomicBool::new(false));
     let machine = may(hub).and_then(|chosen| {
         // The sign is there before the device is on.
         hub.lit.store(true, Ordering::Release);
         changed();
-        if hub.stop.load(Ordering::Acquire) { Err(Fault::Denied) } else { Machine::start(&hub.wish, chosen, Tell(hub.words.clone())) }
+        if hub.stop.load(Ordering::Acquire) { Err(Fault::Denied) } else { Machine::start(&hub.wish, chosen, Tell(hub.words.clone(), ended.clone())) }
     });
     hub.set(match &machine {
         Ok(_) => Start::On,
@@ -435,7 +437,8 @@ fn run(hub: &Arc<Hub>, words: &Receiver<Word>) {
         let is_screen = hub.wish.kind == Kind::Screen;
         let mut last: Option<Caught> = None;
         while !hub.stop.load(Ordering::Acquire) {
-            match words.recv_timeout(if is_screen { STILL } else { SILENCE }) {
+            let word = words.recv_timeout(if is_screen { STILL } else { SILENCE });
+            match if ended.load(Ordering::Acquire) { Ok(Word::Piece(Caught::Ended)) } else { word } {
                 Ok(Word::Stop) => break,
                 Err(RecvTimeoutError::Timeout) if is_screen => last.iter().for_each(|piece| hub.deliver(piece)),
                 Ok(Word::Piece(piece)) if !matches!(piece, Caught::Ended) => {
@@ -527,6 +530,15 @@ mod tests {
     use super::*;
     use crate::Job;
     use std::sync::mpsc::channel;
+
+    #[test]
+    fn ending_does_not_wait_for_queue_space() {
+        let (send, _recv) = sync_channel(1);
+        send.try_send(Word::Stop).ok().unwrap();
+        let tell = Tell(send, Arc::new(AtomicBool::new(false)));
+        tell.end();
+        assert!(tell.1.load(Ordering::Acquire));
+    }
 
     fn wish(kind: Kind) -> Wish {
         Wish { kind, device: None, size: (320, 240), clean: true }

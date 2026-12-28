@@ -185,7 +185,7 @@ impl Tools {
         let side = Stencil { compare: 7, fail: 0, depth_fail: 0, pass: 2, read: 0xff, write };
         let state = gpu.depth_state(7, what.writes_depth, what.stencil.map(|_| [side; 2])).map_err(refused)?;
         let textures = what.texture.as_slice();
-        gpu.draw(&Draw {
+        gpu.draw_internal(&Draw {
             target: what.target,
             pipeline: self.pipelines.get(&key).ok_or(OUT_OF_MEMORY)?,
             depth: &state,
@@ -414,11 +414,30 @@ impl Context {
         check(!far(&from) && !far(&to), INVALID_VALUE)?;
         self.settle()?;
         self.settle_read()?;
-        if bits & COLOR_BUFFER_BIT != 0 {
-            self.blit_color(from, to, filter)?;
+        // Validate every requested attachment before either copy can modify it.
+        let source = reading(&self.objects, &self.screen, self.s.read_frame, self.rights())?;
+        let goal = surface(&self.objects, &self.screen, self.s.frame, self.rights())?;
+        check(goal.samples == 1, INVALID_OPERATION)?;
+        if let Some((picture, at, own)) = source.read.filter(|_| bits & COLOR_BUFFER_BIT != 0) {
+            let base = own.pixels.base();
+            check(goal.formats.iter().flatten().all(|f| f.pixels.base() == base), INVALID_OPERATION)?;
+            check(base == Base::Float || filter == NEAREST, INVALID_OPERATION)?;
+            let is_same = |t: &Texture, spot: Spot| std::ptr::eq(t, picture) && spot == at;
+            check(!goal.target.colors.iter().flatten().any(|(t, spot)| is_same(t, *spot)), INVALID_OPERATION)?;
+            if source.samples > 1 {
+                let sized = |f: &Format| match f.internal {
+                    RGBA if f.pixels == lean_sys::metal::Pixels::Rgba8 => RGBA8,
+                    RGB if f.pixels == lean_sys::metal::Pixels::Rgba8 => RGB8,
+                    other => other,
+                };
+                check(from == to && goal.formats.iter().flatten().all(|f| sized(f) == sized(own)), INVALID_OPERATION)?;
+            }
         }
         if bits & (DEPTH_BUFFER_BIT | STENCIL_BUFFER_BIT) != 0 {
-            self.blit_depth(from, to)?;
+            self.blit_depth(from, to, bits)?;
+        }
+        if bits & COLOR_BUFFER_BIT != 0 {
+            self.blit_color(from, to, filter)?;
         }
         self.drew();
         Ok(())
@@ -429,11 +448,6 @@ impl Context {
         let source = reading(&self.objects, &self.screen, self.s.read_frame, rights)?;
         let goal = surface(&self.objects, &self.screen, self.s.frame, rights)?;
         let Some((picture, at, own)) = source.read else { return Ok(()) };
-        let base = own.pixels.base();
-        check(goal.formats.iter().flatten().all(|f| f.pixels.base() == base), INVALID_OPERATION)?;
-        check(base == Base::Float || filter == NEAREST, INVALID_OPERATION)?;
-        let is_same = |t: &Texture, spot: Spot| std::ptr::eq(t, picture) && spot == at;
-        check(!goal.target.colors.iter().flatten().any(|(t, spot)| is_same(t, *spot)), INVALID_OPERATION)?;
         let (gpu, s) = (&mut self.gpu, &self.s);
         let (sw, sh) = source.size;
         if from[0] == from[2] || from[1] == from[3] || to[0] == to[2] || to[1] == to[3] {
@@ -441,7 +455,6 @@ impl Context {
         }
         let mut one = None;
         if source.samples > 1 {
-            check(from == to, INVALID_OPERATION)?;
             let made = gpu.make(&Plan::flat(own.pixels, sw, sh)).map_err(refused)?;
             gpu.resolve(picture, &made, Spot::default()).map_err(refused)?;
             one = Some(made);
@@ -499,21 +512,57 @@ impl Context {
         Ok(())
     }
 
-    /// Depths and stencils go only as a whole, and both of them.
-    fn blit_depth(&mut self, from: [i64; 4], to: [i64; 4]) -> Outcome<()> {
+    fn blit_depth(&mut self, from: [i64; 4], to: [i64; 4], mask: u32) -> Outcome<()> {
         let rights = self.rights();
-        let mut source = surface(&self.objects, &self.screen, self.s.read_frame, rights)?;
+        let source = surface(&self.objects, &self.screen, self.s.read_frame, rights)?;
         let goal = surface(&self.objects, &self.screen, self.s.frame, rights)?;
-        let (Some((a, at)), Some((b, there))) = (source.target.depth.take(), goal.target.depth) else { return Ok(()) };
-        let whole = [0, 0, i64::from(source.size.0), i64::from(source.size.1)];
-        check(from == to && from == whole && source.size == goal.size, INVALID_OPERATION)?;
-        check(a.plan().pixels == b.plan().pixels && !(std::ptr::eq(a, b) && at == there), INVALID_OPERATION)?;
-        check(goal.samples == 1 || goal.samples == source.samples, INVALID_OPERATION)?;
-        let area = [0, 0, source.size.0, source.size.1];
-        if source.samples > goal.samples {
-            return self.gpu.resolve(a, b, there).map_err(refused);
+        let depth = mask & DEPTH_BUFFER_BIT != 0 && source.depth && goal.depth;
+        let stencil = mask & STENCIL_BUFFER_BIT != 0 && source.stencil && goal.stencil;
+        if !depth && !stencil { return Ok(()); }
+        let (a, at) = source.target.depth.ok_or(INVALID_OPERATION)?;
+        let (b, there) = goal.target.depth.ok_or(INVALID_OPERATION)?;
+        let format = |s: &Surface| match s.depth_format.map(|f| f.internal) {
+            None | Some(DEPTH_STENCIL) => DEPTH24_STENCIL8,
+            Some(name) => name,
+        };
+        check(format(&source) == format(&goal) && !(std::ptr::eq(a, b) && at == there), INVALID_OPERATION)?;
+        check(source.samples == 1 || from == to, INVALID_OPERATION)?;
+        let (w, h) = source.size;
+        let clip = if self.s.scissor_test { within(self.s.scissor, goal.size) } else { [0, 0, goal.size.0, goal.size.1] };
+        let whole = [0, 0, i64::from(w), i64::from(h)];
+        if depth && (stencil || !a.plan().pixels.has_stencil()) && from == whole && to == whole
+            && source.size == goal.size && clip == [0, 0, w, h] {
+            if source.samples > 1 {
+                return self.gpu.resolve(a, b, there).map_err(refused);
+            }
+            return self.gpu.copy(a, at, clip, b, there, [0, 0]).map_err(refused);
         }
-        self.gpu.copy(a, at, area, b, there, [0, 0]).map_err(refused)
+
+        // Map destination pixel centres before clipping, including reversed rectangles.
+        let axis = |i: usize, side: u32| {
+            let (start, end) = (to[i], to[i + 2]);
+            let (a, b) = (from[i], from[i + 2]);
+            let mut pairs = Vec::new();
+            if a == b || start == end { return pairs; }
+            for j in clip[i]..clip[i] + clip[i + 2] {
+                let v = i64::from(j);
+                if !(start.min(end)..start.max(end)).contains(&v) { continue; }
+                let x = a as f64 + (v as f64 + 0.5 - start as f64) * (b - a) as f64 / (end - start) as f64;
+                if x >= 0.0 && x < f64::from(side) { pairs.push((x as usize, j as usize)); }
+            }
+            pairs
+        };
+        let (xs, ys) = (axis(0, w), axis(1, h));
+        if xs.is_empty() || ys.is_empty() { return Ok(()); }
+        let resolved;
+        let src = if source.samples > 1 {
+            resolved = self.gpu.make(&Plan::flat(a.plan().pixels, w, h)).map_err(refused)?;
+            self.gpu.resolve(a, &resolved, Spot::default()).map_err(refused)?;
+            (&resolved, Spot::default())
+        } else { (a, at) };
+        if depth { self.gpu.copy_plane(src, (b, there), false, &xs, &ys).map_err(refused)?; }
+        if stencil { self.gpu.copy_plane(src, (b, there), true, &xs, &ys).map_err(refused)?; }
+        Ok(())
     }
 
     // ----- reading -----
@@ -541,6 +590,7 @@ impl Context {
         let one = pixels::size_of(format, kind).ok_or(INVALID_OPERATION)?;
         let pack = &self.s.pack;
         let in_row = if pack.row > 0 { pack.row as usize } else { w };
+        check((pack.skip[0] as usize).checked_add(w).is_some_and(|n| n <= in_row), INVALID_OPERATION)?;
         let stride = in_row.saturating_mul(one).checked_next_multiple_of(pack.alignment.max(1) as usize).ok_or(INVALID_OPERATION)?;
         let start = (pack.skip[1] as usize).saturating_mul(stride).saturating_add((pack.skip[0] as usize).saturating_mul(one));
         let end = if w == 0 || h == 0 { 0 } else { stride.saturating_mul(h - 1).saturating_add(w * one).saturating_add(start) };

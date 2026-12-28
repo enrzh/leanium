@@ -45,12 +45,13 @@ pub fn size_of(format: u32, kind: u32) -> Option<usize> {
 }
 
 /// Bytes from one row to the next, from one picture to the next, before the first pixel, and in all.
-fn layout(size: usize, [w, h, d]: [usize; 3], how: &Unpack) -> Option<(usize, usize, usize, usize)> {
+fn layout(size: usize, [w, h, d]: [usize; 3], how: &Unpack, deep: bool) -> Option<(usize, usize, usize, usize)> {
     let in_row = if how.row > 0 { how.row as usize } else { w };
     let stride = in_row.checked_mul(size)?.checked_next_multiple_of(how.alignment.max(1) as usize)?;
     let rows = if how.rows > 0 { how.rows as usize } else { h };
     let picture = stride.checked_mul(rows)?;
     let [x, y, z] = how.skip.map(|v| v as usize);
+    if x.checked_add(w)? > in_row || (deep && y.checked_add(h)? > rows) { return None; }
     let start = z.checked_mul(picture)?.checked_add(y.checked_mul(stride)?)?.checked_add(x.checked_mul(size)?)?;
     let last = picture.checked_mul(d.checked_sub(1)?)?.checked_add(stride.checked_mul(h.checked_sub(1)?)?)?;
     Some((stride, picture, start, start.checked_add(last)?.checked_add(w.checked_mul(size)?)?))
@@ -213,40 +214,43 @@ fn is_same(format: u32, kind: u32, to: &Format) -> bool {
 }
 
 /// The pixels of an area, as `to` has them. With `whole`, `bytes` are RGBA without gaps, from a picture of the page.
-/// `None` if there are not enough of them, or if they cannot be taken.
-pub fn unpack(to: &Format, format: u32, kind: u32, size: [u32; 3], bytes: &[u8], how: &Unpack, whole: bool) -> Option<Vec<u8>> {
+/// Check the destination budget before converting even a single row.
+pub fn unpack(to: &Format, format: u32, kind: u32, size: [u32; 3], bytes: &[u8], how: &Unpack, whole: bool, deep: bool, budget: usize) -> Result<Vec<u8>, u32> {
     let [w, h, d] = size.map(|v| v as usize);
     if w == 0 || h == 0 || d == 0 {
-        return Some(Vec::new());
+        return Ok(Vec::new());
     }
     let how = &if whole { Unpack { flip: how.flip, premultiply: how.premultiply, ..Unpack::PLAIN } } else { *how };
     let (format, kind) = if whole { (RGBA, UNSIGNED_BYTE) } else { (format, kind) };
-    let one = size_of(format, kind)?;
-    let (stride, picture, start, end) = layout(one, [w, h, d], how)?;
+    let one = size_of(format, kind).ok_or(INVALID_OPERATION)?;
+    let (stride, picture, start, end) = layout(one, [w, h, d], how, deep).ok_or(INVALID_OPERATION)?;
+    let need = size.into_iter().try_fold(to.pixels.bytes() as usize, |n, side| n.checked_mul(side as usize)).ok_or(OUT_OF_MEMORY)?;
+    if need > budget { return Err(OUT_OF_MEMORY); }
     if bytes.len() < end || to.pixels.has_stencil() || to.pixels.is_packed() {
-        return None;
+        return Err(INVALID_OPERATION);
     }
+    let mut out = Vec::new();
+    out.try_reserve_exact(need).map_err(|_| OUT_OF_MEMORY)?;
     let is_whole_number = matches!(format, RGBA_INTEGER | RGB_INTEGER | RG_INTEGER | RED_INTEGER);
     if whole && matches!(to.pixels.base(), lean_sys::shader::Base::Int | lean_sys::shader::Base::Uint) {
-        return whole_numbers(to, w * one, h, bytes, how.flip);
+        return whole_numbers(to, w * one, h, bytes, how.flip, out).ok_or(INVALID_OPERATION);
     }
     let premultiply = how.premultiply && !is_whole_number && matches!(format, RGBA | LUMINANCE_ALPHA | ALPHA);
     let same = is_same(format, kind, to) && !premultiply && (!whole || matches!(to.base, RGBA | DEPTH_COMPONENT));
     let small = matches!(to.pixels, Pixels::Rgba8 | Pixels::Srgb8) && kind == UNSIGNED_BYTE;
     let blank = to.blank();
-    let mut out = Vec::with_capacity(w.checked_mul(h)?.checked_mul(d)?.checked_mul(to.pixels.bytes() as usize)?);
     for z in 0..d {
         for y in 0..h {
             let line = if how.flip { h - 1 - y } else { y };
             let at = start + z * picture + line * stride;
-            let from = bytes.get(at..at + w * one)?;
+            let from = bytes.get(at..at + w * one).ok_or(INVALID_OPERATION)?;
             if same {
                 out.extend_from_slice(from);
                 continue;
             }
             if is_whole_number {
                 // Three of them, and the place of a fourth is 1.
-                let alpha = blank.as_deref()?.get(one..)?;
+                let alpha = blank.as_deref().and_then(|b| b.get(one..)).ok_or(INVALID_OPERATION)?;
                 from.chunks_exact(one).for_each(|p| {
                     out.extend_from_slice(p);
                     out.extend_from_slice(alpha);
@@ -278,18 +282,17 @@ pub fn unpack(to: &Format, format: u32, kind: u32, size: [u32; 3], bytes: &[u8],
             }
         }
     }
-    Some(out)
+    Ok(out)
 }
 
 /// A picture of the page for a texture with whole numbers of 8 bits, as they are.
-fn whole_numbers(to: &Format, row: usize, h: usize, bytes: &[u8], flip: bool) -> Option<Vec<u8>> {
+fn whole_numbers(to: &Format, row: usize, h: usize, bytes: &[u8], flip: bool, mut out: Vec<u8>) -> Option<Vec<u8>> {
     let parts = match to.pixels {
         Pixels::R8U => 1,
         Pixels::Rg8U => 2,
         Pixels::Rgba8U => 4,
         _ => return None,
     };
-    let mut out = Vec::new();
     for y in 0..h {
         let y = if flip { h - 1 - y } else { y };
         for p in bytes.get(y * row..(y + 1) * row)?.chunks_exact(4) {
@@ -455,7 +458,21 @@ mod tests {
 
     fn take(internal: u32, format: u32, kind: u32, size: [u32; 3], bytes: &[u8], how: &Unpack, whole: bool) -> Option<Vec<u8>> {
         let to = Rights { is_two: true, extensions: 0 }.image(internal, format, kind).unwrap();
-        unpack(to, format, kind, size, bytes, how, whole)
+        unpack(to, format, kind, size, bytes, how, whole, size[2] > 1, usize::MAX).ok()
+    }
+
+    #[test]
+    fn overlapping_or_excessive_uploads_fail_before_conversion() {
+        let to = Rights { is_two: true, extensions: 0 }.image(RGBA32F, RGBA, FLOAT).unwrap();
+        for (row, rows) in [(1, 2), (2, 1)] {
+            let how = Unpack { row, rows, ..Unpack::PLAIN };
+            assert_eq!(unpack(to, RGBA, FLOAT, [2; 3], &[0; 128], &how, false, true, 128), Err(INVALID_OPERATION));
+        }
+        let overlap = Unpack { row: 1, rows: 1, ..Unpack::PLAIN };
+        let large = [8192, 8192, 2048];
+        assert_eq!(unpack(to, RGBA, FLOAT, large, &[], &overlap, false, true, 128 << 20), Err(INVALID_OPERATION));
+        assert_eq!(unpack(to, RGBA, FLOAT, large, &[], &Unpack::PLAIN, false, true, 128 << 20), Err(OUT_OF_MEMORY));
+        assert_eq!(unpack(to, RGBA, FLOAT, [2; 3], &[0; 128], &Unpack::PLAIN, false, true, 127), Err(OUT_OF_MEMORY));
     }
 
     #[test]

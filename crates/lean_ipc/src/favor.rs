@@ -719,7 +719,14 @@ impl Favor {
 
 impl Deed {
     /// Longest body.
-    pub const MAX: usize = MAX_FILES * (MAX_NAME + 32) + 64;
+    pub const MAX: usize = crate::frame::MAX_BODY;
+
+    /// Whether this whole choice fits, including the tag, question and list length.
+    pub fn files_fit(files: &[Picked]) -> bool {
+        files.len() <= MAX_FILES && 13 + files.iter().map(|f| {
+            8 + 4 + cut(&f.name, MAX_NAME).len() + 8 + 1 + 8 * usize::from(f.modified.is_some())
+        }).sum::<usize>() <= Self::MAX
+    }
 
     pub(crate) fn write(&self, to: &mut Writer) {
         match self {
@@ -730,7 +737,7 @@ impl Deed {
             Deed::Files { ask, files } => {
                 to.u8(1);
                 to.u64(*ask);
-                to.list(&files[..files.len().min(MAX_FILES)], |to, f| {
+                to.list(if Self::files_fit(files) { files.as_slice() } else { &[] }, |to, f| {
                     to.u64(f.number);
                     to.text(cut(&f.name, MAX_NAME));
                     to.u64(f.size);
@@ -768,4 +775,13 @@ impl Deed {
             _ => return Err(Fault::Value("deed")),
         })
     }
+}
+
+#[test]
+fn oversized_folder_is_an_empty_choice() {
+    let files = vec![Picked { number: 1, name: "x".repeat(850), size: 2, modified: Some(3) }; MAX_FILES];
+    assert!(Deed::files_fit(&files[..4000]));
+    let mut to = Writer::default();
+    Deed::Files { ask: 7, files }.write(&mut to);
+    assert!(matches!(Deed::read(&mut Reader::new(&to.finish())), Ok(Deed::Files { ask: 7, files }) if files.is_empty()));
 }

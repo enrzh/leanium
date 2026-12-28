@@ -761,3 +761,99 @@ fn no_numbers_end_the_process() {
         }
     }
 }
+
+#[test]
+fn internal_clears_do_not_pass_visibility_queries() {
+    let Some(mut c) = context() else { return };
+    say(&mut c, Call::create, &[8, 1]);
+    say(&mut c, Call::beginQuery, &[ANY_SAMPLES_PASSED, 1]);
+    say(&mut c, Call::enable, &[SCISSOR_TEST, 1]);
+    say(&mut c, Call::scissor, &[0, 0, 1, 1]);
+    say(&mut c, Call::clear, &[COLOR_BUFFER_BIT]);
+    say(&mut c, Call::endQuery, &[ANY_SAMPLES_PASSED]);
+    assert_eq!(say(&mut c, Call::getQueryParameter, &[1, QUERY_RESULT]), Answer::Number(0.0));
+    fine(&mut c);
+}
+
+#[test]
+fn current_values_survive_vertex_array_changes() {
+    let Some(mut c) = context() else { return };
+    say(&mut c, Call::create, &[6, 40]);
+    for (array, value) in [(40, 4), (0, 7)] {
+        say(&mut c, Call::vertexAttrib, &[2, value, 1, 2, 3, 2]);
+        say(&mut c, Call::bindVertexArray, &[array]);
+        assert_eq!(say(&mut c, Call::getVertexAttrib, &[2, CURRENT_VERTEX_ATTRIB]), Answer::Numbers(vec![2.0, value.into(), 1.0, 2.0, 3.0]));
+    }
+    fine(&mut c);
+}
+
+#[test]
+fn pack_skip_and_width_must_fit_the_row() {
+    let Some(mut c) = context() else { return };
+    say(&mut c, Call::pixelStorei, &[PACK_ROW_LENGTH, 2]);
+    say(&mut c, Call::pixelStorei, &[PACK_SKIP_PIXELS, 1]);
+    send(&mut c, Call::readPixels, &[0, 0, 2, 2, RGBA, UNSIGNED_BYTE], vec![0; 32]);
+    assert_eq!(error(&mut c), INVALID_OPERATION);
+}
+
+#[test]
+fn packed_buffer_upload_keeps_only_the_requested_block() {
+    let Some(mut c) = context() else { return };
+    extend(&mut c, Extension::WEBGL_compressed_texture_s3tc);
+    texture(&mut c, 20, TEXTURE_2D);
+    say(&mut c, Call::create, &[0, 9]);
+    say(&mut c, Call::bindBuffer, &[PIXEL_UNPACK_BUFFER, 9]);
+    send(&mut c, Call::bufferData, &[PIXEL_UNPACK_BUFFER, STATIC_DRAW], vec![0; 65536]);
+    say(&mut c, Call::compressedTexImage, &[TEXTURE_2D, 0, 0x83f1, 4, 4, 1, 0, 2, 8]);
+    fine(&mut c);
+    assert_eq!(c.waiting.get(), 8);
+}
+
+fn source_with_depth(c: &mut Context, format: u32) {
+    texture(c, 20, TEXTURE_2D);
+    say(c, Call::texStorage, &[TEXTURE_2D, 1, RGBA8, 8, 8, 1]);
+    frame(c, 30, &[20]);
+    say(c, Call::create, &[2, 21]);
+    say(c, Call::bindRenderbuffer, &[RENDERBUFFER, 21]);
+    say(c, Call::renderbufferStorage, &[RENDERBUFFER, format, 8, 8, 0]);
+    say(c, Call::framebufferRenderbuffer, &[FRAMEBUFFER, DEPTH_STENCIL_ATTACHMENT, RENDERBUFFER, 21]);
+    say(c, Call::clearColor, &[1, 0, 0, 1]);
+    say(c, Call::clearDepth, &[0]);
+    say(c, Call::clearStencil, &[7]);
+    say(c, Call::clear, &[COLOR_BUFFER_BIT | DEPTH_BUFFER_BIT | STENCIL_BUFFER_BIT]);
+    say(c, Call::bindFramebuffer, &[DRAW_FRAMEBUFFER, 0]);
+    fine(c);
+}
+
+#[test]
+fn a_depth_format_error_leaves_color_untouched() {
+    let Some(mut c) = context() else { return };
+    source_with_depth(&mut c, DEPTH32F_STENCIL8);
+    say(&mut c, Call::blitFramebuffer, &[0, 0, 8, 8, 0, 0, 8, 8, COLOR_BUFFER_BIT | DEPTH_BUFFER_BIT, NEAREST]);
+    assert_eq!(error(&mut c), INVALID_OPERATION);
+    say(&mut c, Call::bindFramebuffer, &[READ_FRAMEBUFFER, 0]);
+    assert_eq!(pixel(&mut c, 0, 0), [0; 4]);
+}
+
+#[test]
+fn partial_blits_preserve_the_other_aspect_and_obey_scissor() {
+    for bit in [DEPTH_BUFFER_BIT, STENCIL_BUFFER_BIT] {
+        let Some(mut c) = context() else { return };
+        source_with_depth(&mut c, DEPTH24_STENCIL8);
+        say(&mut c, Call::enable, &[SCISSOR_TEST, 1]);
+        say(&mut c, Call::scissor, &[1, 1, 2, 2]);
+        say(&mut c, Call::blitFramebuffer, &[0, 0, 4, 4, 0, 0, 8, 8, bit, NEAREST]);
+        say(&mut c, Call::enable, &[SCISSOR_TEST, 0]);
+        say(&mut c, Call::bindFramebuffer, &[READ_FRAMEBUFFER, 0]);
+        new_program(&mut c, 1, ALL, "out vec4 c; void main() { c = vec4(1.0); }");
+        say(&mut c, Call::enable, &[DEPTH_TEST, 1]);
+        say(&mut c, Call::enable, &[STENCIL_TEST, 1]);
+        let (func, reference) = if bit == DEPTH_BUFFER_BIT { (GREATER, 0) } else { (LESS, 7) };
+        say(&mut c, Call::depthFunc, &[func]);
+        say(&mut c, Call::stencilFunc, &[FRONT_AND_BACK, EQUAL, reference, 255]);
+        say(&mut c, Call::drawArrays, &[TRIANGLES, 0, 3]);
+        fine(&mut c);
+        assert_eq!(pixel(&mut c, 1, 1), [255; 4]);
+        assert_eq!(pixel(&mut c, 0, 0), [0; 4]);
+    }
+}

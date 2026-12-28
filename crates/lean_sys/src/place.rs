@@ -21,8 +21,7 @@ pub struct Place {
 
 /// Finds out where this computer is, once. The system asks the user the first time, for this
 /// program as a whole. `tell` is called later on this thread, which has to be the main one with
-/// its run loop, with `None` if the place cannot be had; not at all if the user does not answer
-/// the system. False if there is no such service here.
+/// its run loop, with `None` on failure or timeout. False if unavailable or full.
 pub fn locate(tell: impl FnOnce(Option<Place>) + 'static) -> bool {
     imp::locate(Box::new(tell))
 }
@@ -39,7 +38,8 @@ mod imp {
 #[cfg(target_os = "macos")]
 mod imp {
     use std::cell::RefCell;
-    use std::ffi::CStr;
+    use std::ffi::{c_void, CStr};
+    use std::time::{Duration, Instant};
 
     use objc2::encode::{Encode, Encoding};
     use objc2::rc::{autoreleasepool, Retained};
@@ -61,12 +61,86 @@ mod imp {
         const ENCODING: Encoding = Encoding::Struct("CLLocationCoordinate2D", &[f64::ENCODING, f64::ENCODING]);
     }
 
+    // A single outstanding timer covers the current batch, even when many
+    // short requests finish before it fires.
+    #[derive(Default)]
+    struct Batch {
+        waiting: Vec<Tell>,
+        until: Option<Instant>,
+        armed: bool,
+    }
+
+    impl Batch {
+        fn add(&mut self, tell: Tell, now: Instant) -> Option<bool> {
+            if self.waiting.len() >= 256 { return None; }
+            let first = self.waiting.is_empty();
+            if first { self.until = Some(now + Duration::from_secs(60)); }
+            self.waiting.push(tell);
+            Some(first)
+        }
+
+        fn take(&mut self) -> Vec<Tell> {
+            self.until = None;
+            std::mem::take(&mut self.waiting)
+        }
+
+        fn expired(&self, now: Instant) -> bool {
+            self.until.is_some_and(|until| until <= now)
+        }
+    }
+
+    #[test]
+    fn later_requests_cannot_extend_a_stalled_lookup() {
+        let now = Instant::now();
+        let mut batch = Batch::default();
+        for i in 0..256 {
+            assert_eq!(batch.add(Box::new(|_| {}), now + Duration::from_millis(i)), Some(i == 0));
+        }
+        assert!(batch.add(Box::new(|_| {}), now).is_none());
+        let later = now + Duration::from_secs(60);
+        assert!(batch.expired(later));
+        assert_eq!(batch.take().len(), 256);
+        assert_eq!(batch.add(Box::new(|_| {}), later), Some(true));
+        assert!(!batch.expired(later));
+    }
+
+    extern "C" {
+        static _dispatch_main_q: c_void;
+        fn dispatch_time(when: u64, delta: i64) -> u64;
+        fn dispatch_after_f(when: u64, queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+    }
+
+    fn arm(batch: &mut Batch) {
+        let Some(until) = batch.until.filter(|_| !batch.armed) else { return };
+        batch.armed = true;
+        let delay = until.saturating_duration_since(Instant::now()).as_nanos() as i64;
+        // SAFETY: relative to DISPATCH_TIME_NOW, main queue, no context.
+        unsafe { dispatch_after_f(dispatch_time(0, delay), &raw const _dispatch_main_q, std::ptr::null_mut(), timeout) };
+    }
+
+    extern "C" fn timeout(_: *mut c_void) {
+        let expired = FINDER.with_borrow_mut(|f| {
+            let f = f.as_mut()?;
+            f.batch.armed = false;
+            if f.batch.expired(Instant::now()) {
+                return Some((f.manager.clone(), f.batch.take()));
+            }
+            arm(&mut f.batch);
+            None
+        });
+        if let Some((manager, waiting)) = expired {
+            // SAFETY: cancels a pending requestLocation on its own thread.
+            let () = unsafe { msg_send![&*manager, stopUpdatingLocation] };
+            for tell in waiting { tell(None); }
+        }
+    }
+
     /// The manager of the system with its delegate, which it does not hold itself, and who
     /// waits. It stays once it is made.
     struct Finder {
         manager: Retained<AnyObject>,
         _delegate: Retained<AnyObject>,
-        waiting: Vec<Tell>,
+        batch: Batch,
     }
 
     thread_local! {
@@ -75,7 +149,7 @@ mod imp {
 
     /// Gives all who wait the answer.
     fn finish(place: Option<Place>) {
-        let waiting = FINDER.with_borrow_mut(|f| f.as_mut().map(|f| std::mem::take(&mut f.waiting)));
+        let waiting = FINDER.with_borrow_mut(|f| f.as_mut().map(|f| f.batch.take()));
         // They may ask again.
         for tell in waiting.unwrap_or_default() {
             tell(place);
@@ -98,7 +172,7 @@ mod imp {
 
     /// `locationManagerDidChangeAuthorization:`, also called for a new manager.
     extern "C-unwind" fn decided(_: *mut AnyObject, _: Sel, manager: *mut AnyObject) {
-        let waits = FINDER.with_borrow(|f| f.as_ref().is_some_and(|f| !f.waiting.is_empty()));
+        let waits = FINDER.with_borrow(|f| f.as_ref().is_some_and(|f| !f.batch.waiting.is_empty()));
         // SAFETY: the manager lives during the call.
         if let Some(manager) = unsafe { manager.as_ref() }.filter(|_| waits) {
             proceed(manager, false);
@@ -170,7 +244,7 @@ mod imp {
             let manager: Retained<AnyObject> = msg_send![kind, new];
             let () = msg_send![&*manager, setDesiredAccuracy: 100.0_f64];
             let () = msg_send![&*manager, setDelegate: &*delegate];
-            Some(Finder { manager, _delegate: delegate, waiting: Vec::new() })
+            Some(Finder { manager, _delegate: delegate, batch: Batch::default() })
         }
     }
 
@@ -185,9 +259,9 @@ mod imp {
             }
             let manager = FINDER.with_borrow_mut(|f| {
                 let f = f.as_mut()?;
-                f.waiting.push(tell);
-                // Else it is on its way already.
-                Some((f.waiting.len() == 1).then(|| f.manager.clone()))
+                let first = f.batch.add(tell, Instant::now())?;
+                arm(&mut f.batch);
+                Some(first.then(|| f.manager.clone()))
             });
             let Some(manager) = manager else { return false };
             if let Some(manager) = manager {
