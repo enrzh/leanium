@@ -21,7 +21,7 @@ use crate::hints::hint_key;
 use crate::map::PSEUDOS;
 use crate::rules::{AtomCache, FastMap, Rank, Rule, RuleSet};
 use crate::scope::{Shadows, CONTEXT, MAX_CONTEXTS, OWN, OWN_CONTEXT};
-use crate::selector::{is_text_control, ElementRef, Kids, PseudoElement, Selectors, Tree};
+use crate::selector::{is_text_control, namespace_hash, ElementRef, Kids, PseudoElement, Selectors, Tree};
 use crate::within::{self, RootCache, Scopes, Within};
 
 /// Numbered lists of blocks in cascade order. Number 0 is the empty list.
@@ -128,6 +128,10 @@ impl<'a> Matcher<'a> {
         if let Some(s) = shadows {
             s.caches(&mut atoms);
         }
+        // AncestorHashes includes namespace URLs. Keep HTML in the filter
+        // throughout so the common case needs no extra work on the stack.
+        let mut bloom = Box::new(BloomFilter::new());
+        bloom.insert_hash(namespace_hash(lean_dom::Namespace::Html.url()));
         Matcher {
             tree,
             rules,
@@ -140,7 +144,7 @@ impl<'a> Matcher<'a> {
             atoms,
             lists,
             caches: SelectorCaches::default(),
-            bloom: Box::new(BloomFilter::new()),
+            bloom,
             hashes: Vec::new(),
             ranks: Default::default(),
             buckets: Vec::new(),
@@ -155,6 +159,11 @@ impl<'a> Matcher<'a> {
     pub fn open(&mut self, id: NodeId) -> usize {
         let doc = self.tree.doc;
         let mark = self.hashes.len();
+        if !doc.is_html_element(id) {
+            let hash = namespace_hash(doc.namespace_uri(id).unwrap_or(""));
+            self.bloom.insert_hash(hash);
+            self.hashes.push(hash);
+        }
         let names = doc
             .tag(id)
             .into_iter()

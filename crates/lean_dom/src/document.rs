@@ -582,10 +582,9 @@ impl Document {
         if !self.moved.is_empty() {
             self.moved.remove(&child);
         }
-        if self.tracking {
-            if let Some(p) = self.parent(child) {
-                self.log(MutationKind::ChildRemoved, p, Some(child), Atom::EMPTY);
-            }
+        // Revisions also serve readers that do not collect mutation records.
+        if let Some(p) = self.parent(child) {
+            self.log(MutationKind::ChildRemoved, p, Some(child), Atom::EMPTY);
         }
     }
 

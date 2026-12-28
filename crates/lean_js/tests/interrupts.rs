@@ -121,7 +121,7 @@ fn nothing_is_left_at_work() {
         ("controller", "c = new TaskController(); c.signal.addEventListener('prioritychange', hang)", "c.setPriority('background')", "attempt(() => c.setPriority('user-blocking'))", "ok"),
         ("click", "n = 0; d.onclick = () => { n++; hang() }", "d.click()", "n = 0; d.click(); n", "1"),
         ("popover", "n = 0; d.popover = 'manual'; stop = false; d.showPopover(); stop = true; d.addEventListener('beforetoggle', () => { n++; hang() })", "d.hidePopover()", "n = 0; d.hidePopover(); n", "1"),
-        ("request", "r = new Request('/x', { method: 'POST', body: 'b' }); s = { get signal() { hang() } }", "Object.defineProperty(Object.prototype, 'integrity', { get() { hang() }, configurable: true }); r.clone()", "delete Object.prototype.integrity; new Request(r); r.bodyUsed", "true"),
+        ("request", "r = new Request('/x', { method: 'POST', body: 'b' }); savedHas = Headers.prototype.has", "Headers.prototype.has = hang; r.clone()", "Headers.prototype.has = savedHas; new Request(r); r.bodyUsed", "true"),
         ("observable", "s = null; n = 0; new Observable((x) => { s = x }).flatMap(() => { hang(); return [1] }).subscribe(() => n++)", "s.next(1)", "s.next(2); n", "1"),
         ("upgrade", "x = document.createElement('x-u'); document.body.append(x)", "customElements.define('x-u', class extends HTMLElement { constructor() { super(); hang(); this.y = 1 } })", "z = document.createElement('x-u'); z.y", "1"),
         ("reaction", "customElements.define('x-r', class extends HTMLElement { connectedCallback() { hang(); this.y = 1 } })", "f = document.createDocumentFragment(); f.append(document.createElement('x-r')); document.body.append(f)", "c = document.createElement('x-r'); document.body.append(c); c.y", "1"),

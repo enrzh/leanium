@@ -174,7 +174,8 @@ pub(crate) mod tests {
             .find(|&n| doc.tag_name(n) == Some("input"))
             .unwrap();
         let top = |doc: &lean_dom::Document| {
-            let map = compute_styles(doc, &StyleContext::new(800.0, 600.0));
+            let states = ElementStates::new();
+            let map = compute_styles(doc, &StyleContext::new(800.0, 600.0).with_states(&states));
             property_value(map.get(field).unwrap(), "top").unwrap()
         };
         assert_eq!(top(&doc), "auto");

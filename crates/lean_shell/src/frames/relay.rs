@@ -259,6 +259,10 @@ impl JsHost for Relay {
         self.0.borrow_mut().fonts_for(view, font, text, load)
     }
 
+    fn view_transition(&mut self, view: &DomView, phase: &str, elapsed: f64) -> Option<bool> {
+        self.0.borrow_mut().view_transition(view, phase, elapsed)
+    }
+
     fn computed_style(&mut self, view: &DomView, node: NodeId, property: &str) -> Option<String> {
         self.0.borrow_mut().computed_style(view, node, property)
     }
@@ -569,6 +573,14 @@ impl JsHost for Relay {
 
     fn ask_permission(&mut self, number: u32, ask: PermissionAsk) -> bool {
         self.0.borrow_mut().ask_permission(number, ask)
+    }
+
+    fn desktop_visible(&mut self) -> bool {
+        self.0.borrow_mut().desktop_visible()
+    }
+
+    fn protocol_handler(&mut self, scheme: &str, template: &str, remove: bool) {
+        self.0.borrow_mut().protocol_handler(scheme, template, remove);
     }
 
     fn dialog(&mut self, kind: DialogKind, message: &str, default: &str) -> Option<Option<String>> {

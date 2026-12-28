@@ -1774,8 +1774,14 @@ fn letter_is_rtl(c: char) -> Option<bool> {
     }
 }
 
+/// Namespace selectors contribute their URL to both bloom filters.
+pub(crate) fn namespace_hash(uri: &str) -> u32 {
+    hash_str(uri) & selectors::bloom::BLOOM_HASH_MASK
+}
+
 /// The hashes the `selectors` crate may look for on an element.
 fn element_hashes(doc: &Document, id: NodeId, f: &mut dyn FnMut(u32)) {
+    f(namespace_hash(doc.namespace_uri(id).unwrap_or("")));
     let mut add = |a: Atom| f(hash_str(doc.atom_str(a)) & selectors::bloom::BLOOM_HASH_MASK);
     if let Some(t) = doc.tag(id) {
         add(t)

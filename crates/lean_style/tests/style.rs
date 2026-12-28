@@ -1395,6 +1395,17 @@ fn size_queries_ask_the_nearest_container() {
 }
 
 #[test]
+fn namespaced_ancestors_survive_selector_filtering() {
+    let p = Page::new(
+        "<style>@namespace s url(http://www.w3.org/2000/svg);
+         s|svg > a { top: 3px } s|svg:has(> s|a) { left: 5px }</style>
+         <svg id=outer><a id=inner></a></svg>",
+    );
+    assert_eq!(p.style("inner").layout.top, px(3.0));
+    assert_eq!(p.style("outer").layout.left, px(5.0));
+}
+
+#[test]
 fn namespaces() {
     let body = "<svg id=s><a id=sa></a></svg><a id=ha></a>";
     let page = |css: &str| Page::new(&format!("<style>{css}</style>{body}"));

@@ -155,7 +155,7 @@ fn toggle_source_after_dispatch_stays_outside_closed_roots() {
 fn radio_groups_reuse_the_tree_walk_until_membership_changes() {
     let (mut js, _) = page("<form id=f><input type=radio name=q></form><form id=g><input type=radio name=q></form><input type=radio name=q form=f>");
     check(&mut js, &[
-        ("const [a,b,c] = document.querySelectorAll('input'), query = document.querySelectorAll; let scans = 0; document.querySelectorAll = function(s){ scans++; return query.call(this,s) }; a.checked = b.checked = c.checked = true; [a.checked,b.checked,c.checked,scans <= 1].join()", "false,true,true,true"),
+        ("const [a,b,c] = document.querySelectorAll('input'), query = document.querySelectorAll; let scans = 0; document.querySelectorAll = function(s){ scans++; return query.call(this,s) }; a.checked = true; b.checked = true; c.checked = true; [a.checked,b.checked,c.checked,scans <= 1].join()", "false,true,true,true"),
         ("c.setAttribute('form','g'); b.checked = true; !c.checked", "true"),
         ("c.name = 'other'; c.checked = true; b.checked", "true"),
         ("c.removeAttribute('form'); c.name = 'q'; a.parentNode.append(c); a.checked = true; !c.checked", "true"),

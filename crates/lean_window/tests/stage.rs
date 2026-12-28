@@ -17,7 +17,7 @@ use lean_window::{Browser, Options, Stage, StageTools};
 const SIZE: (u32, u32) = (500, 400);
 
 const PAGE: &str = "<!doctype html><title>-</title><style>*{margin:0;border:0}button,video{display:block;width:200px;height:50px}</style>
-<button id=b>small</button><button id=o>out</button><video id=v src=/red.mp4 muted loop autoplay></video>
+<button id=b>small</button><button id=o>out</button><video id=v src=/red.mp4 muted loop autoplay></video><button id=sound>sound</button>
 <script>
 const seen = [];
 const say = (what) => { seen.push(what); document.title = seen.join(' '); };
@@ -29,6 +29,7 @@ v.onpause = () => say('pause');
 v.onplay = () => { if (seen.includes('pause')) say('plays'); };
 b.onclick = () => v.requestPictureInPicture().catch((e) => say(e.name));
 o.onclick = () => document.exitPictureInPicture().catch((e) => say(e.name));
+sound.onclick = () => { v.muted = false; };
 v.requestVideoFrameCallback(() => v.requestPictureInPicture().catch((e) => say(e.name)));
 </script>";
 
@@ -171,6 +172,8 @@ fn a_background_film_can_be_paused_and_detached() {
         let mut t = Bench::new(page_processes, false);
         t.open(&format!("{at}/"));
         t.titled("NotAllowedError");
+        assert!(t.tools.playing.lock().unwrap().is_none());
+        t.click(175.0);
         t.until("first video", |t| t.tools.playing.lock().unwrap().as_ref().is_some_and(|p| p.actions & lean_ipc::stage::VIDEO != 0));
         t.b.open_tab(&format!("{at}/two"), false, Instant::now());
         t.titled("ready");
@@ -198,6 +201,8 @@ fn a_film_in_a_small_window() {
         // Nobody has clicked.
         t.titled("NotAllowedError");
         assert_eq!(*t.tools.films.lock().unwrap(), 0);
+        assert!(t.tools.playing.lock().unwrap().is_none());
+        t.click(175.0);
         t.click(25.0);
         t.titled("NotAllowedError intruetrue");
         // One picture after the other.

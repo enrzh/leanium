@@ -266,9 +266,9 @@ impl Client {
         // Both callbacks need these.
         let state = std::cell::RefCell::new((file, None::<DownloadFile>, None::<Verdict>, false));
         let progress = std::cell::RefCell::new(progress);
-        let result = self.fetch_streaming_sized(
+        let result = self.stream_download(
             &req,
-            |head, _, length| {
+            |head, length| {
                 let mut s = state.borrow_mut();
                 let (file, out, verdict, resumed) = &mut *s;
                 let start = match &mut *target {

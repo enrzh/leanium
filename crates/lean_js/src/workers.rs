@@ -1545,6 +1545,11 @@ fn live(luggage: Luggage) -> Result<(), JsError> {
         if mail.has_mail() || time.is_some_and(|time| time <= TIDY_AFTER) {
             tidy = false;
         } else if !tidy {
+            // Critical pressure drops pending bytecode. Store it first, yielding
+            // to mail between batches as in the main loop.
+            if js.store_code_caches(Duration::from_millis(50)) {
+                continue;
+            }
             tidy = true;
             js.low_memory(MemoryPressure::Critical);
         }

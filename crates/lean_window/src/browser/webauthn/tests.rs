@@ -335,7 +335,15 @@ fn webauthn_batches_fit_the_message_and_stop_on_errors() {
     assert_eq!(dev.sent.len(), 3);
     assert!(dev.sent.iter().all(|cmd| cmd.len() <= 1024));
     let make = Request::parse(ORIGIN, true, &o.to_string()).unwrap();
-    let mut dev = Script::new(vec![caps, vec![0x2e], vec![0x27]]);
+    assert_eq!(
+        ctap::run(&make, &mut Script::new(vec![caps])),
+        Err("ConstraintError")
+    );
+    let resident = ok(M(vec![
+        (I(1), A(vec![t("FIDO_2_0")])),
+        (I(4), M(vec![(t("rk"), Bool(true))])),
+    ]));
+    let mut dev = Script::new(vec![resident, vec![0x2e], vec![0x27]]);
     assert_eq!(ctap::run(&make, &mut dev), Err(DENIED));
     assert_eq!(
         dev.sent.iter().map(|cmd| cmd[0]).collect::<Vec<_>>(),

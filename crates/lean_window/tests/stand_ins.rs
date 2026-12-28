@@ -121,6 +121,11 @@ fn passwords_are_saved_filled_in_and_updated() {
 fn a_page_asks_for_the_clipboard_and_for_notifications() {
     let at = serve();
     let y = lean_window::ui::HEIGHT;
+    let notification = if lean_sys::languages().first().is_some_and(|l| l.split('-').next().is_some_and(|s| s.eq_ignore_ascii_case("de"))) {
+        "möchte Benachrichtigungen anzeigen"
+    } else {
+        "wants to show notifications"
+    };
     let (field, read, notify) = (y + 20.0, y + 60.0, y + 100.0);
     for (i, mode) in MODES.into_iter().enumerate() {
         let d = dir(&format!("asks-{i}"));
@@ -128,7 +133,7 @@ fn a_page_asks_for_the_clipboard_and_for_notifications() {
         let script = format!(
             "open {at}/asks\nwait-loaded\neval void navigator.clipboard.readText().catch(() => 0)\nwait 300\nexpect-no-question\n\
              click 20 {field}\ntype of the user\nkey cmd+a\nkey cmd+c\nwait 300\nclick 20 {read}\nexpect-question wants to read the clipboard\nwait 700\nclick-question Allow\nwait 300\nexpect-title read of the user\n\
-             click 20 {notify}\nexpect-question wants to show notifications\nwait 700\nclick-question Allow\nwait 500\nexpect-title may granted\nquit"
+             click 20 {notify}\nexpect-question {notification}\nwait 700\nclick-question Allow\nwait 500\nexpect-title may granted\nquit"
         );
         let (ok, said) = run(&d.0, mode, &script);
         assert!(ok, "{mode:?}: {said}");
@@ -136,7 +141,7 @@ fn a_page_asks_for_the_clipboard_and_for_notifications() {
         let d = dir(&format!("blocks-{i}"));
         let script = format!(
             "open {at}/asks\nwait-loaded\nclick 20 {read}\nexpect-question wants to read the clipboard\nwait 700\nclick-question Block\nwait 300\nexpect-title refused\n\
-             click 20 {notify}\nexpect-question wants to show notifications\nwait 700\nclick-question Block\nwait 300\nexpect-title may denied\n\
+             click 20 {notify}\nexpect-question {notification}\nwait 700\nclick-question Block\nwait 300\nexpect-title may denied\n\
              reload\nwait-loaded\nclick 20 {read}\nwait 500\nexpect-no-question\nexpect-title refused\nquit"
         );
         let (ok, said) = run(&d.0, mode, &script);

@@ -440,7 +440,7 @@ fn address_fill_is_once_for_the_same_focus_and_section_only() {
     use lean_ipc::address::{Address, Part::*};
     let html = "<form><input id=u autocomplete='section-one shipping name'><input id=v autocomplete='SECTION-ONE SHIPPING street-address'>
         <input id=w autocomplete='section-one billing name'><input id=x autocomplete='section-two shipping email'>
-        <input id=y autocomplete='section-one shipping tel' style='display:none'><input id=z readonly autocomplete='section-one shipping email'></form>";
+        <input id=y autocomplete='section-one shipping tel' style='display:none'><input id=z readonly autocomplete='section-one shipping email'></form><script>1</script>";
     with(html, |p| {
         let mut a = Box::new(Address::default());
         for (part, value) in [(Name,"Ada Test"), (Street,"Oak Road"), (City,"Bonn"), (Phone,"123"), (Email,"a@example.test")] {

@@ -1368,7 +1368,7 @@
             ? new DOMException('signal is aborted without reason', 'AbortError') : reason;
           const steps = s.#steps;
           s.#steps = undefined;
-          steps?.forEach((step) => step(s.#reason));
+          if (steps) for (const step of each(steps)) step(s.#reason);
           dispatch(s, new Event('abort'), true);
         };
       }

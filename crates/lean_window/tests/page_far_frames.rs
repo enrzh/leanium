@@ -1159,40 +1159,6 @@ const PRINTED: Pages = &[
     ("/yellow", "", "<body style='background:#ff0'>"),
 ];
 
-/// The pictures of a PDF file, one for each sheet, as pixels.
-fn sheets(pdf: &[u8]) -> Vec<lean_paint::Pixmap> {
-    let find = |from: usize, what: &[u8]| pdf[from..].windows(what.len()).position(|w| w == what).map(|at| from + at);
-    let number = |from: usize, what: &str| {
-        let at = find(from, what.as_bytes()).unwrap() + what.len();
-        pdf[at..].iter().take_while(|b| b.is_ascii_digit()).fold(0u32, |n, b| n * 10 + u32::from(b - b'0'))
-    };
-    let (mut all, mut at) = (Vec::new(), 0);
-    while let Some(image) = find(at, b"/Subtype /Image") {
-        let (width, height, length) = (number(image, "/Width "), number(image, "/Height "), number(image, "/Length ") as usize);
-        let from = find(image, b"stream\n").unwrap() + 7;
-        // What is in there is what a PNG file has.
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut chunk = |name: &[u8], data: &[u8]| {
-            png.extend((data.len() as u32).to_be_bytes());
-            let start = png.len();
-            png.extend([name, data].concat());
-            let sum = !png[start..].iter().fold(!0u32, |sum, b| (0..8).fold(sum ^ u32::from(*b), |s, _| (s >> 1) ^ (0xedb8_8320 & (s & 1).wrapping_neg())));
-            png.extend(sum.to_be_bytes());
-        };
-        let head = [&width.to_be_bytes()[..], &height.to_be_bytes(), &[8, 2, 0, 0, 0]].concat();
-        chunk(b"IHDR", &head);
-        chunk(b"IDAT", &pdf[from..from + length]);
-        chunk(b"IEND", &[]);
-        let images = lean_paint::ImageStore::new(0);
-        let id = images.add(png).unwrap();
-        let mut list = lean_paint::DisplayList::new();
-        list.image(id, lean_paint::Rect::new(0.0, 0.0, width as f32, height as f32), None, lean_paint::Sampling::Pixelated);
-        all.push(lean_paint::render(&list, &images, &lean_paint::FontContext::new(), width, height, 1.0, lean_paint::Color::WHITE).unwrap());
-        at = from + length;
-    }
-    all
-}
-
 #[test]
 fn far_frames_are_printed_with_the_page() {
     for separate in [false, true] {
@@ -1205,15 +1171,31 @@ fn check_print(separate: bool) {
     std::fs::create_dir_all(&dir).unwrap();
     let mut t = Bench::mode(PRINTED, Options { downloads: Some(dir.clone()), ..Options::default() }, separate);
     t.colored((30, 60), 0xff_0000);
+    t.b.pointer_moved(400.0, HEIGHT + 20.0);
+    t.b.secondary(true, Mods::default(), Instant::now());
+    t.b.secondary(false, Mods::default(), Instant::now());
+    t.until("print options", |t| t.b.menu().is_some());
+    assert!(t.b.choose_menu("Enable print backgrounds", Instant::now()));
     t.key("cmd+p");
     let path = dir.join("sheets.pdf");
     t.until("the file", |t| path.is_file() && t.b.downloads().running() == 0);
-    let sheets = sheets(&std::fs::read(&path).unwrap());
+    let pdf = lean_shell::prints::Prints::open(std::fs::read(&path).unwrap()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    assert!(sheets.len() > 40);
-    assert_eq!(sheets[0].width(), 540);
+    // A vector PDF need not have an image object for every sheet. Render
+    // the actual pages at two pixels per point, including embedded frames.
+    assert!(pdf.sizes().len() > 40);
+    let sheets: Vec<_> = pdf
+        .sizes()
+        .iter()
+        .enumerate()
+        .map(|(i, &(w, h))| {
+            let size = ((2.0 * w).round() as u32, (2.0 * h).round() as u32);
+            assert_eq!(size, (540, 60));
+            pdf.draw(i, size).unwrap()
+        })
+        .collect();
     // One and a half pixels for each of the page, and hardly any at the edges is mixed.
-    let count = |color: [u8; 3]| sheets.iter().flat_map(|s| s.data().chunks(4)).filter(|p| p[..3] == color).count() as f32 / 2.25;
+    let count = |color: [u8; 3]| sheets.iter().flat_map(|s| s.chunks_exact(4)).filter(|p| p[..3] == color).count() as f32 / 2.25;
     for (color, area) in [([255, 0, 0], 300.0 * 200.0 - 100.0 * 100.0), ([0, 255, 0], 100.0 * 100.0), ([255, 255, 0], 300.0 * 100.0)] {
         let is = count(color);
         assert!((is / area - 1.0f32).abs() < 0.05, "{color:?}: {is} instead of {area}");

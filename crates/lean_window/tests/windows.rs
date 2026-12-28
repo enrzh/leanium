@@ -278,6 +278,8 @@ fn restart_keeps_history_and_only_ordinary_text() {
     t.ask(0, "p.focus()");
     t.write(0, "madeup");
     t.settle();
+    // A settled layout can still have a coalesced draft pending.
+    t.until("the full draft", |all| all[0].saved().to_bytes().windows(8).any(|w| w == b"ordinary"));
     let bytes = t.all[0].saved().to_bytes();
     assert!(bytes.windows(8).any(|w| w == b"ordinary"));
     assert!(!bytes.windows(6).any(|w| w == b"madeup"));

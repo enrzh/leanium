@@ -789,6 +789,8 @@ struct Sink<'a> {
     data: &'a mut dyn FnMut(&[u8]) -> bool,
     /// The body is collected (`body`, and the same buffer the cache holds) and `data` is not called.
     keep: bool,
+    /// File transfers must checkpoint even a prefix shorter than the sniff buffer.
+    download: bool,
     body: Option<Arc<PageVec<u8>>>,
     /// Where a local body is built in `keep` mode.
     scratch: PageVec<u8>,
@@ -800,7 +802,7 @@ fn go_on(wanted: bool) -> Result<(), NetError> {
 
 impl<'a> Sink<'a> {
     fn new(head: &'a mut dyn FnMut(&Response, Option<AddressSpace>, usize) -> bool, data: &'a mut dyn FnMut(&[u8]) -> bool) -> Self {
-        Sink { head, data, keep: false, body: None, scratch: PageVec::new() }
+        Sink { head, data, keep: false, download: false, body: None, scratch: PageVec::new() }
     }
 
     /// Hands over a response that is there in full.
@@ -1293,6 +1295,18 @@ impl Client {
         mut on_data: impl FnMut(&[u8]) -> bool,
     ) -> Result<Fetched, NetError> {
         self.fetch_into(req, &mut Sink::new(&mut |r, space, n| on_head(r, space, (n > 0).then_some(n as u64)), &mut on_data))
+    }
+
+    pub(crate) fn stream_download(
+        &self,
+        req: &Request,
+        mut on_head: impl FnMut(&Response, Option<u64>) -> bool,
+        mut on_data: impl FnMut(&[u8]) -> bool,
+    ) -> Result<Fetched, NetError> {
+        let mut head = |r: &Response, _: Option<AddressSpace>, n: usize| on_head(r, (n > 0).then_some(n as u64));
+        let mut sink = Sink::new(&mut head, &mut on_data);
+        sink.download = true;
+        self.fetch_into(req, &mut sink)
     }
 
     pub(crate) fn read_timeout(&self) -> Option<Duration> {
@@ -1859,19 +1873,26 @@ impl Client {
             // nothing, and a body that turns out shorter gives its tail back at the end.
             let want = sink.keep;
             let keep_up_to = if want { limit } else { room };
-            let first = if hop.head.mime.is_empty() { SNIFF } else { 0 };
+            let sniff = hop.head.mime.is_empty();
+            let first = if sniff && !sink.download { SNIFF } else { 0 };
             // A body whose size can be told is read straight into pages of that size (`read_pages`);
             // a small or unknowable one goes through a buffer into pages that grow.
             let mut pages = if hop.body.is_some() { pages_for(hop.announced, hop.wire_len, keep_up_to, first) } else { None };
             let mut kept = (pages.is_none() && keep_up_to > 0).then(|| PageVec::<u8>::with_capacity(hop.announced.min(keep_up_to).min(MAX_PRESIZE)));
-            let mut begun = !hop.head.mime.is_empty();
+            // A download can select its file from the status and validator
+            // immediately. Sniff its returned MIME type alongside the writes.
+            let mut begun = !sniff || sink.download;
             if begun {
                 go_on((sink.head)(&hop.head, hop.space, hop.announced))?;
             }
             let (mut size, mut encoded) = (0, 0);
+            let mut prefix = Vec::new();
             if let Some(mut body) = hop.body.take() {
                 let counted = hop.counted.clone();
                 let mut deliver = |d: &[u8]| {
+                    if sink.download && sniff && prefix.len() < SNIFF {
+                        prefix.extend_from_slice(&d[..d.len().min(SNIFF - prefix.len())]);
+                    }
                     if !std::mem::replace(&mut begun, true) {
                         hop.sniffed(d, url.path());
                         go_on((sink.head)(&hop.head, hop.space, hop.announced))?;
@@ -1895,8 +1916,8 @@ impl Client {
                 add(&self.net.counters.decoded_bytes, size as u64);
             }
             drop(hop.slot.take());
+            hop.sniffed(&prefix, url.path());
             if !begun {
-                hop.sniffed(&[], url.path());
                 go_on((sink.head)(&hop.head, hop.space, 0))?;
             }
             let timing = timer.finish((hop.wire_bytes + encoded, encoded, size as u64));

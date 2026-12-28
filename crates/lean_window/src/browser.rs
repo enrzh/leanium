@@ -3341,6 +3341,8 @@ impl Browser {
             self.loading_at = None;
             self.pressed = None;
             self.bars.clear();
+            // A tile can commit the page after tend_passwords, before the next key.
+            self.tend_addresses();
             self.sync_address();
             self.after_move(now);
         }

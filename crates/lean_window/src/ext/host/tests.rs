@@ -590,10 +590,12 @@ fn an_extension_says_who_has_its_storage() {
 
 #[test]
 fn style_sheets_have_the_texts() {
-    let e = extension("css", "");
+    let e = extension("css", r#","default_locale":"he""#);
     std::fs::write(e.dir.join("a.css"), "a { x: __MSG_@@bidi_start_edge__ __MSG_Name__ __MSG_none__ __MSG_b }").unwrap();
-    let mut e = (*e).clone();
-    (e.locale, e.messages) = ("he".into(), Json::parse(r#"{"name":{"message":"N"}}"#).unwrap());
+    let locale = e.dir.join("_locales/he");
+    std::fs::create_dir_all(&locale).unwrap();
+    std::fs::write(locale.join("messages.json"), r#"{"name":{"message":"N"}}"#).unwrap();
+    let e = Extension::read(X.into(), &e.dir, &[]).unwrap();
     assert_eq!(e.answer("/a.css").unwrap().1, b"a { x: right N __MSG_none__ __MSG_b }");
 }
 

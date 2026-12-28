@@ -32,9 +32,9 @@ const BUSY: &str = "<script>d.onclick = () => { const t = Date.now(); while (Dat
 /// Says what is in a folder that it gets, and reads one of the files.
 const FOLDER: &str = "<!doctype html><title>-</title><body style='height:300px'><script>\
     addEventListener('dragover', (e) => e.preventDefault());\
-    addEventListener('drop', (e) => { e.preventDefault(); const all = e.dataTransfer.items, folder = all[0].webkitGetAsEntry();\
+    addEventListener('drop', (e) => { e.preventDefault(); const all = e.dataTransfer.items, count = all.length, folder = all[0].webkitGetAsEntry();\
       folder.createReader().readEntries((inside) => { const names = inside.map((x) => x.name + (x.isDirectory ? '/' : '')).join();\
-        folder.getFile('deep/c.txt', {}, (x) => x.file(async (f) => { document.title = [all.length, folder.name, names, f.webkitRelativePath, await f.text()].join(' '); })); }); });</script>";
+        folder.getFile('deep/c.txt', {}, (x) => x.file(async (f) => { document.title = [count, folder.name, names, f.webkitRelativePath, await f.text(), all.length].join(' '); })); }); });</script>";
 
 fn serve() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -179,7 +179,7 @@ fn a_folder_is_dropped_with_what_is_in_it() {
         }
         t.b.files_dropped(&[folder], (20.0, 40.0 + HEIGHT), Mods::default(), Instant::now());
         t.until("the end of the drag", |t| !t.b.is_dragging());
-        t.titled("1 in a.txt,deep/ in/deep/c.txt words");
+        t.titled("1 in a.txt,deep/ in/deep/c.txt words 0");
     }
 }
 

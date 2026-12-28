@@ -144,6 +144,17 @@ fn parse_fragment_follows_the_context() {
 }
 
 #[test]
+fn detach_advances_revisions_without_collecting_mutations() {
+    let mut doc = Document::new();
+    let node = doc.create_element("input");
+    doc.append_child(doc.root(), node).unwrap();
+    let (changes, structure) = doc.revisions();
+    doc.detach(node).unwrap();
+    assert_eq!(doc.revisions(), (changes + 1, structure + 1));
+    assert!(doc.take_mutations().is_empty());
+}
+
+#[test]
 fn mutation_log_records_and_costs_nothing_when_off() {
     let mut d = Document::new();
     let div = d.create_element("div");
