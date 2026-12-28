@@ -4250,6 +4250,9 @@ impl<'a> PageSession<'a> {
     }
 
     fn set_url(&mut self, url: Url) {
+        if self.url != url {
+            self.drafts_moved();
+        }
         self.view.borrow_mut().url = Some(url.clone());
         // References in the document are relative to it, and it is the referrer.
         if let Some(moved) = self.security.moved(&url) {

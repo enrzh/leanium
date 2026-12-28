@@ -18,9 +18,16 @@ impl Browser {
             self.user.raise = true;
             self.user.strip = None;
         }
-        let row = self.tab_row();
+        let count = self.tabs.len();
+        let (_, _, row, active) = match self.user.slots {
+            Some(cache) if (cache.0, cache.1) == (count, self.active) => cache,
+            _ => {
+                let cache = (count, self.active, self.tab_row(), self.slot(self.active));
+                self.user.slots = Some(cache);
+                cache
+            }
+        };
         let width = self.size.0 as f32 / self.scale;
-        let active = self.slot(self.active);
         let strip = (active, row, width, self.ends.left, self.ends.right);
         if self.user.strip != Some(strip) {
             self.ends.shift(width, row, 0.0, Some(active));
@@ -31,6 +38,7 @@ impl Browser {
 
     pub(in crate::browser) fn search_tabs(&mut self) {
         self.focus_address();
+        self.user.pasted = false;
         self.edit.set("@tabs ");
         self.suggest();
     }
@@ -69,6 +77,28 @@ impl Browser {
         self.house.other_tabs(self.window, add);
         rows
     }
+}
+
+#[test]
+fn idle_updates_reuse_slots_until_the_row_changes() {
+    let mut b = Browser::new(
+        Default::default(),
+        (620, 400),
+        1.0,
+        std::sync::Arc::new(|| {}),
+    );
+    b.tabs.push(crate::browser::Tab::default());
+    let now = Instant::now();
+    b.tend_tab_search(now);
+    // A sentinel distinguishes cache reuse from a second identical count.
+    b.user.slots.as_mut().unwrap().2.tabs = 2;
+    b.toolbar_dirty = false;
+    b.tend_tab_search(now);
+    assert_eq!(b.user.strip.unwrap().1.tabs, 2);
+    b.pin_tab(0);
+    b.tend_tab_search(now);
+    assert_eq!(b.user.strip.unwrap().1.pinned, 1);
+    assert_eq!(b.user.strip.unwrap().1.tabs, 1);
 }
 
 #[test]

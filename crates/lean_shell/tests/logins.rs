@@ -462,6 +462,38 @@ fn address_fill_is_once_for_the_same_focus_and_section_only() {
 }
 
 #[test]
+fn address_fill_skips_clipped_and_offscreen_fields() {
+    use lean_ipc::address::{Address, Part::*};
+    with("<form><input id=u autocomplete=name oninput='town.style.display=&quot;none&quot;'>
+        <div style='height:0;overflow:hidden'><input id=v autocomplete=tel></div>
+        <input id=w autocomplete=email style='position:absolute;left:-500px'>
+        <input id=town autocomplete=address-level2></form>", |p| {
+        let mut a = Box::new(Address::default());
+        for (part, text) in [(Name,"Ada"), (Phone,"123"), (Email,"a@test.test"), (City,"Bonn")] {
+            assert!(a.set(part, text));
+        }
+        p.click(0);
+        p.send(Command::FillAddress(address_focus(p), a));
+        assert_eq!(p.eval("[u.value,v.value,w.value,town.value].join('|')"), "Ada|||");
+    });
+}
+
+#[test]
+fn address_fill_preserves_existing_and_event_written_values() {
+    use lean_ipc::address::{Address, Part::*};
+    with("<form><input id=u autocomplete=name oninput='v.value=&quot;changed&quot;'>
+        <input id=v autocomplete=tel><input id=w autocomplete=email value=mine></form>", |p| {
+        let mut a = Box::new(Address::default());
+        for (part, text) in [(Name,"Ada"), (Phone,"123"), (Email,"a@test.test")] {
+            assert!(a.set(part, text));
+        }
+        p.click(0);
+        p.send(Command::FillAddress(address_focus(p), a));
+        assert_eq!(p.eval("[u.value,v.value,w.value].join('|')"), "Ada|changed|mine");
+    });
+}
+
+#[test]
 fn address_capture_requires_submission_and_separates_shipping_and_billing() {
     use lean_ipc::address::Part::*;
     let html = "<form action='https://a.test/'>

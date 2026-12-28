@@ -193,6 +193,7 @@ impl Browser {
     }
 
     pub(super) fn row_changed(&mut self) {
+        self.user.slots = None;
         (self.dirty, self.toolbar_dirty) = (true, true);
     }
 
@@ -222,6 +223,7 @@ impl Browser {
         let mut new = (*old).clone();
         change(&mut new);
         let new = Arc::new(new);
+        self.house.update_closed_group(&old, &new);
         for t in &mut self.tabs {
             if t.belongs(&old) {
                 t.group = Some(new.clone());
@@ -439,6 +441,24 @@ mod tests {
             ctrl: !cfg!(target_os = "macos"),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn closed_member_follows_group_edits() {
+        let mut b = window("en", 3);
+        let group = Arc::new(TabGroup {
+            name: "Old".into(),
+            color: 2,
+            folded: false,
+        });
+        b.tabs[1].group = Some(group.clone());
+        b.tabs[2].group = Some(group);
+        let closed = b.tabs.remove(2);
+        b.keep_closed(2, closed);
+        b.change_group(1, |g| g.name = "New".into());
+        b.reopen_tab(Instant::now());
+        assert_eq!(b.members(1).len(), 2);
+        assert_eq!(b.tabs[2].group.as_ref().unwrap().name, "New");
     }
 
     #[test]

@@ -460,6 +460,7 @@ impl Browser {
 
     /// Puts pinned tabs in front of the others. The one in front stays that.
     pub(super) fn settle_row(&mut self) {
+        self.user.slots = None;
         let front = self.tab().map(|t| t.number);
         // Those of a kind stay in their order.
         self.tabs.sort_by_key(|t| !t.pinned);

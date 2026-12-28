@@ -430,6 +430,8 @@ pub struct Document {
     scripting: bool,
     tracking: bool,
     mutations: Vec<Mutation>,
+    changes: u64,
+    structure: u64,
     /// Where `moveBefore` has put nodes that have not been removed since.
     pub(crate) moved: HashSet<NodeId>,
     max_depth: usize,
@@ -503,6 +505,8 @@ impl Document {
             scripting: false,
             tracking: false,
             mutations: Vec::new(),
+            changes: 0,
+            structure: 0,
             moved: HashSet::new(),
             max_depth: DEFAULT_MAX_DEPTH,
             report: ParseReport::default(),
@@ -544,8 +548,17 @@ impl Document {
         self.tracking = on;
     }
 
+    /// Revisions for DOM changes and changes that can reorder descendants.
+    pub fn revisions(&self) -> (u64, u64) {
+        (self.changes, self.structure)
+    }
+
     #[inline]
     pub(crate) fn log(&mut self, kind: MutationKind, target: NodeId, node: Option<NodeId>, attr: Atom) {
+        self.changes = self.changes.wrapping_add(1);
+        if !matches!(kind, MutationKind::AttributeChanged | MutationKind::TextChanged) {
+            self.structure = self.structure.wrapping_add(1);
+        }
         if self.tracking {
             self.mutations.push(Mutation {
                 kind,

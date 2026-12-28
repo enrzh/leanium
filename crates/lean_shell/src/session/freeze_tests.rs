@@ -254,6 +254,56 @@ fn a_request_keeps_a_page_awake() {
 }
 
 #[test]
+fn scripts_can_invalidate_an_already_reported_draft() {
+    for change in ["q.value = ''", "q.remove()", "q.setAttribute('autocomplete','off')", "q.name = 'other'", "q.setAttribute('form','f')"] {
+        with("<input id=q><form id=f></form><script>1</script>", |s| {
+            s.enable_drafts();
+            type_into(s, "#q", "hello");
+            assert!(!s.take_drafts().unwrap().is_empty());
+            eval(s, &format!("const q = document.getElementById('q'); {change}; 1"));
+            assert_eq!(s.take_drafts(), Some(Vec::new()), "{change}");
+            assert!(s.take_drafts().is_none());
+        });
+    }
+}
+
+#[test]
+fn drafts_follow_url_changes_and_reindex_after_insertions() {
+    with("<input id=q><script>1</script>", |s| {
+        s.enable_drafts();
+        type_into(s, "#q", "hello");
+        let bytes = s.take_drafts().unwrap();
+        s.same_document(s.url.clone(), 1, false);
+        assert!(s.take_drafts().is_none());
+        let mut next = s.url.clone();
+        next.set_fragment(Some("new"));
+        s.same_document(next, 2, false);
+        assert_eq!(s.take_drafts(), Some(bytes));
+        eval(s, "document.querySelector('#q').before(document.createElement('input')); 1");
+        let data = s.take_drafts_at(Instant::now() + Duration::from_secs(1)).unwrap();
+        assert_eq!(FormValue::drafts(&data)[0].index, 1);
+    });
+}
+
+#[test]
+fn consecutive_edits_share_one_draft_deadline() {
+    with("<input id=q><script>1</script>", |s| {
+        s.enable_drafts();
+        type_into(s, "#q", "a");
+        let now = Instant::now();
+        let first = s.take_drafts_at(now).unwrap();
+        for c in ["b", "c"] {
+            type_into(s, "#q", c);
+            assert!(s.take_drafts_at(now).is_none());
+        }
+        let due = s.drafts_due().unwrap();
+        assert!(due > now);
+        assert_ne!(s.take_drafts_at(due).unwrap(), first);
+        assert!(s.drafts_due().is_none());
+    });
+}
+
+#[test]
 fn restart_drafts_skip_secrets_and_recheck_the_destination() {
     let html = "<input id=q><input id=p type=password><input id=otp autocomplete=one-time-code>
         <input id=c autocomplete=cc-number><form autocomplete=off><textarea id=t></textarea></form><script>1</script>";

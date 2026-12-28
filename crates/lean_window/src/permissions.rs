@@ -132,9 +132,19 @@ pub(crate) fn wants_to_see_short(is_folder: bool) -> &'static str {
 
 /// What the user has said, the latest last. Whom he has not been asked about is not here.
 #[derive(Debug, Default, PartialEq)]
-pub(crate) struct Permissions(Vec<(String, Kind, bool, u64)>);
+pub(crate) struct Permissions(Vec<(String, Kind, bool, u64)>, Vec<(String, Kind, std::sync::Arc<()>)>);
 
 impl Permissions {
+    // A pending prompt holds a weak reference to its version. Dropping
+    // the store's token invalidates it even if the answer returns to Ask.
+    pub(crate) fn watch(&mut self, origin: &str, kind: Kind) -> std::sync::Weak<()> {
+        self.1.retain(|(_, _, v)| std::sync::Arc::weak_count(v) != 0);
+        let token = std::sync::Arc::new(());
+        let version = std::sync::Arc::downgrade(&token);
+        self.1.push((origin.to_owned(), kind, token));
+        version
+    }
+
     pub fn load(profile: &Profile) -> Permissions {
         profile.read_own(FILE, MAX_FILE).map(|b| Permissions::parse(&b)).unwrap_or_default()
     }
@@ -146,6 +156,7 @@ impl Permissions {
 
     /// Forgets all answers, also in the profile.
     pub fn clear(&mut self, profile: &Profile) {
+        self.1.clear();
         self.0.clear();
         let _ = profile.remove_own(FILE);
     }
@@ -163,6 +174,7 @@ impl Permissions {
     }
 
     pub(crate) fn forget_since(&mut self, since: u64) {
+        self.1.clear();
         self.0.retain(|p| p.3 < since);
     }
 
@@ -179,6 +191,8 @@ impl Permissions {
 
     /// Asks again the next time. False if there was no answer.
     pub(crate) fn forget(&mut self, origin: &str, kind: Kind) -> bool {
+        let device = |k| matches!(k, Kind::Camera | Kind::Microphone | Kind::CameraAndMicrophone);
+        self.1.retain(|(site, k, _)| site != origin || (*k != kind && !(device(*k) && device(kind))));
         let before = self.0.len();
         self.0.retain(|p| p.0 != origin || p.1 != kind);
         self.0.len() != before

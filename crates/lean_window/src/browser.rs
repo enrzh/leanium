@@ -382,6 +382,7 @@ struct Loading {
     /// History entries that scripts have made already: URL, number, and
     /// whether it is a new one.
     moves: Vec<(String, u32, bool)>,
+    drafts: Option<(String, Vec<u8>)>,
     /// What it wants of the user or the system before it is there.
     wishes: Vec<lean_shell::security::WantsPermission>,
 }
@@ -1314,7 +1315,7 @@ impl Browser {
                 if room == 0 { break; }
                 let Some((tab, out)) = self.tabs.get(i).zip(saved.tabs.get_mut(i)) else { break };
                 if !out.url.is_empty() {
-                    let bytes = restart::save(tab);
+                    let bytes = restart::save(tab, self.house.history_cleared.get());
                     if bytes.len() <= room {
                         room -= bytes.len();
                         out.history = bytes;
@@ -1867,6 +1868,7 @@ impl Browser {
             self.tiles.clear();
             self.focused = false;
         }
+        self.user.slots = None;
         let gone = self.tabs.remove(index);
         self.row.selected.remove(&gone.number);
         self.keep_closed(index, gone);
@@ -1934,8 +1936,8 @@ impl Browser {
         let forms = t.rest.as_ref().filter(|r| back && r.url == to.url && !r.forms.is_empty()).map(|r| r.forms.clone())
             .or_else(|| {
                 let e = match kind {
-                    Kind::Traverse(i) => t.history.get(i),
-                    Kind::Reload if back => t.history.current(),
+                    Kind::Traverse(i) => t.history.recoverable(i, self.house.history_cleared.get()),
+                    Kind::Reload if back => t.history.recoverable(t.history.position(), self.house.history_cleared.get()),
                     _ => None,
                 }?;
                 (e.url == to.url && !e.drafts.is_empty()).then(|| lean_shell::session::FormValue::drafts(&e.drafts))
@@ -1965,6 +1967,7 @@ impl Browser {
             scroll,
             live: Live::default(),
             moves: Vec::new(),
+            drafts: None,
             wishes: Vec::new(),
         });
         if visible {
@@ -2112,6 +2115,7 @@ impl Browser {
         // What ordinary windows have seen is not a matter of a private one.
         if !self.is_private() {
             self.forget_visits();
+            self.house.forget_all_closed();
         }
         self.downloads.forget();
         self.store().zooms.clear(self.shared.client.profile());
@@ -2454,6 +2458,7 @@ impl Browser {
         let url = self.tab().map_or("", |t| t.url());
         let text = if url == "about:newtab" { String::new() } else { self.in_letters(url) };
         self.edit.set(&text);
+        self.user.pasted = false;
     }
 
     /// What the address bar has of an address: the start, with the host in its own
@@ -2845,7 +2850,12 @@ impl Browser {
                     t.held = None;
                 }
             }
-            PageEvent::Drafts(url, bytes) if !from_loading => {
+            PageEvent::Drafts(url, bytes) if from_loading => {
+                if let Some(l) = &mut t.loading {
+                    l.drafts = Some((url, bytes));
+                }
+            }
+            PageEvent::Drafts(url, bytes) => {
                 if let Some(e) = t.history.current_mut().filter(|e| e.document == id && e.url == url && !e.posted) {
                     e.drafts = bytes.into();
                 }
@@ -3017,7 +3027,7 @@ impl Browser {
                         scroll: s.scroll.offset(),
                         document: s.page.id,
                         posted: s.posted,
-                        drafts: Default::default(),
+                        drafts: t.history.same_draft(s.page.id, &url, self.house.history_cleared.get()),
                         state,
                         initiator: t.history.current().and_then(|e| e.initiator.clone()),
                     };
@@ -3198,6 +3208,7 @@ impl Browser {
             posted,
             mut live,
             moves,
+            drafts,
             wishes,
             ..
         }) = t.loading.take()
@@ -3223,11 +3234,17 @@ impl Browser {
         for (url, state, push) in moves {
             info.url.clone_from(&url);
             let Some(now) = t.history.current().cloned() else { break };
-            let entry = Entry { url, state, ..now };
+            let drafts = t.history.same_draft(page.id, &url, self.house.history_cleared.get());
+            let entry = Entry { url, state, drafts, ..now };
             if push && matches!(kind, Kind::New | Kind::Replace) {
                 t.history.push(entry);
             } else if let Some(e) = t.history.current_mut() {
                 *e = entry;
+            }
+        }
+        if let Some((url, bytes)) = drafts {
+            if let Some(e) = t.history.current_mut().filter(|e| e.url == url && !e.posted) {
+                e.drafts = bytes.into();
             }
         }
         if !active {
@@ -3779,8 +3796,13 @@ impl Browser {
             self.sync_address();
         }
         if let Some((x, y)) = self.in_list() {
-            match ui::list_part(&self.downloads.rows(), x, y) {
-                Some(ui::ListPart::Act(row, act)) => self.downloads.act(row, act),
+            let (numbers, rows) = self.downloads.panel();
+            match ui::list_part(&rows, x, y) {
+                Some(ui::ListPart::Act(row, act)) => {
+                    if let Some(&number) = numbers.get(row) {
+                        self.downloads.act_on(number, act);
+                    }
+                }
                 Some(ui::ListPart::Folder) => self.downloads.open_folder(),
                 None => {}
             }
@@ -4295,12 +4317,14 @@ impl Browser {
         if self.in_field() {
             let edit = self.find.as_mut().filter(|f| f.focused).map_or(&mut self.edit, |f| &mut f.edit);
             let old = self.composing.take().flatten().unwrap_or_else(|| edit.selection());
+            let all = old == (0..edit.text().len());
             let new = edit.replace(old, text, caret);
             self.composing = (!done).then_some(Some(new));
             self.toolbar_dirty = true;
             if self.finds() {
                 self.look_for();
             } else {
+                self.user.pasted &= !all;
                 self.suggest();
             }
             return;
@@ -4402,6 +4426,7 @@ impl Browser {
                 clipboard::write(&self.copied());
                 if t.eq_ignore_ascii_case("x") {
                     self.edit.insert("");
+                    self.suggest();
                 }
             }
             Key::Enter if mods.primary() => {
@@ -4445,12 +4470,14 @@ impl Browser {
             }
             _ => {
                 let before = self.edit.text().to_owned();
+                let all = self.edit.selected() == before;
                 type_into(&mut self.edit, key, mods);
                 if self.edit.text() != before {
                     if mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("v"))
                     {
                         self.suggest_local();
                     } else {
+                        self.user.pasted &= !all;
                         self.suggest();
                     }
                     if matches!(key, Key::Text(_)) {
@@ -4747,7 +4774,7 @@ impl Browser {
             let german = self.home_store().german;
             let (pixels, size) = self
                 .toolbar
-                .downloads(&self.downloads.rows(), german, self.scale);
+                .downloads(&self.downloads.panel().1, german, self.scale);
             above.push(Above::new((px(x), px(y)), pixels, size.0));
         }
         let is_old = |p: &Panel| now.saturating_duration_since(p.drawn) > Duration::from_millis(250);

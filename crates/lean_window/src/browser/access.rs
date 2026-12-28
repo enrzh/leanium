@@ -630,7 +630,7 @@ impl Browser {
     fn read_downloads(&self, p: &mut Parts) {
         let Some((x, y)) = self.list_at() else { return };
         let german = self.home_store().german;
-        let rows = self.downloads.rows();
+        let (_, rows) = self.downloads.panel();
         let (width, height) = ui::list_size(rows.len());
         let list = p.add(0, LIST, Role::List, "Downloads", Rect::new(x, y, width, height));
         let seen = rows.len().min(ui::LISTED);

@@ -119,11 +119,12 @@ impl Browser {
             self.captures.asked.push(page);
         }
         self.leave_fullscreen();
+        let version = Some(self.store().permissions.watch(&origin, kind_of(asks)));
         if let Some(t) = self.tabs.get_mut(index) {
             if let Some(s) = &mut t.shown {
                 s.touched = None;
             }
-            t.wish = Some(Question { page, numbers: vec![number], kind: kind_of(asks), origin, until: now + PATIENCE, since: None, about: None, more: None });
+            t.wish = Some(Question { version, page, numbers: vec![number], kind: kind_of(asks), origin, until: now + PATIENCE, since: None, about: None, more: None });
             self.toolbar_dirty = true;
         }
     }

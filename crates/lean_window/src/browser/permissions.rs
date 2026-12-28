@@ -133,6 +133,7 @@ fn written(place: Option<Place>) -> String {
 
 /// The question of a page.
 pub(super) struct Question {
+    pub(super) version: Option<std::sync::Weak<()>>,
     pub(super) page: PageId,
     /// Of all wishes that wait for the answer.
     pub(super) numbers: Vec<u32>,
@@ -172,6 +173,10 @@ pub(super) struct About {
 pub(super) struct State(Vec<Instant>, Option<(Instant, usize)>, Option<(PageId, Vec<u32>)>, Vec<Search>);
 
 impl Question {
+    fn stale(&self) -> bool {
+        self.version.as_ref().is_some_and(|v| v.strong_count() == 0)
+    }
+
     /// What the page wants, after its origin.
     fn wants(&self) -> String {
         if let Some(more) = &self.more {
@@ -278,8 +283,9 @@ impl Browser {
             return self.answer_wish(index, false, number, undecided(kind));
         }
         self.leave_fullscreen();
+        let version = Some(self.store().permissions.watch(&origin, kind));
         if let Some(t) = self.tabs.get_mut(index) {
-            t.wish = Some(Question { page, numbers: vec![number], kind, origin, until: now + PATIENCE, since: None, about: None, more: None });
+            t.wish = Some(Question { version, page, numbers: vec![number], kind, origin, until: now + PATIENCE, since: None, about: None, more: None });
             self.toolbar_dirty = true;
         }
     }
@@ -298,7 +304,7 @@ impl Browser {
         }
         self.leave_fullscreen();
         if let Some(t) = self.tabs.get_mut(index) {
-            t.wish = Some(Question { page: over, numbers: Vec::new(), kind: Kind::Extension, origin: name, until: now + PATIENCE, since: None, about: None, more: Some(more) });
+            t.wish = Some(Question { version: None, page: over, numbers: Vec::new(), kind: Kind::Extension, origin: name, until: now + PATIENCE, since: None, about: None, more: Some(more) });
             self.toolbar_dirty = true;
         }
         true
@@ -538,6 +544,12 @@ impl Browser {
         }
         let Some(q) = self.tabs.get_mut(self.active).and_then(|t| t.wish.take()) else { return false };
         self.toolbar_dirty = true;
+        if q.stale() {
+            for number in q.numbers {
+                self.answer_wish(self.active, false, number, undecided(q.kind));
+            }
+            return false;
+        }
         if let Some(more) = &q.more {
             self.give_rights(more, allowed);
             return true;
@@ -584,7 +596,7 @@ impl Browser {
         for index in 0..self.tabs.len() {
             let Some(t) = self.tabs.get_mut(index) else { continue };
             let page = t.shown.as_ref().map(|s| s.page.id);
-            let Some(q) = t.wish.take_if(|q| now >= q.until || Some(q.page) != page) else { continue };
+            let Some(q) = t.wish.take_if(|q| q.stale() || now >= q.until || Some(q.page) != page) else { continue };
             self.toolbar_dirty = true;
             if let Some(more) = &q.more {
                 self.give_rights(more, false);
@@ -624,4 +636,21 @@ impl Browser {
         }
         true
     }
+}
+
+#[test]
+fn another_window_invalidates_outstanding_decisions() {
+    let size = (620, 400);
+    let a = Browser::new(Default::default(), size, 1.0, Arc::new(|| {}));
+    let b = Browser::in_house(a.house.clone(), super::house::What::Nothing, size, 1.0);
+    let origin = "https://example.test";
+    let prompt = a.store().permissions.watch(origin, Kind::Clipboard);
+    let devices = a.store().permissions.watch(origin, Kind::CameraAndMicrophone);
+    b.store().permissions.set(origin, Kind::Clipboard, false);
+    assert!(prompt.upgrade().is_none());
+    assert!(devices.upgrade().is_some());
+    b.store().permissions.forget(origin, Kind::Clipboard);
+    assert!(prompt.upgrade().is_none());
+    b.store().permissions.set(origin, Kind::Camera, false);
+    assert!(devices.upgrade().is_none());
 }

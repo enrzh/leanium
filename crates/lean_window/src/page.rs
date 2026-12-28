@@ -943,7 +943,8 @@ impl Worker<'_, '_> {
             let behind = shown != self.laid.id || self.laid.scene.is_behind();
             let blocked = self.blocked(shown, now);
             let animates = self.session.wants_animation();
-            let wake = self.session.wake_at(now);
+            let drafts = self.session.drafts_due().filter(|_| self.later.is_empty());
+            let wake = self.session.wake_at(now).into_iter().chain(drafts).min();
             let due = wake.is_some_and(|t| t <= now);
             // When frames take too long, timers still get their turn.
             let turn = !(self.framed && due);
@@ -1221,9 +1222,6 @@ impl Worker<'_, '_> {
                 self.post.send(PageEvent::Update(command, update));
             }
         }
-        if let Some(bytes) = self.session.take_drafts() {
-            self.post.send(PageEvent::Drafts(self.session.url().to_owned(), bytes));
-        }
         for update in self.session.take_updates() {
             self.changed();
             // A frame has given it back, maybe long after the command.
@@ -1243,6 +1241,12 @@ impl Worker<'_, '_> {
                     self.restick();
                 }
                 self.post.send(PageEvent::Update(command, update));
+            }
+        }
+        // Deliver the matching SameDocument update before its draft.
+        if self.later.is_empty() {
+            if let Some(bytes) = self.session.take_drafts() {
+                self.post.send(PageEvent::Drafts(self.session.url().to_owned(), bytes));
             }
         }
     }

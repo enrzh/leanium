@@ -18,7 +18,7 @@ fn ordinary(url: &str) -> bool {
         })
 }
 
-pub(super) fn save(tab: &Tab) -> Vec<u8> {
+pub(super) fn save(tab: &Tab, cleared: Option<std::time::Instant>) -> Vec<u8> {
     let h = &tab.history;
     let (at, forward) = match tab.loading.as_ref().map(|l| l.kind) {
         Some(Kind::Traverse(i)) => (i, true),
@@ -28,7 +28,7 @@ pub(super) fn save(tab: &Tab) -> Vec<u8> {
         _ => (h.position(), true),
     };
     let here = h
-        .get(at)
+        .recoverable(at, cleared)
         .filter(|e| e.url == tab.url() && !e.posted && ordinary(&e.url));
     let draft = here.map_or(&[][..], |e| e.drafts.as_ref());
     let mut room = HISTORY.saturating_sub(16 + draft.len());
@@ -38,7 +38,9 @@ pub(super) fn save(tab: &Tab) -> Vec<u8> {
             let Some(i) = h.offset(at, step * distance as isize) else {
                 break;
             };
-            let Some(e) = h.get(i) else { break };
+            let Some(e) = h.recoverable(i, cleared) else {
+                break;
+            };
             if e.posted || !ordinary(&e.url) {
                 break;
             }
@@ -173,7 +175,8 @@ mod tests {
         }
         tab.history.go_to(1);
         let mut saved = tab.save();
-        saved.history = save(&tab);
+        saved.history = save(&tab, None);
+        assert!(save(&tab, Some(std::time::Instant::now())).is_empty());
         let bytes = Saved::of([saved].into_iter(), 0).to_bytes();
         assert!(!bytes.windows(6).any(|w| w == b"secret"));
         let mut h = Tab::asleep(Saved::receive(&bytes[..]).tabs.pop().unwrap()).history;

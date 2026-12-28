@@ -631,9 +631,10 @@ impl Downloads {
         }
     }
 
-    /// The numbers of the entries, newest first.
-    pub(crate) fn numbers(&self) -> Vec<u64> {
-        self.list.borrow().items.iter().rev().map(|i| i.lock().number).collect()
+    /// One snapshot for display and actions. At most MAX_RUNNING transfers
+    /// occupy workers, so all of them fit in the visible list.
+    pub(crate) fn panel(&self) -> (Vec<u64>, Vec<Row>) {
+        panel(&self.list.borrow().items, self.opener.is_some())
     }
 
     fn open(&self, item: &Item, reveal: bool) {
@@ -672,6 +673,27 @@ impl Downloads {
 fn name_of(to: &Navigation) -> String {
     let named = to.download.as_deref().map(str::trim).filter(|n| !n.is_empty());
     named.map_or_else(|| lean_net::suggested_file_name(None, &to.url, ""), lean_net::safe_file_name)
+}
+
+fn panel(items: &[Item], opens: bool) -> (Vec<u64>, Vec<Row>) {
+    let mut lines: Vec<_> = items.iter().rev().map(|item| {
+        let state = item.lock();
+        (state.number, row(&state, opens))
+    }).collect();
+    lines.sort_by_key(|(_, r)| !r.acts.contains(&Act::Cancel));
+    lines.into_iter().unzip()
+}
+
+#[test]
+fn paused_transfers_stay_reachable_by_number() {
+    let item = |n, stage| Item::new(n, n.to_string(), Instant::now(), 0, stage);
+    let mut items = vec![item(1, Stage::Running(DownloadProgress { received: 0, total: None }))];
+    items[0].lock().paused = true;
+    items.extend((2..20).map(|n| item(n, Stage::Failed(String::new()))));
+    let (ids, rows) = panel(&items, false);
+    assert_eq!(ids[0], 1);
+    assert_eq!(rows[0].acts, [Act::Resume, Act::Cancel]);
+    assert!(MAX_RUNNING <= crate::ui::LISTED);
 }
 
 fn row(state: &State, opens: bool) -> Row {

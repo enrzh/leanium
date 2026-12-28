@@ -189,6 +189,27 @@ impl PageSession<'_> {
         })
     }
 
+    // Use the same clips, transforms and stacking order as a pointer press.
+    fn address_exposed(&self, n: NodeId) -> bool {
+        let Some((r, fixed)) = self.rect_of(n) else {
+            return false;
+        };
+        let v = self.view.borrow();
+        let size = v.viewport();
+        let (sx, sy) = if fixed { (0., 0.) } else { v.scroll };
+        drop(v);
+        let x = r.x + r.width / 2. - sx;
+        let y = r.y + r.height / 2. - sy;
+        x >= 2.
+            && y >= 2.
+            && x + 2. <= size.width
+            && y + 2. <= size.height
+            && self.address_visible(n)
+            && [(-1.5, -1.5), (1.5, 1.5), (0., 0.)]
+                .into_iter()
+                .all(|(dx, dy)| self.hit((x + dx, y + dy)).is_some_and(|hit| hit.node == n))
+    }
+
     pub(in crate::session::input) fn address_sent(&mut self, form: NodeId) {
         if self.is_framed() || self.input.logins.edited.is_empty() {
             return;
@@ -238,14 +259,21 @@ impl PageSession<'_> {
         let Some(anchor) = self.input.logins.address.take() else {
             return;
         };
+        self.hurry();
+        self.refresh();
         let current = |s: &Self, t: &Target| {
             s.engine.doc(|d| {
-                d.is_alive(t.node) && connected(d, t.node) && target(d, t.node).as_ref() == Some(t)
+                d.is_alive(t.node)
+                    && connected(d, t.node)
+                    && target(d, t.node).as_ref() == Some(t)
+                    && (t.node == anchor.node
+                        || (!s.input.logins.edited.contains(&t.node)
+                            && forms::value(d, t.node).is_empty()))
             })
         };
         if self.input.edit.as_ref().map(|e| e.node) != Some(anchor.node)
             || !current(self, &anchor)
-            || !self.address_visible(anchor.node)
+            || !self.address_exposed(anchor.node)
         {
             return;
         }
@@ -258,14 +286,15 @@ impl PageSession<'_> {
                 .filter(|t| t.form == anchor.form && t.section == anchor.section)
                 .collect::<Vec<_>>()
         });
-        group.retain(|t| self.address_visible(t.node));
+        group.retain(|t| {
+            t.node == anchor.node || (current(self, t) && self.address_exposed(t.node))
+        });
         group.sort_by_key(|t| t.node != anchor.node);
         let split_house = group.iter().any(|t| t.part == House);
         let mut seen = [false; PARTS.len()];
         for t in group {
             if std::mem::replace(&mut seen[t.part as usize], true)
-                || !current(self, &t)
-                || !self.address_visible(t.node)
+                || (t.node != anchor.node && (!current(self, &t) || !self.address_exposed(t.node)))
             {
                 continue;
             }
@@ -294,6 +323,9 @@ impl PageSession<'_> {
                 }
                 self.put_in(n, &text);
             }
+            // Event handlers can move or conceal the next control.
+            self.hurry();
+            self.refresh();
         }
     }
 }

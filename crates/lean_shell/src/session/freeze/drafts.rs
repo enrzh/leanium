@@ -1,6 +1,8 @@
 //! Restart drafts come only from typing, never from scripts or autofill.
 use super::*;
 use lean_ipc::{Reader, Writer};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 const FIELDS: usize = 32;
 const TEXT: usize = 8192;
@@ -9,9 +11,22 @@ const TOTAL: usize = 16 << 10;
 
 #[derive(Default)]
 pub(super) struct Drafts {
-    typed: Vec<(NodeId, String)>,
+    typed: Vec<Typed>,
+    // Validate only our fields after mutations. Only structural changes
+    // or a newly typed field require a walk to locate their indices.
+    revisions: (u64, u64),
+    next: Option<Instant>,
+    pending: bool,
     enabled: bool,
     changed: bool,
+}
+
+struct Typed {
+    node: NodeId,
+    text: String,
+    form: Option<NodeId>,
+    name: [String; 4],
+    index: Option<usize>,
 }
 
 pub(super) fn controls(d: &Document) -> impl Iterator<Item = NodeId> + '_ {
@@ -67,54 +82,139 @@ impl PageSession<'_> {
             return;
         }
         let old = drafts.typed.len();
-        drafts.typed.retain(|(n, _)| *n != node);
-        if !text.is_empty() && text.len() <= TEXT && self.engine.doc(|d| safe(d, node)) {
+        let index = drafts
+            .typed
+            .iter()
+            .find(|t| t.node == node)
+            .and_then(|t| t.index);
+        drafts.typed.retain(|t| t.node != node);
+        let field = (!text.is_empty() && text.len() <= TEXT)
+            .then(|| {
+                self.engine.doc(|d| {
+                    safe(d, node).then(|| Typed {
+                        node,
+                        text: text.to_owned(),
+                        form: forms::form_of(d, node),
+                        name: name_of(d, node),
+                        index,
+                    })
+                })
+            })
+            .flatten();
+        if let Some(field) = field {
             while drafts.typed.len() >= FIELDS
-                || drafts.typed.iter().map(|t| t.1.len()).sum::<usize>() + text.len() > TOTAL
+                || drafts.typed.iter().map(|t| t.text.len()).sum::<usize>() + text.len() > TOTAL
             {
                 drafts.typed.remove(0);
             }
-            drafts.typed.push((node, text.to_owned()));
+            drafts.typed.push(field);
             drafts.changed = true;
-        } else {
-            drafts.changed |= old != drafts.typed.len();
+        } else if old != drafts.typed.len() {
+            drafts.changed = true;
+            drafts.next = None;
         }
     }
 
     pub(in crate::session) fn reset_drafts(&mut self, nodes: &[NodeId]) {
         let drafts = &mut self.frost.drafts;
         let old = drafts.typed.len();
-        drafts.typed.retain(|(n, _)| !nodes.contains(n));
-        drafts.changed |= old != drafts.typed.len();
+        drafts.typed.retain(|t| !nodes.contains(&t.node));
+        if old != drafts.typed.len() {
+            drafts.changed = true;
+            drafts.next = None;
+        }
+    }
+
+    pub(in crate::session) fn drafts_moved(&mut self) {
+        let drafts = &mut self.frost.drafts;
+        drafts.changed |= !drafts.typed.is_empty();
+        drafts.next = None;
+    }
+
+    /// When a burst of typing needs another recovery update.
+    pub fn drafts_due(&self) -> Option<Instant> {
+        let drafts = &self.frost.drafts;
+        drafts
+            .next
+            .filter(|_| drafts.pending && !self.frost.is_asleep())
     }
 
     /// Updated text for encrypted session recovery. Empty bytes clear an older draft.
     pub fn take_drafts(&mut self) -> Option<Vec<u8>> {
-        if self.frost.is_asleep() || !std::mem::take(&mut self.frost.drafts.changed) {
+        self.take_drafts_at(Instant::now())
+    }
+
+    pub(super) fn take_drafts_at(&mut self, now: Instant) -> Option<Vec<u8>> {
+        if self.frost.is_asleep() {
             return None;
         }
-        let typed = &self.frost.drafts.typed;
-        Some(self.engine.doc(|d| {
-            let fields: Vec<_> = controls(d)
-                .enumerate()
-                .filter_map(|(i, n)| {
-                    let (_, text) = typed.iter().find(|(node, _)| *node == n)?;
-                    (safe(d, n) && forms::value(d, n) == *text).then(|| (i, name_of(d, n), text))
-                })
-                .collect();
-            if fields.is_empty() {
-                return Vec::new();
-            }
-            let mut out = Writer::default();
-            out.list(&fields, |w, (i, name, text)| {
-                w.u32(*i as u32);
-                for part in name {
-                    w.text(part);
+        let drafts = &mut self.frost.drafts;
+        if !drafts.changed && drafts.typed.is_empty() {
+            return None;
+        }
+        self.engine.doc(|d| {
+            let revisions = d.revisions();
+            if revisions != drafts.revisions || drafts.typed.iter().any(|t| t.index.is_none()) {
+                let old = drafts.typed.len();
+                drafts.typed.retain(|t| {
+                    d.is_alive(t.node)
+                        && crate::session::connected(d, t.node)
+                        && safe(d, t.node)
+                        && forms::form_of(d, t.node) == t.form
+                        && name_of(d, t.node) == t.name
+                        && forms::value(d, t.node) == t.text
+                });
+                if revisions.1 != drafts.revisions.1
+                    || drafts.typed.iter().any(|t| t.index.is_none())
+                {
+                    let mut wanted: HashMap<_, _> =
+                        drafts.typed.iter_mut().map(|t| (t.node, t)).collect();
+                    if !wanted.is_empty() {
+                        for (i, n) in controls(d).enumerate() {
+                            if let Some(t) = wanted.remove(&n) {
+                                drafts.changed |= t.index != Some(i);
+                                t.index = Some(i);
+                                if wanted.is_empty() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    for t in wanted.into_values() {
+                        t.index = None;
+                    }
+                    drafts.typed.retain(|t| t.index.is_some());
                 }
-                w.text(text);
-            });
-            out.finish()
-        }))
+                if old != drafts.typed.len() {
+                    drafts.changed = true;
+                    drafts.next = None;
+                }
+                drafts.revisions = revisions;
+            }
+        });
+        if !drafts.changed {
+            return None;
+        }
+        if !drafts.typed.is_empty() && drafts.next.is_some_and(|at| now < at) {
+            drafts.pending = true;
+            return None;
+        }
+        drafts.pending = false;
+        drafts.changed = false;
+        if drafts.typed.is_empty() {
+            drafts.next = None;
+            return Some(Vec::new());
+        }
+        drafts.next = Some(now + Duration::from_millis(150));
+        let mut out = Writer::default();
+        out.list(&drafts.typed, |w, t| {
+            w.u32(t.index.unwrap_or_default() as u32);
+            for part in &t.name {
+                w.text(part);
+            }
+            w.text(&t.text);
+        });
+        Some(out.finish())
     }
 }
 

@@ -5,7 +5,19 @@ use common::{check, page, run};
 
 #[test]
 fn attributes_check_receivers_and_have_chrome_flags() {
-    let (mut js, _) = page("<math></math><canvas></canvas><script type=text/plain>left</script>");
+    let host = common::TestHost::default();
+    host.0.borrow_mut().draws = true;
+    let doc = lean_dom::parse_html(
+        b"<math></math><canvas></canvas><script type=text/plain>left</script>",
+        None,
+    );
+    let mut js = lean_js::JsRuntime::new(
+        Default::default(),
+        Box::new(host),
+        doc,
+        "https://example.test/",
+    )
+    .unwrap();
     let source = r#"
         const make = tag => document.createElement(tag), desc = Object.getOwnPropertyDescriptor;
         const wrong = (get, self) => {

@@ -242,6 +242,7 @@ pub struct House {
     waker: Waker,
     downloads: Downloads,
     kept: RefCell<Kept>,
+    pub(super) history_cleared: Cell<Option<Instant>>,
     /// The ordinary one, if this is private.
     home: Option<Rc<House>>,
     /// And the other way round, while there are private windows.
@@ -358,6 +359,7 @@ impl House {
             waker,
             downloads,
             kept: RefCell::default(),
+            history_cleared: Cell::new(None),
             home,
             private: RefCell::default(),
             stays: Cell::new(false),
@@ -658,6 +660,16 @@ impl House {
         }
     }
 
+    // Closed members share the same allocation as the live group.
+    // Replace both sets of references together, including after a move.
+    pub(super) fn update_closed_group(&self, old: &Arc<crate::recover::TabGroup>, new: &Arc<crate::recover::TabGroup>) {
+        for tab in self.kept.borrow_mut().closed.iter_mut().flat_map(|c| &mut c.tabs) {
+            if tab.belongs(old) {
+                tab.group = Some(new.clone());
+            }
+        }
+    }
+
     pub(super) fn last_closed(&self) -> Option<Closed> {
         self.kept.borrow_mut().closed.pop()
     }
@@ -688,8 +700,22 @@ impl House {
         root.forget_closed();
         let kept = &mut *root.kept.borrow_mut();
         kept.windows.retain(|w| w.open);
-        if kept.owns && kept.windows.is_empty() {
-            kept.list.remove(root.shared.client.profile());
+        root.history_cleared.set(Some(Instant::now()));
+        for window in &mut kept.windows {
+            for tab in &mut window.saved.tabs {
+                tab.history.clear();
+            }
+        }
+        for window in &mut kept.waiting {
+            for tab in &mut window.tabs {
+                tab.history.clear();
+            }
+        }
+        kept.tell_keeper();
+        if kept.owns {
+            let profile = root.shared.client.profile();
+            kept.list.remove(profile);
+            kept.write(profile, true, Instant::now());
         }
     }
 
@@ -701,5 +727,32 @@ impl House {
         }
         *warned = Some(now);
         true
+    }
+}
+
+#[test]
+fn clearing_history_scrubs_all_residents_and_pending_windows() {
+    let size = (620, 400);
+    let a = Browser::new(Default::default(), size, 1.0, Arc::new(|| {}));
+    let b = Browser::in_house(a.house.clone(), What::Nothing, size, 1.0);
+    let mut saved = SavedWindow::default();
+    saved.tabs.push(crate::recover::SavedTab {
+        url: "https://example.test/".into(),
+        history: vec![1, 2, 3],
+        ..Default::default()
+    });
+    {
+        let mut kept = a.house.kept.borrow_mut();
+        kept.put(a.window, saved.clone());
+        kept.put(b.window, saved.clone());
+        kept.waiting.push(saved);
+    }
+    a.house.forget_all_closed();
+    assert!(b.house.history_cleared.get().is_some());
+    let kept = b.house.kept.borrow();
+    assert_eq!(kept.windows.len(), 2);
+    for window in kept.windows.iter().map(|w| &w.saved).chain(&kept.waiting) {
+        assert!(window.tabs[0].history.is_empty());
+        assert_eq!(window.tabs[0].url, "https://example.test/");
     }
 }
