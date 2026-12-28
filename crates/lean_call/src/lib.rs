@@ -15,13 +15,14 @@
 //!   (`….local`) that stand for addresses of this machine: script never sees those before the user has
 //!   allowed the page a camera or a microphone.
 //!
-//! What a page can do with it: have packets sent by UDP to any address, as in every browser. Before
+//! What a page can do with it: have packets sent by UDP to addresses allowed by the document policy. Before
 //! the other end has agreed (STUN with the password of the session), these are only requests of
 //! STUN, whose pace `str0m` limits.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod client;
+mod inbox;
 pub mod names;
 mod peer;
 pub mod sdp;
