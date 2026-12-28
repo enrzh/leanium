@@ -2090,7 +2090,9 @@ impl<'a> PageSession<'a> {
             if let (Some(fonts), Some(styles)) = (&v.fonts, &v.styles) {
                 let rules = styles.font_faces();
                 let here = fonts::reuse(fonts, &self.security, &origin(&self.page_url), rules);
-                services.script_fonts.requested.extend(here.into_iter().map(|i| (rules[i].clone(), false)));
+                for face in here.into_iter().filter_map(|i| rules.get(i)) {
+                    services.script_fonts.record(face, false);
+                }
             }
         }
         // The styles are up to date from here on.
@@ -3691,31 +3693,27 @@ impl<'a> PageSession<'a> {
             let mut brought = Vec::new();
             self.engine.doc(|doc| {
                 let rules = styles.font_faces();
+                own.prune(rules);
                 let explicit = std::mem::take(&mut own.explicit);
                 if opts.load_fonts && rules.iter().any(|r| !own.requested(r)) {
                     let mut needed = fonts::needed(doc, styles, roots);
                     needed.extend(asked.iter().flat_map(|(font, text)| fonts::needed_by(rules, font, text)));
-                    if !explicit.is_empty() {
-                        needed.extend(rules.iter().enumerate().filter(|(_, rule)| explicit.contains(rule)).map(|(i, _)| i));
-                    }
-                    for i in needed {
-                        if !own.requested(&rules[i]) {
-                            let rule = own.requested.len();
-                            own.requested.push((rules[i].clone(), false));
-                            let Some(font) = own.of_rule(&rules[i]) else {
-                                own.dirty = true;
-                                if let Some(job) = face_job(&rules[i], rule, 0, opts) {
-                                    if let Some((_, pending)) = own.requested.last_mut() {
-                                        *pending = true;
-                                    }
-                                    jobs.push(job);
-                                }
-                                continue;
-                            };
+                    // Give requests already reported as loading their reserved places first.
+                    let direct = explicit.iter().filter(|face| rules.contains(face));
+                    for face in direct.chain(needed.into_iter().filter_map(|i| rules.get(i))) {
+                        let Some(rule) = own.record(face, true) else { continue };
+                        if let Some(font) = own.of_rule(face) {
                             // It is here, unless the page before had others.
-                            if !registered.is_some_and(|f| fonts::is_here(f, &origin, &rules[i])) {
-                                assets.fonts.push(PendingFont { rule, face: rules[i].clone(), url: font.url.clone(), data: font.data.to_vec() });
+                            if registered.is_some_and(|f| fonts::is_here(f, &origin, face)) {
+                                own.finished(rule);
+                            } else {
+                                assets.fonts.push(PendingFont { rule, face: face.clone(), url: font.url.clone(), data: font.data.to_vec() });
                             }
+                        } else if let Some(job) = face_job(face, rule, 0, opts) {
+                            own.dirty = true;
+                            jobs.push(job);
+                        } else {
+                            own.finished(rule);
                         }
                     }
                 }
@@ -3812,7 +3810,7 @@ impl<'a> PageSession<'a> {
             let known = match &asset {
                 Asset::Font { rule, source, url } => {
                     let shows_another = |f: &FontFace| matches!(&*f.display, "swap" | "fallback");
-                    if !self.assets.shown && self.services.borrow().script_fonts.requested.get(*rule).is_some_and(|(f, _)| !shows_another(f)) {
+                    if !self.assets.shown && self.services.borrow().script_fonts.face(*rule).is_some_and(|f| !shows_another(f)) {
                         self.assets.held.insert(*rule);
                     }
                     self.assets.early.want(url, *rule, *source)
@@ -3951,7 +3949,7 @@ impl<'a> PageSession<'a> {
         match result {
             Ok(data) => {
                 self.assets.held.remove(&rule);
-                let Some((face, _)) = self.services.borrow().script_fonts.requested.get(rule).cloned() else { return };
+                let Some(face) = self.services.borrow().script_fonts.face(rule).cloned() else { return };
                 // `optional` means: now or not on this visit.
                 if !(self.assets.shown && &*face.display == "optional") {
                     self.assets.fonts.push(PendingFont { rule, face, url, data });
@@ -3961,8 +3959,8 @@ impl<'a> PageSession<'a> {
                 }
             }
             Err(_) => {
-                let next = self.services.borrow().script_fonts.requested.get(rule)
-                    .and_then(|(face, _)| face_job(face, rule, source + 1, &self.options.load));
+                let next = self.services.borrow().script_fonts.face(rule)
+                    .and_then(|face| face_job(face, rule, source + 1, &self.options.load));
                 match next {
                     Some((asset, job)) => self.fetch(asset, job),
                     None => {

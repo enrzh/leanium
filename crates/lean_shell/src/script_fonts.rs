@@ -5,7 +5,7 @@
 //! sheet behind all others, with a URL that only this module knows the bytes of; so text finds
 //! it like any web font, by family, weight and `unicode-range`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -26,6 +26,7 @@ const SCHEME: &str = "leanium-font:";
 /// Most fonts of a document, and the most bytes of all of them, unpacked.
 const MAX_FACES: usize = 512;
 const MAX_BYTES: usize = 64 << 20;
+const MAX_RULES: usize = 4096;
 
 /// A font that is here.
 #[derive(Clone)]
@@ -39,7 +40,8 @@ pub(crate) struct Own {
 pub(crate) struct ScriptFonts {
     /// Rules sent for by the session, indexed by Asset::Font::rule.
     /// The flag stays set through source retries and until registration.
-    pub requested: Vec<(FontFace, bool)>,
+    requested: BTreeMap<usize, (FontFace, bool)>,
+    next_rule: usize,
     /// Specific faces requested by FontFace.load().
     pub explicit: Vec<FontFace>,
     pub observed: bool,
@@ -64,20 +66,46 @@ pub(crate) struct ScriptFonts {
 
 impl ScriptFonts {
     /// Record a direct request once, independently of text already in the layout.
-    pub fn request(&mut self, face: &FontFace) -> bool {
-        if self.explicit.len() >= 4096 || self.explicit.contains(face) || self.requested(face) {
+    pub fn request(&mut self, face: &FontFace, rules: &[FontFace]) -> bool {
+        if self.explicit.contains(face) || self.requested(face) {
             return false;
+        }
+        if self.explicit.len() + self.requested.len() >= MAX_RULES {
+            self.prune(rules);
+            if self.explicit.len() + self.requested.len() >= MAX_RULES {
+                return false;
+            }
         }
         self.explicit.push(face.clone());
         true
     }
 
+    /// Jobs and fonts awaiting registration keep their numbers across sheet changes.
+    pub fn prune(&mut self, rules: &[FontFace]) {
+        self.requested
+            .retain(|_, (face, pending)| *pending || rules.contains(face));
+    }
+
+    pub fn record(&mut self, face: &FontFace, pending: bool) -> Option<usize> {
+        if self.requested.len() + self.explicit.len() >= MAX_RULES || self.requested(face) {
+            return None;
+        }
+        let rule = self.next_rule;
+        self.next_rule = rule.checked_add(1)?;
+        self.requested.insert(rule, (face.clone(), pending));
+        Some(rule)
+    }
+
+    pub fn face(&self, rule: usize) -> Option<&FontFace> {
+        self.requested.get(&rule).map(|(face, _)| face)
+    }
+
     pub fn requested(&self, face: &FontFace) -> bool {
-        self.requested.iter().any(|(f, _)| f == face)
+        self.requested.values().any(|(f, _)| f == face)
     }
 
     pub fn finished(&mut self, rule: usize) {
-        if let Some((_, pending)) = self.requested.get_mut(rule) {
+        if let Some((_, pending)) = self.requested.get_mut(&rule) {
             *pending = false;
             self.dirty = true;
         }
@@ -294,7 +322,7 @@ impl Services {
         let own = &self.script_fonts;
         let mut out = Vec::new();
         let mut bytes = 0usize;
-        for (rule, face) in rules.iter().enumerate().take(4096) {
+        for (rule, face) in rules.iter().enumerate().take(MAX_RULES) {
             if own.of_rule(face).is_some() {
                 continue;
             }
@@ -328,7 +356,7 @@ impl Services {
             let (low, high) = face.weight;
             let status = if fonts.is_some_and(|f| fonts::is_here(f, &origin, face)) {
                 "loaded"
-            } else if let Some((_, pending)) = own.requested.iter().find(|(f, _)| f == face) {
+            } else if let Some((_, pending)) = own.requested.values().find(|(f, _)| f == face) {
                 if *pending { "loading" } else { "error" }
             } else if self.canvas_fonts.done.contains(face) {
                 "error"
@@ -382,6 +410,52 @@ mod tests {
             unicode_range: word(range),
             display: word("auto"),
         }
+    }
+
+    #[test]
+    fn font_requests_keep_pending_numbers_when_rules_disappear() {
+        let mut all = ScriptFonts::default();
+        let old = first_face("@font-face{font-family:a;src:local(a)}", None).unwrap();
+        let pending = first_face("@font-face{font-family:b;src:url(https://a.test/b)}", None).unwrap();
+        let current = first_face("@font-face{font-family:c;src:local(c)}", None).unwrap();
+        assert!(fonts::source(&old, 0).is_none());
+        assert!(all.request(&old, std::slice::from_ref(&old)));
+        let face = all.explicit.pop().unwrap();
+        let gone = all.record(&face, true).unwrap();
+        all.finished(gone);
+        let active = all.record(&pending, true).unwrap();
+        let kept = all.record(&current, false).unwrap();
+        all.prune(std::slice::from_ref(&current));
+        assert!(all.face(gone).is_none());
+        assert_eq!(all.face(active), Some(&pending));
+        assert_eq!(all.face(kept), Some(&current));
+        assert!(all.record(&current, true).is_none());
+        assert_ne!(all.record(&old, true).unwrap(), active);
+        all.finished(active);
+        all.prune(&[]);
+        assert!(all.face(active).is_none());
+        assert!(all.requested(&old));
+    }
+
+    #[test]
+    fn font_requests_share_a_limit_across_batches() {
+        let mut all = ScriptFonts::default();
+        let mut face = first_face("@font-face{font-family:x;src:local(x)}", None).unwrap();
+        for i in 0..MAX_RULES {
+            face.family = i.to_string().into();
+            all.record(&face, true).unwrap();
+        }
+        face.family = "next".into();
+        let rules = std::slice::from_ref(&face);
+        assert!(!all.request(&face, rules));
+        assert!(all.record(&face, false).is_none());
+        all.finished(0);
+        assert!(all.request(&face, rules));
+        assert!(!all.request(&face, rules));
+        assert!(all.record(&FontFace::default(), false).is_none());
+        let next = all.explicit.pop().unwrap();
+        all.record(&next, false).unwrap();
+        assert_eq!(all.requested.len(), MAX_RULES);
     }
 
     #[test]

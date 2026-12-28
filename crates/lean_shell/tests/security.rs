@@ -778,6 +778,15 @@ fn local_files() {
     std::fs::write(dir.join("x.js"), "document.title = 'ran'").unwrap();
     std::fs::write(dir.join("other.txt"), "secret").unwrap();
     let p = w.load(dir.join("p.html").to_str().unwrap());
+    let local = PageSecurity::new(&Url::from_file_path(dir.join("p.html")).unwrap(), &[], None);
+    let media = SubresourceRequest::new(
+        Url::from_file_path(dir.join("other.txt")).unwrap(),
+        Destination::Media,
+    );
+    let answer = get(&w.client(), &local, &media).unwrap();
+    assert_eq!(answer.tainting, Tainting::Opaque);
+    assert!(answer.clone().filtered().body.is_empty());
+    assert_eq!(answer.into_internal().body, b"secret");
     std::fs::remove_dir_all(&dir).ok();
     assert_eq!(title(&p), "ran");
     let text = by_id(&p, "p");
@@ -785,7 +794,7 @@ fn local_files() {
     assert!(w.outside.take().is_empty() && w.inside.take().is_empty());
     // And a page from the web cannot use files at all.
     let me = page("http://a.test/", &[]);
-    for destination in [Destination::Image, Destination::Script, Destination::Connect] {
+    for destination in [Destination::Image, Destination::Script, Destination::Connect, Destination::Media] {
         assert!(get(&w.client(), &me, &SubresourceRequest::new(u("file:///etc/hosts"), destination)).is_err());
     }
 }

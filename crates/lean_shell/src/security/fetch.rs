@@ -579,6 +579,10 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
                 if !page.local || own.is_opaque() && page.url.scheme() != "file" || request.mode != RequestMode::NoCors || connect {
                     return refuse("files cannot be read from here");
                 }
+                // The player may decode the file, but Web Audio must not expose its samples.
+                if request.destination == Destination::Media {
+                    tainting = Tainting::Opaque;
+                }
             }
             "http" | "https" => {
                 if page.local && connect {
