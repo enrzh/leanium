@@ -67,6 +67,8 @@ const MAX_SOURCES_BYTES: usize = 1 << 20;
 
 /// Something that the worker was told of, until it says that it is done.
 struct Event {
+    // Only the browser can start a notification click.
+    interaction: bool,
     began: Instant,
     /// Someone waits for its answer.
     read: bool,
@@ -302,6 +304,18 @@ impl Running {
         }
     }
 
+    /// One focus or new window per click, during its waitUntil lifetime.
+    pub(super) fn take_interaction(&self) -> bool {
+        let mut desk = lock(&self.desk);
+        let Some(event) = desk.events.values_mut().find(|e| {
+            e.interaction && e.settled.is_none() && e.began.elapsed() < Duration::from_secs(5)
+        }) else {
+            return false;
+        };
+        event.interaction = false;
+        true
+    }
+
     /// Begins an event. Its number, unless the worker takes no more. With `read`,
     /// the caller waits for an answer and has to call [`leave`](Self::leave).
     pub fn begin(&self, mut note: ServiceNote, read: bool) -> Option<u32> {
@@ -320,7 +334,7 @@ impl Running {
         desk.last = desk.last.wrapping_add(1).max(1);
         let id = desk.last;
         desk.used = Some(Instant::now());
-        let event = Event { began: Instant::now(), read, head: None, piece: None, asked: false, carries, end: None, settled: None };
+        let event = Event { interaction: note.what == "notificationclick", began: Instant::now(), read, head: None, piece: None, asked: false, carries, end: None, settled: None };
         desk.events.insert(id, event);
         note.id = id;
         match desk.ran {

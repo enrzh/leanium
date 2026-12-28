@@ -295,7 +295,8 @@
       getTiming() { return inform(refreshed(this.#e).timing); }
       getComputedTiming() {
         const e = refreshed(this.#e);
-        const { timing, owner } = e;
+        const { owner } = e;
+        const timing = resolved(e);
         const localTime = owner === null ? null : timeOf(owner);
         const { progress, iteration } = momentOf(timing, localTime, owner?.rate ?? 1);
         return inform(timing, {
@@ -318,8 +319,11 @@
       if (e.owner !== null && e.owner.css !== null) refresh(e.owner);
       return e;
     };
-    const timingList = ({ timing: t, iterationComposite }) => [t.delay, t.endDelay, lengthOf(t), t.iterations, t.iterationStart, DIRECTIONS.indexOf(t.direction),
-      t.fill === 'auto' ? 0 : FILLS.indexOf(t.fill), t.easing, iterationComposite === 'accumulate'];
+    const timingList = (e) => {
+      const t = resolved(e);
+      return [t.delay, t.endDelay, lengthOf(t), t.iterations, t.iterationStart, DIRECTIONS.indexOf(t.direction),
+        t.fill === 'auto' ? 0 : FILLS.indexOf(t.fill), t.easing, e.iterationComposite === 'accumulate'];
+    };
     const frameList = (e) => listFlatMap(framesOf(e), (f) => [f.at, f.easing, f.composite === 'auto' ? 3 : COMPOSITES.indexOf(f.composite),
       listMap(Object.entries(f.css), ({ 0: name, 1: value }) => `${name}: ${value};`).join(' ')]);
     // Those of a style sheet are asked for when script wants to see them.
@@ -424,6 +428,58 @@
     class DocumentTimeline extends AnimationTimeline {
       constructor(options = undefined, key) { super(heir, key === only ? null : finite(options?.originTime ?? 0)); }
     }
+    // Keep progress as a fraction until it crosses the script boundary.
+    class CSSUnitValue {
+      #unit;
+      constructor(value, unit) {
+        this.value = finite(value);
+        this.#unit = oneOf(['percent', 'px', 'number', 'ms', 's'], unit, 'unit');
+      }
+      get unit() { return this.#unit; }
+      toString() { return this.value + (this.#unit === 'percent' ? '%' : this.#unit === 'number' ? '' : this.#unit); }
+    }
+    const percent = (fraction) => new CSSUnitValue(Math.round(fraction * 1e8) / 1e6, 'percent');
+    const scrollLines = new WeakMap();
+    const driven = (a) => scrollLines.has(a?.timeline);
+    const sample = (timeline, id = 0) => {
+      const { node, text } = scrollLines.get(timeline);
+      if (node === null) return null;
+      const at = host.scrollTimeline(node, id, text);
+      // CSS keeps the last frame in the active interval at the scroll limit.
+      return at === 1 - 1e-8 ? 1 : at ?? null;
+    };
+    class ScrollTimeline extends AnimationTimeline {
+      constructor(options = undefined, key) {
+        super(heir, null);
+        const view = key === only;
+        const given = options?.axis;
+        const axis = oneOf(['block', 'inline', 'x', 'y'], given === undefined ? 'block' : given, 'axis');
+        const supplied = view ? options?.subject : options?.source;
+        const source = supplied === undefined ? (view ? null : document.scrollingElement) : supplied;
+        if (source !== null && !isElement(source)) wrong('expected an Element');
+        let text = 'scroll(' + (source === document.scrollingElement ? 'root' : 'self') + ' ' + axis + ')';
+        if (view) {
+          const inset = options?.inset ?? 'auto';
+          if (isArray(inset) && inset.length > 2) wrong('too many view insets');
+          const value = isArray(inset) ? inset.join(' ') : String(inset);
+          text = 'view(' + axis + ' ' + value + ')';
+          if (value.length > 1024 || (value !== 'auto' && !CSS.supports('animation-timeline', text))) wrong('invalid view inset');
+        }
+        scrollLines.set(this, { node: source, axis, text });
+      }
+      get source() { return scrollLines.get(this).node; }
+      get axis() { return scrollLines.get(this).axis; }
+      get duration() { return percent(1); }
+      get currentTime() {
+        const at = sample(this);
+        return at === null ? null : percent(at);
+      }
+    }
+    class ViewTimeline extends ScrollTimeline {
+      constructor(options = undefined) { super(options, only); }
+      get subject() { return scrollLines.get(this).node; }
+      get source() { return this.subject?.isConnected ? host.scrollTimeline(this.subject) ?? null : null; }
+    }
     const documentTimeline = new DocumentTimeline();
     const timelines = new WeakMap(each([[document, documentTimeline]]));
     const timelineOf = (doc) => {
@@ -431,7 +487,13 @@
       if (timeline === undefined) timelines.set(doc, timeline = new DocumentTimeline(undefined, only));
       return timeline;
     };
-    const nowOf = (a) => a.timeline?.currentTime ?? null;
+    const nowOf = (a) => {
+      if (!driven(a)) return a.timeline?.currentTime ?? null;
+      const at = sample(a.timeline);
+      return at === null ? null : at * endTimeOf(a);
+    };
+    const exposed = (a, time) => driven(a) && time !== null ? percent(time / (endTimeOf(a) || 1)) : time;
+    const resolved = (e) => driven(e.owner) && e.timing.duration === 'auto' ? { ...e.timing, duration: 1000 } : e.timing;
 
     // ----- animations -----
 
@@ -448,7 +510,7 @@
     };
     const register = (a) => {
       const { target, timing } = a.effect;
-      if (a.css === null && (a.pending !== null || (stateOf(a) === 'running' && endOf(timing) !== Infinity))) return void known.set(a.id, a.self);
+      if (!driven(a) && a.css === null && (a.pending !== null || (stateOf(a) === 'running' && endOf(timing) !== Infinity))) return void known.set(a.id, a.self);
       let all = ofElement.get(target);
       if (all === undefined) ofElement.set(target, all = new Set());
       // One that was removed stays only as long as script has it.
@@ -481,7 +543,7 @@
       return now === null || a.start === null ? null : exact((now - a.start) * a.rate);
     };
     const timeOf = (a) => currentOf(a);
-    const endTimeOf = (a) => (a.effect === null ? 0 : endOf(a.effect.timing));
+    const endTimeOf = (a) => (a.effect === null ? 0 : endOf(resolved(a.effect)));
     const effective = (a) => a.nextRate ?? a.rate;
     const stateOf = (a) => {
       const time = timeOf(a);
@@ -494,7 +556,7 @@
     const isRelevant = (a) => {
       const playing = stateOf(a);
       if (playing === 'idle' || a.effect === null) return false;
-      const { phase, progress } = momentOf(a.effect.timing, timeOf(a), effective(a));
+      const { phase, progress } = momentOf(resolved(a.effect), timeOf(a), effective(a));
       return progress !== null || (playing !== 'finished' && (phase === 'before' ? effective(a) > 0 || playing === 'paused'
         : phase === 'active' || (phase === 'after' && effective(a) < 0)));
     };
@@ -517,20 +579,22 @@
         return host.clock(effect.target, a.id, hostStart(a), heldAt(a), a.rate);
       }
       const hold = heldAt(a);
-      if (effect === null || effect.target === null || (a.replaced === 'removed' && !moves) || stateOf(a) === 'idle' || a.timeline === null
-        || (stateOf(a) === 'finished' && !isRelevant(a))) leaveHost(a);
+      if (effect === null || effect.target === null || scrollLines.get(a.timeline)?.node === null || (a.replaced === 'removed' && !moves) || stateOf(a) === 'idle' || a.timeline === null
+        || (!driven(a) && stateOf(a) === 'finished' && !isRelevant(a))) leaveHost(a);
       else if (a.id === 0) {
         a.id = moves ? host.start(effect.target, effect.pseudo ?? '', frameList(effect), timingList(effect),
           COMPOSITES.indexOf(effect.composite), hostStart(a), hold, a.rate) ?? 0 : ++lastId;
         if (moves && a.id !== 0 && a.replaced === 'persisted') host.persist(effect.target, a.id);
       } else if (moves) host.clock(effect.target, a.id, hostStart(a), hold, a.rate);
+      if (moves && a.id !== 0 && driven(a) && a.start !== null && a.rate !== 0) sample(a.timeline, a.id);
       if (a.id !== 0) register(a);
+      if (driven(a)) return;
       if ((moves && a.id !== 0) || stateOf(a) !== 'running' || a.pending !== null || a.rate === 0) return;
       // Without a host that knows when it is over.
       const left = a.rate > 0 ? (endTimeOf(a) - timeOf(a)) / a.rate : timeOf(a) / -a.rate;
       if (left !== Infinity) a.timer = setTimeout(() => askFrame(ended.add(a)), Math.min(left, 0x7fffffff));
     };
-    const hostStart = (a) => (a.start === null || a.timeline === null ? null : a.start + (originOf(a.timeline) ?? 0));
+    const hostStart = (a) => (driven(a) || a.start === null || a.timeline === null ? null : a.start + (originOf(a.timeline) ?? 0));
     // What the host knows about one of a style sheet.
     const refresh = (a) => {
       if (a.css === null || a.id === 0) return a;
@@ -636,7 +700,7 @@
     };
     const announce = (a, type, currentTime) => {
       const timelineTime = nowOf(a);
-      listPush(events, { a, type, currentTime, timelineTime, when: timelineTime ?? -Infinity });
+      listPush(events, { a, type, currentTime: exposed(a, currentTime), timelineTime: exposed(a, timelineTime), when: timelineTime ?? -Infinity });
       askFrame();
     };
 
@@ -652,7 +716,7 @@
     };
     const ready = (a) => {
       const now = nowOf(a);
-      if (now === null || a.pending === null) return;
+      if ((now === null && !driven(a)) || a.pending === null) return;
       if (a.pending === 'play') {
         if (a.hold !== null) {
           takeRate(a);
@@ -678,7 +742,7 @@
     const update = (a, didSeek, sync = false) => {
       const now = nowOf(a);
       const time = didSeek ? timeOf(a) : currentOf(a, a.start === null ? a.hold : null);
-      if (time !== null && a.start !== null && a.pending === null) {
+      if (!driven(a) && time !== null && a.start !== null && a.pending === null) {
         const end = endTimeOf(a);
         if (a.rate > 0 && time >= end) a.hold = didSeek ? time : a.previous === null ? end : Math.max(a.previous, end);
         else if (a.rate < 0 && time <= 0) a.hold = didSeek ? time : a.previous === null ? 0 : Math.min(a.previous, 0);
@@ -750,6 +814,15 @@
       a.previous = null;
     };
     const play = (a, rewind) => {
+      if (driven(a) && a.start === null && a.hold === null && effective(a) !== 0) {
+        takeRate(a);
+        a.start = a.rate < 0 ? endTimeOf(a) : 0;
+        a.ready = newPromise();
+        a.pending = 'play';
+        waiting.add(a);
+        askFrame();
+        return;
+      }
       const aborted = a.pending === 'pause';
       const time = timeOf(a);
       const end = endTimeOf(a);
@@ -838,7 +911,10 @@
         const a = own(this);
         if (a.timeline === v) return;
         const time = timeOf(a);
+        const changeDriver = driven(a) || scrollLines.has(v);
         a.timeline = v;
+        if (changeDriver && a.id !== 0 && a.effect !== null) host.timing(a.effect.target, a.id, timingList(a.effect));
+        if (driven(a) && a.start !== null) a.start = 0;
         if (v === null) {
           if (a.start !== null) a.hold = a.start = null;
           else if (time !== null) a.hold = time;
@@ -847,7 +923,7 @@
         update(a, false);
         push(a);
       }
-      get startTime() { return own(this).start; }
+      get startTime() { const a = own(this); return exposed(a, a.start); }
       set startTime(v) {
         const start = v === null || v === undefined ? null : finite(v);
         const a = own(this);
@@ -861,7 +937,7 @@
         update(a, true);
         push(a);
       }
-      get currentTime() { return timeOf(own(this)); }
+      get currentTime() { const a = own(this); return exposed(a, timeOf(a)); }
       set currentTime(v) {
         const a = own(this);
         if (v === null || v === undefined) return void (timeOf(a) !== null && wrong('the current time cannot be taken away'));
@@ -1024,7 +1100,7 @@
     class CSSTransition extends Animation {
       get transitionProperty() { return state(this).css; }
     }
-    for (const cls of each([AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, Animation, CSSAnimation, CSSTransition])) tag(cls);
+    for (const cls of each([AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, ScrollTimeline, ViewTimeline, CSSUnitValue, Animation, CSSAnimation, CSSTransition])) tag(cls);
 
     // An animation of a style sheet that script sees for the first time.
     const adoptOne = (id, node, pseudo, kind, name) => {
@@ -1100,11 +1176,11 @@
       timelineOf,
     };
     return {
-      AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, Animation, CSSAnimation, CSSTransition, AnimationPlaybackEvent,
+      AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, ScrollTimeline, ViewTimeline, CSSUnitValue, Animation, CSSAnimation, CSSTransition, AnimationPlaybackEvent,
     };
   };
   const { contains } = Node.prototype;
-  section('AnimationEffect KeyframeEffect AnimationTimeline DocumentTimeline Animation CSSAnimation CSSTransition AnimationPlaybackEvent', animationParts);
+  section('AnimationEffect KeyframeEffect AnimationTimeline DocumentTimeline ScrollTimeline ViewTimeline CSSUnitValue Animation CSSAnimation CSSTransition AnimationPlaybackEvent', animationParts);
   const animations = () => {
     the('Animation');
     return internals.animations;

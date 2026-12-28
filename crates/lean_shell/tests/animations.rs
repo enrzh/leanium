@@ -845,3 +845,35 @@ fn view_transition_duplicate_after_async_update_releases_old_capture() {
         assert_eq!(p.s.paint(|_, _, i| i.memory_usage().raw_bytes), Some(0));
     });
 }
+
+#[test]
+fn script_timelines_follow_the_same_boxes_as_css() {
+    let html = "<style>@keyframes grow{from{width:0}to{width:100px}}
+        #s{width:100px;height:100px;overflow:auto;scroll-timeline:--s}
+        #subject{height:100px;margin:100px 0 0} #tail{height:100px}
+        body{timeline-scope:--s} #a{animation:grow linear both;animation-timeline:--s}
+        #a,#b,#c{height:5px}</style>
+        <div id=s><div id=subject></div><div id=tail></div></div>
+        <div id=a></div><div id=b></div><div id=c></div><script>1</script>";
+    with(html, |p| {
+        p.eval("const line = new ScrollTimeline({source:s}), view = new ViewTimeline({subject});
+            const widths = {width:['0px','100px']};
+            const anim = b.animate(widths, {timeline:line,fill:'both'});
+            const other = new Animation(new KeyframeEffect(c,widths,{duration:500,fill:'both'}),view);
+            other.play()");
+        for at in [0, 100, 200, 0] {
+            p.eval(&format!("s.scrollTop = {at}"));
+            p.run(60);
+            let n = at / 2;
+            assert_eq!(p.eval("[line.currentTime,view.currentTime,anim.currentTime,a.offsetWidth,b.offsetWidth,c.offsetWidth].join()"),
+                format!("{n}%,{n}%,{n}%,{n},{n},{n}"));
+            p.rests();
+        }
+        assert_eq!(
+            p.eval(
+                "view.source === s && view.subject === subject && view instanceof ScrollTimeline"
+            ),
+            "true"
+        );
+    });
+}

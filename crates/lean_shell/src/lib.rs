@@ -133,7 +133,7 @@ pub use relief::{relieve, relieve_with, Relief, Reliever};
 pub use render::{default_renderer, placeholder_renderer, RenderOutput, Renderer};
 pub use script_host::LayoutCost;
 pub use media::use_sound;
-pub use service::{service_workers_apart, work_as_service_worker, Reports, ServiceStarter, Workshop};
+pub use service::{service_windows, ServiceWindows, WindowAction, service_workers_apart, work_as_service_worker, Reports, ServiceStarter, Workshop};
 pub use scripts::{left_behind, Left, ScriptReport, SettleReport, SettleRequest};
 pub use shadow::ScopeCounts;
 pub use stats::{stats_json, ProcessMemory, StatsInput};

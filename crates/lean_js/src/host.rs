@@ -1122,6 +1122,24 @@ pub trait JsHost {
         false
     }
 
+    /// Sample an anonymous timeline, or attach it to the given animation.
+    fn scroll_timeline(
+        &mut self,
+        view: &DomView,
+        node: NodeId,
+        text: &str,
+        id: AnimationNumber,
+    ) -> Option<f64> {
+        let _ = (view, node, text, id);
+        None
+    }
+
+    /// Nearest scrolling ancestor of a view timeline subject.
+    fn view_source(&mut self, view: &DomView, node: NodeId) -> Option<NodeId> {
+        let _ = (view, node);
+        None
+    }
+
     /// Script starts an animation. It comes above all others of the element and
     /// has an effect at once: styles that script asks for afterwards are those
     /// at the time of [`DomView::timeline`]. Its clock counts, not when this is

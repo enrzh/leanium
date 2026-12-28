@@ -37,6 +37,20 @@ impl Animation {
 }
 
 impl StyleMap {
+    /// Drive a script animation from an explicit scroll source or view subject.
+    pub fn follow_timeline(&mut self, id: super::AnimationId, node: NodeId, line: Line) {
+        let Some(all) = &mut self.animations else {
+            return;
+        };
+        let Ok(a) = all.get_mut(id) else { return };
+        a.line = Some(std::rc::Rc::new(line));
+        a.line_node = Some(node);
+        a.driven = true;
+        a.start = None;
+        a.waits = false;
+        (all.driven, all.relined) = (true, true);
+    }
+
     /// Whether there are animations that go along with scrolling.
     pub fn has_driven(&self) -> bool {
         self.animations.as_ref().is_some_and(|a| a.driven)
@@ -61,7 +75,7 @@ impl StyleMap {
             for a in all.all.iter_mut().flatten().filter(|a| a.is_driven()) {
                 any = true;
                 let to = match (a.key.id(), &a.line) {
-                    (Some(node), Some(line)) => at(self, node, line),
+                    (Some(node), Some(line)) => at(self, a.line_node.unwrap_or(node), line),
                     _ => None,
                 };
                 moved |= a.follow(to);

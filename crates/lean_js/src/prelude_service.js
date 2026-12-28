@@ -7,7 +7,7 @@
 
   const serviceNames = 'ServiceWorkerContainer ServiceWorkerRegistration ServiceWorker';
   const innerServiceNames = 'ServiceWorkerRegistration ServiceWorker ExtendableEvent ExtendableMessageEvent FetchEvent '
-    + 'InstallEvent Client WindowClient Clients';
+    + 'InstallEvent NotificationEvent Client WindowClient Clients';
   const makeServices = () => {
     const tell = (what, id = 0, texts = [], body = null) => rare(6).service(what, id, texts, body);
     // Questions to the host that have no answer yet.
@@ -109,6 +109,10 @@
       get active() { return this.#workers[2]; }
       get scope() { return this.#scope; }
       get updateViaCache() { return this.#via; }
+      async showNotification(title, options = undefined) {
+        need(arguments, 1);
+        await ask('show', this.#id, String(title), String(options?.body ?? ''), JSON.stringify(options?.data ?? null) ?? 'null');
+      }
       async update() { return take(await ask('update', this.#id), true); }
       async unregister() { return (await ask('unregister', this.#id))[0] === '1'; }
     }
@@ -367,17 +371,32 @@
       }
     }
     tag(Client);
+    class NotificationEvent extends ExtendableEvent {
+      #notification;
+      constructor(type, init) {
+        super(type, init);
+        this.#notification = init.notification;
+      }
+      get notification() { return this.#notification; }
+      get action() { return ''; }
+    }
+    tag(NotificationEvent);
     class WindowClient extends Client {
+      #id;
       #visible;
       constructor(key, fields) {
         guard(key);
         super(heir, fields);
+        this.#id = fields[0];
         this.#visible = fields[3] === '1';
       }
       get visibilityState() { return this.#visible ? 'visible' : 'hidden'; }
       get focused() { return this.#visible; }
-      async focus() { return this; }
-      async navigate() { throw new TypeError('navigate() is not supported'); }
+      async focus() { return clientOf(await ask('focus', this.#id)); }
+      async navigate(url) {
+        need(arguments, 1);
+        return clientOf(await ask('navigate', this.#id, String(url)));
+      }
     }
     tag(WindowClient);
     const clientOf = (fields) => (fields.length === 4 ? new WindowClient(only, fields) : null);
@@ -392,7 +411,10 @@
         for (let i = 0; i + 4 <= texts.length; i += 4) listPush(all, clientOf(listSlice(texts, i, i + 4)));
         return all;
       }
-      async openWindow() { throw new DOMException('no window may be opened', 'InvalidAccessError'); }
+      async openWindow(url) {
+        need(arguments, 1);
+        return clientOf(await ask('open', '', String(url)));
+      }
       async claim() { await ask('claim'); }
     }
     tag(Clients);
@@ -409,7 +431,7 @@
     const settled = (id) => (why) => tell('settled', id, why === null ? ['1'] : ['', why]);
     return {
       ServiceWorker, ServiceWorkerRegistration, ExtendableEvent, ExtendableMessageEvent, FetchEvent, InstallEvent,
-      Client, WindowClient, Clients,
+      NotificationEvent, Client, WindowClient, Clients,
       scope: {
         get registration() { return registration; },
         get serviceWorker() { return known.get(own) ?? null; },
@@ -426,6 +448,10 @@
           case 'ran': return void tell('ran', id, [heard.fetch === undefined ? '' : '1']);
           case 'install': return void run(new InstallEvent('install'), settled(id));
           case 'activate': return void run(new ExtendableEvent('activate'), settled(id));
+          case 'notificationclick': {
+            const notification = { title: texts[0], body: texts[1], data: JSON.parse(texts[2]), close() {} };
+            return void run(new NotificationEvent(what, { notification }), settled(id));
+          }
           case 'fetch': return onFetch(id, texts, body);
           case 'sweep':
             the('caches');
@@ -443,7 +469,7 @@
   };
   let serviceParts;
   const service = () => serviceParts ??= makeServices();
-  lazy(`${serviceNames} ExtendableEvent ExtendableMessageEvent FetchEvent InstallEvent Client WindowClient Clients`, (name) => service()[name]);
+  lazy(`${serviceNames} ExtendableEvent ExtendableMessageEvent FetchEvent InstallEvent NotificationEvent Client WindowClient Clients`, (name) => service()[name]);
   const addServices = (proto) => define(proto, { get serviceWorker() { checkNavigator(this); return service().container; } });
   // Leaves a document only the names that mean something there.
   const settleServices = () => {
@@ -459,6 +485,6 @@
     const parts = service();
     setPrototypeOf(window, make('ServiceWorkerGlobalScope', setPrototypeOf(parts.scope, scope)));
     expose('clients', parts.clients);
-    defineHandlers([window], ['install', 'activate', 'fetch']);
+    defineHandlers([window], ['install', 'activate', 'fetch', 'notificationclick']);
     parts.born(about.split('\n'));
   };

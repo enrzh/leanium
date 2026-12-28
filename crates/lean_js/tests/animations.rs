@@ -432,3 +432,15 @@ fn an_animation_without_speed_stands_where_it_is() {
     let clock = host.0.borrow().all[&1].0.clock;
     assert_eq!((clock.hold, clock.rate), (Some(30.0), 0.0));
 }
+
+#[test]
+fn scroll_timeline_constructors() {
+    let (mut js, _) = stage();
+    check(&mut js, &[
+        ("line = new ScrollTimeline(); line.source === document.scrollingElement && line instanceof AnimationTimeline", "true"),
+        ("[line.axis, line.duration.unit, line.duration.value, line.currentTime === null].join()", "block,percent,100,true"),
+        ("new ScrollTimeline({source:null}).currentTime === null", "true"),
+        ("try { new ScrollTimeline({axis:'horizontal'}) } catch(e) { e.name }", "TypeError"),
+        ("try { new ViewTimeline({subject:42}) } catch(e) { e.name }", "TypeError"),
+    ]);
+}

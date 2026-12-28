@@ -365,6 +365,7 @@ impl JsRuntime {
 pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add_native(s, natives, "animates", animates);
     add_native(s, natives, "time", time);
+    add_native(s, natives, "scrollTimeline", scroll_timeline);
     add_native(s, natives, "nextFrame", next_frame);
     add_native(s, natives, "start", start);
     add_native(s, natives, "clock", set_clock);
@@ -428,6 +429,32 @@ fn next_frame(scope: Scope, args: Args, _rv: Ret) {
             from: None,
         };
         ffi::shared(scope).queues.borrow_mut().first_in_frame(call);
+    }
+}
+
+fn scroll_timeline(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let id = id_arg(scope, &args);
+    let shared = ffi::shared(scope);
+    if args.length() == 1 {
+        let source = shared
+            .host
+            .borrow_mut()
+            .view_source(&shared.state.borrow_mut().view(), node);
+        if let Some(element) = source.and_then(|n| wrap(scope, &mut shared.state.borrow_mut(), n)) {
+            rv.set(element.into());
+        }
+        return;
+    }
+    let Some(text) = to_text(scope, args.get(2)) else {
+        return;
+    };
+    let state = &mut *shared.state.borrow_mut();
+    let mut host = shared.host.borrow_mut();
+    if let Some(progress) = host.scroll_timeline(&state.view(), node, &text, id) {
+        rv.set_double(progress);
     }
 }
 

@@ -222,6 +222,18 @@ impl Scripted {
         self.last
     }
 
+    pub fn follow(
+        &self,
+        styles: &mut StyleMap,
+        n: AnimationNumber,
+        node: NodeId,
+        line: lean_style::Line,
+    ) {
+        if let Some(id) = self.ids.get(&n) {
+            styles.follow_timeline(*id, node, line);
+        }
+    }
+
     /// Script starts one.
     pub fn animate(&mut self, styles: &mut StyleMap, cx: &StyleContext, r: js::AnimationRequest) -> Option<AnimationNumber> {
         let part = part_of(&r.pseudo)?;

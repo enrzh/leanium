@@ -363,3 +363,100 @@ fn a_far_frame_in_an_unsafe_page_has_no_workers() {
     assert!(has(Some("https://b.test"), true) && has(None, true));
     assert!(!has(Some("https://b.test"), false) && !has(None, false) && !has(Some("http://b.test"), true));
 }
+
+#[test]
+fn notification_click_controls_only_its_own_clients() {
+    struct Browser {
+        net: Weak<Client>,
+        client: String,
+        actions: Mutex<Vec<WindowAction>>,
+    }
+    impl ServiceWindows for Browser {
+        fn show(
+            &self,
+            origin: &str,
+            title: &str,
+            _: &str,
+            click: Box<dyn FnOnce() + Send>,
+        ) -> bool {
+            assert_eq!((origin, title), ("https://a.test", "Inbox"));
+            click();
+            true
+        }
+
+        fn request(&self, action: WindowAction, complete: Box<dyn FnOnce(Option<String>) + Send>) {
+            let opens = matches!(&action, WindowAction::Open(_));
+            lock(&self.actions).push(action);
+            if opens {
+                let opened = PageSecurity::new(&url("https://a.test/new"), &[], None);
+                welcome(&self.net.upgrade().unwrap(), &opened, false);
+                complete(opened.service_client_id());
+            } else {
+                complete(Some(self.client.clone()));
+            }
+        }
+    }
+
+    let c = client(Profile::ephemeral());
+    let page = PageSecurity::new(&url("https://a.test/"), &[], None);
+    let script = r#"
+        async function denied(p, name) {
+            try { await p } catch (e) { if (e.name === name) return; throw e }
+            throw Error('unexpected success');
+        }
+        onactivate = e => e.waitUntil((async () => {
+            await clients.claim();
+            const [client] = await clients.matchAll();
+            await denied(client.focus(), 'InvalidAccessError');
+            await denied(client.navigate('https://b.test/'), 'TypeError');
+            await registration.showNotification('Inbox', {data: {path: 'mail#42'}});
+        })());
+        onnotificationclick = e => e.waitUntil((async () => {
+            const [client] = await clients.matchAll();
+            if (client) {
+                const focused = await client.focus();
+                await focused.navigate(e.notification.data.path);
+            } else {
+                const opened = await clients.openWindow('/new');
+                if (opened.url !== 'https://a.test/new') throw Error('wrong client');
+            }
+            await denied(clients.openWindow('/twice'), 'InvalidAccessError');
+            client?.postMessage('done');
+        })());
+    "#;
+    let (_, _, worker) = run(&c, &page, script);
+    let id = page.service_client_id().unwrap();
+    let browser = Arc::new(Browser {
+        net: Arc::downgrade(&c),
+        client: id.clone(),
+        actions: Mutex::default(),
+    });
+    service_windows(&c, browser.clone());
+    let activate = worker
+        .begin(ServiceNote::new("activate", 0, Vec::new()), true)
+        .unwrap();
+    worker.settle(activate).unwrap();
+    let guest = page.guest().unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while !guest.news().iter().any(|n| n.what == "message") {
+        assert!(std::time::Instant::now() < until, "click did not complete");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(guest);
+    drop(page);
+    let click = ServiceNote::new(
+        "notificationclick",
+        0,
+        vec!["Inbox".into(), "".into(), "null".into()],
+    );
+    worker.settle(worker.begin(click, true).unwrap()).unwrap();
+    assert_eq!(
+        *lock(&browser.actions),
+        [
+            WindowAction::Focus(id.clone()),
+            WindowAction::Navigate(id, "https://a.test/mail#42".into()),
+            WindowAction::Open("https://a.test/new".into()),
+        ]
+    );
+    worker.end();
+}

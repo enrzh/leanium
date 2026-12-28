@@ -531,6 +531,7 @@ struct Animation {
     /// What it goes along with, if not with the clock. Then it has no `start`, and
     /// `hold` is where that is.
     line: Option<Rc<Line>>,
+    line_node: Option<NodeId>,
     /// Not if a script has taken it from there.
     driven: bool,
     /// For keyframes that do not say.
@@ -2294,6 +2295,7 @@ impl Styler {
                 hold: None,
                 waits: self.between_frames,
                 line: None,
+                line_node: None,
                 driven: false,
                 easing: Easing::Linear,
                 composite: Composite::Replace,
@@ -2492,6 +2494,7 @@ impl Styler {
                 hold: (paused && !driven).then_some(0.0),
                 waits,
                 line,
+                line_node: None,
                 driven,
                 easing,
                 composite,
@@ -3517,6 +3520,7 @@ impl StyleMap {
             hold: None,
             waits: false,
             line: None,
+            line_node: None,
             driven: false,
             easing: Easing::Linear,
             composite,
