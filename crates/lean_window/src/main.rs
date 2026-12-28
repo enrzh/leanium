@@ -422,6 +422,10 @@ const STEP: f64 = 24.0;
 /// A new version that has shown something and goes on for this long is a good one.
 const PROBATION: Duration = Duration::from_secs(10);
 
+fn presented(drawn: &mut Option<Instant>) {
+    drawn.get_or_insert_with(Instant::now);
+}
+
 fn probation_over(drawn: Option<Instant>, now: Instant) -> bool {
     drawn.is_some_and(|first| now.saturating_duration_since(first) >= PROBATION)
 }
@@ -943,17 +947,19 @@ impl App {
         );
         #[cfg(feature = "gpu")]
         if let Some(gpu) = &mut o.gpu {
-            o.browser.draw_gpu(gpu, started)?;
+            if o.browser.draw_gpu(gpu, started)? {
+                presented(&mut self.drawn);
+            }
         }
         if let Some(surface) = &mut o.surface {
             if surface.draw(&mut o.browser, &o.window, (w, h), started)? {
+                presented(&mut self.drawn);
                 o.calm_at = Some(started + CALM);
             }
         }
         o.browser.frame_done(started, Instant::now(), o.period);
         // Keep the beat of the display unless this frame was late.
         o.frame_due = (o.frame_due + o.period).max(started + o.period / 2);
-        self.drawn.get_or_insert(started);
         Ok(())
     }
 
@@ -1669,6 +1675,18 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_slow_first_draw_does_not_count_towards_probation() {
+        let started = super::Instant::now() - super::PROBATION;
+        let mut drawn = None;
+        super::presented(&mut drawn);
+        let first = drawn.unwrap();
+        assert!(first.duration_since(started) >= super::PROBATION);
+        assert!(!super::probation_over(drawn, first));
+        super::presented(&mut drawn);
+        assert_eq!(drawn, Some(first));
+    }
+
     #[test]
     fn first_frame_does_not_confirm_an_update() {
         let first = super::Instant::now();

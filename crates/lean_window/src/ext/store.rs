@@ -49,10 +49,15 @@ struct Inner {
     added: BTreeMap<(String, bool), Arc<Vec<ContentScript>>>,
 }
 
+type Write = Box<dyn FnOnce() + Send>;
+
 /// See the module.
 #[derive(Default)]
 pub struct Extensions {
     inner: Mutex<Inner>,
+    writer: std::sync::OnceLock<Option<mpsc::SyncSender<Write>>>,
+    // Also serialize direct callers of add and change with the worker.
+    editing: Mutex<()>,
     /// Changes with the list.
     version: AtomicU64,
     /// How many are on.
@@ -121,7 +126,7 @@ impl Extensions {
             }
         }
         let out = Extensions { languages: languages.to_vec(), inner: Mutex::new(inner), ..Extensions::default() };
-        out.changed();
+        out.changed(&out.lock());
         out
     }
 
@@ -129,8 +134,8 @@ impl Extensions {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn changed(&self) {
-        let on = self.lock().all.iter().filter(|e| e.on).count();
+    fn changed(&self, inner: &Inner) {
+        let on = inner.all.iter().filter(|e| e.on).count();
         self.on.store(on as u64, Ordering::Release);
         self.version.fetch_add(1, Ordering::AcqRel);
     }
@@ -294,6 +299,40 @@ impl Extensions {
 
     // ----- changes -----
 
+    /// One bounded queue per profile, shared by ordinary and private windows.
+    pub(crate) fn enqueue(&self, write: impl FnOnce() + Send + 'static) -> bool {
+        let writer = self.writer.get_or_init(|| {
+            let (send, receive) = mpsc::sync_channel::<Write>(32);
+            let work = move || {
+                for write in receive {
+                    write();
+                }
+            };
+            std::thread::Builder::new().name("extension list".into()).spawn(lean_sys::same_job(work)).ok()?;
+            Some(send)
+        });
+        writer.as_ref().is_some_and(|w| w.try_send(Box::new(write)).is_ok())
+    }
+
+    // Only the list goes to disk. Pages and registered scripts can change during I/O.
+    fn snapshot(&self) -> Inner {
+        let inner = self.lock();
+        Inner { all: inner.all.clone(), broken: inner.broken.clone(), unreadable: inner.unreadable, ..Inner::default() }
+    }
+
+    fn publish(&self, mut next: Inner, profile: &Profile, removed: Option<&str>) -> Result<(), String> {
+        Self::save(&mut next, profile)?;
+        let mut inner = self.lock();
+        std::mem::swap(&mut inner.all, &mut next.all);
+        std::mem::swap(&mut inner.broken, &mut next.broken);
+        inner.unreadable = next.unreadable;
+        if let Some(id) = removed {
+            inner.added.retain(|(x, _), _| x != id);
+        }
+        self.changed(&inner);
+        Ok(())
+    }
+
     fn save(inner: &mut Inner, profile: &Profile) -> Result<(), String> {
         match profile.mode() {
             ProfileMode::Ephemeral => return Ok(()),
@@ -361,7 +400,8 @@ impl Extensions {
             // Only unpack can establish a publisher ID. A manifest key is public.
             let id = id.or_else(random_id).filter(|id| is_id(id)).ok_or_else(no_id)?;
             let mut e = Extension::read(id, &dir, &self.languages)?;
-            let mut inner = self.lock();
+            let _editing = self.editing.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut inner = self.snapshot();
             if inner.all.len() + inner.broken.len() >= MOST {
                 return Err("There are too many extensions".into());
             }
@@ -372,21 +412,19 @@ impl Extensions {
             e.copied = copied;
             let name = e.manifest.name.clone();
             inner.all.push(Arc::new(e));
-            Self::save(&mut inner, profile).inspect_err(|_| { inner.all.pop(); })?;
+            self.publish(inner, profile, None)?;
             Ok(name)
         };
         let name = install().inspect_err(|_| if copied { remove_copy(profile, &dir) }).map_err(|why| format!("Not added: {why}"))?;
-        self.changed();
         Ok(format!("{name} is there, and off. Allow it below to turn it on"))
     }
 
     /// Takes a form of `about:settings`: what to do, for which one, and more words. `None` if there
     /// is no such one, else what to say.
     pub fn change(&self, profile: &Profile, what: &str, id: &str, more: &str) -> Option<String> {
-        let mut inner = self.lock();
-        let before = inner.all.clone();
+        let _editing = self.editing.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut inner = self.snapshot();
         if what == "remove" {
-            let broken_before = inner.broken.clone();
             let gone = inner.all.iter().position(|e| e.id == id).map(|at| inner.all.remove(at));
             let is_it = |b: &(Json, String)| b.0.get("id").and_then(Json::text) == Some(id);
             let broken = inner.broken.iter().any(is_it);
@@ -394,14 +432,9 @@ impl Extensions {
             if gone.is_none() && !broken {
                 return None;
             }
-            if let Err(why) = Self::save(&mut inner, profile) {
-                inner.all = before;
-                inner.broken = broken_before;
+            if let Err(why) = self.publish(inner, profile, Some(id)) {
                 return Some(format!("Not removed: {why}"));
             }
-            inner.added.retain(|(x, _), _| x != id);
-            drop(inner);
-            self.changed();
             if let Some(e) = gone.filter(|e| e.copied) {
                 remove_copy(profile, &e.dir);
             }
@@ -442,29 +475,33 @@ impl Extensions {
             }
             _ => return None,
         };
-        if let Err(why) = Self::save(&mut inner, profile) {
-            inner.all = before;
+        if let Err(why) = self.publish(inner, profile, None) {
             return Some(format!("Not changed: {why}"));
         }
-        drop(inner);
-        self.changed();
         Some(says)
     }
 
-    /// An extension has these rights from now on, besides those of its manifest.
-    pub fn set_granted(&self, profile: &Profile, id: &str, all: &[String]) -> bool {
-        let mut inner = self.lock();
-        let before = inner.all.clone();
-        let Some(e) = inner.all.iter_mut().find(|e| e.id == id) else { return false };
-        Arc::make_mut(e).set_granted(all);
-        if let Err(why) = Self::save(&mut inner, profile) {
-            inner.all = before;
-            eprintln!("leanium: could not save rights: {why}");
-            return false;
+    /// Apply a delta to the latest saved rights so queued edits cannot undo one another.
+    pub(crate) fn edit_rights(&self, profile: &Profile, id: &str, rights: &[String], grant: bool) -> Result<(), String> {
+        let _editing = self.editing.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut inner = self.snapshot();
+        let e = inner.all.iter_mut().find(|e| e.on && e.id == id).ok_or("the extension is off")?;
+        let e = Arc::make_mut(e);
+        let mut all = e.granted.clone();
+        if grant {
+            for right in rights {
+                if !all.contains(right) {
+                    all.push(right.clone());
+                }
+            }
+        } else {
+            all.retain(|r| !rights.contains(r));
         }
-        drop(inner);
-        self.changed();
-        true
+        e.set_granted(&all);
+        if e.granted != all {
+            return Err("the requested permissions cannot be granted".into());
+        }
+        self.publish(inner, profile, None)
     }
 
     /// What an extension has stored: nothing that can be read if there is something else.
@@ -641,4 +678,57 @@ fn removal_needs_a_writable_list_and_clears_both_script_sets() {
     assert_eq!(profile.read_own(LIST, MAX_LIST).unwrap(), b"[]");
     drop(profile);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_failed_revocation_keeps_the_published_permissions() {
+    let dir = std::env::temp_dir().join(format!("leanium-rights-{}", random_id().unwrap()));
+    let profile = Profile::open(&dir).unwrap();
+    let manifest = r#"{"manifest_version":3,"name":"Test","version":"1","optional_host_permissions":["https://a.test/*"]}"#;
+    std::fs::write(dir.join("manifest.json"), manifest).unwrap();
+    let list = Extensions::default();
+    list.add(&profile, &dir).unwrap();
+    let id = list.lock().all[0].id.clone();
+    list.change(&profile, "allow", &id, "").unwrap();
+    let rights = ["https://a.test/*".to_owned()];
+    list.edit_rights(&profile, &id, &rights, true).unwrap();
+    let origin = format!("https://{id}{ZONE}");
+    let reader = Profile::open(&dir).unwrap();
+    let version = list.version();
+    assert!(list.edit_rights(&reader, &id, &rights, false).is_err());
+    assert_eq!(list.version(), version);
+    assert!(list.reaches(&origin, "https://a.test/", false));
+    list.edit_rights(&profile, &id, &rights, false).unwrap();
+    assert!(!list.reaches(&origin, "https://a.test/", false));
+    assert!(!Extensions::load(&profile, &[]).reaches(&origin, "https://a.test/", false));
+    drop((reader, profile));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_list_worker_serializes_changes_without_locking_out_readers() {
+    let list = Arc::new(Extensions::default());
+    let (started, ready) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    let first = list.clone();
+    let timeout = Duration::from_secs(5);
+    assert!(list.enqueue(move || {
+        let _editing = first.editing.lock().unwrap();
+        let next = first.snapshot();
+        started.send(std::thread::current().id()).unwrap();
+        wait.recv_timeout(timeout).unwrap();
+        first.publish(next, &Profile::ephemeral(), None).unwrap();
+    }));
+    let worker = ready.recv_timeout(timeout).unwrap();
+    assert_ne!(worker, std::thread::current().id());
+    let second = list.clone();
+    assert!(list.enqueue(move || done.send((std::thread::current().id(), second.version())).unwrap()));
+    assert!(list.inner.try_lock().is_ok());
+    assert_eq!(list.version(), 0);
+    list.lock().pages.insert(1, "https://a.test/".into());
+    assert!(finished.try_recv().is_err());
+    resume.send(()).unwrap();
+    assert_eq!(finished.recv_timeout(timeout).unwrap(), (worker, 1));
+    assert_eq!(list.address_of(1).as_deref(), Some("https://a.test/"));
 }

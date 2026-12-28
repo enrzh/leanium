@@ -999,6 +999,7 @@
       + apply(functionText, makeApi, []) + ';\nreturn ' + source + ';\n})()';
     const start = native.world(parts);
     all.open[id] = start(all.page, line);
+    say(JSON.stringify({ do: 'world', x: id }));
   };
   if (internals.worlds === undefined) {
     const open = Object.create(null);

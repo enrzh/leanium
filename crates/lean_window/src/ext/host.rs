@@ -78,8 +78,8 @@ pub enum Order {
     /// The user is asked on this page whether an extension may have these rights, too. The number
     /// is for [`Host::answered`].
     Ask { page: PageId, extension: String, wants: Vec<String>, ask: u64 },
-    /// An extension has given rights back. It keeps these besides those of its manifest.
-    Give(String, Vec<String>),
+    /// Save the removal of these optional rights before replying to the caller.
+    Give(String, Vec<String>, u64),
 }
 
 /// A tab as extensions see it.
@@ -246,7 +246,7 @@ type Called = Result<Came, String>;
 pub struct Host {
     extensions: Vec<Arc<Extension>>,
     states: BTreeMap<String, State>,
-    /// What the pages listen to, by extension.
+    /// Worlds by document and extension, including those with no listeners yet.
     heeds: BTreeMap<(PageId, String), BTreeSet<String>>,
     tabs: Vec<Tab>,
     /// Their pages that are in none.
@@ -640,6 +640,10 @@ impl Host {
         let name = m.get("name").and_then(Json::text).unwrap_or_default();
         let n = m.get("n").and_then(Json::number);
         match m.get("do").and_then(Json::text).unwrap_or_default() {
+            "world" if !own => {
+                // Even a world without listeners is ready for injection.
+                self.heeds.entry((page, e.id.clone())).or_default();
+            }
             "ready" if is_back => {
                 let Some(s) = self.states.get_mut(&e.id) else { return };
                 s.back = Back::Awake(page, now);
@@ -728,7 +732,13 @@ impl Host {
         let words = object(vec![("do", text("close")), ("x", text(&port.extension)), ("port", text(id))]).write();
         let others = if port.from == page { port.to } else { vec![port.from] };
         for other in others {
-            self.send(other, words.clone());
+            if other == 0 || self.is_back(other) {
+                if let Some(e) = self.extensions.iter().find(|e| e.id == port.extension).cloned() {
+                    self.tell_back(&e, words.clone(), Instant::now());
+                }
+            } else {
+                self.send(other, words.clone());
+            }
         }
     }
 
@@ -979,7 +989,7 @@ impl Host {
             _ if name.starts_with("notifications.") && e.has("notifications") => self.notices(e, name, &arg(0), &arg(1), now),
             _ if name.starts_with("declarativeNetRequest.") && e.has("declarativeNetRequest") => self.net_rules(e, name, &arg(0), now),
             _ if name.starts_with("idle.") && e.has("idle") => self.idle(e, name, &arg(0)),
-            _ if name.starts_with("permissions.") => self.rights(e, from, tab, name, &arg(0), now),
+            _ if name.starts_with("permissions.") => self.rights(e, from, tab, name, &arg(0)),
             _ if name.starts_with("scripting.") && e.has("scripting") => self.scripting(e, from, name, &arg(0), now),
             _ if name.starts_with("webNavigation.") && e.has("webNavigation") => self.ways(e, name, &arg(0)).map(Came::Now),
             _ if name.starts_with("alarms.") && e.has("alarms") => self.alarm(e, name, &arg(0), &arg(1), now, ms).map(Came::Now),

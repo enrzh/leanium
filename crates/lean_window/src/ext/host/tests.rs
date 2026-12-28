@@ -414,8 +414,25 @@ fn more_rights_are_only_what_the_user_gives() {
     assert!(s.h.extensions[0].may_see("https://a.b.test/") && !s.h.extensions[0].may_see("https://c.b.test/"));
     // It gives back what it was given, and nothing else.
     assert!(ask(&mut s, "remove", r#"{"permissions":["storage"]}"#).1.contains("required"));
-    let said = ask(&mut s, "remove", r#"{"permissions":["tabs"]}"#).1;
-    assert!(said.contains("onRemoved") && said.contains("Give(") && !s.h.extensions[0].has("tabs"), "{said}");
+    for saved in [false, true] {
+        let said = ask(&mut s, "remove", r#"{"permissions":["tabs"]}"#).1;
+        assert!(said.contains("Give(") && !said.contains("Send(") && s.h.extensions[0].has("tabs"), "{said}");
+        let n = s.h.last;
+        if saved {
+            let mut changed = (*s.h.extensions[0]).clone();
+            changed.set_granted(&["https://a.b.test/*".into()]);
+            s.h.set_extensions(vec![Arc::new(changed)], s.now, |_| None);
+            s.h.removed_rights(n, Ok(()));
+            let sent = s.sent();
+            assert!(sent.iter().any(|(p, t)| *p == 99 && t.contains("onRemoved")));
+            assert!(sent.last().is_some_and(|(p, t)| *p == 70 && t.contains(r#""value":true"#)));
+            assert!(!s.h.extensions[0].has("tabs"));
+        } else {
+            s.h.removed_rights(n, Err("read-only".into()));
+            assert!(matches!(&s.sent()[..], [(70, error)] if error.contains("read-only")));
+            assert!(s.h.extensions[0].has("tabs"));
+        }
+    }
 }
 
 #[test]
@@ -803,10 +820,11 @@ fn first_post_waits_for_a_sleeping_background() {
     s.sent();
     s.page(r#"{"do":"connect","port":"1:1"}"#);
     s.page(r#"{"do":"post","port":"1:1","value":7}"#);
+    s.page(r#"{"do":"close","port":"1:1"}"#);
     assert!(matches!(&s.h.take_orders(|_| true)[..], [Order::Start(..)]));
     s.h.begun(X, 100, s.now);
     s.say(100, &format!("https://{X}.extension.invalid/_background"), r#"{"do":"ready"}"#);
-    assert!(matches!(&s.sent()[..], [(100, a), (100, b)] if a.contains("connect") && b.contains("post") && b.contains("\"value\":7")));
+    assert!(matches!(&s.sent()[..], [(100, a), (100, b), (100, c)] if c.contains("close") && a.contains("connect") && b.contains("post") && b.contains("\"value\":7")));
 }
 
 #[test]
@@ -839,4 +857,57 @@ fn own_panes_can_reach_the_window_gesture_check() {
         s.say(70, &url, r#"{"do":"call","n":1,"name":"permissions.request","args":[{"permissions":["tabs"]}]}"#);
         assert!(matches!(&s.h.take_orders(|_| true)[..], [Order::Ask { page: 70, .. }]));
     }
+}
+
+#[test]
+fn empty_translations_still_charge_each_css_read() {
+    let e = extension("empty-css", r#","default_locale":"en","content_scripts":[{"matches":["https://a.test/*"],"css":["a.css","a.css"]}]"#);
+    let locale = e.dir.join("_locales/en");
+    std::fs::create_dir_all(&locale).unwrap();
+    std::fs::write(locale.join("messages.json"), r#"{"Empty":{"message":""}}"#).unwrap();
+    let e = Extension::read(X.into(), &e.dir, &[]).unwrap();
+    std::fs::write(e.dir.join("a.css"), "__MSG_eMPTY__".repeat(200)).unwrap();
+    assert!(e.answer("/a.css").unwrap().1.is_empty());
+    let page = |room| e.for_page("https://a.test/", false, super::super::manifest::Place::Page, &[], room);
+    assert!(page(4096).is_none());
+    assert!(page(8192).is_some());
+}
+
+#[test]
+fn dynamic_and_session_rules_share_one_expansion_limit() {
+    let e = extension("shared-filter", r#","permissions":["declarativeNetRequest"]"#);
+    let mut s = set(&e);
+    let domains = vec![r#""a.test""#; 900].join(",");
+    let rule = format!(r#"{{"id":1,"action":{{"type":"block"}},"condition":{{"requestDomains":[{domains}],"initiatorDomains":[{domains}]}}}}"#);
+    let add = format!(r#"{{"addRules":[{rule}]}}"#);
+    let dynamic = "declarativeNetRequest.updateDynamicRules";
+    assert!(matches!(&s.call(dynamic, &add).0[..], [Order::Rules { .. }]));
+    let (orders, reply) = s.call("declarativeNetRequest.updateSessionRules", &add);
+    assert!(orders.is_empty() && reply.contains("too long"));
+    let more = add.replace(r#""id":1"#, r#""id":2"#);
+    assert!(s.call(dynamic, &more).1.contains("too long"));
+    let replace = more.replacen('{', r#"{"removeRuleIds":[1],"#, 1);
+    assert!(matches!(&s.call(dynamic, &replace).0[..], [Order::Rules { rules, .. }] if rules.len() == 1));
+}
+
+#[test]
+fn a_missing_manifest_script_does_not_strand_late_injections() {
+    let e = extension("missing-world", r#","permissions":["scripting"],"host_permissions":["https://a.test/*"],"content_scripts":[{"matches":["https://a.test/*"],"js":["missing.js"]}]"#);
+    assert!(e.is_for("https://a.test/x"));
+    assert!(e.for_page("https://a.test/x", false, super::super::manifest::Place::Page, &[], MAX_TEXT).is_none());
+    let mut s = set(&e);
+    let args = r#"{"target":{"tabId":5},"code":"1","css":"p{}"}"#;
+    let (orders, _) = s.call("scripting.executeScript", args);
+    assert!(matches!(&orders[..], [Order::Inject(50, _, _, init), Order::Inject(50, ..)] if init.starts_with(r#"{"worlds":"#)));
+    s.page(r#"{"do":"world"}"#);
+    for name in ["scripting.insertCSS", "scripting.removeCSS"] {
+        assert!(matches!(&s.call(name, args).0[..], [Order::Inject(50, ..)]));
+    }
+    s.h.hear_in(50, &said(2, "https://a.test/frame", ""), s.now, 1e12);
+    let frame = r#"{"target":{"tabId":5,"frameIds":[2]},"code":"1"}"#;
+    assert!(s.call("scripting.executeScript", frame).1.contains("not loaded"));
+    assert_eq!(s.h.asked.len(), 3);
+    s.h.tick(s.now + Duration::from_secs(61));
+    assert!(s.h.asked.is_empty());
+    assert_eq!(s.sent().iter().filter(|(_, t)| t.contains("timed out")).count(), 3);
 }

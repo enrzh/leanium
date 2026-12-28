@@ -1,5 +1,6 @@
 //! An extension that is there: its folder, what it wants, and what the user has allowed.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -72,6 +73,8 @@ pub struct Extension {
     pub manifest: Manifest,
     /// Its texts in the language of the user.
     pub messages: Json,
+    /// Case-insensitive CSS lookups, shared when a permission changes.
+    pub(super) translations: std::sync::Arc<HashMap<String, String>>,
     /// That language.
     pub locale: String,
 }
@@ -89,7 +92,13 @@ impl Extension {
         let (messages, locale) = texts(&dir, &manifest, languages);
         manifest.name = translate(&manifest.name, &messages);
         manifest.description = translate(&manifest.description, &messages);
-        Ok(Extension { id, dir, copied: false, on: false, private: false, sites: None, allowed: Vec::new(), granted: Vec::new(), granted_hosts: Vec::new(), manifest, messages, locale })
+        let mut translations = HashMap::new();
+        for (name, entry) in messages.members() {
+            if let Some(message) = entry.get("message").and_then(Json::text) {
+                translations.entry(name.to_ascii_lowercase()).or_insert_with(|| message.to_owned());
+            }
+        }
+        Ok(Extension { translations: translations.into(), id, dir, copied: false, on: false, private: false, sites: None, allowed: Vec::new(), granted: Vec::new(), granted_hosts: Vec::new(), manifest, messages, locale })
     }
 
     /// Everything that it may do if the user lets it.
@@ -222,10 +231,7 @@ impl Extension {
                     "@@bidi_reversed_dir" => if is_right { "ltr" } else { "rtl" },
                     "@@bidi_start_edge" => start,
                     "@@bidi_end_edge" => end,
-                    _ => {
-                        let (_, entry) = self.messages.members().iter().find(|(n, _)| n.eq_ignore_ascii_case(name))?;
-                        entry.get("message")?.text()?
-                    }
+                    _ => self.translations.get(&name.to_ascii_lowercase())?.as_str(),
                 };
                 Some((text, rest))
             });
@@ -301,6 +307,18 @@ impl Extension {
         Json::Object(config).write()
     }
 
+    /// A late injection needs the API alone, even if a manifest script could not load.
+    pub(crate) fn for_injection(&self, private: bool, limit: usize) -> Option<Json> {
+        if self.manifest.whole.written_len() + self.messages.written_len() > limit {
+            return None;
+        }
+        let mut config = self.config(private);
+        config.push(("css".into(), Json::List(Vec::new())));
+        config.push(("scripts".into(), Json::List(Vec::new())));
+        let value = Json::Object(config);
+        (value.written_len() <= limit).then_some(value)
+    }
+
     /// What a document gets that it may be in. `more` are scripts that it has added itself.
     pub(crate) fn for_page(&self, url: &str, private: bool, place: Place, more: &[ContentScript], limit: usize) -> Option<Json> {
         // Reserve the fixed fields and the two list headers before copying the config.
@@ -309,20 +327,27 @@ impl Extension {
         let mut config = self.config(private);
         let fixed = config.iter().filter(|(k, _)| k != "manifest" && k != "messages");
         left = left.checked_sub(64 + fixed.map(|(k, v)| k.len() + 4 + v.written_len()).sum::<usize>())?;
+        // A translation may be empty. Charge the source even when the result shrinks.
+        let mut input = limit;
+        let mut read = |name: &str| {
+            let source = self.script_text(name, input)?;
+            input = input.checked_sub(source.len())?;
+            Some(source)
+        };
         let (mut css, mut scripts) = (Vec::new(), Vec::new());
         // Those that it has added need the right to the site, too.
         let more = more.iter().filter(|_| self.has("scripting") && self.may_see(url));
         for script in self.manifest.scripts.iter().chain(more).filter(|s| self.is_let_to(url) && s.is_at(url, place)) {
             left = left.checked_sub(64)?;
             for name in &script.css {
-                let css_text = self.script_text(name, left)?;
+                let css_text = read(name)?;
                 let value = Json::Text(self.with_texts(&css_text, left)?);
                 left = left.checked_sub(value.written_len() + 1)?;
                 css.push(value);
             }
             let mut files = Vec::new();
             for name in &script.js {
-                let file = code(name, self.script_text(name, left)?);
+                let file = code(name, read(name)?);
                 left = left.checked_sub(file.written_len() + 1)?;
                 files.push(file);
             }

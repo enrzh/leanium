@@ -3675,7 +3675,7 @@ impl Browser {
     /// The primary button went down. Returns false if the last tab was closed.
     pub fn pointer_pressed(&mut self, mods: Mods, now: Instant) -> bool {
         self.input_at.get_or_insert(now);
-        if self.press_menu(now) || self.press_panes(mods, now) {
+        if self.press_menu(now) || self.press_question(now) || self.press_panes(mods, now) {
             return true;
         }
         let (x, y) = self.pointer;
@@ -3687,7 +3687,7 @@ impl Browser {
             self.open_suggestion(row, now);
             return true;
         }
-        if self.press_card(now) || self.press_question(now) || self.press_offer(now) {
+        if self.press_card(now) || self.press_offer(now) {
             return true;
         }
         let zone = self.zone_at(x, y);
@@ -4727,8 +4727,9 @@ impl Browser {
 
     /// Like [`draw`](Self::draw), on the GPU. What is on screen for a moment
     /// only, such as an open list, is composed as before and uploaded.
+    /// Returns whether a frame was presented.
     #[cfg(feature = "gpu")]
-    pub fn draw_gpu(&mut self, gpu: &mut crate::gpu::Gpu, now: Instant) -> Result<(), String> {
+    pub fn draw_gpu(&mut self, gpu: &mut crate::gpu::Gpu, now: Instant) -> Result<bool, String> {
         self.packs = true;
         self.ticked = None;
         let area = self.page_area();
@@ -4772,7 +4773,7 @@ impl Browser {
         if let Some(t) = self.tabs.get_mut(self.active) {
             t.picture = None;
         }
-        let Some(s) = self.tabs.get(self.active).and_then(|t| t.shown.as_ref()) else { return Ok(()) };
+        let Some(s) = self.tabs.get(self.active).and_then(|t| t.shown.as_ref()) else { return Ok(false) };
         let view = view_of(&s.info, s.scroll.offset(), area);
         let (scale, mut gaps) = (zoom::density(s), Gaps::default());
         gpu.rect(area, s.info.background);

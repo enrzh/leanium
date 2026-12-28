@@ -287,10 +287,7 @@ impl Browser {
             pairs.retain(|p| p.0 != key);
             pairs.push((key.into_owned(), value.trim().to_owned()));
         }
-        if self.change_extensions(&pairs, now) {
-            if pairs.iter().all(|p| p.0 != "extension" || !matches!(p.1.as_str(), "popup" | "options" | "folder" | "file")) {
-                self.load(index, Navigation::to("about:settings"), Kind::Replace, now);
-            }
+        if self.change_extensions(index, &pairs, now) {
             return true;
         }
         if pairs.iter().any(|p| p.0 == "passwords" && p.1 == "open") {

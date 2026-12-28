@@ -7,7 +7,6 @@
 use lean_shell::session::FrameSaid;
 
 use super::super::installed::{code, joined};
-use super::super::manifest::Place;
 use super::*;
 
 /// Most frames of one page that are kept.
@@ -107,7 +106,7 @@ impl Host {
 
     pub(super) fn scripting(&mut self, e: &Extension, from: (PageId, f64), name: &str, info: &Json, now: Instant) -> Called {
         match name {
-            "scripting.executeScript" | "scripting.insertCSS" | "scripting.removeCSS" => self.inject(e, from, info, name),
+            "scripting.executeScript" | "scripting.insertCSS" | "scripting.removeCSS" => self.inject(e, from, info, name, now),
             "scripting.registerContentScripts" | "scripting.updateContentScripts" => self.add_scripts(e, info, name.contains("update"), now),
             "scripting.getRegisteredContentScripts" => {
                 let ids = info.get("ids").map(|_| info.texts("ids"));
@@ -203,8 +202,10 @@ impl Host {
             Some(f) => e.may_see(&f.url) || lent && same_site(&f.url, &tab.url),
             None => frame_of(document) == 0 && (e.may_see(&tab.url) || lent),
         };
+        // A main document can start a world on demand. A frame needs one already.
+        let ready = |d| d == page || self.heeds.contains_key(&(d, e.id.clone()));
         if target.get("allFrames").is_some_and(Json::is_true) {
-            let all: Vec<PageId> = std::iter::once(page).chain(self.frames_of(page)).filter(|d| may(*d)).collect();
+            let all: Vec<PageId> = std::iter::once(page).chain(self.frames_of(page)).filter(|d| may(*d) && ready(*d)).collect();
             return if all.is_empty() { Err(NOT_LET.into()) } else { Ok(all) };
         }
         let Some(frames) = target.get("frameIds").map(Json::items).filter(|f| !f.is_empty()) else {
@@ -220,6 +221,9 @@ impl Host {
             if !may(document) {
                 return Err(NOT_LET.into());
             }
+            if !ready(document) {
+                return Err("the extension is not loaded in this frame".into());
+            }
             if !all.contains(&document) {
                 all.push(document);
             }
@@ -227,7 +231,7 @@ impl Host {
         Ok(all)
     }
 
-    fn inject(&mut self, e: &Extension, from: (PageId, f64), info: &Json, name: &str) -> Called {
+    fn inject(&mut self, e: &Extension, from: (PageId, f64), info: &Json, name: &str, now: Instant) -> Called {
         let is_css = name != "scripting.executeScript";
         let targets = self.targets(e, info.get("target").unwrap_or(&Json::Null))?;
         let main = !is_css && info.get("world").and_then(Json::text) == Some("MAIN");
@@ -245,6 +249,9 @@ impl Host {
         }
         let list = if is_css { all.into_iter().map(|(_, t)| Json::Text(t)).collect() } else { all.into_iter().map(|(name, t)| code(&name, t)).collect() };
         let n = self.ask(&e.id, Some(from), targets.clone(), !is_css)?;
+        if let Some(asked) = self.asked.get_mut(&n) {
+            asked.deadline = Some(now + Duration::from_secs(60));
+        }
         let mut words = vec![("do", text("inject")), ("x", text(&e.id)), ("n", Json::Number(n as f64)), (if is_css { "css" } else { "files" }, Json::List(list))];
         words.push(("main", Json::Bool(main)));
         words.push(("off", Json::Bool(name == "scripting.removeCSS")));
@@ -264,8 +271,8 @@ impl Host {
             }
             let Some(tab) = self.tabs.iter().find(|t| t.pages[0] == document) else { continue };
             let url = tab.url.clone();
-            if !e.is_for(&url) {
-                let (text, _) = joined([(String::new(), |room: usize| e.for_page(&url, self.private, Place::Page, &[], room.min(MAX_TEXT - 20)))]);
+            if !self.heeds.contains_key(&(document, e.id.clone())) {
+                let (text, _) = joined([(String::new(), |room: usize| e.for_injection(self.private, room.min(MAX_TEXT - 20)))]);
                 let Some(text) = text else {
                     self.asked.remove(&n);
                     return Err("the extension is too large for this page".into());

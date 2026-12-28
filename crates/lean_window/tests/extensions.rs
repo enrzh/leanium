@@ -302,3 +302,34 @@ fn an_extension_signs_in_and_hears_of_its_notification() {
 fn an_extension_signs_in_and_hears_of_its_notification_in_processes() {
     signs_in(true);
 }
+
+#[test]
+fn clicking_allow_keeps_the_requesting_popup_alive_for_its_reply() {
+    let manifest = r#"{"manifest_version":3,"name":"Rights","version":"1","optional_permissions":["tabs"],
+        "action":{"default_popup":"pop.html","default_title":"Open Rights"}}"#;
+    let pop = "<!doctype html><title>ask</title><style>body{margin:0}button{width:200px;height:80px}</style><button>Ask</button><script src=pop.js></script>";
+    let script = "document.querySelector('button').onclick = async () => { document.title = String(await chrome.permissions.request({permissions:['tabs']})); };";
+    let (mut t, dir) = bench("popup-rights", false, &[("manifest.json", manifest), ("pop.html", pop), ("pop.js", script)]);
+    t.go("about:settings", "Settings");
+    t.press("Choose a folder");
+    t.press("Allow, and turn on");
+    t.until("extension enabled", |b| b.reading().is_some_and(|r| r.find("Button", "Turn off").is_some()));
+    t.go(&serve(), "paper");
+    t.press("Open Rights");
+    t.until("popup", |b| b.panes().first().is_some_and(|p| p.2 == "ask" && p.1.height >= 80.0));
+    let rect = t.b.panes()[0].1;
+    t.b.pointer_moved(rect.x + 40.0, rect.y + 40.0);
+    t.b.pointer_pressed(Default::default(), Instant::now());
+    t.b.pointer_released(false, Instant::now());
+    t.until("permission question", |b| b.permission_question().is_some());
+    let (x, y) = t.b.question_place("Allow").unwrap();
+    let now = Instant::now();
+    t.b.update(now);
+    let settled = now + Duration::from_secs(1);
+    t.b.pointer_moved(x, y);
+    t.b.pointer_pressed(Default::default(), settled);
+    t.b.pointer_released(false, settled);
+    t.until("popup received the grant", |b| b.panes().first().is_some_and(|p| p.2 == "true"));
+    drop(t);
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -2,6 +2,8 @@
 //! pages say, and carries out what comes of that. The host is one for all windows of a house; the
 //! pages in the background belong to it as well, and each window looks after them.
 
+mod writes;
+
 use std::cell::RefCell;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,6 +33,7 @@ pub(super) type Bare = (Option<String>, Option<char>);
 /// What a house has of extensions.
 pub(super) struct State {
     host: RefCell<Host>,
+    pending: RefCell<Vec<writes::Pending>>,
     /// The version of the list that the host knows.
     version: std::cell::Cell<u64>,
     /// The pages in the background, and where their events come.
@@ -46,7 +49,7 @@ impl State {
     pub(super) fn new(private: bool) -> State {
         let mut host = Host::new(private);
         host.sense = Some(lean_sys::user_idle);
-        State { host: RefCell::new(host), version: Default::default(), pages: RefCell::default(), inbox: Inbox::default(), watches: Default::default(), snaps: Default::default() }
+        State { host: RefCell::new(host), pending: RefCell::default(), version: Default::default(), pages: RefCell::default(), inbox: Inbox::default(), watches: Default::default(), snaps: Default::default() }
     }
 
     pub(super) fn host(&self) -> &RefCell<Host> {
@@ -103,6 +106,7 @@ impl Browser {
         if self.is_pane() {
             return;
         }
+        self.finish_writes(now);
         self.tend_cards(now);
         if !self.uses_extensions() {
             return self.tend_buttons(Vec::new());
@@ -145,7 +149,8 @@ impl Browser {
     /// Tells the host which extensions there are, if that has changed.
     fn look_at_list(&self, now: Instant) {
         let (x, all, profile) = (&self.house.extend, &self.shared.extensions, self.home_profile());
-        if x.version.replace(all.version()) != all.version() {
+        let version = all.version();
+        if x.version.replace(version) != version {
             x.host.borrow_mut().set_extensions(all.in_use(self.is_private()), now, |id| Extensions::stored(profile, id));
         }
     }
@@ -182,7 +187,16 @@ impl Browser {
         };
         let read = move || {
             let mut room = MAX_FILTER;
-            let mut all: Vec<Rule> = rules.iter().take(MAX_RULES).filter_map(|r| Rule::parse_with_budget(r, &mut room).ok()).collect();
+            let mut all = Vec::new();
+            for rule in &rules {
+                match Rule::parse_with_budget(rule, &mut room) {
+                    Ok(rule) => all.push(rule),
+                    Err(why) => {
+                        eprintln!("leanium: cannot apply the rules of {}: {why}", e.manifest.name);
+                        return;
+                    }
+                }
+            }
             let mut left = 0;
             for file in files {
                 let there = e.file(&file).and_then(|b| Json::parse_with_comments(&String::from_utf8(b).ok()?));
@@ -207,16 +221,11 @@ impl Browser {
 
     /// The user has said whether an extension may have the rights that it has asked for.
     pub(super) fn give_rights(&mut self, more: &More, allowed: bool) {
-        let now = Instant::now();
-        let has = self.shared.extensions.in_use(self.is_private()).into_iter().find(|e| e.id == more.extension);
-        let granted = has.as_ref().filter(|_| allowed && !self.is_private()).is_some_and(|e| {
-            let all: Vec<String> = e.granted.iter().chain(&more.wants).cloned().collect();
-            self.shared.extensions.set_granted(self.home_profile(), &e.id, &all)
-        });
-        if granted {
-            self.look_at_list(now);
+        if allowed && !self.is_private() {
+            self.write_rights(more.extension.clone(), more.wants.clone(), more.ask, true);
+        } else {
+            self.house.extend.host.borrow_mut().answered(more.ask, false);
         }
-        self.house.extend.host.borrow_mut().answered(more.ask, granted);
         (self.waker)();
     }
 
@@ -389,10 +398,7 @@ impl Browser {
                     self.house.extend.host.borrow_mut().answered(ask, false);
                 }
             }
-            Order::Give(id, all) if !self.is_private() => {
-                self.shared.extensions.set_granted(self.home_profile(), &id, &all);
-            }
-            Order::Give(..) => {}
+            Order::Give(id, remove, ask) => self.write_rights(id, remove, ask, false),
             Order::Scripts(id, all) => self.shared.extensions.set_added(&id, self.is_private(), all),
             Order::Inject(page, url, n, text) => {
                 if let Some(s) = self.tabs.iter().filter_map(|t| t.shown.as_ref()).find(|s| s.page.id == page && s.info.url == url) {
@@ -513,7 +519,7 @@ impl Browser {
     // ----- the settings -----
 
     /// Takes a form of `about:settings`. False if it is about something else.
-    pub(super) fn change_extensions(&mut self, pairs: &[(String, String)], now: Instant) -> bool {
+    pub(super) fn change_extensions(&mut self, index: usize, pairs: &[(String, String)], now: Instant) -> bool {
         let of = |name: &str| pairs.iter().find(|p| p.0 == name).map(|p| p.1.as_str()).unwrap_or_default();
         let (what, id) = (of("extension"), of("extension-id"));
         match what {
@@ -535,28 +541,22 @@ impl Browser {
                 }
             }
             _ => {
-                let profile = self.home_profile().clone();
                 if what == "remove" || what == "off" {
                     let kept = self.house.extend.host.borrow_mut().unwritten(now, true);
                     self.keep_stored(kept);
                 }
-                let says = self.shared.extensions.change(&profile, what, id, of("extension-sites"));
-                self.tell(says.unwrap_or_else(|| "There is no such extension".into()));
-                self.tend_extensions(now);
-                // The other windows hear of it, too.
-                (self.waker)();
+                let (what, id, sites) = (what.to_owned(), id.to_owned(), of("extension-sites").to_owned());
+                self.write_settings(index, move |list, profile| {
+                    list.change(profile, &what, &id, &sites).ok_or_else(|| "There is no such extension".into())
+                });
             }
         }
         true
     }
 
     /// The user has chosen a folder or a file.
-    pub(super) fn add_extension(&mut self, path: &Path, now: Instant) {
-        let profile = self.home_profile().clone();
-        let says = self.shared.extensions.add(&profile, path).unwrap_or_else(|why| why);
-        self.tell(says);
-        if self.shown().is_some_and(|s| s.info.url == "about:settings") {
-            self.load(self.active, Navigation::to("about:settings"), Kind::Replace, now);
-        }
+    pub(super) fn add_extension(&mut self, path: &Path, _now: Instant) {
+        let path = path.to_owned();
+        self.write_settings(self.active, move |list, profile| list.add(profile, &path));
     }
 }
