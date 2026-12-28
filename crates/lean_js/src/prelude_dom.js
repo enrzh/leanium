@@ -1502,6 +1502,10 @@
   let detachAttribute;
   let attachAttribute;
   let attributeText;
+  let attributeOf;
+  let keepAttribute;
+  let dropAttribute;
+  let attributesOf;
   const putAttribute = (element, attr) => {
     const uri = attr.namespaceURI;
     if (uri === null) element.setAttribute(attr.name, attributeText(attr));
@@ -1550,32 +1554,92 @@
       }
     }
     tag(Attr);
-    // A snapshot; it does not follow later changes.
+    // The one object of each attribute that was asked for, by its name.
+    const nodes = new WeakMap();
+    attributeOf = (element, name) => {
+      let known = nodes.get(element);
+      if (known === undefined) nodes.set(element, known = new Map());
+      let attr = known.get(name);
+      if (attr === undefined || attr.ownerElement !== element) known.set(name, attr = new Attr(only, element, name, ''));
+      return attr;
+    };
+    keepAttribute = (element, attr) => {
+      if (!nodes.has(element)) nodes.set(element, new Map());
+      nodes.get(element).set(attr.name, attr);
+    };
+    dropAttribute = (element, name) => { nodes.get(element)?.delete(name); };
+    // Live: React takes the first one away until none is left.
+    const owners = new WeakMap();
+    const ownerOf = (map) => {
+      const element = owners.get(map);
+      if (element === undefined) throw new TypeError('Illegal invocation');
+      return element;
+    };
     class NamedNodeMap {
-      #element; #length;
-      constructor(key, element) {
-        guard(key);
-        this.#element = element;
-        const names = element.getAttributeNames();
-        listEach(names, (name, i) => { this[i] = new Attr(only, element, name, ''); });
-        this.#length = names.length;
-        for (const name of each(names)) {
-          if (!(name in this)) defineProperty(this, name, { value: this.getNamedItem(name), configurable: true });
-        }
+      constructor(key) { guard(key); }
+      get length() { return ownerOf(this).getAttributeNames().length; }
+      item(i) {
+        const element = ownerOf(this);
+        const name = element.getAttributeNames()[i >>> 0];
+        return name === undefined ? null : attributeOf(element, name);
       }
-      item(i) { return this[i] ?? null; }
-      get length() { return this.#length; }
-      getNamedItem(name) { return this.#element.getAttributeNode(name); }
-      getNamedItemNS(ns, name) { need(arguments, 2); return this.#element.getAttributeNodeNS(ns, name); }
-      setNamedItem(attr) { return this.#element.setAttributeNode(attr); }
-      setNamedItemNS(attr) { return this.#element.setAttributeNode(attr); }
-      #remove(attr) {
-        if (!attr) throw new DOMException('the attribute does not exist', 'NotFoundError');
-        return this.#element.removeAttributeNode(attr);
+      getNamedItem(name) { return ownerOf(this).getAttributeNode(name); }
+      getNamedItemNS(ns, name) { need(arguments, 2); return ownerOf(this).getAttributeNodeNS(ns, name); }
+      setNamedItem(attr) { return ownerOf(this).setAttributeNode(attr); }
+      setNamedItemNS(attr) { return ownerOf(this).setAttributeNode(attr); }
+      removeNamedItem(name) {
+        need(arguments, 1);
+        const attr = this.getNamedItem(name);
+        if (attr === null) throw new DOMException(`no attribute '${name}'`, 'NotFoundError');
+        return ownerOf(this).removeAttributeNode(attr);
       }
-      removeNamedItem(name) { need(arguments, 1); return this.#remove(this.getNamedItem(name)); }
-      removeNamedItemNS(ns, name) { need(arguments, 2); return this.#remove(this.getNamedItemNS(ns, name)); }
+      removeNamedItemNS(ns, name) {
+        need(arguments, 2);
+        const attr = this.getNamedItemNS(ns, name);
+        if (attr === null) throw new DOMException(`no attribute '${name}'`, 'NotFoundError');
+        return ownerOf(this).removeAttributeNode(attr);
+      }
     }
+    const INDEX = /^(?:0|[1-9][0-9]*)$/;
+    // What is there under `k` that the prototype does not have.
+    const found = (t, k) => {
+      if (typeof k !== 'string') return undefined;
+      const element = owners.get(t);
+      const names = element.getAttributeNames();
+      if (INDEX.test(k)) return k < names.length ? attributeOf(element, names[k]) : undefined;
+      return !(k in t) && A.includes.call(names, k) ? attributeOf(element, k) : undefined;
+    };
+    const mapTraps = {
+      get(t, k, map) { return found(t, k) ?? Reflect.get(t, k, map); },
+      has(t, k) { return found(t, k) !== undefined || Reflect.has(t, k); },
+      ownKeys(t) {
+        const names = owners.get(t).getAttributeNames();
+        const keys = [];
+        listEach(names, (_, i) => { keys[i] = `${i}`; });
+        listEach(names, (name) => { if (!(name in t) && !INDEX.test(name)) keys[keys.length] = name; });
+        for (const k of each(Reflect.ownKeys(t))) keys[keys.length] = k;
+        return keys;
+      },
+      getOwnPropertyDescriptor(t, k) {
+        const value = found(t, k);
+        if (value === undefined) return Reflect.getOwnPropertyDescriptor(t, k);
+        return { value, writable: false, enumerable: INDEX.test(k), configurable: true };
+      },
+      defineProperty(t, k, d) { return found(t, k) === undefined && !INDEX.test(k) && Reflect.defineProperty(t, k, d); },
+      deleteProperty(t, k) { return found(t, k) === undefined && Reflect.deleteProperty(t, k); },
+    };
+    const maps = new WeakMap();
+    attributesOf = (element) => {
+      let map = maps.get(element);
+      if (map === undefined) {
+        const t = new NamedNodeMap(only);
+        owners.set(t, element);
+        map = new Proxy(t, mapTraps);
+        owners.set(map, element);
+        maps.set(element, map);
+      }
+      return map;
+    };
     define(NamedNodeMap.prototype, { [Symbol.iterator]: A.values });
     tag(NamedNodeMap);
     return { Attr, NamedNodeMap };
@@ -2011,15 +2075,19 @@
   reflect.string(Element.prototype, 'elementTiming');
   const { matches } = Element.prototype;
   define(Element.prototype, {
-    get attributes() { return new (the('NamedNodeMap'))(only, this); },
+    get attributes() { the('NamedNodeMap'); return attributesOf(this); },
     getAttributeNode(name) {
       need(arguments, 1);
-      return this.hasAttribute(name) ? new (the('Attr'))(only, this, `${name}`, '') : null;
+      the('Attr');
+      name = `${name}`;
+      if (!this.hasAttribute(name)) return null;
+      return attributeOf(this, A.includes.call(this.getAttributeNames(), name) ? name : name.toLowerCase());
     },
     getAttributeNodeNS(ns, name) {
       need(arguments, 2);
       const found = native.attributeNS(this, ns, name, 1);
-      return found === null ? null : new (the('Attr'))(only, this, found, '');
+      the('Attr');
+      return found === null ? null : attributeOf(this, found);
     },
     setAttributeNode(attr) {
       if (attr.ownerElement === this) return attr;
@@ -2027,10 +2095,12 @@
       const old = this.getAttributeNodeNS(attr.namespaceURI, attr.localName);
       if (old) {
         detachAttribute(old);
+        dropAttribute(this, old.name);
         native.attributeNS(this, attr.namespaceURI, attr.localName, 2);
       }
       putAttribute(this, attr);
       attachAttribute(attr, this);
+      keepAttribute(this, attr);
       return old;
     },
     setAttributeNodeNS(attr) { return this.setAttributeNode(attr); },
@@ -2038,6 +2108,7 @@
       if (attr.ownerElement !== this) throw new DOMException('the element does not have this attribute', 'NotFoundError');
       const { namespaceURI, localName } = attr;
       detachAttribute(attr);
+      dropAttribute(this, attr.name);
       native.attributeNS(this, namespaceURI, localName, 2);
       return attr;
     },

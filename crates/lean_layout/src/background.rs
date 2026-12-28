@@ -588,8 +588,9 @@ fn stops(list: &[ColorStop], len: f32, st: &ComputedStyle) -> Vec<GradientStop> 
         }
         // Where the half of the way is not in the middle, the way is bent.
         let power = middle.map_or(1.0, |m| ((m - from) / way).clamp(0.0, 1.0).ln() / 0.5_f32.ln());
-        let steps = blend.colors.len() as f32 + 1.0;
-        for (i, c) in blend.colors.iter().enumerate() {
+        let colors = blend.colors_for(st.text.color, list.len());
+        let steps = colors.len() as f32 + 1.0;
+        for (i, c) in colors.iter().enumerate() {
             let t = ((i + 1) as f32 / steps).powf(power);
             out.push(GradientStop { offset: from + way * t, color: color(*c, st) });
         }

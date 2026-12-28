@@ -57,6 +57,20 @@ impl<'a> Ink<'a> {
         [all.x, all.y, all.width, all.height].iter().all(|v| v.is_finite()).then_some(all)
     }
 
+    /// Outline extent along the line relative to the glyph origin. A bitmap
+    /// without outline data uses the full conservative drawing bounds.
+    pub fn extent(&mut self, run: &crate::ShapedRun, id: u16) -> (f32, f32) {
+        let scale = clean_size(run.size_px) / SIZE;
+        match self.glyph(run.font_id, id) {
+            Reach::Some([l, t, r, b]) => {
+                let (a, z) = if run.upright { (t, b) } else { (l, r) };
+                (a * scale, z * scale)
+            }
+            Reach::Nothing => (0.0, 0.0),
+            Reach::Unknown => (-run.size_px * 2.0, run.size_px * 2.0),
+        }
+    }
+
     fn glyph(&mut self, font: FontId, id: u16) -> Reach {
         let Ink { fonts, faces, glyphs } = self;
         *glyphs.entry((font, id)).or_insert_with(|| {

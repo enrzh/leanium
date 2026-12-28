@@ -213,6 +213,14 @@ impl Painter<'_> {
             return Vec::new();
         };
         let runs = self.shape(self.t.b(f.id).style, f.rtl, text);
+        Self::run_edges(f, text, &runs)
+    }
+
+    pub(crate) fn run_edges(
+        f: &Frag,
+        text: &str,
+        runs: &[lean_paint::ShapedRun],
+    ) -> Vec<(usize, f32)> {
         let mut glyphs: Vec<(usize, f32)> = Vec::new();
         let order: Vec<_> = match f.rtl {
             true => runs.iter().rev().collect(),

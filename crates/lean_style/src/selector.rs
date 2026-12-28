@@ -270,6 +270,17 @@ fn pseudo_names_do_not_exhaust_a_process_pool() {
     assert!(matches!(highlight_named("later"), PseudoElement::Highlight(_)));
 }
 
+#[test]
+fn highlight_names_do_not_exhaust_a_process_quota() {
+    for i in 0..20_001 {
+        assert!(highlight_named(&format!("note-{i}")).is_highlight());
+    }
+    assert_eq!(
+        highlight_named("later"),
+        PseudoElement::Highlight("later".into())
+    );
+}
+
 /// Whether `::placeholder` applies to an element. These never show a marker, so
 /// its style is kept where others have that of `::marker`.
 pub(crate) fn is_text_control(doc: &Document, id: NodeId) -> bool {
@@ -358,7 +369,7 @@ impl PseudoElement {
     }
 
     /// Whether it inherits from that of the element around.
-    pub fn is_highlight(self) -> bool {
+    pub fn is_highlight(&self) -> bool {
         matches!(self, PseudoElement::Apart(_) | PseudoElement::Highlight(_))
     }
 }

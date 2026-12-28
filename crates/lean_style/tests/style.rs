@@ -1804,6 +1804,31 @@ fn radial_and_conic_gradients() {
 }
 
 #[test]
+fn gradients_interpolate_the_elements_current_color() {
+    for stops in ["in oklab, currentColor, blue", "currentColor, 20%, blue"] {
+        let gradient = |color: &str, stops: &str| {
+            let s = inline(&format!(
+                "background:linear-gradient({stops});color:{color}"
+            ));
+            let Some(BackgroundImage::LinearGradient(g)) = s.visual.background_image.first() else {
+                panic!()
+            };
+            if stops.contains("currentColor") {
+                assert!(s.rare.uses_current);
+            }
+            g.stops[0].blend.as_ref().unwrap().colors.clone()
+        };
+        let red = gradient("red", stops);
+        assert_eq!(red.len(), 15);
+        assert_eq!(
+            red,
+            gradient("black", &stops.replace("currentColor", "red"))
+        );
+        assert_ne!(red, gradient("green", stops));
+    }
+}
+
+#[test]
 fn gradients_name_the_space_and_the_middle() {
     let layer = |v: &str| {
         let s = inline(&format!("background-image: {v}"));
@@ -6047,6 +6072,31 @@ fn only_controls_with_text_have_a_placeholder() {
 }
 
 #[test]
+fn nested_highlights_resolve_variables_at_their_origin() {
+    let doc = parse_html(
+        b"<!doctype html><style>
+        div { --ink: red } div::highlight(note) { color: var(--ink) }
+        p::highlight(note) { background: lime }
+        b { --ink: blue } i { --ink: green }
+        </style><div><p><b>x</b><i>y</i></p></div>",
+        Some("utf-8"),
+    );
+    let cx = StyleContext::new(800.0, 600.0);
+    let sheets = collect_sheets(&doc, &cx);
+    let map = compute_styles(&doc, &cx);
+    let ids: Vec<_> = doc
+        .descendants(doc.root())
+        .filter(|&n| matches!(doc.tag_name(n), Some("b" | "i")))
+        .collect();
+    let found = map.highlights(&doc, &cx, &sheets, &ids, "note");
+    assert_eq!(found.len(), 2);
+    let first = found[0].as_ref().unwrap();
+    assert_eq!(first.text.color, RED);
+    assert_eq!(first.background_color(), Rgba::rgb(0, 255, 0));
+    assert!(std::rc::Rc::ptr_eq(first, found[1].as_ref().unwrap()));
+}
+
+#[test]
 fn highlights_of_many_elements_are_as_asked_one_by_one() {
     let html = "<!doctype html><style>::selection { background: lime } .a::selection { color: red }
           b::selection { background: blue; color: currentcolor } i { color: teal }</style>
@@ -6198,4 +6248,64 @@ fn initial_letter_values() {
         );
     }
     assert!(supports_property("text-emphasis", "dot red"));
+}
+
+#[test]
+fn inherited_gradient_uses_the_child_color_between_stops() {
+    for stops in ["in oklab, currentColor, blue", "blue, 20%, currentColor"] {
+        let p = sheet(&format!(
+            "#x {{color:blue;background-image:linear-gradient({stops})}}
+             #y {{color:red;background-image:inherit}}"
+        ));
+        let child = p.style("y");
+        let direct = inline(&format!(
+            "color:red;background-image:linear-gradient({stops})"
+        ));
+        let colors = |s: &ComputedStyle| {
+            let Some(BackgroundImage::LinearGradient(g)) = s.visual.background_image.first() else {
+                panic!()
+            };
+            g.stops[0]
+                .blend
+                .as_ref()
+                .unwrap()
+                .colors_for(s.text.color, g.stops.len())
+                .into_owned()
+        };
+        assert_eq!(colors(&child).len(), 15);
+        assert_eq!(colors(&child), colors(&direct));
+    }
+}
+
+#[test]
+fn ancestor_highlight_only_overrides_declared_ink() {
+    let p = sheet("#x::highlight(note) { background:lime }
+        #x::highlight(edge) { -webkit-text-stroke-color:red; text-shadow:none }
+        #y { -webkit-text-fill-color:blue; -webkit-text-stroke:3px green; text-shadow:2px 3px red }");
+    let cx = StyleContext::new(1000.0, 500.0);
+    let sheets = collect_sheets(&p.doc, &cx);
+    let child = p.style("y");
+    let highlight = |name| {
+        p.map.highlights(&p.doc, &cx, &sheets, &[p.node("y")], name)[0]
+            .clone()
+            .unwrap()
+    };
+    let note = highlight("note");
+    assert_eq!(note.background_color(), Rgba::rgb(0, 255, 0));
+    let edge = highlight("edge");
+    for name in [
+        "-webkit-text-fill-color",
+        "-webkit-text-stroke-width",
+        "-webkit-text-stroke-color",
+        "text-shadow",
+    ] {
+        let own = property_value(&child, name).unwrap();
+        assert_eq!(property_value(&note, name).unwrap(), own);
+        let expected = match name {
+            "-webkit-text-stroke-color" => "rgb(255, 0, 0)",
+            "text-shadow" => "none",
+            _ => &own,
+        };
+        assert_eq!(property_value(&edge, name).unwrap(), expected);
+    }
 }

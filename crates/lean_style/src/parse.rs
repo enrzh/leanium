@@ -1810,13 +1810,29 @@ fn color_stops(
     let text = road.text();
     let road = road.settled(&exact);
     let count = stops.len();
-    for (i, stop) in stops.iter_mut().enumerate() {
+    let mut next = false;
+    for (i, stop) in stops.iter_mut().enumerate().rev() {
         let hint = hints.get_mut(i).and_then(Option::take);
         let ends = (exact.get(i).copied().flatten(), exact.get(i + 1).copied().flatten());
         let colors = road.between(ends.0, ends.1, hint.is_some(), count);
         let space = if i == 0 { text.as_str() } else { "" };
-        if hint.is_some() || !colors.is_empty() || !space.is_empty() {
-            stop.blend = Some(Rc::new(Blend { colors, hint, space: space.into() }));
+        let current = stop.color == Color::Current;
+        let dependent = (i + 1 < count && (current || next) && road.samples(hint.is_some(), count))
+            .then(|| {
+                Rc::new(crate::values::CurrentBlend {
+                    current: cx.current,
+                    road: road.clone(),
+                    ends: [ends.0.filter(|_| !current), ends.1.filter(|_| !next)],
+                })
+            });
+        next = current;
+        if dependent.is_some() || hint.is_some() || !colors.is_empty() || !space.is_empty() {
+            stop.blend = Some(Rc::new(Blend {
+                dependent,
+                colors,
+                hint,
+                space: space.into(),
+            }));
         }
     }
     Ok(stops)

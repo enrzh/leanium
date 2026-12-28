@@ -38,10 +38,11 @@ impl Painter<'_> {
         }
     }
 
-    /// Whether anything can be painted over a fixed box, by the order of the layers alone.
+    /// Whether a pin might need page pixels or be covered by the page.
     fn may_cover_pins(&self) -> bool {
         let pins: Vec<&Layer> = self.t.layers.iter().filter(|l| self.pinned(l.id)).collect();
-        if pins.len() > MOST {
+        let glass = |l: &Layer| !self.st(l.id).rare.backdrop_filter.is_empty();
+        if pins.len() > MOST || !pins.is_empty() && self.t.layers.iter().any(glass) {
             return true;
         }
         pins.into_iter().any(|l| {
@@ -70,6 +71,40 @@ fn overlap(a: &Rect, b: &Rect) -> bool {
     a.x + by < b.right() && b.x + by < a.right() && a.y + by < b.bottom() && b.y + by < a.bottom()
 }
 
+fn covered(drawn: &[(Option<u32>, Rect)], out: &mut HashSet<u32>, mut budget: usize) -> bool {
+    // From the last one: what is above a box counts if it is painted with the page.
+    let mut above: Vec<Rect> = Vec::new();
+    let mut end = drawn.len();
+    while end > 0 {
+        let pin = drawn[end - 1].0;
+        let start = drawn[..end]
+            .iter()
+            .rposition(|d| d.0 != pin)
+            .map_or(0, |i| i + 1);
+        let part = &drawn[start..end];
+        let below = match pin {
+            None => true,
+            Some(id) => {
+                if !out.contains(&id) {
+                    let cost = part.len().saturating_mul(above.len());
+                    let Some(left) = budget.checked_sub(cost) else { return false };
+                    budget = left;
+                }
+                out.contains(&id)
+                    || part
+                        .iter()
+                        .any(|(_, r)| above.iter().any(|a| overlap(a, r)))
+            }
+        };
+        if below {
+            above.extend(part.iter().map(|d| d.1));
+            out.extend(pin);
+        }
+        end = start;
+    }
+    true
+}
+
 impl LayoutResult {
     fn has_fixed(&self) -> bool {
         !self.tree.layers.is_empty() && self.styles.iter().any(|s| s.layout.position == Position::Fixed)
@@ -88,27 +123,24 @@ impl LayoutResult {
         p.marks_pins = true;
         p.draw();
         let list = std::mem::take(&mut p.list);
-        drop(p);
+
         let mut drawn: Vec<(Option<u32>, Rect)> = Vec::new();
-        each_drawn(&list, &mut Ink::new(fonts), |_, _| true, |_, pin, r| drawn.push((pin, r)));
-        // From the last one: what is above a box counts if it is painted with the page.
-        let mut above: Vec<Rect> = Vec::new();
-        let mut end = drawn.len();
-        while end > 0 {
-            let pin = drawn[end - 1].0;
-            let start = drawn[..end].iter().rposition(|d| d.0 != pin).map_or(0, |i| i + 1);
-            let part = &drawn[start..end];
-            let below = match pin {
-                None => true,
-                Some(id) => {
-                    out.contains(&id) || part.iter().any(|(_, r)| above.iter().any(|a| overlap(a, r)))
+        each_drawn(
+            &list,
+            &mut Ink::new(fonts),
+            |_, _| true,
+            |_, pin, r, command| {
+                // A separate fixed surface cannot sample the scrolling page.
+                // Keep the entire pin in order, including earlier pins it covers.
+                if matches!(command, lean_paint::Command::Backdrop(_)) {
+                    out.extend(pin);
                 }
-            };
-            if below {
-                above.extend(part.iter().map(|d| d.1));
-                out.extend(pin);
-            }
-            end = start;
+                drawn.push((pin, r));
+            },
+        );
+        if !covered(&drawn, &mut out, 1 << 20) {
+            // Keep the entire stacking order in the page on expensive scenes.
+            out.extend(p.t.layers.iter().filter(|l| p.pinned(l.id)).map(|l| l.id));
         }
         out
     }
@@ -165,6 +197,14 @@ mod tests {
 
     use super::*;
     use crate::tests::{fonts, page};
+
+    #[test]
+    fn disjoint_pins_exhaust_the_comparison_budget() {
+        let mut drawn = vec![(Some(1), Rect::new(0.0, 0.0, 1.0, 1.0)); 10];
+        drawn.extend([(None, Rect::new(5.0, 5.0, 1.0, 1.0)); 10]);
+        assert!(!covered(&drawn, &mut HashSet::new(), 99));
+        assert!(covered(&drawn, &mut HashSet::new(), 100));
+    }
 
     const RED: Color = Color::rgb(255, 0, 0);
 

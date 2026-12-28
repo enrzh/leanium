@@ -85,6 +85,8 @@ pub(crate) struct Computed {
 #[derive(Clone, Copy)]
 pub(crate) enum With<'a> {
     Nothing,
+    /// Track properties supplied by highlight rules.
+    Highlight,
     /// Those of `@starting-style`.
     Starting,
     /// Declarations of an animation: above all normal ones, below the
@@ -361,6 +363,15 @@ impl Styler {
         }
         names.add_all(&cascade.names.get());
         let mut own = Vec::new();
+        if matches!(with, With::Highlight) {
+            own.extend(
+                cascade
+                    .touched
+                    .iter()
+                    .copied()
+                    .filter(|&id| cascade.winner(id).is_some()),
+            );
+        }
         if let Some(extra) = extra {
             let is = |id: &P| {
                 let w = cascade.winner(*id);

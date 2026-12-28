@@ -1053,10 +1053,18 @@ impl Painter<'_> {
         let steps = self.list.filters(b.filters);
         let reach = filters_reach(steps, &self.ts);
         let place = self.ts.map_rect(&shape.rect).snap();
+        // Only cross groups opened for this box. A descendant still sees
+        // the contents of its enclosing mask. Folded groups share a surface.
+        let mut source = &self.surface;
+        for layer in self.layers.iter().rev().take(usize::from(b.groups)) {
+            if let Layer::Surface { parent, .. } = layer {
+                source = parent;
+            }
+        }
         // Nothing from outside of the box gets in; its edges are repeated.
         let from = place
             .intersect(&self.clip.rect.inflate(reach))
-            .intersect(&self.surface.rect);
+            .intersect(&source.rect);
         if from.is_empty() || b.opacity <= 0.0 {
             return;
         }
@@ -1065,7 +1073,7 @@ impl Painter<'_> {
         if pixels_in(&framed) > MAX_AREA || !self.budget.work(&framed, cost) {
             return;
         }
-        let Some(part) = self.surface.part(&from) else {
+        let Some(part) = source.part(&from) else {
             return;
         };
         let Some(mut part) = (match reach {

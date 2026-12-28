@@ -105,12 +105,14 @@ pub struct Painter<'a> {
     /// Instead of recording, look for what is at a point.
     pub probe: Option<Probe>,
     /// This is a first line with styles of its own.
-    lead: bool,
+    pub(crate) lead: bool,
+    /// Already shaped clusters for the current highlight clip.
+    pub(crate) marked_runs: Option<Vec<(f32, lean_paint::ShapedRun)>>,
     /// The style of the highlight that the text is painted in.
     pub(crate) chosen: Option<&'a ComputedStyle>,
     /// Others that lie there, too: only their lines are seen.
     pub(crate) below: Vec<&'a ComputedStyle>,
-    fonts: &'a FontContext,
+    pub(crate) fonts: &'a FontContext,
     texts: RefMut<'a, TextCache>,
     /// Reused by `line_of_words`.
     glyphs: Vec<PositionedGlyph>,
@@ -226,6 +228,7 @@ pub(crate) fn painter_with_cache<'a>(
         ride: None,
         probe: point.map(Probe::new),
         lead: false,
+        marked_runs: None,
         chosen: None,
         below: Vec::new(),
         fonts,
@@ -862,16 +865,6 @@ impl<'a> Painter<'a> {
             self.record_apart(id, (x, y), fixed);
         } else if opacity > 0.0 {
             let turn = st.is_transformed().then(|| transform(st, r));
-            if self.pins != Pins::Over && !st.rare.backdrop_filter.is_empty() {
-                if let Some(t) = turn {
-                    self.list.push_transform(t);
-                }
-                let filters = filters(&st.rare.backdrop_filter, st);
-                self.list.backdrop(r, radii(st, r), opacity, &filters);
-                if turn.is_some() {
-                    self.list.pop_transform();
-                }
-            }
             self.mark_layer(id, true);
             let mut groups = 0;
             let mode = blend_mode(st.rare.mix_blend_mode);
@@ -895,7 +888,7 @@ impl<'a> Painter<'a> {
                     a.block(Stays::Effect);
                 }
             }
-            self.effects(id, x, y, r);
+            self.effects(id, x, y, r, groups);
             self.visible = visible;
             if turn.is_some() {
                 self.turned -= 1;
@@ -936,7 +929,7 @@ impl<'a> Painter<'a> {
     }
 
     /// Paints what is inside of the transform and the opacity of a layer.
-    pub fn effects(&mut self, id: u32, x: f32, y: f32, r: Rect) {
+    pub fn effects(&mut self, id: u32, x: f32, y: f32, r: Rect, groups: u8) {
         let st = self.st(id);
         let b = *self.t.b(id);
         if let Some(a) = &mut self.apart {
@@ -960,6 +953,11 @@ impl<'a> Painter<'a> {
         }
         let turned =
             around != Turn::None && b.kind != Kind::Inline && !st.rare.mask_image.is_empty();
+        if self.pins != Pins::Over && !st.rare.backdrop_filter.is_empty() {
+            let filters = filters(&st.rare.backdrop_filter, st);
+            self.list
+                .group_backdrop(r, radii(st, r), 1.0, &filters, groups + u8::from(masked));
+        }
         if !st.rare.filter.is_empty() {
             let filters = filters(&st.rare.filter, st);
             if !filters.is_empty() {
@@ -2064,6 +2062,10 @@ impl<'a> Painter<'a> {
 
     /// Draws what stands after some text at the end of its line.
     fn after(&mut self, info: u32, f: &Frag, (start, end): (f32, f32), y: f32, ink: Color) {
+        // The two outside clips already paint these.
+        if self.marked_runs.is_some() {
+            return;
+        }
         if f.hyphen {
             let text = self.st(f.id).fine().hyphenate_character.clone();
             self.runs(info, text.as_deref().unwrap_or("-"), f, end, y, ink, None);
@@ -2121,6 +2123,19 @@ impl<'a> Painter<'a> {
         c: Color,
         d: Option<Decoration>,
     ) -> f32 {
+        if let Some(runs) = &self.marked_runs {
+            for (offset, run) in runs {
+                if run.upright {
+                    let back = Affine::translate(x, y).concat(&Turn::RightLeft.back());
+                    self.list.push_transform(back);
+                    self.list.shaped_run(run, Point::new(0.0, *offset), c, None);
+                    self.list.pop_transform();
+                } else {
+                    self.list.shaped_run(run, Point::new(x + offset, y), c, d);
+                }
+            }
+            return x + f.w;
+        }
         let letters = self.texts.letters(info);
         if letters > Letters::Mixed || letters == Letters::Mixed && !text.is_ascii() {
             return self.standing(info, text, f, Point::new(x, y), c, d);

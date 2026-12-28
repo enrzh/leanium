@@ -82,6 +82,27 @@ fn images_mask_by_alpha_and_by_brightness() {
 }
 
 #[test]
+fn masked_backdrop_samples_only_below_its_own_groups() {
+    let images = ImageStore::default();
+    let area = Rect::new(0.0, 0.0, 100.0, 20.0);
+    let mask = MaskImage::Image(halves(&images, [255, 0]), Sampling::Pixelated);
+    let mut list = DisplayList::new();
+    list.fill_rect(area, BLUE);
+    list.push_opacity(0.5);
+    list.fill_rect(area, RED);
+    list.push_opacity(0.5);
+    list.push_mask(mask, area, once(area), MaskMode::Alpha);
+    list.group_backdrop(area, CornerRadii::ZERO, 1.0, &[Filter::Invert(1.0)], 2);
+    list.pop_mask();
+    list.pop_layer();
+    list.pop_layer();
+    let p = paint(&list, &images, 100, 20, 1.0);
+    // Invert red to cyan at half opacity, then composite over blue.
+    near(&p, 25, 10, [64, 64, 191, 255]);
+    near(&p, 75, 10, [128, 0, 127, 255]);
+}
+
+#[test]
 fn gradients_mask_softly_and_groups_nest() {
     let images = ImageStore::default();
     let area = Rect::new(0.0, 0.0, 100.0, 20.0);

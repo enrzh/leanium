@@ -712,6 +712,62 @@ fn sticky_boxes_move_without_painting() {
 }
 
 #[test]
+fn pinned_header_masks_its_backdrop_below_the_content() {
+    let fonts = fonts();
+    let images = ImageStore::default();
+    for position in ["sticky", "fixed"] {
+        for z in ["auto", "-1"] {
+            let p = crate::tests::page(&format!(
+                "<style>
+                 body {{height:1200px;background:white}}
+                 aside {{position:absolute;left:0;top:0;width:60px;height:300px;background:black}}
+                 aside + aside {{top:300px;left:60px}}
+                 header {{position:{position};top:0;left:0;width:120px;height:40px;z-index:40}}
+                 header::after {{content:'';position:absolute;left:0;top:0;width:100%;height:200%;
+                   z-index:{z};backdrop-filter:blur(4px);
+                   mask-image:linear-gradient(black 40%,transparent 80%)}}
+                 nav {{position:relative;z-index:10;width:24px;height:32px;background:red}}
+                 </style><aside></aside><aside></aside><header><nav></nav></header>"
+            ));
+            for scroll in [0.0, 300.0] {
+                let viewport = Rect::new(0.0, scroll, 120.0, 100.0);
+                let v = View {
+                    fixed: false,
+                    ..View::of(viewport)
+                };
+                p.out.settle_fixed(&fonts, viewport);
+                let over = p.out.display_fixed(&fonts, 120.0, 100.0);
+                assert!(over.drawn_areas().is_empty());
+                let boxes = p.out.sticky_boxes(&fonts, viewport);
+                let asked: Vec<_> = boxes.iter().filter_map(Apart::sticky).collect();
+                assert_eq!(asked.len(), usize::from(position == "sticky"));
+                let split = p.out.split_lifting(&fonts, &v, &asked);
+                assert!(split.moving.is_empty());
+                let draw = |list: &DisplayList| {
+                    render(list, &images, &fonts, 120, 100, 1.0, Color::WHITE).unwrap()
+                };
+                let row = draw(&split.page);
+                let full = draw(&p.out.display_view(&fonts, &View::of(viewport)));
+                let case = format!("{position} z={z} scroll={scroll}");
+                assert!(row.data() == full.data(), "{case}");
+                let at = |x, y| row.pixel(x, y).unwrap();
+                let red = at(23, 16);
+                assert_eq!((red.red(), red.green(), red.blue()), (255, 0, 0), "{case}");
+                // The edge reverses at 300. It is soft at the top and sharp
+                // where the mask is transparent, still inside the pseudo.
+                let left = if scroll == 0.0 { 0 } else { 255 };
+                assert_eq!(at(24, 16).red(), left, "{case}");
+                let blur = at(59, 16).red().abs_diff(left);
+                let fade = at(59, 48).red().abs_diff(left);
+                assert!(0 < fade && fade < blur && blur < 255, "{case}");
+                assert_eq!(at(59, 72).red(), left, "{case}");
+                assert_eq!(at(60, 72).red(), 255 - left, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
 fn why_sticky_boxes_stay() {
     let of = |html: &str| {
         let live = Live::new(&format!(

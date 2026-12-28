@@ -468,13 +468,15 @@ impl<const FLAT: bool> Search<'_, '_, FLAT> {
                     };
                     if is_match {
                         // They have the same list.
-                        if let Some(p @ (PseudoElement::Marker | PseudoElement::Placeholder)) = rule.pseudo.as_ref() {
+                        if let Some(p @ (PseudoElement::Marker | PseudoElement::Placeholder)) =
+                            &rule.pseudo
+                        {
                             let ElementRef { tree, id } = self.element;
                             if is_text_control(tree.doc, id) != (*p == PseudoElement::Placeholder) {
                                 continue;
                             }
                         }
-                        let list = match rule.pseudo.as_ref() {
+                        let list = match &rule.pseudo {
                             None => 0,
                             Some(PseudoElement::Before) => 1,
                             Some(PseudoElement::After) => 2,

@@ -1707,6 +1707,8 @@ pub struct ColorStop {
 /// The way from one colour of a gradient to the next.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Blend {
+    // Preserve exact endpoints when inherited currentColor can change the mix.
+    pub(crate) dependent: Option<Rc<CurrentBlend>>,
     /// Colours at the same distance from each other between the two.
     pub colors: Vec<Color>,
     /// Where it is half way, if that is given.
@@ -1716,11 +1718,42 @@ pub struct Blend {
     pub space: Box<str>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CurrentBlend {
+    pub current: Rgba,
+    pub road: crate::color::Road,
+    pub ends: [Option<crate::color::Exact>; 2],
+}
+
+impl Blend {
+    /// Intermediate stops for the colour of the element painting the gradient.
+    pub fn colors_for(&self, current: Rgba, count: usize) -> std::borrow::Cow<'_, [Color]> {
+        let Some(mix) = self.dependent.as_ref().filter(|m| m.current != current) else {
+            return std::borrow::Cow::Borrowed(&self.colors);
+        };
+        let [a, b] = mix
+            .ends
+            .map(|c| c.or(Some(crate::color::Exact::of(current))));
+        std::borrow::Cow::Owned(mix.road.between(a, b, self.hint.is_some(), count))
+    }
+}
+
 impl ColorStop {
     /// The heap bytes of a list of them.
     fn bytes(list: &[ColorStop]) -> usize {
-        let blend = |b: &Rc<Blend>| 16 + size_of::<Blend>() + b.colors.len() * size_of::<Color>() + b.space.len();
-        let more: usize = list.iter().filter_map(|s| s.blend.as_ref()).map(blend).sum();
+        let blend = |b: &Rc<Blend>| {
+            16 + size_of::<Blend>()
+                + b.colors.len() * size_of::<Color>()
+                + b.space.len()
+                + b.dependent
+                    .as_ref()
+                    .map_or(0, |_| 16 + size_of::<CurrentBlend>())
+        };
+        let more: usize = list
+            .iter()
+            .filter_map(|s| s.blend.as_ref())
+            .map(blend)
+            .sum();
         size_of_val(list) + more
     }
 }
