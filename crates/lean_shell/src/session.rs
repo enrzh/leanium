@@ -1714,13 +1714,13 @@ impl<'a> PageSession<'a> {
         let failures = Failures { errors: None, services: self.services.clone() };
         let PageSession {
             engine, loading, again, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
-            security, budget, page_url, base, url, entry, last_entry, met, late_target, search, framed, passages, passage, states, title, bridge, before, pending, adopted, seen, assets,
+            security, budget, page_url, base, url, entry, last_entry, met, late_target, search, last_match, framed, passages, passage, states, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
             observed, parked, exit, inputs, used, printed, sheets, turn, gives, holds, stage, _failures: _,
         } = self;
         PageSession {
             engine, loading, again, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
-            security, budget, page_url, base, url, entry, last_entry, met, late_target, search, framed, passages, passage, states, title, bridge, before, pending, adopted, seen, assets,
+            security, budget, page_url, base, url, entry, last_entry, met, late_target, search, last_match, framed, passages, passage, states, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
             observed, parked, exit, inputs, used, printed, sheets, turn, gives, holds, stage, _failures: failures,
         }
