@@ -227,11 +227,19 @@ fn entries(what: Menu, ways: (bool, bool), guesses: Vec<String>, german: bool) -
 /// The windows that a link can be opened in, from a private one or not.
 fn windows_for(to: Navigation, private: bool) -> Vec<Entry> {
     let entry = |label: &str, deed: Deed| Entry { label: label.to_owned(), usable: true, deed };
-    // The private one learns the address and nothing else, as if it was typed. That is only for
-    // addresses that every page may open.
-    let bare = ["https://", "http://"].iter().any(|s| to.url.starts_with(s)).then(|| Navigation::to(&to.url));
+    let bare = if !private && (to.url.starts_with("https://") || to.url.starts_with("http://")) {
+        to.initiator
+            .as_ref()
+            .and_then(|by| by.private_link())
+            .map(|by| Navigation {
+                initiator: Some(by),
+                ..Navigation::to(&to.url)
+            })
+    } else {
+        None
+    };
     let mut out = vec![entry("Open Link in New Window", Deed::Window(to, private))];
-    if let Some(bare) = bare.filter(|_| !private) {
+    if let Some(bare) = bare {
         out.push(entry("Open Link in New Private Window", Deed::Window(bare, true)));
     }
     out
@@ -595,11 +603,39 @@ mod tests {
     }
 
     #[test]
-    fn a_private_window_gets_the_bare_address() {
-        let labels = |url: &str, private| windows_for(Navigation { touched: Some(Instant::now()), ..Navigation::to(url) }, private);
+    fn a_private_window_gets_restrictions_without_the_source() {
+        use lean_shell::security::{PageSecurity, ReferrerPolicy};
+        let source = lean_shell::parse_input_url("https://b.test/secret").unwrap();
+        let mut by =
+            PageSecurity::new(&source, &[], Some(lean_net::AddressSpace::Public)).as_initiator();
+        by.document = Some(7);
+        by.may_save = false;
+        let labels = |url: &str, private| {
+            windows_for(
+                Navigation {
+                    initiator: Some(by.clone()),
+                    touched: Some(Instant::now()),
+                    ..Navigation::to(url)
+                },
+                private,
+            )
+        };
         let from = labels("https://a.test/x", false);
         assert_eq!(from.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), ["Open Link in New Window", "Open Link in New Private Window"]);
-        assert!(matches!(&from[1].deed, Deed::Window(to, true) if to.touched.is_none() && to.initiator.is_none()));
+        let Deed::Window(to, true) = &from[1].deed else {
+            panic!()
+        };
+        assert!(to.touched.is_none());
+        let hidden = to.initiator.as_ref().unwrap();
+        assert_eq!(hidden.space, by.space);
+        assert_eq!(hidden.sandbox, by.sandbox);
+        assert!(!hidden.may_save && hidden.document.is_none());
+        assert!(hidden.origin.is_opaque() && hidden.url.as_str() == "data:,");
+        assert_eq!(hidden.referrer_policy, ReferrerPolicy::NoReferrer);
+        assert_eq!(
+            windows_for(Navigation::to("https://a.test/x"), false).len(),
+            1
+        );
         assert_eq!(labels("file:///x", false).len(), 1);
         assert!(matches!(&labels("https://a.test/x", true)[..], [Entry { deed: Deed::Window(_, true), .. }]), "from there no way leads back");
     }

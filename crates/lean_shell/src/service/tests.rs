@@ -385,7 +385,7 @@ fn notification_click_controls_only_its_own_clients() {
         }
 
         fn request(&self, action: WindowAction, complete: Box<dyn FnOnce(Option<String>) + Send>) {
-            let opens = matches!(&action, WindowAction::Open(_));
+            let opens = matches!(&action, WindowAction::Open(..));
             lock(&self.actions).push(action);
             if opens {
                 let opened = PageSecurity::new(&url("https://a.test/new"), &[], None);
@@ -450,12 +450,14 @@ fn notification_click_controls_only_its_own_clients() {
         vec!["Inbox".into(), "".into(), "null".into()],
     );
     worker.settle(worker.begin(click, true).unwrap()).unwrap();
+    let mut by = PageSecurity::new(&url(SITE), &[], Some(AddressSpace::Public)).as_initiator();
+    by.referrer_policy = crate::security::ReferrerPolicy::NoReferrer;
     assert_eq!(
         *lock(&browser.actions),
         [
             WindowAction::Focus(id.clone()),
-            WindowAction::Navigate(id, "https://a.test/mail#42".into()),
-            WindowAction::Open("https://a.test/new".into()),
+            WindowAction::Navigate(id, "https://a.test/mail#42".into(), by.clone()),
+            WindowAction::Open("https://a.test/new".into(), by),
         ]
     );
     worker.end();

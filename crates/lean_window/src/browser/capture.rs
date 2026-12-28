@@ -31,8 +31,6 @@ pub(super) struct Allowed {
 #[derive(Default)]
 pub(super) struct State {
     allowed: Vec<Allowed>,
-    /// Those that were asked about, or turned off by the user: they need a click for the next time.
-    asked: Vec<PageId>,
 }
 
 impl Drop for State {
@@ -100,9 +98,8 @@ impl Browser {
             }
             return self.answer_wish(index, false, number, None);
         }
-        let is_fresh = !self.captures.asked.contains(&page);
         let touched = s.touched.filter(|at| *at >= since && now.saturating_duration_since(*at) < ACTIVATION).is_some();
-        if !is_fresh && !touched {
+        if s.live.capture_asked && !touched {
             return self.answer_wish(index, false, number, None);
         }
         let [camera, microphone] = self.said(&origin);
@@ -115,13 +112,11 @@ impl Browser {
             return self.answer_wish(index, false, number, Some(String::new()));
         }
         let asks = Live { camera: wants.camera && camera == Permission::Ask, microphone: wants.microphone && microphone == Permission::Ask, screen: false };
-        if is_fresh {
-            self.captures.asked.push(page);
-        }
         self.leave_fullscreen();
         let version = Some(self.store().permissions.watch(&origin, kind_of(asks)));
         if let Some(t) = self.tabs.get_mut(index) {
             if let Some(s) = &mut t.shown {
+                s.live.capture_asked = true;
                 s.touched = None;
             }
             t.wish = Some(Question { version, rich: false, page, numbers: vec![number], kind: kind_of(asks), origin, until: now + PATIENCE, since: None, about: None, more: None });
@@ -167,7 +162,9 @@ impl Browser {
             store.permissions.keep(self.shared.client.profile());
         }
         if allowed {
-            self.captures.asked.retain(|p| *p != q.page);
+            if let Some(s) = self.shown_mut().filter(|s| s.page.id == q.page) {
+                s.live.capture_asked = false;
+            }
             let [camera, microphone] = self.said(&q.origin).map(|said| said == Permission::Granted);
             let kept = Live { camera, microphone, screen: false };
             // The rest of what the page wanted was allowed before.
@@ -179,11 +176,10 @@ impl Browser {
 
     /// Turns everything off for pages that are gone, and where the user has taken his answer back.
     pub(super) fn tend_captures(&mut self) {
-        if self.captures.allowed.is_empty() && self.captures.asked.is_empty() {
+        if self.captures.allowed.is_empty() {
             return;
         }
         let there: Vec<PageId> = self.tabs.iter().flat_map(|t| t.pages()).filter(|p| *p != 0).collect();
-        self.captures.asked.retain(|p| there.contains(p));
         let mut all = std::mem::take(&mut self.captures.allowed);
         all.retain(|a| {
             let [camera, microphone] = self.said(&a.origin);
@@ -206,16 +202,17 @@ impl Browser {
 
     /// The user has clicked the sign.
     pub(super) fn end_capture(&mut self, index: usize, now: Instant) {
-        let Some(t) = self.tabs.get(index) else { return };
+        let Some(t) = self.tabs.get_mut(index) else { return };
         for page in t.pages().into_iter().filter(|p| *p != 0) {
             capture::end(page);
             self.captures.allowed.retain(|a| a.page != page);
-            if !self.captures.asked.contains(&page) {
-                self.captures.asked.push(page);
-            }
+        }
+        if let Some(l) = &mut t.loading {
+            l.live.capture_asked = true;
         }
         // The click was not for the page.
-        if let Some(s) = self.tabs.get_mut(index).and_then(|t| t.shown.as_mut()) {
+        if let Some(s) = &mut t.shown {
+            s.live.capture_asked = true;
             s.touched = None;
         }
         self.tend_sounds(now);

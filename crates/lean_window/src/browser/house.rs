@@ -275,6 +275,10 @@ impl House {
     }
 
     fn build(mut options: Options, waker: Waker, home: Option<Rc<House>>) -> Rc<House> {
+        // The system can retain notifications after the private window closes.
+        if options.private {
+            options.notifier = None;
+        }
         let profile = options.profile.clone().unwrap_or_else(Profile::ephemeral);
         let cookies = profile.cookie_jar();
         let mut store = Store::load(&profile);
@@ -413,8 +417,6 @@ impl House {
             profile: None,
             recovery: None,
             saved: Saved::default(),
-            // The system would keep what they say, and pages could be found out by them.
-            notifier: None,
             console: false,
             ..self.options.clone()
         };
@@ -768,6 +770,19 @@ fn clearing_history_scrubs_all_residents_and_pending_windows() {
         assert!(window.tabs[0].history.is_empty());
         assert_eq!(window.tabs[0].url, "https://example.test/");
     }
+}
+
+#[test]
+fn private_start_disables_notifications() {
+    let notifier = Some(crate::Notifier(Arc::new(|_, _, _| panic!())));
+    let options = Options {
+        private: true,
+        notifier,
+        ..Options::default()
+    };
+    let house = House::build(options, Arc::new(|| {}), None);
+    assert!(house.options.notifier.is_none());
+    assert!(!house.shared.notifies);
 }
 
 #[test]

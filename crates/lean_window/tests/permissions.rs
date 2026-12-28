@@ -734,8 +734,16 @@ fn the_sign_turns_the_camera_off() {
         // By itself the page does not get it back, but with a click.
         t.b.eval("see({ video: true })");
         t.titled("3 NotAllowedError");
+        // The saved grant still needs a click after moving the stopped page.
+        t.open_beside("about:blank");
+        t.b.select_tab(0, Instant::now());
+        let old = t.move_tab();
+        drop(old);
+        t.b.eval("see({ video: true, audio: true })");
+        t.titled("4 NotAllowedError");
+        assert_eq!(t.b.sounds(), [Sound::None]);
         t.click(WRITE);
-        t.titled("4 sees Made-up camera");
+        t.titled("5 sees Made-up camera");
         t.until("the sign", |t| t.b.sounds() == [Sound::Camera]);
         t.b.read_aloud(true);
         let button = |b: &Browser| b.reading()?.find("Button", "Turn off camera").map(|v| v.0);
