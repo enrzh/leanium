@@ -41,6 +41,21 @@ const OF_HIGHLIGHTS: [PropertyId; 6] = [
     PropertyId::TextUnderlineOffset,
 ];
 
+// Inherited ink comes from the originating element unless a highlight set it.
+const INK: [PropertyId; 5] = [
+    PropertyId::Color,
+    PropertyId::TextFillColor,
+    PropertyId::TextStrokeColor,
+    PropertyId::TextStrokeWidth,
+    PropertyId::TextShadow,
+];
+
+fn local_ink(mask: u8) -> impl Iterator<Item = PropertyId> {
+    INK.into_iter()
+        .enumerate()
+        .filter_map(move |(i, id)| (mask & (1 << i) == 0).then_some(id))
+}
+
 impl StyleMap {
     /// The style of a pseudo-element by its name without colons, if a rule
     /// applies to it. `doc`, `cx` and `sheets` have to be the ones that the
@@ -177,7 +192,7 @@ impl StyleMap {
             Lists::default(),
         );
         // Keep the computed highlight and whether it supplies the ink on the open path.
-        let mut open: Vec<(NodeId, usize, (u32, bool))> = Vec::new();
+        let mut open: Vec<(NodeId, usize, (u32, u8))> = Vec::new();
         // The highlight of an element by the one around it and its rules.
         let mut within = std::collections::HashMap::new();
         let mut out = Vec::with_capacity(ids.len());
@@ -196,7 +211,7 @@ impl StyleMap {
                 open.truncate(same);
             }
             for &n in &path[same..] {
-                let mut last = open.last().map_or((NONE, false), |o| o.2);
+                let mut last = open.last().map_or((NONE, 0), |o| o.2);
                 // Highlights inherit from those of the elements around.
                 if n == id || is_highlight {
                     // With the rules of one pseudo-element, they are at the
@@ -221,7 +236,7 @@ impl StyleMap {
                                                 &matcher.lists,
                                             )
                                             .0,
-                                        false,
+                                        0,
                                     );
                                 }
                                 // Variables come from this element, even when the ink is inherited.
@@ -229,8 +244,8 @@ impl StyleMap {
                                 {
                                     let mut parent = (**outer).clone();
                                     parent.custom = origin.custom.clone();
-                                    if !last.1 {
-                                        parent.copy(PropertyId::Color, origin);
+                                    for id in local_ink(last.1) {
+                                        parent.copy(id, origin);
                                     }
                                     styler.add(parent, false)
                                 } else {
@@ -241,9 +256,14 @@ impl StyleMap {
                                     &matcher.lists.lists[list as usize],
                                     crate::cascade::With::Highlight,
                                 );
-                                let ink = last.1 || c.own.contains(&PropertyId::Color);
+                                let mut ink = last.1;
+                                for (i, id) in INK.iter().enumerate() {
+                                    if c.own.contains(id) {
+                                        ink |= 1 << i;
+                                    }
+                                }
                                 let i = styler.add(c.style, false);
-                                (highlight_in(styler, last.0, i), ink)
+                                (highlight_in(styler, last.0, i, &c.own), ink)
                             });
                             if within.len() >= 4096 {
                                 within.clear();
@@ -253,12 +273,14 @@ impl StyleMap {
                 }
                 open.push((n, matcher.open(n), last));
             }
-            let (last, ink) = open.last().map_or((NONE, false), |o| o.2);
+            let (last, ink) = open.last().map_or((NONE, 0), |o| o.2);
             let mut answer = styler.styles.get(last as usize).cloned();
-            if is_highlight && !ink {
+            if is_highlight {
                 if let Some(s) = &mut answer {
-                    if s.text.color != own.text.color {
-                        Rc::make_mut(s).copy(PropertyId::Color, own);
+                    for id in local_ink(ink) {
+                        if s.value(id) != own.value(id) {
+                            Rc::make_mut(s).copy(id, own);
+                        }
                     }
                 }
             }
@@ -268,9 +290,8 @@ impl StyleMap {
     }
 }
 
-/// A highlight in another one: what it does not set is as there. A value that is
-/// the initial one counts as not set.
-fn highlight_in(styler: &mut super::Styler, outer: u32, own: u32) -> u32 {
+/// A highlight in another one: only omitted properties come from outside.
+fn highlight_in(styler: &mut super::Styler, outer: u32, own: u32, set: &[PropertyId]) -> u32 {
     let (Some(from), Some(st)) = (
         styler.styles.get(outer as usize).cloned(),
         styler.styles.get(own as usize).cloned(),
@@ -279,7 +300,7 @@ fn highlight_in(styler: &mut super::Styler, outer: u32, own: u32) -> u32 {
     };
     let mut with = (*st).clone();
     for id in OF_HIGHLIGHTS {
-        if st.value(id) == styler.initial.value(id) {
+        if !set.contains(&id) {
             with.copy(id, &from);
         }
     }

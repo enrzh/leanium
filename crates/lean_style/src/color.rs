@@ -1210,6 +1210,11 @@ impl Road {
         self
     }
 
+    /// Whether a different currentColor could require intermediate stops.
+    pub fn samples(&self, bent: bool, count: usize) -> bool {
+        count <= MAX_BETWEEN / 2 && (bent || self.space.unwrap_or(Space::Rgb) != Space::Rgb)
+    }
+
     /// Colours at the same distance from each other between two, without them.
     /// None where a line in sRGB does, which painting draws by itself, unless
     /// it is `bent`; and none if a colour is only known later. `count` is that
@@ -1220,8 +1225,7 @@ impl Road {
         };
         let space = self.space.unwrap_or(Space::Rgb);
         let around = space.hue().is_some();
-        let is_line = space == Space::Rgb && !bent;
-        if is_line || a.rgba() == b.rgba() && !(around && self.way == "longer") {
+        if !self.samples(bent, count) || a.rgba() == b.rgba() && !(around && self.way == "longer") {
             return Vec::new();
         }
         let steps = if around { STEPS.1 } else { STEPS.0 };

@@ -474,9 +474,22 @@ impl Blend {
                 blend: match (&a.blend, &b.blend) {
                     (None, None) => None,
                     (Some(a), Some(b)) if a == b => Some(a.clone()),
-                    (Some(a), Some(b)) if a.space == b.space && a.hint == b.hint && a.colors.len() == b.colors.len() => {
-                        let colors = a.colors.iter().zip(&b.colors).map(|(a, b)| self.color(*a, *b));
-                        Some(Rc::new(crate::values::Blend { colors: colors.collect(), hint: a.hint.clone(), space: a.space.clone() }))
+                    (Some(a), Some(b))
+                        if a.space == b.space
+                            && a.hint == b.hint
+                            && a.colors.len() == b.colors.len() =>
+                    {
+                        let colors = a
+                            .colors
+                            .iter()
+                            .zip(&b.colors)
+                            .map(|(a, b)| self.color(*a, *b));
+                        Some(Rc::new(crate::values::Blend {
+                            dependent: None,
+                            colors: colors.collect(),
+                            hint: a.hint.clone(),
+                            space: a.space.clone(),
+                        }))
                     }
                     _ => return None,
                 },

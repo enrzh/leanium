@@ -85,7 +85,7 @@ pub(crate) struct Computed {
 #[derive(Clone, Copy)]
 pub(crate) enum With<'a> {
     Nothing,
-    /// Track whether the highlight supplies its own ink.
+    /// Track properties supplied by highlight rules.
     Highlight,
     /// Those of `@starting-style`.
     Starting,
@@ -363,8 +363,14 @@ impl Styler {
         }
         names.add_all(&cascade.names.get());
         let mut own = Vec::new();
-        if matches!(with, With::Highlight) && cascade.winner(P::Color).is_some() {
-            own.push(P::Color);
+        if matches!(with, With::Highlight) {
+            own.extend(
+                cascade
+                    .touched
+                    .iter()
+                    .copied()
+                    .filter(|&id| cascade.winner(id).is_some()),
+            );
         }
         if let Some(extra) = extra {
             let is = |id: &P| {

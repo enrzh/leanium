@@ -109,7 +109,7 @@ pub struct Painter<'a> {
     pub(crate) chosen: Option<&'a ComputedStyle>,
     /// Others that lie there, too: only their lines are seen.
     pub(crate) below: Vec<&'a ComputedStyle>,
-    fonts: &'a FontContext,
+    pub(crate) fonts: &'a FontContext,
     texts: RefMut<'a, TextCache>,
     /// Reused by `line_of_words`.
     glyphs: Vec<PositionedGlyph>,

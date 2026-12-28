@@ -6154,3 +6154,63 @@ fn mask_axes_and_legacy_box_properties_leave_flex_alone() {
     assert_eq!(r.align_items, Align::Stretch);
     assert_eq!(r.flex_grow, 2.0);
 }
+
+#[test]
+fn inherited_gradient_uses_the_child_color_between_stops() {
+    for stops in ["in oklab, currentColor, blue", "blue, 20%, currentColor"] {
+        let p = sheet(&format!(
+            "#x {{color:blue;background-image:linear-gradient({stops})}}
+             #y {{color:red;background-image:inherit}}"
+        ));
+        let child = p.style("y");
+        let direct = inline(&format!(
+            "color:red;background-image:linear-gradient({stops})"
+        ));
+        let colors = |s: &ComputedStyle| {
+            let Some(BackgroundImage::LinearGradient(g)) = s.visual.background_image.first() else {
+                panic!()
+            };
+            g.stops[0]
+                .blend
+                .as_ref()
+                .unwrap()
+                .colors_for(s.text.color, g.stops.len())
+                .into_owned()
+        };
+        assert_eq!(colors(&child).len(), 15);
+        assert_eq!(colors(&child), colors(&direct));
+    }
+}
+
+#[test]
+fn ancestor_highlight_only_overrides_declared_ink() {
+    let p = sheet("#x::highlight(note) { background:lime }
+        #x::highlight(edge) { -webkit-text-stroke-color:red; text-shadow:none }
+        #y { -webkit-text-fill-color:blue; -webkit-text-stroke:3px green; text-shadow:2px 3px red }");
+    let cx = StyleContext::new(1000.0, 500.0);
+    let sheets = collect_sheets(&p.doc, &cx);
+    let child = p.style("y");
+    let highlight = |name| {
+        p.map.highlights(&p.doc, &cx, &sheets, &[p.node("y")], name)[0]
+            .clone()
+            .unwrap()
+    };
+    let note = highlight("note");
+    assert_eq!(note.background_color(), Rgba::rgb(0, 255, 0));
+    let edge = highlight("edge");
+    for name in [
+        "-webkit-text-fill-color",
+        "-webkit-text-stroke-width",
+        "-webkit-text-stroke-color",
+        "text-shadow",
+    ] {
+        let own = property_value(&child, name).unwrap();
+        assert_eq!(property_value(&note, name).unwrap(), own);
+        let expected = match name {
+            "-webkit-text-stroke-color" => "rgb(255, 0, 0)",
+            "text-shadow" => "none",
+            _ => &own,
+        };
+        assert_eq!(property_value(&edge, name).unwrap(), expected);
+    }
+}
