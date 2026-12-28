@@ -297,7 +297,7 @@ impl<'a> Painter<'a> {
     }
 
     fn draw_over(&mut self, embedder_dark: Option<bool>) {
-        if self.probe.is_none() {
+        if self.probe.is_none() && self.pins != Pins::Over {
             self.canvas(self.visible, embedder_dark);
         }
         self.atomic(0, -self.origin.x, -self.origin.y);
@@ -628,6 +628,14 @@ impl<'a> Painter<'a> {
     // The sign of inverse(m)[2,2] is that of its cofactor times det(m).
     // Expand along row 2, keeping the perspective row in the minors.
     fn faces_away(&self, mut id: u32) -> bool {
+        // Pre-multiply a translation in column-major order.
+        fn shift(m: &mut [f64; 16], x: f64, y: f64, z: f64) {
+            for c in m.chunks_exact_mut(4) {
+                c[0] += x * c[3];
+                c[1] += y * c[3];
+                c[2] += z * c[3];
+            }
+        }
         let mut m = [0.0_f64; 16];
         for i in [0, 5, 10, 15] {
             m[i] = 1.0;
@@ -635,18 +643,74 @@ impl<'a> Painter<'a> {
         loop {
             let b = self.t.b(id);
             let st = self.st(id);
+            if b.kind == Kind::Inline || Turn::around(st) != Turn::None || is_inner(st) {
+                return false;
+            }
             if st.is_transformed() {
+                if matches!(
+                    st.extra().transform_box,
+                    lean_style::TransformBox::ContentBox | lean_style::TransformBox::FillBox
+                ) {
+                    return false;
+                }
+                let o = &st.rare.transform_origin;
+                let (x, y, z) = (
+                    f64::from(o.x.resolve(b.w)),
+                    f64::from(o.y.resolve(b.h)),
+                    f64::from(o.z),
+                );
+                shift(&mut m, -x, -y, -z);
                 let t = st.matrix(b.w, b.h);
                 m = std::array::from_fn(|i| {
                     (0..4)
                         .map(|k| f64::from(t[4 * k + i % 4]) * m[i / 4 * 4 + k])
                         .sum()
                 });
+                shift(&mut m, x, y, z);
             }
-            id = b.parent;
-            if id == NONE || !preserves_depth(self.st(id)) {
+            if b.parent == NONE {
                 break;
             }
+            let parent = self.st(b.parent);
+            let shared = preserves_depth(parent);
+            let perspective = parent.extra().perspective;
+            if !shared && perspective.is_none() {
+                break;
+            }
+            // Only use offsets relative to a known parent reference box.
+            let p = self.t.b(b.parent);
+            if p.kind == Kind::Inline
+                || Turn::around(parent) != Turn::None
+                || is_inner(parent)
+                || matches!(st.layout.position, Position::Sticky | Position::Fixed)
+            {
+                return false;
+            }
+            let scroll = self.scrolled(b.parent);
+            if b.has(ABS) && (scroll.x != 0.0 || scroll.y != 0.0) {
+                return false;
+            }
+            shift(
+                &mut m,
+                f64::from(b.x - scroll.x),
+                f64::from(b.y - scroll.y),
+                0.0,
+            );
+            if let Some(distance) = perspective {
+                // T(origin) P T(-origin), before the parent's own transform.
+                let o = &parent.extra().perspective_origin;
+                let (x, y) = (f64::from(o.x.resolve(p.w)), f64::from(o.y.resolve(p.h)));
+                for c in m.chunks_exact_mut(4) {
+                    let by = c[2] / f64::from(distance.max(1.0));
+                    c[0] -= x * by;
+                    c[1] -= y * by;
+                    c[3] -= by;
+                }
+            }
+            if !shared {
+                break;
+            }
+            id = b.parent;
         }
         let minor = |a: usize, b: usize, c: usize| {
             m[a] * (m[b + 1] * m[c + 3] - m[b + 3] * m[c + 1])
@@ -656,7 +720,7 @@ impl<'a> Painter<'a> {
         let z = minor(0, 4, 12);
         let det =
             m[2] * minor(4, 8, 12) - m[6] * minor(0, 8, 12) + m[10] * z - m[14] * minor(0, 4, 8);
-        z * det < 0.0
+        z.is_finite() && det.is_finite() && z * det < 0.0
     }
 
     fn layer_at(&mut self, l: &Layer, x: f32, y: f32) {
@@ -705,6 +769,13 @@ impl<'a> Painter<'a> {
             }
             self.pinned_at(id, l.owner, x, y)
         } else {
+            // Outside a viewport pin, only its enclosing contexts matter.
+            if self.pins == Pins::Over
+                && (self.layers(id).is_empty()
+                    || st.holds_fixed() && b.kind != Kind::Inline && !is_inner(st))
+            {
+                return;
+            }
             let (dx, dy) = self.t.offset_to(id, l.owner);
             (x + dx, y + dy)
         };
@@ -737,7 +808,9 @@ impl<'a> Painter<'a> {
             && self.hidden(id, r.inflate(blurred))
             && !st.is_transformed()
             && (b.first == NONE
-                || b.has(CLIP) && looks::shown(st).is_none()
+                || b.has(CLIP)
+                    && looks::shown(st).is_none()
+                    && !self.layers(id).iter().any(|l| self.pinned(l.id))
                 || !context
                 || self.layers(id).is_empty())
         {
@@ -774,7 +847,7 @@ impl<'a> Painter<'a> {
             self.record_apart(id, (x, y), fixed);
         } else if opacity > 0.0 {
             let turn = st.is_transformed().then(|| transform(st, r));
-            if !st.rare.backdrop_filter.is_empty() {
+            if self.pins != Pins::Over && !st.rare.backdrop_filter.is_empty() {
                 if let Some(t) = turn {
                     self.list.push_transform(t);
                 }
@@ -1336,7 +1409,12 @@ impl<'a> Painter<'a> {
             if let (true, Some(a)) = (shaped, &mut self.apart) {
                 a.enter(r, None);
             }
-            self.decorate(id, r, WHOLE);
+            // Keep the clips and effects of ancestors in the fixed pass.
+            // Entering a pin switches to All for its entire subtree.
+            let paint_box = self.pins != Pins::Over;
+            if paint_box {
+                self.decorate(id, r, WHOLE);
+            }
             let clip = b.has(CLIP);
             let layers = self.layers(id);
             if clip && layers.is_empty() && !self.shows_inside(id, r) {
@@ -1353,18 +1431,32 @@ impl<'a> Painter<'a> {
                 false => Point::new(0.0, 0.0),
             };
             let (x, y) = (x - s.x, y - s.y);
+            // A viewport-fixed child shares the stacking context's effects,
+            // but its containing block is outside this overflow clip.
+            let layer = |p: &mut Self, l: &Layer| {
+                let escapes = clip && p.pinned(l.id);
+                if escapes {
+                    p.unclip();
+                }
+                p.layer(l, x, y);
+                if escapes {
+                    p.clip(id, r);
+                }
+            };
             let below = layers.partition_point(|l| l.z < 0);
             for l in &layers[..below] {
-                self.layer(l, x, y);
+                layer(self, l);
             }
-            self.inside(id, x, y);
+            if paint_box {
+                self.inside(id, x, y);
+            }
             for l in &layers[below..] {
-                self.layer(l, x, y);
+                layer(self, l);
             }
             if clip {
                 self.unclip();
             }
-            if self.st(id).rare.outline_width > 0.0 {
+            if paint_box && self.st(id).rare.outline_width > 0.0 {
                 self.outline(id, r);
             }
             if shaped {

@@ -567,7 +567,7 @@ impl Templates {
                     | v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS,
             );
         instance.set_named_property_handler(handler);
-        window_property(s, instance, "defaultView");
+        window_property(s, document.template, None);
 
         let node_list = collection(s, "NodeList");
         let html_collection = collection(s, "HTMLCollection");
@@ -787,8 +787,8 @@ impl Templates {
         }
         let instance = template.instance_template(scope);
         instance.set_internal_field_count(1);
-        if name == "HTMLIFrameElement" {
-            window_property(scope, instance, "contentWindow");
+        if matches!(name, "HTMLIFrameElement" | "HTMLFrameElement") {
+            window_property(scope, template, Some(name == "HTMLIFrameElement"));
         }
         if name == "HTMLFormElement" {
             // Only asked for what neither the form nor its prototypes have.
@@ -820,14 +820,33 @@ impl Templates {
 }
 
 /// See [`crate::frames::window_of`].
-fn window_property(
-    scope: &v8::PinScope<'_, '_, ()>,
-    template: v8::Local<v8::ObjectTemplate>,
-    name: &str,
+fn window_property<'s>(
+    scope: &v8::PinScope<'s, '_, ()>,
+    template: v8::Local<'s, v8::FunctionTemplate>,
+    iframe: Option<bool>,
 ) {
-    let getter = v8::AccessorConfiguration::new(crate::frames::window_of)
-        .property_attribute(v8::PropertyAttribute::READ_ONLY);
-    template.set_accessor_with_configuration(js_name(scope, name).into(), getter);
+    // Lazy element templates are distinct in sibling documents. Check the
+    // actual wrapped node in window_of, so a borrowed getter works there too.
+    let builder = v8::FunctionTemplate::builder(crate::frames::window_of);
+    let (name, builder) = match iframe {
+        Some(flag) => (
+            "contentWindow",
+            builder.data(v8::Boolean::new(scope, flag).into()),
+        ),
+        None => (
+            "defaultView",
+            builder.signature(v8::Signature::new(scope, template)),
+        ),
+    };
+    let getter = builder
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope);
+    template.prototype_template(scope).set_accessor_property(
+        js_name(scope, name).into(),
+        Some(getter),
+        None,
+        v8::PropertyAttribute::NONE,
+    );
 }
 
 fn collection<'s>(scope: &v8::PinScope<'s, '_, ()>, name: &str) -> Interface<'s> {

@@ -73,7 +73,7 @@ mod overflow;
 mod overflow_tests;
 mod paint;
 mod paint_box;
-pub use paint_box::slider_thumb_width;
+pub use paint_box::{slider_thumb_height, slider_thumb_width};
 mod pieces;
 #[cfg(test)]
 mod pieces_tests;

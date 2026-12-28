@@ -499,7 +499,7 @@ fn decorate_hook<'s>(scope: &v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::F
 pub(crate) fn record_references() {
     crate::snapshot::record_lazy(lazy_interface);
     crate::snapshot::record_lazy(provided);
-    crate::snapshot::record_lazy(crate::frames::window_of);
+    crate::snapshot::record_function(crate::frames::window_of);
 }
 
 /// Defines the interfaces on `window` as properties that resolve on first use.

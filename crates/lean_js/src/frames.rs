@@ -1776,27 +1776,39 @@ fn window_for<'s>(
     Some(v8::Local::new(scope, found))
 }
 
-/// `iframe.contentWindow` and `document.defaultView`. They are properties for
-/// which V8 stays in the context of the script that reads them, and so knows
-/// for whom the window is.
-pub(crate) fn window_of(
-    scope: &mut v8::PinScope,
-    _name: v8::Local<v8::Name>,
-    args: v8::PropertyCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
-) {
+/// Prototype getters run in the context of their function. Return the proxy
+/// of the calling document, even for a getter borrowed from another frame.
+pub(crate) fn window_of(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_null();
-    let holder = args.holder();
+    let holder = args.this();
     let Some((frames, home)) = here(scope) else {
         // While a snapshot is made.
         return rv.set(scope.get_current_context().global(scope).into());
     };
-    let Some(target) = owner(&frames, scope, &home, holder.into()) else {
+    let home = initiator(scope, &home);
+    if home.place.dead {
         return;
+    }
+    if holder.internal_field_count() != 1 || !ffi::is_wrapper(holder) {
+        return crate::bindings::throw_type_error(scope, "Illegal invocation");
+    }
+    let Some(target) = owner(&frames, scope, &home, holder.into()) else {
+        return crate::bindings::throw_type_error(scope, "Illegal invocation");
     };
     let Some(node) = ffi::wrapper_node(holder).filter(|_| may_touch(scope, &home, &target)) else {
         return;
     };
+    if args.data().is_boolean() {
+        let tag = if args.data().is_true() {
+            atoms::IFRAME
+        } else {
+            atoms::FRAME
+        };
+        let state = target.state.borrow();
+        if !state.doc.is_html_element(node) || state.doc.tag(node) != Some(tag) {
+            return crate::bindings::throw_type_error(scope, "Illegal invocation");
+        }
+    }
     let is_document = node == target.state.borrow().doc.root();
     if !is_document && target.state.borrow().is_document(node) {
         // One without a window.

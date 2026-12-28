@@ -399,6 +399,7 @@
         return openAll(sound, pictures);
       }
     }
+    internals.getUserMedia = MediaDevices.prototype.getUserMedia;
     tag(MediaDevices);
     defineHandlers([MediaDevices.prototype], ['devicechange']);
 

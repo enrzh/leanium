@@ -1441,12 +1441,14 @@ fn canvas_background() {
 
 #[test]
 fn list_marker_uses_image_set_density() {
-    let list = page(
-        "<ul><li style='list-style-image:image-set(url(http://x/a-24x16.png) 2x)'>item</li></ul>",
-    )
-    .paint();
-    let dest = list.images()[0].dest;
-    assert_eq!((dest.width, dest.height), (12.0, 8.0));
+    for position in ["inside", "outside"] {
+        let p = page(&format!(
+            "<ul><li id=item style='list-style:{position} image-set(url(http://x/a-24x16.png) 2x)'>item</li></ul>"
+        ));
+        let dest = p.paint().images()[0].dest;
+        assert_eq!((dest.width, dest.height), (12.0, 8.0));
+        assert_eq!(dest.x >= p.rect("item").x, position == "inside");
+    }
 }
 
 #[test]
@@ -1579,6 +1581,33 @@ fn controls_without_appearance_paint_their_parts() {
 }
 
 #[test]
+fn slider_parts_have_their_own_opacity() {
+    let p = page(
+        "<style>input{appearance:none;width:200px;height:20px}
+        ::-webkit-slider-thumb{opacity:0;background:red}
+        ::-webkit-slider-runnable-track{opacity:.5;background:blue}</style><input type=range>",
+    );
+    assert_eq!(p.fills(), [BLUE]);
+    assert!(p
+        .paint()
+        .commands()
+        .iter()
+        .any(|c| matches!(c, Command::PushOpacity(0.5))));
+}
+
+#[test]
+fn hidden_progress_bar_hides_its_value() {
+    for hide in ["display:none", "opacity:0"] {
+        let p = page(&format!(
+            "<style>progress{{appearance:none}}
+            ::-webkit-progress-bar{{{hide}}}
+            ::-webkit-progress-value{{background:red}}</style><progress value=1></progress>"
+        ));
+        assert!(!p.fills().contains(&RED));
+    }
+}
+
+#[test]
 fn custom_parts_use_box_decoration() {
     let list = page(
         "<style>input,progress{appearance:none;width:100px;height:20px}
@@ -1623,6 +1652,38 @@ fn perspective_changes_the_visible_face() {
         let p = page(&format!("<div style='width:80px;height:80px;background:red;backface-visibility:hidden;transform:perspective(400px) rotateY(80deg) translateZ({z}px)'></div>"));
         assert_eq!(p.fills().contains(&RED), visible);
     }
+}
+
+#[test]
+fn parent_perspective_uses_the_offset_and_both_origins() {
+    for (left, pivot, eye, visible) in [
+        (0, "0 0", 0, true),
+        (100, "0 0", 0, false),
+        (100, "0 0", 100, true),
+        (0, "100% 0", 0, false),
+        (0, "100% 0 100px", 0, true),
+    ] {
+        let p = page(&format!("<section style='perspective:400px;perspective-origin:{eye}px 0'>
+            <div id=face style='margin-left:{left}px;width:100px;height:80px;background:red;
+            backface-visibility:hidden;transform-origin:{pivot};transform:rotateY(80deg)'></div></section>"));
+        assert_eq!(p.fills().contains(&RED), visible, "{left} {pivot} {eye}");
+        if left == 100 {
+            let view = Rect::new(0.0, 0.0, 800.0, 600.0);
+            let hit = p
+                .out
+                .hit_test(&p.doc, &fonts(), view, Point::new(105.0, 40.0));
+            assert_eq!(hit.map(|h| h.node) == Some(p.node("face")), visible);
+        }
+    }
+}
+
+#[test]
+fn uncertain_backface_reference_box_stays_visible() {
+    let p = page(
+        "<div style='height:20px;background:red;transform-box:content-box;
+        padding:10px;transform:rotateY(180deg);backface-visibility:hidden'></div>",
+    );
+    assert_eq!(p.fills(), [RED]);
 }
 
 #[test]

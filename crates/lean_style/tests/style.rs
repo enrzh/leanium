@@ -3320,6 +3320,11 @@ fn transforms_in_space_as_scripts_see_them() {
         "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -0.01, 0, 0, 0, 1)"
     );
     for (css, name, want) in [
+        (
+            "transform-origin: left top 12px",
+            "transform-origin",
+            "0% 0% 12px",
+        ),
         ("rotate: 0 1 0 45deg", "rotate", "y 45deg"),
         ("rotate: 1 1 0 45deg", "rotate", "1 1 0 45deg"),
         ("scale: 1 2 3", "scale", "1 2 3"),

@@ -773,7 +773,8 @@
         const { stream } = this.#body;
         return this.#used || (stream !== undefined && internals.isDisturbed(stream));
       }
-      get body() {
+      get body() { return this.#stream(); }
+      #stream() {
         const b = this.#body;
         if (!b.stream && b.bytes === null) return null;
         return (b.stream ??= byteStream(b.bytes));
@@ -788,6 +789,10 @@
         for await (const chunk of each(b.stream)) listPush(chunks, bytesOf(chunk));
         return joinBytes(chunks);
       }
+      textStream() {
+        const stream = this.#stream() ?? byteStream(new CallBytes());
+        return apply(originals.ReadableStream.pipeThrough, stream, [new (the('TextDecoderStream'))()]);
+      }
       async text() { return native.decode(await this.#take(), 0, false).replace(/^\uFEFF/, ''); }
       async json() { return JSON.parse(await this.text()); }
       async arrayBuffer() { return (await this.#take()).slice().buffer; }
@@ -800,6 +805,26 @@
         return data;
       }
     }
+    // Body is a mixin. Keep its private storage and share the methods, but
+    // expose each accessor only on receivers of its own interface.
+    const withBody = (cls, accepts) => {
+      const proto = setPrototypeOf(cls.prototype, objectPrototype);
+      for (const key of each(ownKeys(Body.prototype))) {
+        if (key !== 'constructor') defineProperty(proto, key, setPrototypeOf(getOwnPropertyDescriptor(Body.prototype, key), null));
+      }
+      for (const key of each(ownKeys(proto))) {
+        const { get } = setPrototypeOf(getOwnPropertyDescriptor(proto, key), null);
+        if (!get) continue;
+        const checked = getOwnPropertyDescriptor({
+          get [key]() {
+            if (this === null || typeof this !== 'object' || !accepts(this)) badReceiver();
+            return apply(get, this, []);
+          },
+        }, key);
+        defineProperty(proto, key, { __proto__: null, get: checked.get });
+      }
+      tag(cls);
+    };
     const MODES = ['cors', 'no-cors', 'same-origin'];
     const CREDENTIALS = ['same-origin', 'omit', 'include'];
     const REDIRECTS = ['follow', 'error', 'manual'];
@@ -816,7 +841,7 @@
     let cloning = 0;
     class Request extends Body {
       #url; #method; #headers; #options;
-      constructor(input, init) {
+      constructor(input, init = undefined) {
         if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
         init = init ?? {};
         const from = typeof input === 'object' && input !== null && #url in input ? input : null;
@@ -891,6 +916,8 @@
       get keepalive() { return this.#options.keepalive; }
       get destination() { return this.#options.destination ?? ''; }
       get duplex() { return 'half'; }
+      get isHistoryNavigation() { return false; }
+      get isReloadNavigation() { return false; }
       clone() {
         cloning = run();
         try {
@@ -900,7 +927,7 @@
         }
       }
     }
-    tag(Request);
+    withBody(Request, internals.isRequest);
     // For these, there is no body, whatever arrives.
     const noBody = [101, 103, 204, 205, 304];
     class Response extends Body {
@@ -908,7 +935,7 @@
       // network have the number of their request.
       #status; #statusText; #url; #type; #redirected; #headers; #veil; #source;
       // `made` is for the engine: a finished body, headers and the rest.
-      constructor(body, init, key, made) {
+      constructor(body = undefined, init, key, made) {
         if (key === only) {
           super(heir, body);
           this.#status = made.status;
@@ -942,6 +969,7 @@
         internals.received = (status, url, headers, bytes, type, redirected, text, veil, source) =>
           new Response(noBody.includes(status) ? { bytes: null, type: null } : isA('ReadableStream', bytes) ? { stream: bytes, type: null } : { bytes, type: null }, null, only,
             { status, url, type, redirected, veil, source, headers: internals.freeze(headers), statusText: text ?? (/^(data|blob):/.test(url) && status === 200 ? 'OK' : '') });
+        internals.isResponse = (r) => #status in r;
         internals.veilOf = (r) => r.#veil;
         // What `WebAssembly.compileStreaming` was given, see `compiles.rs`.
         internals.compileFrom = (r, id) => {
@@ -995,7 +1023,7 @@
         });
       }
     }
-    tag(Response);
+    withBody(Response, internals.isResponse);
 
     // `options` are those of a Request, or the part of them that matters.
     const send = (url, method, headers, bytes, options, callbacks) => {

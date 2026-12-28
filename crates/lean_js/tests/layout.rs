@@ -229,6 +229,7 @@ fn intersection_options() {
     check(
         &mut js,
         &[
+            ("!Object.hasOwn(e, 'target') && Object.getOwnPropertyDescriptor(IntersectionObserverEntry.prototype, 'target').get.call(e) === $('a')", "true"),
             ("[e.boundingClientRect.y, e.intersectionRect.height, e.rootBounds.width, e.time > 0, e.target.id, e.isVisible, e instanceof IntersectionObserverEntry].join()", "-50,50,1280,true,a,false,true"),
             ("var o = new IntersectionObserver(seen, { root: document }); o.observe($('a')); o.takeRecords().length", "0"),
             ("var bad = (f) => { try { f(); return 'ok' } catch (e) { return e.name } }; 0", "0"),
@@ -254,6 +255,7 @@ fn sizes() {
     check(
         &mut js,
         &[
+            ("!Object.hasOwn(last, 'contentRect') && Object.getOwnPropertyDescriptor(ResizeObserverEntry.prototype, 'contentRect').get.call(last) === last.contentRect", "true"),
             ("[last.contentRect.x, last.contentRect.y, last.contentRect.right].join()", "1,2,99"),
             ("[last.borderBoxSize, last.contentBoxSize, last.devicePixelContentBoxSize].map(([s]) => s.inlineSize + 'x' + s.blockSize).join()", "100x100,98x96,98x96"),
             ("last instanceof ResizeObserverEntry && last.borderBoxSize[0] instanceof ResizeObserverSize", "true"),

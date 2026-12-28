@@ -873,7 +873,14 @@ impl Blend {
                 BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius
                 | BorderBottomLeftRadius;
             |a: &Position2D, b: &Position2D| self.position(a, b) =>
-                TransformOrigin | ObjectPosition | PerspectiveOrigin;
+                ObjectPosition | PerspectiveOrigin;
+            |a: &Pivot, b: &Pivot| {
+                Some(Pivot::new(Position3D {
+                    x: self.length(&a.x, &b.x)?,
+                    y: self.length(&a.y, &b.y)?,
+                    z: self.num(a.z, b.z),
+                }))
+            } => TransformOrigin;
             |a: &List<Position2D>, b: &List<Position2D>| {
                 self.repeated(a, b, origin.clone(), |a, b| self.position(a, b))
             } => BackgroundPosition | MaskPosition;

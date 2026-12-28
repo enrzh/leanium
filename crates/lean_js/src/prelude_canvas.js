@@ -432,12 +432,12 @@
       return Number(m[1]) * (units[unit] || size * (unit === 'em' ? 1 : 0.5));
     };
     class TextMetrics {
-      constructor(key, { 0: width, 1: left, 2: right, 3: up, 4: down, 5: ascent, 6: descent }, align, baseline) {
+      constructor(key = undefined, { 0: width, 1: left, 2: right, 3: up, 4: down, 5: ascent, 6: descent } = {}, align, baseline) {
         illegalKey(key);
         // From the left end of the alphabetic baseline to what is in use.
         const above = [0, ascent, ascent * 0.8, (ascent - descent) / 2, -descent, -descent][baseline];
         const along = [0, width, 0, width, width / 2][align];
-        Object.assign(this, {
+        saveRecord(this, 'TextMetrics', {
           width, actualBoundingBoxLeft: left + along, actualBoundingBoxRight: right - along,
           fontBoundingBoxAscent: ascent - above, fontBoundingBoxDescent: descent + above,
           actualBoundingBoxAscent: up - above, actualBoundingBoxDescent: down + above,
@@ -446,6 +446,9 @@
         });
       }
     }
+    recordFields(TextMetrics, 'width actualBoundingBoxLeft actualBoundingBoxRight fontBoundingBoxAscent '
+      + 'fontBoundingBoxDescent actualBoundingBoxAscent actualBoundingBoxDescent emHeightAscent emHeightDescent '
+      + 'hangingBaseline alphabeticBaseline ideographicBaseline');
     tag(TextMetrics);
     const aligns = ['start', 'end', 'left', 'right', 'center'];
     const baselines = ['alphabetic', 'top', 'hanging', 'middle', 'ideographic', 'bottom'];

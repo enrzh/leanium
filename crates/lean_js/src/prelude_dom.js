@@ -8,9 +8,10 @@
     configurable: true,
   });
   const later = (f) => { setTimeout(f, 0); };
-  const illegal = (name, parent) => {
+  const illegal = (name, parent, fields) => {
     const cls = parent ? { [name]: class extends parent { constructor(key = undefined) { guard(key); super(); } } }[name]
       : { [name]: class { constructor(key = undefined) { guardHeir(key); } } }[name];
+    if (fields) recordFields(cls, fields);
     tag(cls, name);
     return cls;
   };
@@ -656,7 +657,7 @@
       changed(s);
     };
     const grouping = cls('CSSGroupingRule', CSSRule);
-    cls('CSSStyleRule', grouping, {
+    cls('CSSStyleRule', CSSRule, {
       get selectorText() { return of(this).prelude; },
       set selectorText(v) { setSelector(this, v); },
     });
@@ -725,8 +726,11 @@
       },
       findRule(key) { return listFindLast(rulesOf(of(this)), (r) => r.keyText === keyframe(`${key}`)) ?? null; },
       deleteRule(key) {
-        const i = rulesOf(of(this)).lastIndexOf(this.findRule(key));
-        if (i >= 0) remove(rulesOf(of(this)), i), changed(of(this));
+        const s = of(this);
+        const rules = rulesOf(s);
+        // findRule already selects the last matching rule by key.
+        const i = listIndexOf(rules, this.findRule(key));
+        if (i >= 0) remove(rules, i), changed(s);
       },
     });
     const descriptor = (rule, name) => parseDeclarations(of(rule).body).get(name)?.[0];
@@ -775,6 +779,7 @@
     });
     cls('CSSNestedDeclarations', CSSRule);
     holdsRules(grouping);
+    holdsRules(classes.CSSStyleRule);
     for (const name of each(['CSSStyleRule', 'CSSFontFaceRule', 'CSSPageRule', 'CSSKeyframeRule', 'CSSNestedDeclarations', 'CSSMarginRule', 'CSSPositionTryRule'])) hasStyle(classes[name]);
 
     const keyframe = (text) => {
@@ -1149,22 +1154,26 @@
   section('DOMRectReadOnly DOMRect', () => {
     class DOMRectReadOnly {
       constructor(x = 0, y = 0, width = 0, height = 0) {
-        this.x = x;
-        this.y = y;
-        this.width = width;
-        this.height = height;
+        const mutable = new.target === DOMRect || new.target !== DOMRectReadOnly && apply(isPrototypeOf, DOMRect.prototype, [this]);
+        saveRecord(this, mutable ? 'DOMRect' : 'DOMRectReadOnly', {
+          x: +x, y: +y, width: +width, height: +height,
+        });
       }
-      get left() { return Math.min(this.x, this.x + this.width); }
-      get top() { return Math.min(this.y, this.y + this.height); }
-      get right() { return Math.max(this.x, this.x + this.width); }
-      get bottom() { return Math.max(this.y, this.y + this.height); }
+      get left() { const r = recordOf(this, 'DOMRectReadOnly'); return Math.min(r.x, r.x + r.width); }
+      get top() { const r = recordOf(this, 'DOMRectReadOnly'); return Math.min(r.y, r.y + r.height); }
+      get right() { const r = recordOf(this, 'DOMRectReadOnly'); return Math.max(r.x, r.x + r.width); }
+      get bottom() { const r = recordOf(this, 'DOMRectReadOnly'); return Math.max(r.y, r.y + r.height); }
       toJSON() {
         const { x, y, width, height, top, right, bottom, left } = this;
         return { x, y, width, height, top, right, bottom, left };
       }
-      static fromRect(r) { return new this(r?.x, r?.y, r?.width, r?.height); }
+      static fromRect(r = {}) { return new DOMRectReadOnly(r?.x, r?.y, r?.width, r?.height); }
     }
-    class DOMRect extends DOMRectReadOnly {}
+    class DOMRect extends DOMRectReadOnly {
+      static fromRect(v = {}) { return new DOMRect(v?.x, v?.y, v?.width, v?.height); }
+    }
+    recordFields(DOMRectReadOnly, 'x y width height');
+    recordFields(DOMRect, 'x y width height', true);
     tag(DOMRectReadOnly);
     tag(DOMRect);
     return { DOMRectReadOnly, DOMRect };
@@ -1179,16 +1188,20 @@
   section('DOMPointReadOnly DOMPoint', () => {
     class DOMPointReadOnly {
       constructor(x = 0, y = 0, z = 0, w = 1) {
-        this.x = x;
-        this.y = y;
-        this.z = z;
-        this.w = w;
+        const mutable = new.target === DOMPoint || new.target !== DOMPointReadOnly && apply(isPrototypeOf, DOMPoint.prototype, [this]);
+        saveRecord(this, mutable ? 'DOMPoint' : 'DOMPointReadOnly', {
+          x: +x, y: +y, z: +z, w: +w,
+        });
       }
       matrixTransform(m) { return the('DOMMatrix').fromMatrix(m).transformPoint(this); }
-      toJSON() { return { ...this }; }
-      static fromPoint(p) { return new this(p?.x, p?.y, p?.z, p?.w); }
+      toJSON() { return { ...recordOf(this, 'DOMPointReadOnly') }; }
+      static fromPoint(p = {}) { return new DOMPointReadOnly(p?.x, p?.y, p?.z, p?.w); }
     }
-    class DOMPoint extends DOMPointReadOnly {}
+    class DOMPoint extends DOMPointReadOnly {
+      static fromPoint(v = {}) { return new DOMPoint(v?.x, v?.y, v?.z, v?.w); }
+    }
+    recordFields(DOMPointReadOnly, 'x y z w');
+    recordFields(DOMPoint, 'x y z w', true);
     tag(DOMPointReadOnly);
     tag(DOMPoint);
     return { DOMPointReadOnly, DOMPoint };
@@ -1257,22 +1270,25 @@
       return m;
     };
     const axis = { a: 0, b: 1, c: 4, d: 5, e: 12, f: 13 };
-    class DOMMatrix {
+    class DOMMatrixReadOnly {
       #m = identity;
-      constructor(init) {
+      constructor(init = undefined) {
         if (typeof init === 'string') this.#m = parse(init);
-        else if (init instanceof DOMMatrix) this.#m = init.#m;
+        else if (init instanceof DOMMatrixReadOnly) this.#m = init.#m;
         else if (init !== undefined && init !== null) {
           const values = [...each(pageSequence(init))];
           if (values.length !== 6 && values.length !== 16) throw new TypeError('expected 6 or 16 numbers');
           this.#m = values.length === 6 ? from2d(values) : values;
         }
       }
-      static #of(m) { const r = new this(); r.#m = m; return r; }
-      static get(matrix, i) { return matrix.#m[i]; }
+      static #of(m) { const r = new DOMMatrix(); r.#m = m; return r; }
+      static get(matrix, i) {
+        if (typeof matrix !== 'object' || matrix === null || !(#m in matrix)) badReceiver();
+        return matrix.#m[i];
+      }
       static put(matrix, i, v) { matrix.#m = matrix.#m.with(i, +v); }
       static fromMatrix(m) {
-        if (m == null || m instanceof DOMMatrix) return new this(m);
+        if (m == null || m instanceof DOMMatrixReadOnly) return new this(m);
         const result = new this();
         const flat = from2d([m.a ?? m.m11 ?? 1, m.b ?? m.m12 ?? 0, m.c ?? m.m21 ?? 0, m.d ?? m.m22 ?? 1, m.e ?? m.m41 ?? 0, m.f ?? m.m42 ?? 0]);
         const deep = [2, 3, 6, 7, 8, 9, 10, 11, 14, 15];
@@ -1283,25 +1299,25 @@
       static fromFloat64Array(m) { return new this(m); }
       get is2D() { return listEvery([2, 3, 6, 7, 8, 9, 11, 14], (i) => !this.#m[i]) && this.#m[10] === 1 && this.#m[15] === 1; }
       get isIdentity() { return listEvery(this.#m, (v, i) => v === identity[i]); }
-      multiply(other) { return DOMMatrix.#of(times(this.#m, DOMMatrix.fromMatrix(other).#m)); }
+      multiply(other) { return DOMMatrixReadOnly.#of(times(this.#m, DOMMatrix.fromMatrix(other).#m)); }
       translate(x = 0, y = 0, z = 0) {
-        return DOMMatrix.#of(times(this.#m, identity.with(12, x).with(13, y).with(14, z)));
+        return DOMMatrixReadOnly.#of(times(this.#m, identity.with(12, x).with(13, y).with(14, z)));
       }
       scale(x = 1, y = x, z = 1, ox = 0, oy = 0, oz = 0) {
         const m = times(this.translate(ox, oy, oz).#m, identity.with(0, x).with(5, y).with(10, z));
-        return DOMMatrix.#of(m).translate(-ox, -oy, -oz);
+        return DOMMatrixReadOnly.#of(m).translate(-ox, -oy, -oz);
       }
       scale3d(by = 1, ox = 0, oy = 0, oz = 0) { return this.scale(by, by, by, ox, oy, oz); }
       rotate(x = 0, y, z) {
         // A single one is around the z axis.
-        if (y === undefined && z === undefined) return DOMMatrix.#of(times(this.#m, turn(0, 0, 1, x)));
+        if (y === undefined && z === undefined) return DOMMatrixReadOnly.#of(times(this.#m, turn(0, 0, 1, x)));
         const m = times(times(this.#m, turn(0, 0, 1, z ?? 0)), turn(0, 1, 0, y ?? 0));
-        return DOMMatrix.#of(times(m, turn(1, 0, 0, x)));
+        return DOMMatrixReadOnly.#of(times(m, turn(1, 0, 0, x)));
       }
-      rotateAxisAngle(x = 0, y = 0, z = 0, angle = 0) { return DOMMatrix.#of(times(this.#m, turn(x, y, z, angle))); }
+      rotateAxisAngle(x = 0, y = 0, z = 0, angle = 0) { return DOMMatrixReadOnly.#of(times(this.#m, turn(x, y, z, angle))); }
       rotateFromVector(x = 0, y = 0) { return this.rotate(Math.atan2(y, x) * 180 / Math.PI); }
-      skewX(x = 0) { return DOMMatrix.#of(times(this.#m, from2d([1, 0, Math.tan(x * Math.PI / 180), 1, 0, 0]))); }
-      skewY(y = 0) { return DOMMatrix.#of(times(this.#m, from2d([1, Math.tan(y * Math.PI / 180), 0, 1, 0, 0]))); }
+      skewX(x = 0) { return DOMMatrixReadOnly.#of(times(this.#m, from2d([1, 0, Math.tan(x * Math.PI / 180), 1, 0, 0]))); }
+      skewY(y = 0) { return DOMMatrixReadOnly.#of(times(this.#m, from2d([1, Math.tan(y * Math.PI / 180), 0, 1, 0, 0]))); }
       scaleNonUniform(x = 1, y = 1) { return this.scale(x, y); }
       flipX() { return this.scale(-1, 1); }
       flipY() { return this.scale(1, -1); }
@@ -1311,7 +1327,7 @@
         for (let i = 0; i < 4; i++) {
           let best = i;
           for (let k = i + 1; k < 4; k++) if (Math.abs(m[k][i]) > Math.abs(m[best][i])) best = k;
-          if (!m[best][i]) return DOMMatrix.#of(listMap(identity, () => NaN));
+          if (!m[best][i]) return DOMMatrixReadOnly.#of(listMap(identity, () => NaN));
           [m[i], m[best]] = each([m[best], m[i]]);
           const pivot = m[i][i];
           m[i] = listMap(m[i], (v) => v / pivot);
@@ -1320,17 +1336,17 @@
             if (k !== i && factor) m[k] = listMap(m[k], (v, j) => v - factor * m[i][j]);
           }
         }
-        return DOMMatrix.#of(listFlatMap(m, (c) => listSlice(c, 4)));
+        return DOMMatrixReadOnly.#of(listFlatMap(m, (c) => listSlice(c, 4)));
       }
       transformPoint({ x = 0, y = 0, z = 0, w = 1 } = {}) {
         const m = this.#m;
         return new (the('DOMPoint'))(...each(listMap([0, 1, 2, 3], (r) => m[r] * x + m[r + 4] * y + m[r + 8] * z + m[r + 12] * w)));
       }
-      preMultiplySelf(other) {
+      static preMultiplySelf(other) {
         this.#m = times(DOMMatrix.fromMatrix(other).#m, this.#m);
         return this;
       }
-      setMatrixValue(text) {
+      static setMatrixValue(text) {
         this.#m = parse(text);
         return this;
       }
@@ -1349,37 +1365,51 @@
         return this.is2D ? `matrix(${listMap([0, 1, 4, 5, 12, 13], (i) => m[i]).join(', ')})` : `matrix3d(${m.join(', ')})`;
       }
     }
-    const access = (i) => ({
-      get() { return get(this, i); }, set(v) { put(this, i, v); }, enumerable: true, configurable: true,
-    });
-    const { get, put } = DOMMatrix;
-    delete DOMMatrix.get;
-    delete DOMMatrix.put;
+    const { get, put, preMultiplySelf, setMatrixValue } = DOMMatrixReadOnly;
+    delete DOMMatrixReadOnly.get;
+    delete DOMMatrixReadOnly.put;
+    delete DOMMatrixReadOnly.preMultiplySelf;
+    delete DOMMatrixReadOnly.setMatrixValue;
+    class DOMMatrix extends DOMMatrixReadOnly {
+      #mutable;
+      static check(m) {
+        if (typeof m !== 'object' || m === null || !(#mutable in m)) badReceiver();
+      }
+    }
+    const { check } = DOMMatrix;
+    delete DOMMatrix.check;
+    const coordinate = (name, i) => {
+      accessor(DOMMatrixReadOnly.prototype, name, function() { return get(this, i); });
+      accessor(DOMMatrix.prototype, name, function() { check(this); return get(this, i); },
+        function(v) { check(this); put(this, i, v); });
+    };
     for (const name of each(['multiply', 'translate', 'scale', 'scale3d', 'rotate', 'rotateAxisAngle', 'rotateFromVector', 'skewX', 'skewY'])) {
       define(DOMMatrix.prototype, {
         [`${name}Self`](...args) {
+          check(this);
           listEach(this[name](...each(args)).toFloat64Array(), (v, i) => put(this, i, v));
           return this;
         },
       });
     }
     define(DOMMatrix.prototype, {
+      preMultiplySelf(other) { check(this); return apply(preMultiplySelf, this, [other]); },
+      setMatrixValue(text) { check(this); return apply(setMatrixValue, this, [text]); },
       invertSelf() {
+        check(this);
         listEach(this.inverse().toFloat64Array(), (v, i) => put(this, i, v));
         return this;
       },
     });
-    for (const name in axis) defineProperty(DOMMatrix.prototype, name, access(axis[name]));
+    for (const name of each(ownKeys(axis))) coordinate(name, axis[name]);
     for (let i = 0; i < 16; i++) {
-      defineProperty(DOMMatrix.prototype, `m${(i >> 2) + 1}${i % 4 + 1}`, access(i));
+      coordinate(`m${(i >> 2) + 1}${i % 4 + 1}`, i);
     }
+    tag(DOMMatrixReadOnly);
     tag(DOMMatrix);
-    return DOMMatrix;
+    return { DOMMatrix, DOMMatrixReadOnly, WebKitCSSMatrix: DOMMatrix };
   };
-  section('DOMMatrix DOMMatrixReadOnly WebKitCSSMatrix', () => {
-    const DOMMatrix = makeMatrix();
-    return { DOMMatrix, DOMMatrixReadOnly: DOMMatrix, WebKitCSSMatrix: DOMMatrix };
-  });
+  section('DOMMatrix DOMMatrixReadOnly WebKitCSSMatrix', makeMatrix);
 
   const isViewport = (element) => element === document.documentElement
     || (element === document.body && document.compatMode === 'BackCompat');
@@ -1570,7 +1600,7 @@
   // These only define accessors, as `decorate` in prelude_html.js must.
 
   const accessor = (proto, name, get, set) =>
-    defineProperty(proto, name, { get, set, enumerable: true, configurable: true });
+    defineProperty(proto, name, { __proto__: null, get, set, enumerable: true, configurable: true });
   // Each word is `property` or `property=attribute`.
   const words = (list, f) => {
     for (const word of each(list.split(' '))) {
@@ -1919,8 +1949,6 @@
 
   const { matches } = Element.prototype;
   define(Element.prototype, {
-    get style() { return styleOf(this); },
-    set style(v) { styleOf(this).cssText = v; },
     get attributes() { return new (the('NamedNodeMap'))(only, this); },
     getAttributeNode(name) {
       need(arguments, 1);
@@ -2229,33 +2257,30 @@
     get nonce() { return native.nonce(this) ?? ''; },
     set nonce(v) { native.nonce(this, `${v}`); },
   };
+  const elementNamespace = getOwnPropertyDescriptor(Element.prototype, 'namespaceURI').get;
+  const checkElement = (element, space, local) => {
+    if (native.nodeKind(element) !== 1 || apply(elementNamespace, element, []) !== space
+        || local !== undefined && apply(localNameOf, element, []) !== local) badReceiver();
+    return element;
+  };
+  // A borrowed style getter must use the element's own style cache and host.
+  internals.inlineStyle = (element, space) => styleOf(checkElement(element, space));
+  const styleFor = (element, space) =>
+    (native.kinOf(0, element)?.internals ?? internals).inlineStyle(element, space);
+  const inlineStyle = (proto, space) => define(proto, {
+    get style() { return styleFor(this, space); },
+    set style(v) { styleFor(this, space).cssText = v; },
+  });
+  const svgSpace = 'http://www.w3.org/2000/svg';
+  const mathSpace = 'http://www.w3.org/1998/Math/MathML';
   define(HTMLElement.prototype, focusMembers);
   define(SVGElement.prototype, focusMembers);
-  section('SVGAnimatedString', () => {
-    class SVGAnimatedString {
-      #element; #name;
-      constructor(key, element, name) {
-        guard(key);
-        this.#element = element;
-        this.#name = name;
-      }
-      get baseVal() { return this.#element.getAttribute(this.#name) ?? ''; }
-      set baseVal(v) { this.#element.setAttribute(this.#name, v); }
-      get animVal() { return this.baseVal; }
-    }
-    tag(SVGAnimatedString);
-    return { SVGAnimatedString };
-  });
   define(SVGElement.prototype, {
-    get className() { return new (the('SVGAnimatedString'))(only, this, 'class'); },
-    get href() {
-      return new (the('SVGAnimatedString'))(only, this, this.hasAttribute('href') ? 'href' : 'xlink:href');
-    },
+    get className() { return svgAttribute(checkElement(this, svgSpace), 'class', 'String'); },
     get ownerSVGElement() { return this.parentElement?.closest('svg') ?? null; },
     get viewportElement() { return this.ownerSVGElement; },
-    get style() { return styleOf(this); },
-    set style(v) { styleOf(this).cssText = v; },
   });
+  inlineStyle(SVGElement.prototype, svgSpace);
 
   reflect.string(HTMLElement.prototype, 'title lang accessKey');
   reflect.bool(HTMLElement.prototype, 'inert autofocus');
@@ -2652,20 +2677,16 @@
     };
     const showMargin = (sides) => listMap(sides, (side) => side.join('')).join(' ');
     class IntersectionObserverEntry {
-      constructor(key, target, time, isIntersecting, ratio, bounds, part, root) {
+      constructor(key = undefined, target, time, isIntersecting, ratio, bounds, part, root) {
         guard(key);
-        this.target = target;
-        this.time = time;
-        this.isIntersecting = isIntersecting;
-        this.isVisible = false;
-        this.intersectionRatio = ratio;
-        this.boundingClientRect = bounds;
-        this.intersectionRect = part;
-        this.rootBounds = root;
+        saveRecord(this, 'IntersectionObserverEntry', {
+          target, time, isIntersecting, isVisible: false, intersectionRatio: ratio,
+          boundingClientRect: bounds, intersectionRect: part, rootBounds: root,
+        });
       }
     }
-    // Pages look for these on the prototype to see whether they are supported.
-    define(IntersectionObserverEntry.prototype, { isIntersecting: false, intersectionRatio: 0 });
+    recordFields(IntersectionObserverEntry,
+      'target time isIntersecting isVisible intersectionRatio boundingClientRect intersectionRect rootBounds');
     tag(IntersectionObserverEntry);
     class IntersectionObserver {
       #id = ++lastWatcher; #callback; #root; #margin; #scrollMargin; #thresholds; #records = []; #once = null;
@@ -2742,7 +2763,7 @@
     const resizeEntry = (target, { 0: left, 1: top, 2: width, 3: height }, border, vertical) => {
       const size = (w, h) => freeze([as('ResizeObserverSize',
         vertical ? { inlineSize: h, blockSize: w } : { inlineSize: w, blockSize: h })]);
-      return as('ResizeObserverEntry', {
+      return makeRecord('ResizeObserverEntry', {
         target, contentRect: new DOMRectReadOnly(left, top, width, height),
         borderBoxSize: freeze([as('ResizeObserverSize', { inlineSize: border[0], blockSize: border[1] })]),
         contentBoxSize: size(width, height),
@@ -2804,11 +2825,7 @@
       #deliver() {
         const records = listSort(this.takeRecords(), (a, b) => a.startTime - b.startTime);
         if (records.length === 0) return;
-        const list = as('PerformanceObserverEntryList', {
-          getEntries: () => [...each(records)],
-          getEntriesByName: (name, type) => listFilter(records, (e) => e.name === name && (type === undefined || e.entryType === type)),
-          getEntriesByType: (type) => listFilter(records, (e) => e.entryType === type),
-        });
+        const list = makeRecord('PerformanceObserverEntryList', { entries: records });
         apply(this.#callback, this, [list, this]);
       }
       observe(options) {
@@ -3484,6 +3501,7 @@
     return x < 0 || y < 0 || x > innerWidth || y > innerHeight ? [] : rare(8).elementsAt(x, y, root, one);
   };
   const XHTML = 'http://www.w3.org/1999/xhtml';
+  inlineStyle(HTMLElement.prototype, XHTML);
   const inertDocument = (markup, type = 'text/html', url = undefined, title = undefined) => {
     const doc = rare(5).parseDocument(markup, type, url, title);
     if (doc === undefined) throw new TypeError(`there are no documents of the type ${type}`);

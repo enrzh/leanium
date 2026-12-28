@@ -443,11 +443,8 @@
   };
 
   // Handlers that an element has on behalf of the window, with its accessors.
-  const forWindow = (p) => {
-    for (const type of each(windowEvents)) {
-      if (!('on' + type in p)) defineProperty(p, 'on' + type, getOwnPropertyDescriptor(window, 'on' + type));
-    }
-  };
+  const forWindow = (p, local) => defineHandlers([p], windowEvents, (self) => checkElement(self, XHTML, local));
+  const scriptContent = getOwnPropertyDescriptor(Node.prototype, 'textContent');
 
   const members = {
     __proto__: null,
@@ -507,6 +504,10 @@
           flipAttr(this, 'async', !!v);
         },
         get text() { return this.textContent; },
+        get textContent() { return apply(scriptContent.get, checkElement(this, XHTML, 'script'), []); },
+        set textContent(v) { apply(scriptContent.set, checkElement(this, XHTML, 'script'), [v]); },
+        get innerText() { return renderedText(checkElement(this, XHTML, 'script')); },
+        set innerText(v) { rare(8).setScriptText(checkElement(this, XHTML, 'script'), v, 'HTMLScriptElement innerText'); },
         set text(v) { rare(8).setScriptText(this, v, 'HTMLScriptElement text'); },
       });
     },
@@ -582,7 +583,6 @@
       keyword(p, 'referrerPolicy', policies);
       bool(p, 'allowFullscreen');
       tokenProperty(p, 'sandbox', 'sandbox');
-      // `contentWindow` is a property of each element, see `frames::window_of`.
       define(p, { get contentDocument() { return native.frameDocument(this); } });
     },
     HTMLEmbedElement(p) { links(p, 'src'); string(p, 'type width height align name'); },
@@ -1067,9 +1067,9 @@
     HTMLPreElement(p) { signed(p, 'width'); },
     HTMLBRElement(p) { string(p, 'clear'); },
     HTMLHtmlElement(p) { string(p, 'version'); },
-    HTMLBodyElement(p) { emptied(p, 'text link vLink aLink bgColor'); string(p, 'background'); forWindow(p); },
+    HTMLBodyElement(p) { emptied(p, 'text link vLink aLink bgColor'); string(p, 'background'); forWindow(p, 'body'); },
     HTMLFontElement(p) { emptied(p, 'color'); string(p, 'face size'); },
-    HTMLFrameSetElement(p) { string(p, 'cols rows'); forWindow(p); },
+    HTMLFrameSetElement(p) { string(p, 'cols rows'); forWindow(p, 'frameset'); },
     HTMLFrameElement(p) {
       string(p, 'name scrolling frameBorder');
       links(p, 'src longDesc');

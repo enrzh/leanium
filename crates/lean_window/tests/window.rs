@@ -76,6 +76,24 @@ fn offscreen_and_high_dpi() {
 }
 
 #[test]
+fn offscreen_scroll_reports_the_offset_of_the_new_layout() {
+    let script = "
+open data:text/html,<!doctype html><style>html{scroll-behavior:smooth}</style>\
+    <body style='height:3000px'><header style='position:sticky;top:0;backdrop-filter:blur(2px)'>Header</header>\
+    <script>onscroll = () => document.body.style.width = (300 + scrollY / 10) + 'px'</script>
+wait-loaded
+eval scrollTo(0,700)
+wait-idle
+expect-scroll 700 700
+eval if (scrollY !== 700) throw Error('scrollY=' + scrollY)
+eval if (document.body.style.width !== '370px') throw Error('width=' + document.body.style.width)
+screenshot SHOT
+stats STATS
+";
+    run("offscreen-scroll", &["--offscreen"], script).unwrap();
+}
+
+#[test]
 fn failed_expectations_and_bad_scripts_are_reported() {
     let file = std::env::temp_dir().join(format!("lean_window-bad-{}.txt", std::process::id()));
     let status = |script: &str| {

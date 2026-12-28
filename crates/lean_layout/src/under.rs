@@ -19,7 +19,6 @@ use crate::{LayoutResult, StickAxis, StickyBox, View};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pins {
     All,
-    None,
     /// Those that something of the page covers.
     Under,
     /// The others.
@@ -34,7 +33,6 @@ impl Painter<'_> {
     pub fn paints_pin(&self, id: u32) -> bool {
         match self.pins {
             Pins::All => true,
-            Pins::None => false,
             Pins::Under => self.r.moves.under.borrow().contains(&id),
             Pins::Over => !self.r.moves.under.borrow().contains(&id),
         }
@@ -155,17 +153,13 @@ impl LayoutResult {
     /// Records the boxes that are fixed to the viewport and lie on top of the page, without the
     /// page, in the coordinates of a window of this size.
     pub fn display_fixed(&self, fonts: &FontContext, width: f32, height: f32) -> DisplayList {
-        // Only they are in a window far below the page, after the canvas.
-        let area = Rect::new(0.0, self.content_size().height + 100_000.0, width, height);
-        let record = |pins: Pins| {
-            let mut p = paint::painter(self, fonts, &View::of(area), None);
-            p.pins = pins;
-            p.draw();
-            std::mem::take(&mut p.list)
-        };
-        let mut list = record(Pins::Over);
-        // How a command looks does not tell which are of the canvas: a box may fill the window as well.
-        list.skip_commands(record(Pins::None).commands().len());
+        // Page commands can follow a pin or wrap it. Removing their count
+        // from the front of the list could strip the pin's own transform.
+        let area = Rect::new(0.0, 0.0, width, height);
+        let mut p = paint::painter(self, fonts, &View::of(area), None);
+        p.pins = Pins::Over;
+        p.draw();
+        let mut list = std::mem::take(&mut p.list);
         list.shrink_to_fit();
         list
     }
@@ -209,6 +203,34 @@ mod tests {
         let red = |l: &DisplayList| l.commands().iter().any(|c| matches!(c, Command::FillRect(_, c) if *c == RED));
         let view = View { viewport: window, clip: window, fixed: false };
         (red(&p.out.display_view(&fonts(), &view)), red(&p.out.display_fixed(&fonts(), 800.0, 600.0)))
+    }
+
+    #[test]
+    fn fixed_translation_survives_the_enclosing_opacity_group() {
+        let p = page(
+            "<div style='opacity:.8;isolation:isolate;background:blue;height:3000px'>\
+             <div style='position:fixed;top:0;left:50%;width:100%;height:60px;\
+             transform:translateX(-50%);background:red'></div></div>",
+        );
+        let list = p.out.display_fixed(&fonts(), 800.0, 600.0);
+        assert_eq!(list.drawn_areas(), vec![Rect::new(0.0, 0.0, 800.0, 60.0)]);
+        assert!(matches!(
+            list.commands().first(),
+            Some(Command::PushOpacity(_))
+        ));
+        assert!(matches!(list.commands().last(), Some(Command::PopLayer)));
+    }
+
+    #[test]
+    fn a_fixed_bar_escapes_the_menu_only_when_fixed_to_the_viewport() {
+        for (effect, width) in [("", 800.0), ("transform:translateX(0)", 80.0)] {
+            let p = page(&format!(
+                "<div style='position:fixed;top:0;left:0;width:80px;height:200px;overflow:auto;{effect}'>\
+                 <div style='position:fixed;top:0;left:0;width:800px;height:60px;background:red'></div></div>"
+            ));
+            let list = p.out.display_fixed(&fonts(), 800.0, 600.0);
+            assert_eq!(list.drawn_areas(), vec![Rect::new(0.0, 0.0, width, 60.0)]);
+        }
     }
 
     #[test]

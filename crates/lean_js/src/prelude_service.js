@@ -444,7 +444,7 @@
   let serviceParts;
   const service = () => serviceParts ??= makeServices();
   lazy(`${serviceNames} ExtendableEvent ExtendableMessageEvent FetchEvent InstallEvent Client WindowClient Clients`, (name) => service()[name]);
-  const addServices = (proto) => define(proto, { get serviceWorker() { return service().container; } });
+  const addServices = (proto) => define(proto, { get serviceWorker() { checkNavigator(this); return service().container; } });
   // Leaves a document only the names that mean something there.
   const settleServices = () => {
     for (const name of each(innerServiceNames.split(' '))) if (services !== 1 || !serviceNames.includes(name)) delete window[name];

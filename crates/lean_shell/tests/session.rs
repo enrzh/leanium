@@ -40,6 +40,25 @@ fn with_options(html: &str, options: SessionOptions, f: impl FnOnce(&mut Page)) 
     f(&mut page);
 }
 
+#[test]
+fn visual_viewport_updates_its_original_object_after_replacement() {
+    with("<body><script>0</script>", |p| {
+        assert_eq!(
+            p.eval("var lens = visualViewport; window.visualViewport = {}; lens.width"),
+            "600"
+        );
+        p.send(Command::Look {
+            scale: 2.0,
+            left: 12.0,
+            top: 8.0,
+        });
+        assert_eq!(
+            p.eval("[lens.width, lens.height, lens.offsetLeft, lens.offsetTop, lens.scale, Object.hasOwn(lens, 'width')].join()"),
+            "300,200,12,8,2,false"
+        );
+    });
+}
+
 impl Page<'_> {
     fn settle(&mut self) {
         self.now = self.now.max(Instant::now());
