@@ -165,7 +165,8 @@ impl Browser {
         }
         self.leave_tab(now);
         // An empty window has nothing that anyone would miss.
-        if self.tabs.len() == 1 && self.url() == "about:newtab" && !self.loading() {
+        let blank = matches!(self.tabs.as_slice(), [t] if !t.pinned && t.url() == "about:newtab");
+        if blank && !self.loading() {
             self.tabs.clear();
         }
         let at = last.at.min(self.tabs.len());

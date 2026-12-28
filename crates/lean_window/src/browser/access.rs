@@ -49,6 +49,8 @@ const REFUSALS: u64 = 14;
 const STAR: u64 = 15;
 const MARKS: u64 = 16;
 const MORE_MARKS: u64 = 17;
+const SITE: u64 = 18;
+const SEARCH_TABS: u64 = 19;
 const QUESTION: u64 = 20;
 const ANSWERS: u64 = 21;
 const DIALOG: u64 = 30;
@@ -405,6 +407,17 @@ impl Browser {
                 p.button(strip, id + 2, &format!("{what} {title}"), place(Zone::Sound(i)), true);
             }
         }
+        p.button(
+            strip,
+            SEARCH_TABS,
+            if self.store().german {
+                "Tabs durchsuchen"
+            } else {
+                "Search tabs"
+            },
+            place(Zone::SearchTabs),
+            true,
+        );
         p.button(strip, NEW_TAB, "New Tab", place(Zone::NewTab), true);
         let history = self.tab().map(|t| (t.history.position(), &t.history));
         let can = |d| history.is_some_and(|(at, h)| h.offset(at, d).is_some());
@@ -412,6 +425,7 @@ impl Browser {
         p.button(bar, BACK, "Back", place(Zone::Back), can(-1));
         p.button(bar, FORWARD, "Forward", place(Zone::Forward), can(1));
         p.button(bar, RELOAD, if self.loading() { "Stop" } else { "Reload" }, place(Zone::Reload), true);
+        p.button(bar, SITE, if self.home_store().german { "Website-Berechtigungen" } else { "Site permissions" }, place(Zone::Site), true);
         let field = place(Zone::UrlBar);
         let width = w - right;
         let mut focus = None;
@@ -567,20 +581,43 @@ impl Browser {
 
     fn read_downloads(&self, p: &mut Parts) {
         let Some((x, y)) = self.list_at() else { return };
+        let german = self.home_store().german;
         let rows = self.downloads.rows();
         let (width, height) = ui::list_size(rows.len());
         let list = p.add(0, LIST, Role::List, "Downloads", Rect::new(x, y, width, height));
         let seen = rows.len().min(ui::LISTED);
         for (i, r) in rows.iter().enumerate().take(seen) {
             let area = Rect::new(x, y + i as f32 * ui::LIST_ROW, width, ui::LIST_ROW);
-            let row = p.add(list, ROWS + i as u64, Role::ListItem, &format!("{}, {}", r.name, r.state), area);
+            let row = p.add(
+                list,
+                ROWS + i as u64,
+                Role::ListItem,
+                &format!("{}, {}", r.name, r.status(german)),
+                area,
+            );
             for (k, act) in r.acts.iter().enumerate().take(8) {
-                let b = ui::act_rect(i, k, r.acts.len());
+                let b = ui::act_rect(i, k, &r.acts);
                 let area = Rect::new(x + b.x, y + b.y, b.width, b.height);
-                p.button(row, ACTS + 8 * i as u64 + k as u64, &format!("{} {}", act.label(), r.name), area, true);
+                p.button(
+                    row,
+                    ACTS + 8 * i as u64 + k as u64,
+                    &format!("{} {}", act.localized(german), r.name),
+                    area,
+                    true,
+                );
             }
         }
-        p.button(list, FOLDER, "Open folder", Rect::new(x, y + seen as f32 * ui::LIST_ROW, 120.0, 32.0), true);
+        p.button(
+            list,
+            FOLDER,
+            if german {
+                "Ordner öffnen"
+            } else {
+                "Open folder"
+            },
+            Rect::new(x, y + seen as f32 * ui::LIST_ROW, 120.0, 32.0),
+            true,
+        );
     }
 
     /// Somebody who reads the window does something with a part of it. Returns false if that

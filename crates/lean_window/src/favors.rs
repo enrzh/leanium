@@ -134,6 +134,7 @@ pub fn outgoing(update: Update) -> Outgoing {
             };
         }
         Update::Save(Save::Failed { .. }) => None,
+        Update::FindSelection(words) => Some(Favor::FindSelection(words)),
         Update::Found(f) => {
             let small = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
             Some(Favor::Found { count: small(f.count), more: f.more, at: f.at.filter(|&at| at < f.count).map(small) })
@@ -274,6 +275,7 @@ pub fn command(deed: Deed) -> Command {
             let files = files.into_iter().map(|f| PickedFile::handed(f.number, f.name, f.size, f.modified)).collect();
             Command::Handed { ask, files }
         }
+        Deed::FindSelection => Command::FindSelection,
         Deed::Find(words) => Command::Find(words),
         Deed::FindNext { back } => Command::FindNext { back },
         Deed::Print { keep } => Command::Print { keep },

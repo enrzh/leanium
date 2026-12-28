@@ -18,10 +18,19 @@ pub(super) fn density(s: &Shown) -> f32 {
 }
 
 impl Browser {
+    fn default_zoom(&self) -> u16 {
+        self.default_zoom.unwrap_or(USUAL)
+    }
+
+    fn zoom_of(&self, url: &str) -> u16 {
+        let default = self.default_zoom();
+        self.store().zooms.of(url, default)
+    }
+
     /// What a page at this address is laid out for.
     pub(super) fn viewport_for(&self, url: &str) -> Viewport {
         let a = self.page_area();
-        let ratio = self.scale * (f32::from(self.store().zooms.of(url)) / f32::from(USUAL));
+        let ratio = self.scale * (f32::from(self.zoom_of(url)) / f32::from(USUAL));
         Viewport { width: a.w as f32 / ratio, height: a.h as f32 / ratio, device_pixel_ratio: ratio }
     }
 
@@ -44,17 +53,22 @@ impl Browser {
 
     /// How large the user wants the page in front, in percent.
     pub fn zoom(&self) -> u32 {
-        self.tab().map_or(USUAL, |t| self.store().zooms.of(t.url())).into()
+        self.tab().map_or(USUAL, |t| self.zoom_of(t.url())).into()
     }
 
     /// Changes the size of all pages of the site in front.
     pub(super) fn change_zoom(&mut self, way: Way, now: Instant) {
         let Some(url) = self.tab().map(|t| t.url().to_owned()) else { return };
+        let default = self.default_zoom();
         {
             let mut store = self.store();
-            let old = store.zooms.of(&url);
-            let new = way.from(old);
-            if new != old && store.zooms.set(&url, new) {
+            let old = store.zooms.of(&url, default);
+            let new = if way == Way::Usual {
+                default
+            } else {
+                way.from(old)
+            };
+            if (way == Way::Usual || new != old) && store.zooms.set(&url, new, default) {
                 // A private window keeps it for itself.
                 store.zooms.keep(self.shared.client.profile());
             }

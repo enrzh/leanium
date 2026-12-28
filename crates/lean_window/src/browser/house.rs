@@ -103,6 +103,8 @@ impl Wish {
 
 /// A window of the house.
 struct Resident {
+    tabs: Vec<(super::access::TabNumber, String, String)>,
+    select: Option<super::access::TabNumber>,
     id: u64,
     /// Its tabs as they were seen last.
     saved: SavedWindow,
@@ -192,18 +194,45 @@ impl Kept {
         if !saved.tabs.is_empty() {
             return split(saved);
         }
-        let Some(last) = store.session(profile).filter(|s| s.tabs.iter().any(|t| t.url != "about:newtab")) else { return Vec::new() };
-        let mut windows = split(last);
+        let Some(last) = store
+            .session(profile)
+            .filter(|s| s.tabs.iter().any(|t| t.pinned || t.url != "about:newtab"))
+        else {
+            return Vec::new();
+        };
+        let windows = split(last);
         if cut_off || store.settings.restore_tabs {
             return windows;
         }
-        // The one that was in front comes back first, into the window that is there.
-        let front = windows.pop();
-        for (w, window) in windows.into_iter().map(|w| (w, true)).chain(front.map(|w| (w, false))) {
-            let tabs = w.tabs.into_iter().map(Tab::asleep).collect();
-            self.keep(Closed { at: 0, active: w.active, tabs, window, place: w.place });
+        self.pinned_windows(windows)
+    }
+
+    fn pinned_windows(&mut self, windows: Vec<SavedWindow>) -> Vec<SavedWindow> {
+        let mut open = Vec::new();
+        let front = windows.len().saturating_sub(1);
+        for (i, w) in windows.into_iter().enumerate() {
+            let before = w.tabs.iter().take(w.active).filter(|t| t.pinned).count();
+            let (pins, rest): (Vec<_>, Vec<_>) = w.tabs.into_iter().partition(|t| t.pinned);
+            if !pins.is_empty() {
+                open.push(SavedWindow {
+                    active: before.min(pins.len() - 1),
+                    tabs: pins,
+                    place: w.place,
+                });
+            }
+            if !rest.is_empty() {
+                let active = w.active.saturating_sub(before).min(rest.len() - 1);
+                let tabs = rest.into_iter().map(Tab::asleep).collect();
+                self.keep(Closed {
+                    at: 0,
+                    active,
+                    tabs,
+                    window: i != front,
+                    place: w.place,
+                });
+            }
         }
-        Vec::new()
+        open
     }
 }
 
@@ -248,6 +277,11 @@ impl House {
         let profile = options.profile.clone().unwrap_or_else(Profile::ephemeral);
         let cookies = profile.cookie_jar();
         let mut store = Store::load(&profile);
+        store.german = options.languages.first().is_some_and(|s| {
+            s.split(['-', '_'])
+                .next()
+                .is_some_and(|l| l.eq_ignore_ascii_case("de"))
+        });
         let extensions = match &home {
             // Those that the user allows in private windows.
             Some(home) => home.shared.extensions.clone(),
@@ -422,7 +456,14 @@ impl House {
             }
         }
         kept.last_id += 1;
-        kept.windows.push(Resident { id: kept.last_id, saved: SavedWindow::default(), outside: 0, open: true });
+        kept.windows.push(Resident {
+            tabs: Vec::new(),
+            select: None,
+            id: kept.last_id,
+            saved: SavedWindow::default(),
+            outside: 0,
+            open: true,
+        });
         kept.last_id
     }
 
@@ -526,6 +567,53 @@ impl House {
     }
 
     // ----- the lists of tabs -----
+
+    pub(super) fn note_tabs(
+        &self,
+        window: u64,
+        tabs: Option<&[Tab]>,
+    ) -> Option<super::access::TabNumber> {
+        let mut kept = self.kept.borrow_mut();
+        let here = kept.windows.iter_mut().find(|w| w.id == window)?;
+        if let Some(tabs) = tabs {
+            here.tabs = tabs
+                .iter()
+                .map(|t| (t.number, t.title(), t.url().chars().take(2048).collect()))
+                .collect();
+        }
+        here.select.take()
+    }
+
+    pub(super) fn other_tabs(
+        &self,
+        window: u64,
+        mut visit: impl FnMut(super::access::TabNumber, &str, &str),
+    ) {
+        let kept = self.kept.borrow();
+        for w in kept
+            .windows
+            .iter()
+            .rev()
+            .filter(|w| w.open && w.id != window)
+        {
+            for (id, title, url) in &w.tabs {
+                visit(*id, title, url);
+            }
+        }
+    }
+
+    pub(super) fn find_tab(&self, tab: super::access::TabNumber) {
+        let mut kept = self.kept.borrow_mut();
+        if let Some(w) = kept
+            .windows
+            .iter_mut()
+            .find(|w| w.open && w.tabs.iter().any(|t| t.0 == tab))
+        {
+            w.select = Some(tab);
+            drop(kept);
+            (self.waker)();
+        }
+    }
 
     /// Tells the watcher of the tabs of a window, if it is time for that.
     pub(super) fn look(&self, window: u64, now: Instant, pages: impl Iterator<Item = [u64; 2]> + Clone, save: impl FnOnce() -> SavedWindow) {

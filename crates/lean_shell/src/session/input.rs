@@ -134,6 +134,7 @@ pub(super) struct Edit {
 /// The state of pointer and keyboard.
 #[derive(Default)]
 pub(super) struct Input {
+    video_menu: Option<(u32, NodeId)>,
     /// What frames wait for.
     pub(super) asks: super::asks::Asks,
     pub focus: Option<NodeId>,
@@ -1988,6 +1989,18 @@ impl PageSession<'_> {
         self.input.follows_caret = true;
         self.edit_caret(|t| t.move_caret(motion, mods.shift));
         true
+    }
+
+    pub(super) fn selection_for_find(&mut self) -> String {
+        let text = if self.input.edit.is_some() {
+            self.chosen_in_field()
+        } else {
+            self.selected_text().unwrap_or_default()
+        };
+        text.chars()
+            .take(4096)
+            .map(|c| if c.is_whitespace() { ' ' } else { c })
+            .collect()
     }
 
     /// What goes to the clipboard from the field with the keyboard, after script was asked:

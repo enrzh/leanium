@@ -865,6 +865,9 @@ impl PageSession<'_> {
             return;
         }
         if what.is_empty() {
+            if let Some(s) = &self.search {
+                self.last_match = s.at.map(|at| (s.what.clone(), at));
+            }
             self.end_search();
             self.updates.push(Update::Found(Found::default()));
             return;
@@ -1089,6 +1092,15 @@ impl PageSession<'_> {
         let (count, mut at) = (s.all.len(), s.at);
         if count == 0 {
             return self.tell_found();
+        }
+        // Escape discarded the marks and the index. Resume only on this
+        // document and for the same query, once fresh matches are known.
+        if let Some((_, old)) = self
+            .last_match
+            .take()
+            .filter(|(what, i)| at.is_none() && *what == s.what && *i < count)
+        {
+            at = Some(old);
         }
         for back in steps {
             let i = at.unwrap_or_else(|| {
@@ -1581,6 +1593,19 @@ mod tests {
     fn find(s: &mut PageSession, what: &str) -> Found {
         s.command(Command::Find(what.into()), Instant::now());
         answer(s)
+    }
+
+    #[test]
+    fn stepping_after_escape_resumes_the_same_search() {
+        with("<p>one one one</p>", |s| {
+            find(s, "one");
+            s.command(Command::FindNext { back: false }, Instant::now());
+            assert_eq!(answer(s).at, Some(0));
+            find(s, "");
+            find(s, "one");
+            s.command(Command::FindNext { back: true }, Instant::now());
+            assert_eq!(answer(s).at, Some(2));
+        });
     }
 
     fn page_of(nodes: &[(usize, &str)]) -> Folded {

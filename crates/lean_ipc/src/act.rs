@@ -49,6 +49,51 @@ pub struct Key {
     pub text: String,
 }
 
+/// A single choice for the video that opened the menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum VideoAction {
+    /// Play or pause.
+    Play,
+    /// Toggle repetition.
+    Loop,
+    /// Toggle native controls.
+    Controls,
+    /// Request the floating window.
+    Picture,
+}
+
+/// State of the clicked video. The browser judges the source address.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Video<T> {
+    /// Identifies this menu request inside its page.
+    pub token: u32,
+    /// Address, if available.
+    pub source: Option<T>,
+    /// Playback is running.
+    pub playing: bool,
+    /// Repeats at the end.
+    pub looping: bool,
+    /// Native controls are visible.
+    pub controls: bool,
+    /// May request a floating window.
+    pub picture: bool,
+}
+
+impl<T> Video<T> {
+    /// Convert or reject the source, preserving the target and state.
+    pub fn map<U>(self, f: impl FnOnce(T) -> Option<U>) -> Video<U> {
+        Video {
+            token: self.token,
+            source: self.source.and_then(f),
+            playing: self.playing,
+            looping: self.looping,
+            controls: self.controls,
+            picture: self.picture,
+        }
+    }
+}
+
 /// Something the user or the window does.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
@@ -99,6 +144,8 @@ pub enum Act {
     Spell(bool),
     /// The user has chosen this for the word at the caret.
     Respell(String),
+    /// A choice in the menu of a video.
+    Video(u32, VideoAction),
     /// The key that pastes went down, and the clipboard has markup as well. Both together are
     /// at most [`MAX_PASTE`] long.
     Paste { key: Key, mods: u8, text: String, html: String },
@@ -169,6 +216,8 @@ pub enum Tell {
         /// The address of the link, and of the picture.
         link: Option<String>,
         image: Option<String>,
+        /// The video, even if it has no controls.
+        video: Option<Video<String>>,
         /// The start of what is selected there.
         selected: String,
         /// It is a field for text, and whether one can type there.
@@ -356,6 +405,11 @@ impl Act {
                 to.u8(42);
                 to.bool(*on);
             }
+            Act::Video(token, action) => {
+                to.u8(83);
+                to.u32(*token);
+                to.u8(*action as u8);
+            }
             Act::Respell(word) => {
                 to.u8(43);
                 to.text(cut(word, MAX_WORD));
@@ -437,6 +491,16 @@ impl Act {
             41 => Act::Touch(from.u32()?, Touch::read(from)?),
             75 => Act::Enter { node: from.u32()?, text: text(from, MAX_PASTE)? },
             42 => Act::Spell(from.bool()?),
+            83 => Act::Video(
+                from.u32()?,
+                match from.u8()? {
+                    0 => VideoAction::Play,
+                    1 => VideoAction::Loop,
+                    2 => VideoAction::Controls,
+                    3 => VideoAction::Picture,
+                    _ => return Err(Fault::Value("video action")),
+                },
+            ),
             43 => Act::Respell(text(from, MAX_WORD)?),
             44 => {
                 let key = Key { code: from.u8()?, f: from.u8()?, text: text(from, MAX_TITLE)? };
@@ -537,11 +601,28 @@ impl Tell {
                 to.u32(*state);
                 to.bool(*push);
             }
-            Tell::Menu { link, image, selected, field, by } => {
+            Tell::Menu {
+                link,
+                image,
+                video,
+                selected,
+                field,
+                by,
+            } => {
                 to.u8(14);
                 for url in [link, image] {
                     to.option(url.as_deref().filter(|u| u.len() <= MAX_URL), Writer::text);
                 }
+                to.option(video.as_ref(), |to, v| {
+                    to.u32(v.token);
+                    to.option(
+                        v.source.as_deref().filter(|s| s.len() <= MAX_URL),
+                        Writer::text,
+                    );
+                    for on in [v.playing, v.looping, v.controls, v.picture] {
+                        to.bool(on);
+                    }
+                });
                 to.text(cut(selected, MAX_EXCERPT));
                 to.option(*field, Writer::bool);
                 to.u32(*by);
@@ -659,6 +740,16 @@ impl Tell {
             14 => Tell::Menu {
                 link: from.option(|from| text(from, MAX_URL))?,
                 image: from.option(|from| text(from, MAX_URL))?,
+                video: from.option(|from| {
+                    Ok(Video {
+                        token: from.u32()?,
+                        source: from.option(|from| text(from, MAX_URL))?,
+                        playing: from.bool()?,
+                        looping: from.bool()?,
+                        controls: from.bool()?,
+                        picture: from.bool()?,
+                    })
+                })?,
                 selected: text(from, MAX_EXCERPT)?,
                 field: from.option(Reader::bool)?,
                 by: from.u32()?,

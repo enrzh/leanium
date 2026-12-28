@@ -106,8 +106,6 @@ const KEY_COMES: Duration = Duration::from_millis(500);
 const REMEMBERED: usize = 32;
 /// Sizes that follow each other within this time are one movement.
 const RESIZING: Duration = Duration::from_millis(50);
-/// Time for pressing the keys that delete browsing data once more.
-const CLEAR_AGAIN: Duration = Duration::from_secs(4);
 /// Time between frames of the loading indicator.
 const LOADING_FRAME: Duration = Duration::from_millis(50);
 /// After scrolling, the page learns what is under the pointer once it has
@@ -411,6 +409,8 @@ struct Shown {
     wheel: VecDeque<(u64, Instant, (f32, f32), bool)>,
     /// The last click or key press.
     touched: Option<Instant>,
+    /// Which activation was a primary-Shift click, also for process pages.
+    foreground_click: Option<u64>,
     /// There was one at some time.
     used: bool,
     /// Its command, and the last command whose effects are known here. In
@@ -945,6 +945,10 @@ pub struct Browser {
     choosing: Option<Arc<Mutex<Option<(PageId, u64, Vec<PathBuf>)>>>>,
     /// The page that fills the screen, and the name of the document in it.
     full: Option<(PageId, FullscreenName)>,
+    window_full: bool,
+    auto_hide: bool,
+    toolbar_hidden: bool,
+    revealed: bool,
     /// Escape has ended that and was still down then. The release may never come.
     escaped: Option<Instant>,
     /// The keys whose press a page has got, with that page. It gets the release of
@@ -975,6 +979,7 @@ pub struct Browser {
     find: Option<Find>,
     /// What was looked for last.
     sought: String,
+    selection_request: Option<(PageId, Option<bool>)>,
     hover: Option<Zone>,
     pointer: (f32, f32),
     /// The button that went down in the page, and with which modifiers.
@@ -1011,10 +1016,9 @@ pub struct Browser {
     prefetch: bool,
     resize_at: Option<Instant>,
     tidy_at: Option<Instant>,
-    /// The keys that delete browsing data were pressed once.
-    clear_until: Option<Instant>,
     /// The bar tells the size of the page; see `zoom.rs`.
     zoom_until: Option<Instant>,
+    default_zoom: Option<u16>,
     /// What the bar says of the blocker.
     refused: Option<(u32, bool)>,
     /// The window is being closed; see `leave.rs`.
@@ -1101,7 +1105,11 @@ impl Browser {
         let window = house.enter();
         let mut b = Browser::raw(house, window, false);
         b.toolbar.colors = colors::of(b.dark);
-        let bar = b.home_store().settings.bookmark_bar;
+        let (bar, zoom) = {
+            let store = b.home_store();
+            (store.settings.bookmark_bar, store.settings.default_zoom)
+        };
+        b.default_zoom = zoom;
         b.marks.on = bar;
         b.set_size(size, scale);
         b.tend_marks(Instant::now());
@@ -1158,10 +1166,15 @@ impl Browser {
             pulls: swipe::State::default(),
             choosing: None,
             full: None,
+            window_full: false,
+            auto_hide: false,
+            toolbar_hidden: false,
+            revealed: false,
             escaped: None,
             down: Vec::new(),
             find: None,
             sought: String::new(),
+            selection_request: None,
             in_front: true,
             update_question: Default::default(),
             in_front_since: Instant::now(),
@@ -1210,8 +1223,8 @@ impl Browser {
             prefetch: true,
             resize_at: None,
             tidy_at: None,
-            clear_until: None,
             zoom_until: None,
+            default_zoom: None,
             refused: None,
             quit: Default::default(),
             loading_at: None,
@@ -1406,7 +1419,6 @@ impl Browser {
             self.moving().then(|| self.ticked.map_or(now, |t| t + UNSEEN)),
             self.resize_at,
             self.tidy_at,
-            self.clear_until,
             self.zoom_until,
             self.loading_at,
             self.hover_at,
@@ -1417,6 +1429,7 @@ impl Browser {
             self.house.looks_at(self.window),
             self.user.notice().map(|n| n.1),
             self.user.keeps_at(),
+            self.user.query_at(),
             self.row.wake_at(),
             self.leave_at(),
             self.wishes_at(),
@@ -1616,9 +1629,6 @@ impl Browser {
 
     /// The window title.
     pub fn window_title(&self) -> String {
-        if self.clear_until.is_some() {
-            return "Press again to delete cookies and all cached data".into();
-        }
         if let Some((notice, _)) = self.user.notice() {
             return notice.clone();
         }
@@ -1661,6 +1671,10 @@ impl Browser {
     /// Opens a tab: after the active one, or at the end if it stays in the
     /// background and only loads.
     pub fn open_tab(&mut self, url: &str, background: bool, now: Instant) {
+        self.open_navigation(Navigation::to(url), background, now);
+    }
+
+    fn open_navigation(&mut self, to: Navigation, background: bool, now: Instant) {
         let at = if background {
             self.tabs.len()
         } else {
@@ -1675,9 +1689,9 @@ impl Browser {
             self.active = at;
             self.enter_tab(now);
             // A new empty tab is for typing an address.
-            self.focused = url == "about:newtab";
+            self.focused = to.url == "about:newtab";
         }
-        self.load(at, Navigation::to(url), Kind::New, now);
+        self.load(at, to, Kind::New, now);
     }
 
     /// Shows another tab. The one left keeps its document and drops its tiles
@@ -1700,6 +1714,7 @@ impl Browser {
     }
 
     fn leave_tab(&mut self, now: Instant) {
+        self.selection_request = None;
         self.leave_fullscreen();
         self.resized = (None, Vec::new());
         self.adopt_layout(self.active);
@@ -1838,6 +1853,11 @@ impl Browser {
         // The address bar shows this while the page loads.
         let mut to = to;
         to.url = written(to.url);
+        #[cfg(target_os = "macos")]
+        if to.url == "about:settings" && to.initiator.is_none() {
+            let state = lean_sys::default_browser();
+            self.home_store().default_browser = state;
+        }
         let viewport = self.viewport_for(&to.url);
         let visible = index == self.active;
         let Some(t) = self.tabs.get_mut(index) else {
@@ -2087,6 +2107,32 @@ impl Browser {
         self.find.as_ref().map(|f| f.found)
     }
 
+    fn find_selection(&mut self) {
+        if self.focused {
+            let text = self.edit.selected().to_owned();
+            self.use_selection(text);
+        } else if self.finds() {
+            if let Some(f) = &self.find {
+                self.use_selection(f.edit.selected().to_owned());
+            }
+        } else if let Some(s) = self.shown() {
+            s.page.send(Command::FindSelection);
+            self.selection_request = Some((s.page.id, None));
+        }
+    }
+
+    fn use_selection(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        self.sought = text;
+        if let Some(f) = &mut self.find {
+            f.edit.set(&self.sought);
+            f.edit.select_all();
+            self.look_for();
+        }
+    }
+
     /// Opens the search in the page, or goes back to its field.
     fn start_find(&mut self) {
         if self.search_vault() {
@@ -2133,8 +2179,20 @@ impl Browser {
     }
 
     fn find_next(&mut self, back: bool, now: Instant) {
+        let page = self.shown().map(|s| s.page.id);
+        if let Some((_, step)) = self
+            .selection_request
+            .as_mut()
+            .filter(|(id, _)| Some(*id) == page)
+        {
+            *step = Some(back);
+            return;
+        }
         if self.find.is_none() {
-            return self.start_find();
+            self.start_find();
+            if self.find.as_ref().is_none_or(|f| f.edit.text().is_empty()) {
+                return;
+            }
         }
         if self.is_covered() {
             return;
@@ -2256,7 +2314,7 @@ impl Browser {
 
     /// What of the toolbar is at a point.
     fn zone_at(&self, x: f32, y: f32) -> Option<Zone> {
-        if self.fullscreen().is_some() || self.is_pane() {
+        if self.toolbar_hidden || self.fullscreen().is_some() || self.is_pane() {
             return None;
         }
         if self.in_marks(y) {
@@ -2277,7 +2335,7 @@ impl Browser {
     pub fn set_title_row(&mut self, buttons: Option<(f32, f32)>) {
         let ends = buttons.map_or_else(ui::Ends::default, |(left, right)| ui::Ends::beside(left, right));
         self.is_bar = buttons.is_some();
-        if ends != self.ends {
+        if ends.left != self.ends.left || ends.right != self.ends.right {
             self.ends = ends;
             (self.dirty, self.toolbar_dirty) = (true, true);
         }
@@ -2353,6 +2411,8 @@ impl Browser {
         if self.is_pane() {
             return;
         }
+        self.tend_tab_search(now);
+        self.tend_queries(now);
         self.tend_panes(now);
         self.house.look(self.window, now, self.tabs.iter().map(Tab::pages), || self.saved_window());
         self.keep_session(now);
@@ -2361,12 +2421,19 @@ impl Browser {
         self.tend_extensions(now);
         self.tend_dev(now);
         self.tend_marks(now);
+        self.tend_toolbar(now);
         self.tend_updates();
     }
 
     fn advance(&mut self, now: Instant) {
         self.hand_files();
         self.leave_the_silent(now);
+        if self
+            .selection_request
+            .is_some_and(|(id, _)| self.shown().is_none_or(|s| s.page.id != id))
+        {
+            self.selection_request = None;
+        }
         if self.full.is_some() && self.fullscreen().is_none() {
             // Its page is gone.
             self.leave_fullscreen();
@@ -2491,9 +2558,6 @@ impl Browser {
             self.raster.hurry(false);
             self.refresh_tiles();
             lean_sys::release_free_memory();
-        }
-        if self.clear_until.is_some_and(|t| now >= t) {
-            self.clear_until = None;
         }
         if self.zoom_until.take_if(|t| now >= *t).is_some() {
             self.toolbar_dirty = true;
@@ -2841,9 +2905,11 @@ impl Browser {
                 // A page that nobody has touched opens no tabs.
                 let touched = t.shown.as_mut().filter(|_| !from_loading).and_then(|s| s.touched.take());
                 if touched.is_some_and(|at| now.saturating_duration_since(at) < ACTIVATION) {
-                    let at = self.tabs.len();
-                    self.tabs.push(Tab::default());
-                    self.load(at, to, Kind::New, now);
+                    let show = active
+                        && t.shown
+                            .as_ref()
+                            .is_some_and(|s| s.foreground_click == Some(command));
+                    self.open_navigation(to, !show, now);
                 }
             }
             Update::Navigate { to, .. } if !from_loading && t.is_leaving(to.touched) => {}
@@ -2975,6 +3041,20 @@ impl Browser {
             }
             Update::Evaluated(result) => self.evaluated = Some(result),
             Update::Console(text) if active => self.heed_console(&text),
+            Update::FindSelection(text) => {
+                let page = t
+                    .shown
+                    .as_ref()
+                    .filter(|_| active && !from_loading)
+                    .map(|s| s.page.id);
+                if let Some((_, step)) = self.selection_request.take_if(|(id, _)| Some(*id) == page)
+                {
+                    self.use_selection(text);
+                    if let Some(back) = step {
+                        self.find_next(back, now);
+                    }
+                }
+            }
             Update::Found(found) => {
                 let page = t.shown.as_ref().filter(|_| !from_loading).map(|s| s.page.id);
                 if let Some(f) = self.find.as_mut().filter(|f| Some(f.page) == page) {
@@ -3120,6 +3200,7 @@ impl Browser {
             live,
             wheel: VecDeque::new(),
             touched: None,
+            foreground_click: None,
             used: false,
             acting: 0,
             heard: 0,
@@ -3356,6 +3437,9 @@ impl Browser {
             return;
         }
         self.pointer = (x, y);
+        if self.window_full && (y <= 2.0 || y >= self.top()) {
+            self.reveal_toolbar(y <= 2.0, Instant::now());
+        }
         if self.move_drag(Instant::now()) || self.point_at_menu() {
             return;
         }
@@ -3443,6 +3527,9 @@ impl Browser {
         let point = (point.x, point.y);
         if let Some(s) = self.shown_mut() {
             let number = s.page.send(Command::Mouse { kind, point, mods });
+            if kind == MouseKind::Up(0) && mods.primary() && mods.shift {
+                s.foreground_click = Some(number);
+            }
             if kind != MouseKind::Move {
                 s.acting = number;
             }
@@ -3627,6 +3714,7 @@ impl Browser {
             self.dirty = true;
         }
         match zone {
+            Some(Zone::Site) => self.open_site(None),
             Some(Zone::Downloads) => self.toggle_list(),
             Some(Zone::Star) => self.press_star(),
             Some(Zone::Extension(i)) => self.press_button(i, now),
@@ -3642,6 +3730,7 @@ impl Browser {
             Some(Zone::Sound(i)) if self.tabs.get(i).is_some_and(|t| capture::is_capture(t.sound)) => self.end_capture(i, now),
             Some(Zone::Sound(i)) => self.mute_tab(i, now),
             Some(Zone::CloseTab(i)) => return self.close_tab(i, now),
+            Some(Zone::SearchTabs) => self.search_tabs(),
             Some(Zone::NewTab) => self.open_tab("about:newtab", false, now),
             Some(Zone::Back) => self.traverse(-1, now),
             Some(Zone::Forward) => self.traverse(1, now),
@@ -3760,6 +3849,29 @@ impl Browser {
     fn wheel(&mut self, delta: (f32, f32), notched: bool, now: Instant) {
         self.input_at.get_or_insert(now);
         if self.asked().is_some() || self.has_menu() || self.scroll_vault(delta.1) || self.is_covered() {
+            return;
+        }
+        if (0.0..ui::TABS).contains(&self.pointer.1)
+            && !self.toolbar_hidden
+            && !self.is_pane()
+            && self.fullscreen().is_none()
+        {
+            let by = if delta.0.abs() > delta.1.abs() {
+                delta.0
+            } else {
+                delta.1
+            };
+            let row = self.tab_row();
+            if by.is_finite() && by != 0.0 {
+                let step = if notched {
+                    by.signum() * ui::TAB_MIN
+                } else {
+                    by
+                };
+                self.ends
+                    .shift(self.size.0 as f32 / self.scale, row, step, None);
+            }
+            (self.dirty, self.toolbar_dirty) = (true, true);
             return;
         }
         if self.shown().is_some_and(|s| s.live.popup.is_some()) {
@@ -4115,14 +4227,7 @@ impl Browser {
         match key {
             Key::F(5) => self.reload(mods.shift || mods.ctrl, now),
             Key::F(12) => self.switch_panel(mods.shift, now),
-            // It cannot be undone, so it takes two.
-            Key::Backspace if mods.primary() && mods.shift => match self.clear_until.take() {
-                Some(_) => {
-                    self.clear_data();
-                    self.follow_zoom(now);
-                }
-                None => self.clear_until = Some(now + CLEAR_AGAIN),
-            },
+            Key::Backspace if mods.primary() && mods.shift => self.open_clear(now),
             Key::Tab if mods.ctrl => {
                 let step = if mods.shift { count - 1 } else { 1 };
                 self.select_tab((self.active + step) % count, now);
@@ -4135,12 +4240,14 @@ impl Browser {
             Key::Left if mods.alt && !editing => self.traverse(-1, now),
             Key::Right if mods.alt && !editing => self.traverse(1, now),
             // Alt writes another sign on a Mac.
-            Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "b" | "\u{222b}") => self.open_marks_menu(0.0),
+            Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "b" | "\u{222b}") => self.open_own("about:bookmarks", now),
             Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "l" | "\u{ac}" | "@") => self.open_files_menu(),
             Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "o" | "\u{f8}") => self.open_cards_menu(),
             Key::Text(t) if mods.primary() && mods.alt && matches!(t.to_lowercase().as_str(), "t" | "\u{2020}") => self.open_front_menu(),
             Key::Text(t) if mods.primary() && !mods.alt => match t.to_lowercase().as_str() {
+                "a" if mods.shift => self.search_tabs(),
                 "l" => self.focus_address(),
+                "f" if mods.shift && cfg!(target_os = "macos") => self.toggle_toolbar(now),
                 "f" => self.start_find(),
                 "g" => self.find_next(mods.shift, now),
                 "n" => return self.want_window(mods.shift),
@@ -4148,7 +4255,10 @@ impl Browser {
                 "t" => self.open_tab("about:newtab", false, now),
                 "," => self.open_own("about:settings", now),
                 "y" if !editing => self.open_own("about:history", now),
-                "b" if mods.shift => self.open_own("about:bookmarks", now),
+                "b" if mods.shift => {
+                    let on = self.home_store().settings.bookmark_bar;
+                    self.show_marks(!on);
+                }
                 "o" if !editing => self.open_file(),
                 "." if self.loading() => self.stop(),
                 // Shift writes the other sign on some keyboards.
@@ -4162,8 +4272,10 @@ impl Browser {
                 "j" => self.toggle_list(),
                 "[" => self.traverse(-1, now),
                 "]" => self.traverse(1, now),
+                "d" if mods.shift => self.bookmark_tabs(),
                 "d" => self.bookmark_page(),
                 "e" if mods.shift => self.switch_blocker(now),
+                "e" => self.find_selection(),
                 d if matches!(d.as_bytes(), [b'1'..=b'8']) => {
                     self.select_tab((d.as_bytes()[0] - b'1') as usize, now)
                 }
@@ -4189,6 +4301,26 @@ impl Browser {
                     self.edit.insert("");
                 }
             }
+            Key::Enter if mods.primary() => {
+                let chosen = self
+                    .user
+                    .chosen()
+                    .or_else(|| self.user.completed(self.edit.text()));
+                if let Some(url) = chosen {
+                    self.open_tab(&url, false, now);
+                } else if !self.meant().starts_with("blob:") {
+                    if let Some((url, guessed)) = typed(self.meant(), &self.search_url()) {
+                        self.open_navigation(
+                            Navigation {
+                                guessed,
+                                ..Navigation::to(url)
+                            },
+                            false,
+                            now,
+                        );
+                    }
+                }
+            }
             Key::Enter => {
                 if let Some(url) = self.user.completed(self.edit.text()) {
                     self.navigate(&url, now);
@@ -4212,7 +4344,12 @@ impl Browser {
                 let before = self.edit.text().to_owned();
                 type_into(&mut self.edit, key, mods);
                 if self.edit.text() != before {
-                    self.suggest();
+                    if mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("v"))
+                    {
+                        self.suggest_local();
+                    } else {
+                        self.suggest();
+                    }
                     if matches!(key, Key::Text(_)) {
                         self.complete_host();
                     }
@@ -4506,7 +4643,10 @@ impl Browser {
         above.extend(self.drag_picture());
         above.extend(self.tab_picture());
         if let Some((x, y)) = self.list_at().filter(|_| self.listing) {
-            let (pixels, size) = self.toolbar.downloads(&self.downloads.rows(), self.scale);
+            let german = self.home_store().german;
+            let (pixels, size) = self
+                .toolbar
+                .downloads(&self.downloads.rows(), german, self.scale);
             above.push(Above::new((px(x), px(y)), pixels, size.0));
         }
         let is_old = |p: &Panel| now.saturating_duration_since(p.drawn) > Duration::from_millis(250);
@@ -4564,7 +4704,9 @@ impl Browser {
         if self.is_pane() {
             return gaps;
         }
-        f.copy(0, 0, self.toolbar.pixels(), bounds);
+        if !self.toolbar_hidden {
+            f.copy(0, 0, self.toolbar.pixels(), bounds);
+        }
         if let Some(l) = self.tab().and_then(|t| t.loading.as_ref()) {
             // The loader reports no progress, so the bar shows time: it nears
             // its end but only reaches it when the page is there.
@@ -4593,7 +4735,8 @@ impl Browser {
         let area = self.page_area();
         let (w, h) = self.size;
         gpu.resize(w, h);
-        let plain = !self.panel_on
+        let plain = !self.toolbar_hidden
+            && !self.panel_on
             && !self.listing
             && self.asked().is_none()
             && self.popup_rect().is_none()
@@ -4618,7 +4761,9 @@ impl Browser {
             self.draw(&mut pixels, now);
             gpu.window(&pixels, (w, h));
             let (toolbar, size) = (self.toolbar.pixels(), self.toolbar.size());
-            gpu.toolbar(Some(toolbar.pixels), size);
+            if !self.toolbar_hidden {
+                gpu.toolbar(Some(toolbar.pixels), size);
+            }
             return gpu.present();
         }
         self.dirty = false;

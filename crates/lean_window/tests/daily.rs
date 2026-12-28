@@ -314,3 +314,30 @@ fn files_that_are_arriving_hold_the_window_once() {
     assert_eq!(t.b.downloads().running(), 1, "it goes on");
     assert!(t.b.may_close(now + Duration::from_secs(1)), "he has been told");
 }
+
+#[test]
+fn last_hour_only_removes_recent_history() {
+    let dir = Dir::new("last-hour");
+    let profile = dir.profile().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let visits = format!("leanium-visits 1\n{}\t1\thttps://a.test/old\tOlder\n{now}\t1\thttps://a.test/new\tRecent\n", now - 7200);
+    profile.write_own("visits", visits.as_bytes()).unwrap();
+    let zoom = b"leanium-zoom 1\n150 a.test\n";
+    profile.write_own("zoom", zoom).unwrap();
+    let site = lean_style::Url::parse("https://a.test/").unwrap();
+    assert!(profile.cookie_jar().set_from_script(&site, "keep=1"));
+    let mut t = Bench::new(Some(profile.clone()));
+    t.open("about:newtab");
+    t.key("cmd+shift+Backspace");
+    assert!(t.b.choose_menu("Delete data", Instant::now()));
+    let left = String::from_utf8(profile.read_own("visits", 4096).unwrap()).unwrap();
+    assert!(left.contains("/old") && !left.contains("/new"));
+    assert_eq!(profile.read_own("zoom", 4096).unwrap(), zoom);
+    assert_eq!(
+        profile.cookie_jar().cookies_for_script(&site).as_deref(),
+        Some("keep=1")
+    );
+}

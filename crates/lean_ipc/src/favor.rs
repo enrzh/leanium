@@ -228,6 +228,8 @@ pub enum Favor {
     },
     /// What is drawn over the page from now on.
     Marks(Marks),
+    /// Selected words for Find.
+    FindSelection(String),
     /// How the search stands that the browser has asked for.
     Found {
         /// Matches.
@@ -381,6 +383,8 @@ pub enum Deed {
         /// The files.
         files: Vec<Picked>,
     },
+    /// Ask for selected words without changing the clipboard.
+    FindSelection,
     /// Look for this in the page; empty at the end of the search.
     Find(String),
     /// Go to the next match, or the one before.
@@ -682,6 +686,10 @@ impl Favor {
                 to.bool(*more);
                 to.option(*at, Writer::u32);
             }
+            Favor::FindSelection(words) => {
+                to.u8(8);
+                to.text(cut(words, MAX_WORDS));
+            }
             Favor::Family { script, language } => {
                 to.u8(7);
                 to.u32(u32::from_be_bytes(*script));
@@ -711,6 +719,7 @@ impl Favor {
                 }
                 Favor::Found { count, more, at }
             }
+            8 => Favor::FindSelection(text(from, MAX_WORDS)?),
             7 => Favor::Family { script: from.u32()?.to_be_bytes(), language: from.option(|from| text(from, MAX_LANGUAGE))? },
             _ => return Err(Fault::Value("favor")),
         })
@@ -745,6 +754,7 @@ impl Deed {
                 to.u8(3);
                 to.bool(*back);
             }
+            Deed::FindSelection => to.u8(5),
             Deed::Print { keep } => {
                 to.u8(4);
                 to.bool(*keep);
@@ -764,8 +774,21 @@ impl Deed {
             },
             2 => Deed::Find(text(from, MAX_WORDS)?),
             3 => Deed::FindNext { back: from.bool()? },
+            5 => Deed::FindSelection,
             4 => Deed::Print { keep: from.bool()? },
             _ => return Err(Fault::Value("deed")),
         })
     }
+}
+
+#[test]
+fn words_selected_for_find_are_bounded() {
+    let mut out = Writer::default();
+    Deed::FindSelection.write(&mut out);
+    Favor::FindSelection("x".repeat(MAX_WORDS + 1)).write(&mut out);
+    let bytes = out.finish();
+    let mut input = Reader::new(&bytes);
+    assert!(matches!(Deed::read(&mut input), Ok(Deed::FindSelection)));
+    assert!(matches!(Favor::read(&mut input), Ok(Favor::FindSelection(s)) if s.len() == MAX_WORDS));
+    input.finish().unwrap();
 }

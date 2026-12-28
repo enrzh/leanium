@@ -108,9 +108,50 @@ pub(super) fn name_of(b: &Bookmark) -> String {
 }
 
 impl Browser {
+    /// The native window can be full screen before a page asks to fill it.
+    pub fn set_window_fullscreen(&mut self, full: bool, now: Instant) {
+        if self.window_full != full {
+            self.window_full = full;
+            self.revealed = false;
+            self.tend_toolbar(now);
+        }
+    }
+
+    /// The system menu may cover the top edge before the pointer reaches us.
+    pub fn reveal_toolbar(&mut self, on: bool, now: Instant) {
+        if self.window_full && self.auto_hide && self.revealed != on {
+            self.revealed = on;
+            self.tend_toolbar(now);
+        }
+    }
+
+    pub(super) fn toggle_toolbar(&mut self, now: Instant) {
+        self.auto_hide = !self.auto_hide;
+        self.revealed = false;
+        self.tend_toolbar(now);
+    }
+
+    pub(super) fn tend_toolbar(&mut self, now: Instant) {
+        // Keep the origin and exit control visible in page full screen.
+        let hide = self.window_full
+            && self.auto_hide
+            && !self.revealed
+            && self.full.is_none()
+            && !self.focused
+            && self.find.is_none()
+            && self.bar_question().is_none()
+            && !self.has_menu();
+        if self.toolbar_hidden != hide {
+            self.toolbar_hidden = hide;
+            self.hover = None;
+            self.set_size(self.size, self.scale);
+            self.lay_out_again(now);
+        }
+    }
+
     /// Where the page begins, below the bars (CSS px).
     pub fn top(&self) -> f32 {
-        if self.is_pane() {
+        if self.is_pane() || self.toolbar_hidden {
             return 0.0;
         }
         ui::HEIGHT + if self.marks.on { ui::MARKS } else { 0.0 }
@@ -118,10 +159,18 @@ impl Browser {
 
     /// Follows what this window or another one has changed.
     pub(super) fn tend_marks(&mut self, now: Instant) {
-        let (on, revision) = {
+        let (on, revision, zoom) = {
             let store = self.home_store();
-            (store.settings.bookmark_bar, store.bookmarks.revision())
+            (
+                store.settings.bookmark_bar,
+                store.bookmarks.revision(),
+                store.settings.default_zoom,
+            )
         };
+        if self.default_zoom != zoom {
+            self.default_zoom = zoom;
+            self.follow_zoom(now);
+        }
         let width = self.size.0 as f32 / self.scale;
         if self.marks.on != on {
             self.marks = State { on, ..State::default() };
@@ -291,12 +340,36 @@ impl Browser {
 
     /// A page that is no bookmark becomes one. For one that is there is a menu.
     pub(super) fn press_star(&mut self) {
-        let Some(url) = self.starred().map(str::to_owned) else { return };
-        if self.star() == Some(true) {
-            self.open_star_menu(url);
-        } else {
+        if self.starred().is_some() {
             self.bookmark_page();
         }
+    }
+
+    pub(super) fn bookmark_tabs(&mut self) {
+        let (added, folder, kept, german) = {
+            let mut store = self.home_store();
+            let german = store.german;
+            let marks = &mut store.bookmarks;
+            let folder = marks.fresh_folder(if german { "Offene Tabs" } else { "Open tabs" });
+            let before = marks.len();
+            for tab in &self.tabs {
+                marks.add_to_folder(tab.url(), &tab.title(), &folder);
+            }
+            let added = marks.len() - before;
+            (
+                added,
+                folder,
+                added == 0 || store.keep_bookmarks(self.home_profile()),
+                german,
+            )
+        };
+        let note = match (german, kept) {
+            (true, false) => " (nur vorübergehend)",
+            (false, false) => " (temporary)",
+            _ => "",
+        };
+        self.tell(format!("{folder}: {added}{note}"));
+        (self.waker)();
     }
 
     // ----- changes -----
@@ -372,4 +445,26 @@ impl Browser {
         }
         true
     }
+}
+
+#[test]
+fn the_toolbar_returns_at_the_edge_and_outside_full_screen() {
+    let now = Instant::now();
+    let mut b = Browser::new(
+        Default::default(),
+        (600, 400),
+        1.0,
+        std::sync::Arc::new(|| {}),
+    );
+    b.focused = false;
+    b.toggle_toolbar(now);
+    assert_eq!(b.top(), ui::HEIGHT);
+    b.set_window_fullscreen(true, now);
+    assert_eq!(b.page_area().y, 0);
+    b.pointer_moved(40.0, 1.0);
+    assert_eq!(b.top(), ui::HEIGHT);
+    b.pointer_moved(40.0, 300.0);
+    assert_eq!(b.top(), 0.0);
+    b.set_window_fullscreen(false, now);
+    assert_eq!(b.top(), ui::HEIGHT);
 }

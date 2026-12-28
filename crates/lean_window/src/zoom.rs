@@ -10,12 +10,17 @@ const FILE: &str = "zoom";
 const MAX_SITES: usize = 1000;
 /// Longest name of a host in the DNS.
 const MAX_NAME: usize = 253;
-const MAX_FILE: usize = (MAX_SITES + 1) * (MAX_NAME + 8);
+const MAX_FILE: usize = (MAX_SITES + 1) * (MAX_NAME + 30);
 
 /// The sizes there are, in percent.
 pub(crate) const STEPS: [u16; 17] = [25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400, 500];
 /// The size of a page that nobody has changed.
 pub(crate) const USUAL: u16 = 100;
+
+/// A supported step from the settings page or profile.
+pub(crate) fn percent(value: &str) -> Option<u16> {
+    value.parse().ok().filter(|p| STEPS.contains(p))
+}
 
 /// What the user does to the size of a page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,7 +54,7 @@ fn site(url: &str) -> Option<String> {
 
 /// The sizes that are not the usual one, the latest change last.
 #[derive(Debug, Default, PartialEq)]
-pub(crate) struct Zooms(Vec<(String, u16)>);
+pub(crate) struct Zooms(Vec<(String, u16, u64)>);
 
 impl Zooms {
     pub fn load(profile: &Profile) -> Zooms {
@@ -68,37 +73,45 @@ impl Zooms {
     }
 
     /// The size of the page at this address.
-    pub fn of(&self, url: &str) -> u16 {
+    pub fn of(&self, url: &str, default: u16) -> u16 {
         if self.0.is_empty() {
-            return USUAL;
+            return default;
         }
-        let Some(site) = site(url) else { return USUAL };
-        self.0.iter().find(|z| z.0 == site).map_or(USUAL, |z| z.1)
+        let Some(site) = site(url) else {
+            return default;
+        };
+        self.0.iter().find(|z| z.0 == site).map_or(default, |z| z.1)
     }
 
     /// Changes it, and that of all others of its site. Returns false if the address
     /// has none.
-    pub fn set(&mut self, url: &str, percent: u16) -> bool {
+    pub fn set(&mut self, url: &str, percent: u16, default: u16) -> bool {
         let Some(site) = site(url) else { return false };
-        self.put(site, percent);
+        self.put(
+            site,
+            (percent != default).then_some(percent),
+            crate::settings::timestamp(),
+        );
         true
     }
 
-    fn put(&mut self, site: String, percent: u16) {
+    pub(crate) fn forget_since(&mut self, since: u64) {
+        self.0.retain(|z| z.2 < since);
+    }
+
+    fn put(&mut self, site: String, percent: Option<u16>, time: u64) {
         self.0.retain(|z| z.0 != site);
-        if percent == USUAL {
-            return;
-        }
+        let Some(percent) = percent else { return };
         if self.0.len() >= MAX_SITES {
             self.0.remove(0);
         }
-        self.0.push((site, percent));
+        self.0.push((site, percent, time));
     }
 
     fn to_bytes(&self) -> Vec<u8> {
         let mut out = format!("{HEAD}\n");
-        for (site, percent) in &self.0 {
-            out.push_str(&format!("{percent} {site}\n"));
+        for (site, percent, time) in &self.0 {
+            out.push_str(&format!("{time}\t{percent} {site}\n"));
         }
         out.into_bytes()
     }
@@ -110,11 +123,14 @@ impl Zooms {
         if lines.next() != Some(HEAD) {
             return all;
         }
-        for (percent, site) in lines.filter_map(|l| l.split_once(' ')) {
+        for (time, row) in lines.map(crate::settings::dated) {
+            let Some((percent, site)) = row.split_once(' ') else {
+                continue;
+            };
             let percent = percent.parse().ok().filter(|p| STEPS.contains(p));
             let good = !site.is_empty() && site.len() <= MAX_NAME && !site.contains(char::is_whitespace);
             if let Some(percent) = percent.filter(|_| good) {
-                all.put(site.to_owned(), percent);
+                all.put(site.to_owned(), Some(percent), time);
             }
         }
         all
@@ -126,6 +142,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_and_exceptions_survive_restart() {
+        let mut z = Zooms::default();
+        let a = "https://a.test/";
+        z.set(a, 150, 125);
+        z.set("https://c.test/", 100, 125);
+        let mut z = Zooms::parse(&z.to_bytes());
+        assert_eq!(
+            (
+                z.of(a, 125),
+                z.of("https://b.test/", 125),
+                z.of("https://c.test/", 125)
+            ),
+            (150, 125, 100)
+        );
+        z.set(a, 125, 125);
+        assert_eq!(z.of(a, 175), 175);
+        assert_eq!(percent("126"), None);
+    }
+
+    #[test]
     fn steps_end() {
         assert_eq!((Way::Larger.from(100), Way::Smaller.from(100), Way::Usual.from(300)), (110, 90, 100));
         assert_eq!((Way::Larger.from(500), Way::Smaller.from(25)), (500, 25));
@@ -135,24 +171,38 @@ mod tests {
     #[test]
     fn a_site_has_one_size() {
         let mut z = Zooms::default();
-        assert!(z.set("https://Example.test:8080/a?b", 150));
-        assert_eq!((z.of("http://example.test/c"), z.of("https://www.example.test/")), (150, 100));
-        assert!(z.set("file:///a/b.pdf", 50) && z.of("file:///c") == 50);
-        assert!(!z.set("no address", 50));
-        z.set("https://example.test/", USUAL);
-        assert_eq!(z.0, [("file:".to_owned(), 50)]);
+        assert!(z.set("https://Example.test:8080/a?b", 150, USUAL));
+        assert_eq!(
+            (
+                z.of("http://example.test/c", USUAL),
+                z.of("https://www.example.test/", USUAL)
+            ),
+            (150, 100)
+        );
+        assert!(z.set("file:///a/b.pdf", 50, USUAL) && z.of("file:///c", USUAL) == 50);
+        assert!(!z.set("no address", 50, USUAL));
+        z.set("https://example.test/", USUAL, USUAL);
+        assert_eq!(z.0.len(), 1);
+        assert_eq!(z.of("file:///a", USUAL), 50);
     }
 
     #[test]
     fn what_is_kept_comes_back() {
         let mut z = Zooms::default();
         for i in 0..MAX_SITES + 5 {
-            z.set(&format!("https://h{i}.test/"), 200);
+            z.set(&format!("https://h{i}.test/"), 200, USUAL);
         }
-        assert_eq!((z.0.len(), z.of("https://h4.test/"), z.of("https://h5.test/")), (MAX_SITES, 100, 200));
+        assert_eq!(
+            (
+                z.0.len(),
+                z.of("https://h4.test/", USUAL),
+                z.of("https://h5.test/", USUAL)
+            ),
+            (MAX_SITES, 100, 200)
+        );
         assert_eq!(Zooms::parse(&z.to_bytes()), z);
         let odd = format!("{HEAD}\n101 a.test\nx b.test\n150\n150 \n150 c d\n150 e.test\n");
-        assert_eq!(Zooms::parse(odd.as_bytes()).0, [("e.test".to_owned(), 150)]);
+        assert_eq!(Zooms::parse(odd.as_bytes()).0, [("e.test".to_owned(), 150, 0)]);
         assert_eq!(Zooms::parse(b"something else\n150 e.test\n"), Zooms::default());
     }
 }

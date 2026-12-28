@@ -2,7 +2,7 @@
 //! settings, as far as the browser acts on them.
 
 use std::sync::{MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use lean_net::{Profile, ProfileMode};
 use lean_shell::session::Navigation;
@@ -16,6 +16,21 @@ use crate::settings::{Store, FORM, PASSWORDS};
 use crate::ui;
 use crate::urlbar::interpret;
 use crate::visits::{Match, Visits};
+mod open_tabs;
+mod queries;
+mod open_tabs;
+
+enum Choice {
+    Visit(String),
+    Switch(TabNumber),
+    Enable,
+    Search(String),
+}
+
+struct Row {
+    label: String,
+    choice: Choice,
+}
 
 /// Suggestions in the list.
 const ROWS: usize = 8;
@@ -27,11 +42,16 @@ const KEEP: Duration = Duration::from_secs(10);
 #[derive(Default)]
 pub(super) struct State {
     /// Addresses and titles that match what was typed.
-    found: Vec<(String, String)>,
+    found: Vec<Row>,
+    queries: queries::Queries,
+    raise: bool,
+    strip: Option<(usize, ui::TabRow, f32, f32, f32)>,
     /// The one that the keys or the pointer have marked.
     at: Option<usize>,
     /// The text they were found for.
     typed: String,
+    #[cfg(target_os = "macos")]
+    requested_default: bool,
     notice: Option<(String, Instant)>,
     /// What was written in the address bar for the user, and where it leads.
     whole: Option<(String, String)>,
@@ -45,6 +65,7 @@ impl State {
     }
 
     pub(super) fn forget(&mut self) {
+        self.queries.clear();
         self.found.clear();
         self.at = None;
         self.whole = None;
@@ -52,6 +73,13 @@ impl State {
 
     pub(super) fn keeps_at(&self) -> Option<Instant> {
         self.keep_at
+    }
+
+    pub(super) fn chosen(&self) -> Option<String> {
+        match &self.found.get(self.at?)?.choice {
+            Choice::Visit(url) => Some(url.clone()),
+            _ => None,
+        }
     }
 
     /// Where this text leads if it was completed.
@@ -90,16 +118,15 @@ impl Browser {
         self.user.notice = Some((text, Instant::now() + NOTICE));
     }
 
-    /// Keeps the page as a bookmark, or removes the one there is.
+    /// Keeps the page as a bookmark, or offers to edit the one there is.
     pub(super) fn bookmark_page(&mut self) {
         let Some((url, title)) = self.shown().map(|s| (s.info.url.clone(), s.info.title.clone())) else { return };
+        if self.home_store().bookmarks.contains(&url) {
+            return self.open_star_menu(url);
+        }
         let (done, kept) = {
             let mut store = self.home_store();
-            let done = if store.bookmarks.remove(&url) {
-                Some("Bookmark removed")
-            } else {
-                store.bookmarks.add(&url, &title, "").then_some("Bookmark added")
-            };
+            let done = store.bookmarks.add(&url, &title, "").then_some("Bookmark added");
             (done, done.is_none() || store.keep_bookmarks(self.home_profile()))
         };
         let note = if kept { "" } else { " (until this window closes)" };
@@ -139,6 +166,11 @@ impl Browser {
                     store.settings.search = Some(value.to_owned()).filter(|v| !v.is_empty());
                     true
                 }
+                "suggestions" if matches!(value, "on" | "off") => {
+                    store.settings.suggestions = Some(value == "on");
+                    (self.waker)();
+                    true
+                }
                 "start-page" => {
                     let url = interpret(value, &search);
                     let good = url.as_deref().is_none_or(|u| web(u) || u.starts_with("about:"));
@@ -146,6 +178,14 @@ impl Browser {
                         store.settings.start_page = url;
                     }
                     good
+                }
+                "default-zoom" => {
+                    let Some(percent) = crate::zoom::percent(value) else {
+                        return false;
+                    };
+                    store.settings.default_zoom = Some(percent);
+                    (self.waker)();
+                    true
                 }
                 "restore-tabs" if matches!(value, "on" | "off") => {
                     store.settings.restore_tabs = value == "on";
@@ -175,11 +215,31 @@ impl Browser {
             self.tell("That is no setting".into());
             return false;
         };
-        if key == "search" && !value.is_empty() {
+        if key == "default-zoom" {
+            self.default_zoom = crate::zoom::percent(value);
+        }
+        if key == "search" && self.options.search_given && !value.is_empty() {
             self.options.search_url = value.to_owned();
         }
         self.tell(if kept { "Setting saved".into() } else { "Set until this window closes".into() });
         true
+    }
+
+    /// Consumed only by an interactive window.
+    #[cfg(target_os = "macos")]
+    pub fn take_default_request(&mut self) -> bool {
+        std::mem::take(&mut self.user.requested_default)
+    }
+
+    /// Check again when returning from System Settings or an AppKit prompt.
+    #[cfg(target_os = "macos")]
+    pub fn refresh_default_browser(&mut self, now: Instant) {
+        if self.url() == "about:settings"
+            && !self.loading()
+            && lean_sys::default_browser() != self.home_store().default_browser
+        {
+            self.reload(false, now);
+        }
     }
 
     /// Takes the form of `about:settings`. Only the page that the window has
@@ -189,10 +249,38 @@ impl Browser {
         if from_loading || to.touched.is_none() || !to.url.starts_with(FORM) {
             return false;
         }
+        let history = self.tabs.get(index).is_some_and(|t| {
+            t.shown
+                .as_ref()
+                .is_some_and(|s| crate::visits::is_history(&s.info.url))
+                && t.history.current().is_some_and(|e| e.initiator.is_none())
+        });
+        if history && to.initiator.as_ref().is_some_and(|i| i.form.is_some()) {
+            if let Ok(form) = Url::parse(&to.url) {
+                let (url, changed) = self.home_store().visits.submit(&form);
+                if changed {
+                    self.user.forget();
+                    self.home_store().visits.keep(self.home_profile());
+                }
+                self.load(index, Navigation::to(url), Kind::Replace, now);
+            }
+            return true;
+        }
         let ours = self.tabs.get(index).is_some_and(|t| {
             t.shown.as_ref().is_some_and(|s| s.info.url == "about:settings") && t.history.current().is_some_and(|e| e.initiator.is_none())
         });
         let Some(url) = Url::parse(&to.url).ok().filter(|_| ours) else { return false };
+        #[cfg(target_os = "macos")]
+        if to.url == format!("{FORM}?default-browser=yes") {
+            if index == self.active
+                && self.in_front
+                && to.initiator.as_ref().is_some_and(|i| i.form.is_some())
+                && self.home_store().default_browser == Some(false)
+            {
+                self.user.requested_default = true;
+            }
+            return true;
+        }
         let mut pairs: Vec<(String, String)> = Vec::new();
         for (key, value) in url.query_pairs().take(16) {
             // The checkbox comes after what says that it is off.
@@ -270,7 +358,7 @@ impl Browser {
         // No web page can have this address.
         let ours = shown.is_some_and(|s| match s.info.url.as_str() {
             "about:bookmarks" => self.home_store().bookmarks.contains(&to.url),
-            "about:history" => self.home_store().visits.contains(&to.url),
+            url if crate::visits::is_history(url) => self.home_store().visits.contains(&to.url),
             _ => false,
         });
         if ours {
@@ -282,7 +370,32 @@ impl Browser {
 
     /// The user has changed the text of the address bar.
     pub(super) fn suggest(&mut self) {
+        self.fill_suggestions(true);
+    }
+
+    /// A paste may be an unrecognizable secret.
+    pub(super) fn suggest_local(&mut self) {
+        self.fill_suggestions(false);
+    }
+
+    fn fill_suggestions(&mut self, typed_here: bool) {
         let typed = self.edit.text().to_owned();
+        self.user.forget();
+        self.user.typed.clone_from(&typed);
+        self.dirty = true;
+        if let Some(query) = typed.strip_prefix("@tabs ") {
+            self.user.found = self.matching_tabs(query, true);
+            return;
+        }
+        let mut rows = self.matching_tabs(&typed, false);
+        if typed_here {
+            self.prepare_query(&typed, &mut rows);
+        }
+        let limit = if self.user.queries.awaiting() {
+            ROWS - 3
+        } else {
+            ROWS
+        };
         let mut found = {
             let store = self.home_store();
             let mut found = store.bookmarks.matching(&typed, ROWS);
@@ -291,17 +404,26 @@ impl Browser {
         };
         // Bookmarks come first among the same.
         found.sort_by_key(|m| m.rank);
-        let mut rows: Vec<(String, String)> = Vec::new();
+
         for Match { url, title, .. } in found {
-            if rows.len() < ROWS && rows.iter().all(|r| r.0 != url) {
-                rows.push((url, title));
+            if rows.len() < limit
+                && !rows
+                    .iter()
+                    .any(|r| matches!(&r.choice, Choice::Visit(u) if *u == url))
+            {
+                let short: String = url.chars().take(200).collect();
+                let label = if title.is_empty() {
+                    short
+                } else {
+                    format!("{title}  –  {short}")
+                };
+                rows.push(Row {
+                    label,
+                    choice: Choice::Visit(url),
+                });
             }
         }
-        self.user.whole = None;
         self.user.found = rows;
-        self.user.typed = typed;
-        self.user.at = None;
-        self.dirty = true;
     }
 
     fn suggesting(&self) -> bool {
@@ -322,7 +444,10 @@ impl Browser {
         if !(0.0..self.list_width()).contains(&x) || y < 0.0 {
             return None;
         }
-        Some((y / ui::ROW) as usize).filter(|&row| row < self.user.found.len())
+        Some((y / ui::ROW) as usize)
+            .filter(|&row| row < ROWS)
+            .map(|row| row + self.first_row())
+            .filter(|&row| row < self.user.found.len())
     }
 
     /// The pointer has moved; true if it is on the list.
@@ -336,14 +461,50 @@ impl Browser {
     }
 
     pub(super) fn open_suggestion(&mut self, row: usize, now: Instant) {
-        if let Some(url) = self.user.found.get(row).map(|f| f.0.clone()) {
-            self.user.forget();
-            self.navigate(&url, now);
+        if row >= self.user.found.len() {
+            return;
+        }
+        let choice = self.user.found.remove(row).choice;
+        self.user.forget();
+        self.dirty = true;
+        match choice {
+            Choice::Visit(url) => self.navigate(&url, now),
+            Choice::Switch(id) => {
+                self.focused = false;
+                self.sync_address();
+                if let Some(i) = self.tabs.iter().position(|t| t.number == id) {
+                    self.user.strip = None;
+                    self.select_tab(i, now);
+                } else {
+                    self.house.find_tab(id);
+                }
+            }
+            Choice::Enable => {
+                let undecided = self.home_store().settings.suggestions.is_none();
+                if undecided && !self.is_private() {
+                    self.set("suggestions", "on");
+                }
+                self.suggest();
+            }
+            Choice::Search(term) => {
+                self.navigate(&crate::urlbar::search_for(&term, &self.search_url()), now)
+            }
         }
     }
 
     /// A key while the address bar has the keyboard; true if the list took it.
     pub(super) fn suggestion_key(&mut self, key: &Key, mods: Mods, now: Instant) -> bool {
+        if self.edit.text().starts_with("@tabs ") && *key == Key::Escape {
+            self.user.forget();
+            self.focused = false;
+            self.sync_address();
+            self.dirty = true;
+            return true;
+        }
+        if self.edit.text().starts_with("@tabs ") && *key == Key::Enter {
+            self.open_suggestion(self.user.at.unwrap_or(0), now);
+            return true;
+        }
         if !self.suggesting() || mods.shift || mods.primary() {
             return false;
         }
@@ -359,19 +520,31 @@ impl Browser {
         true
     }
 
-    /// What is in the list, and the marked entry.
+    fn first_row(&self) -> usize {
+        self.user.at.unwrap_or(0) / ROWS * ROWS
+    }
+
     pub(super) fn suggestion_rows(&self) -> Option<(Vec<String>, Option<usize>)> {
-        let row = |(url, title): &(String, String)| {
-            let url: String = url.chars().take(200).collect();
-            if title.is_empty() { url } else { format!("{title}  \u{2013}  {url}") }
-        };
-        self.suggesting().then(|| (self.user.found.iter().map(row).collect(), self.user.at))
+        let first = self.first_row();
+        self.suggesting().then(|| {
+            (
+                self.user
+                    .found
+                    .iter()
+                    .skip(first)
+                    .take(ROWS)
+                    .map(|r| r.label.clone())
+                    .collect(),
+                self.user.at.map(|i| i - first),
+            )
+        })
     }
 
     /// The list, to be drawn above the page.
     pub(super) fn suggestions(&mut self) -> Option<Above> {
-        let rows: Vec<(String, bool)> = self.suggestion_rows()?.0.into_iter().map(|r| (r, true)).collect();
-        let marked = (self.user.at.unwrap_or(usize::MAX), 0);
+        let (labels, at) = self.suggestion_rows()?;
+        let rows: Vec<_> = labels.into_iter().map(|r| (r, true)).collect();
+        let marked = (at.unwrap_or(usize::MAX), 0);
         let (pixels, size) = self.toolbar.list(&rows, marked, rows.len(), self.list_width(), self.scale);
         let px = |v: f32| (v * self.scale).round() as i32;
         Some(Above::new((px(ui::URL_X), px(self.top())), pixels, size.0))
@@ -399,7 +572,9 @@ impl Browser {
 
     /// The page of this tab is another one than before.
     pub(super) fn visited(&mut self, index: usize) {
-        self.note_page(index, |v, url, title| v.add(url, title, seconds()));
+        self.note_page(index, |v, url, title| {
+            v.add(url, title, crate::settings::timestamp())
+        });
     }
 
     /// It has another title.
@@ -459,6 +634,52 @@ impl Browser {
     }
 }
 
-fn seconds() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs()
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn the_address_bar_cannot_request_a_default_browser_change() {
+    let mut b = Browser::new(Default::default(), (600, 400), 1.0, std::sync::Arc::new(|| {}));
+    b.home_store().default_browser = Some(false);
+    assert!(!b.set("default-browser", "yes"));
+    assert!(!b.take_default_request());
+}
+
+#[test]
+fn only_explicit_consent_arms_the_timer_and_never_in_private() {
+    let size = (620, 400);
+    let options = super::Options {
+        search_url: "https://html.duckduckgo.com/html/?q=%s".into(),
+        ..Default::default()
+    };
+    let mut b = Browser::new(options, size, 1.0, std::sync::Arc::new(|| {}));
+    b.focus_address();
+    b.edit.set("wett");
+    b.suggest();
+    assert!(b.user.query_at().is_none());
+    assert!(matches!(
+        &b.user.found[..],
+        [Row {
+            choice: Choice::Enable,
+            ..
+        }]
+    ));
+    b.open_suggestion(0, Instant::now());
+    assert!(b.user.query_at().is_some());
+    b.suggest_local();
+    assert!(b.user.query_at().is_none());
+    let original = b.search_url();
+    assert!(b.set("search", "https://www.google.com/search?q=%s"));
+    b.suggest();
+    assert!(b.user.query_at().is_some());
+    assert!(b.set("search", ""));
+    assert_eq!(b.search_url(), original);
+    b.tend_queries(Instant::now());
+    assert!(b.user.query_at().is_none());
+    let mut private = b.house.open(super::house::Wish::fresh(true), size, 1.0);
+    private.focus_address();
+    private.edit.set("wett");
+    private.suggest();
+    assert!(private.user.query_at().is_none() && private.user.found.is_empty());
+    assert!(b.set("suggestions", "off"));
+    b.suggest();
+    assert!(b.user.query_at().is_none() && b.user.found.is_empty());
 }

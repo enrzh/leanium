@@ -241,7 +241,7 @@ impl Command {
             Command::Compose { acts, .. } => *acts,
             Command::Touch(_, touch) => matches!(touch, Touch::Press | Touch::More | Touch::Less),
             Command::Enter(..) => true,
-            Command::Respell(_) => true,
+            Command::Respell(_) | Command::Video(..) => true,
             _ => false,
         }
     }
@@ -434,6 +434,8 @@ pub enum Command {
     /// The user looks for a text: [`Update::Found`]. With an empty one the
     /// search ends. The page learns nothing of it.
     Find(String),
+    /// Read the selection for Find, without a copy event.
+    FindSelection,
     /// Goes to the next match, or the one before: opens what it is in, after a
     /// `beforematch`, and scrolls there.
     FindNext {
@@ -485,6 +487,8 @@ pub enum Command {
     Spell(bool),
     /// The user has chosen this for the word at the caret.
     Respell(String),
+    /// One choice in the context menu of a video.
+    Video(u32, lean_ipc::act::VideoAction),
     /// What he wants of what plays: [`Update::Playing`].
     Stage(lean_ipc::stage::Do),
     /// The key that pastes went down, as [`Command::Key`], and the clipboard has markup too.
@@ -613,6 +617,8 @@ pub enum Update {
     Evaluated(Result<String, String>),
     /// How the search of the user stands, also when the page has changed.
     Found(Found),
+    /// Answer to the user's request to use the selection for Find.
+    FindSelection(String),
     /// The answer to [`Command::Contains`].
     Contains(bool),
     /// The answer to [`Command::Block`]: where that is in the window.
@@ -1339,6 +1345,7 @@ pub struct PageSession<'a> {
     late_target: bool,
     /// The user looks for text.
     search: Option<find::Search>,
+    last_match: Option<(std::sync::Arc<str>, usize)>,
     framed: bool,
     /// What the link to this page is about, until the page is there, and where
     /// that is until the user does something.
@@ -1570,6 +1577,7 @@ impl<'a> PageSession<'a> {
             met: false,
             late_target: false,
             search: None,
+            last_match: None,
             framed: *framed,
             passages,
             passage: None,
@@ -1836,7 +1844,11 @@ impl<'a> PageSession<'a> {
             && (self.options.world.is_some()
                 || self.engine.doc(|d| {
                     d.descendants(d.root())
-                        .any(|n| crate::controls::is_wanted(d, n))
+                        // A video without controls can still be started from its menu.
+                        .any(|n| {
+                            d.tag(n) == Some(lean_dom::atoms::VIDEO)
+                                || crate::controls::is_wanted(d, n)
+                        })
                 }))
     }
 
@@ -2589,6 +2601,10 @@ impl<'a> PageSession<'a> {
                 self.after_script();
             }
             Command::ExtensionIn { frame, text } => self.tell_frame(frame, text),
+            Command::FindSelection => {
+                let text = self.selection_for_find();
+                self.updates.push(Update::FindSelection(text));
+            }
             Command::Find(what) => self.find(&what),
             Command::FindNext { back } => self.find_next(back),
             Command::Look { scale, left, top } => {
@@ -2619,6 +2635,7 @@ impl<'a> PageSession<'a> {
             Command::Touch(node, touch) => self.touch_node(node, touch),
             Command::Enter(node, text) => self.enter_text(node, &text),
             Command::Spell(on) => self.spell(on),
+            Command::Video(token, action) => self.video_choice(token, action),
             Command::Respell(word) => self.respell(&word),
             Command::Stage(what) => self.work_stage(what),
             Command::Leave => {

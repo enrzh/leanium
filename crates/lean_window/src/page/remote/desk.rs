@@ -448,6 +448,7 @@ impl Remote<'_> {
                 }
                 return Ok(Some(PageEvent::Overlay(self.marks())));
             }
+            Favor::FindSelection(words) => Update::FindSelection(words),
             // A count of nothing also ends a search.
             Favor::Found { count, more, at } if self.finding || count == 0 => {
                 Update::Found(self.far.page_found(Found { count: count as usize, more, at: at.map(|at| at as usize) }))
@@ -514,6 +515,7 @@ impl Remote<'_> {
             Command::Choose(entry) => Deed::Choose(entry.and_then(|e| u32::try_from(e).ok())),
             Command::Files { ask, paths } if ask & FOR_HANDLE != 0 => Deed::Files { ask: *ask, files: self.process.desk.take_handled(paths) },
             Command::Files { ask, paths } => self.process.hand(*ask, paths)?.1,
+            Command::FindSelection => Deed::FindSelection,
             Command::Find(words) => Deed::Find(words.clone()),
             Command::FindNext { back } => Deed::FindNext { back: *back },
             Command::Print { keep } => {

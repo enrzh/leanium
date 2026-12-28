@@ -373,3 +373,52 @@ fn a_host_is_in_letters_only_where_that_is_safe() {
     t.open(&format!("http://xn--pple-43d.localhost:{port}/next"));
     assert_eq!(t.b.address(), t.b.url());
 }
+
+#[test]
+fn modified_clicks_and_return_choose_the_right_tab() {
+    both("new-tab", |t, at, _| {
+        t.open(&format!("{at}/menu"));
+        t.click(15.0, 15.0, Mods::default());
+        t.titled("next");
+        assert_eq!(t.b.tab_count(), (1, 0));
+        t.open(&format!("{at}/menu"));
+        let mut mods = Mods {
+            meta: true,
+            ..Mods::default()
+        };
+        t.click(15.0, 15.0, mods);
+        t.until("background", |t| t.b.tab_count() == (2, 0));
+        mods.shift = true;
+        t.click(15.0, 15.0, mods);
+        t.titled("next");
+        assert_eq!(t.b.tab_count(), (3, 1));
+        t.key("cmd+l");
+        t.key("cmd+enter");
+        t.until("address in another tab", |t| {
+            t.b.tab_count() == (4, 2) && t.b.title() == "next"
+        });
+    });
+}
+
+#[test]
+fn reset_uses_the_configured_default() {
+    both("default-zoom", |t, at, _| {
+        t.open(&format!("{at}/menu"));
+        t.key("cmd+l");
+        for c in "about:settings?default-zoom=125".chars() {
+            t.b.key(
+                &lean_window::input::Key::Text(c.to_string()),
+                Mods::default(),
+                Instant::now(),
+            );
+        }
+        t.key("enter");
+        t.titled("Settings");
+        t.open(&format!("{at}/zoom"));
+        assert_eq!(t.b.zoom(), 125);
+        t.key("cmd+=");
+        assert_eq!(t.b.zoom(), 150);
+        t.key("cmd+0");
+        assert_eq!(t.b.zoom(), 125);
+    });
+}

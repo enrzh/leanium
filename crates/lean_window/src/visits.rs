@@ -16,8 +16,8 @@ const MOST: usize = 5000;
 const MAX_URL: usize = 2048;
 /// Bytes of the file: more than there ever are.
 const MAX_FILE: usize = MOST * (MAX_URL + 900) + 64;
-/// Lines of the page.
-const LISTED: usize = 1000;
+mod list;
+pub(crate) use list::is_history;
 
 const HOUR: u64 = 3600;
 const DAY: u64 = 24 * HOUR;
@@ -186,33 +186,9 @@ impl Visits {
         all
     }
 
-    /// The contents of `about:history` at `now`.
-    pub fn page(&self, now: u64) -> String {
-        let mut html = format!("<!doctype html><meta charset=utf-8><title>History</title>{STYLE}<main><h1>History</h1>");
-        if self.list.is_empty() {
-            html.push_str("<p>Nothing yet.</p>");
-        }
-        let mut last = "";
-        for v in self.list.iter().rev().take(LISTED) {
-            let when = match now.saturating_sub(v.last) {
-                0..HOUR => "Last hour",
-                HOUR..DAY => "Last 24 hours",
-                age if age < 7 * DAY => "Last 7 days",
-                age if age < 30 * DAY => "Last 30 days",
-                _ => "Older",
-            };
-            if when != last {
-                last = when;
-                html.push_str(&format!("<h2>{when}</h2>"));
-            }
-            let title = if v.title.is_empty() { &v.url } else { &v.title };
-            let url = escape(&v.url);
-            html.push_str(&format!("<p><a href=\"{url}\">{}</a><br><small>{url}</small></p>", escape(title)));
-        }
-        if self.list.len() > LISTED {
-            html.push_str(&format!("<p>The address bar finds {} older ones.</p>", self.list.len() - LISTED));
-        }
-        data_url(&html)
+    /// Each address records its latest visit.
+    pub(crate) fn forget_since(&mut self, since: u64) {
+        self.list.retain(|v| v.last < since);
     }
 }
 
@@ -268,8 +244,11 @@ mod tests {
     fn a_title_cannot_inject_markup() {
         let mut all = Visits::default();
         all.add("https://a.test/?\"<x>", "<script>x</script>", 10);
-        let page = crate::pages::percent_decode(&all.page(20));
+        let page = crate::pages::percent_decode(&all.page(20, "about:history", false));
         assert!(page.contains("Last hour") && !page.contains("<script>") && !page.contains("<x>"));
-        assert!(crate::pages::percent_decode(&all.page(10 + 40 * DAY)).contains("Older"));
+        assert!(
+            crate::pages::percent_decode(&all.page(10 + 40 * DAY, "about:history", false))
+                .contains("Older")
+        );
     }
 }

@@ -436,3 +436,37 @@ fn deleting_all_data_leaves_the_list_of_open_windows() {
     }
     t.until("the list again", |_| there("/first") && there("/later"));
 }
+
+#[test]
+fn only_pins_return_on_an_ordinary_start() {
+    let ((site, _), dir) = (serve(), Dir::new("pins"));
+    let start = || {
+        Bench::new(Options {
+            profile: dir.profile(),
+            ..Options::default()
+        })
+    };
+    let mut t = start();
+    for i in 0..5 {
+        t.open(0, &format!("{site}/{i}"));
+        if i < 2 {
+            t.key(0, "cmd+alt+t");
+            assert!(t.all[0].choose_menu("Pin Tab", Instant::now()));
+        }
+    }
+    t.all[0].house().quit();
+    t.close(0);
+    drop(t);
+    let mut t = start();
+    t.settle();
+    let saved = t.all[0].saved();
+    assert_eq!(saved.tabs.len(), 2);
+    for (i, tab) in saved.tabs.iter().enumerate() {
+        assert!(tab.pinned);
+        assert_eq!(tab.url, format!("{site}/{i}"));
+    }
+    t.key(0, "cmd+shift+t");
+    t.settle();
+    assert_eq!(t.all[0].tab_count(), (5, 4));
+    assert_eq!(t.all[0].url(), format!("{site}/4"));
+}

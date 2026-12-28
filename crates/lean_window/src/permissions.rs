@@ -14,7 +14,7 @@ const FILE: &str = "permissions";
 const MAX_ANSWERS: usize = 1000;
 /// Longest origin: a name of the DNS with a scheme and a port.
 const MAX_ORIGIN: usize = 270;
-const MAX_FILE: usize = (MAX_ANSWERS + 1) * (MAX_ORIGIN + 24);
+const MAX_FILE: usize = (MAX_ANSWERS + 1) * (MAX_ORIGIN + 48);
 
 /// The field of `about:settings` that takes an answer back.
 pub(crate) const FORGET: &str = "forget-permission";
@@ -37,7 +37,29 @@ pub(crate) enum Kind {
 
 impl Kind {
     /// Those whose answers are kept.
-    const ALL: [Kind; 5] = [Kind::Clipboard, Kind::Notifications, Kind::Place, Kind::Camera, Kind::Microphone];
+    pub(crate) const ALL: [Kind; 5] = [
+        Kind::Clipboard,
+        Kind::Notifications,
+        Kind::Place,
+        Kind::Camera,
+        Kind::Microphone,
+    ];
+
+    pub(crate) fn title(self, german: bool) -> &'static str {
+        match (self, german) {
+            (Kind::Clipboard, true) => "Zwischenablage",
+            (Kind::Notifications, true) => "Benachrichtigungen",
+            (Kind::Place, true) => "Standort",
+            (Kind::Camera, true) => "Kamera",
+            (Kind::Microphone, true) => "Mikrofon",
+            (Kind::Clipboard, false) => "Clipboard",
+            (Kind::Notifications, false) => "Notifications",
+            (Kind::Place, false) => "Location",
+            (Kind::Camera, false) => "Camera",
+            (Kind::Microphone, false) => "Microphone",
+            _ => self.name(),
+        }
+    }
 
     fn name(self) -> &'static str {
         match self {
@@ -110,7 +132,7 @@ pub(crate) fn wants_to_see_short(is_folder: bool) -> &'static str {
 
 /// What the user has said, the latest last. Whom he has not been asked about is not here.
 #[derive(Debug, Default, PartialEq)]
-pub(crate) struct Permissions(Vec<(String, Kind, bool)>);
+pub(crate) struct Permissions(Vec<(String, Kind, bool, u64)>);
 
 impl Permissions {
     pub fn load(profile: &Profile) -> Permissions {
@@ -131,12 +153,20 @@ impl Permissions {
     pub fn of(&self, origin: &str, kind: Kind) -> Permission {
         match self.0.iter().find(|p| p.0 == origin && p.1 == kind) {
             None => Permission::Ask,
-            Some((.., true)) => Permission::Granted,
-            Some((.., false)) => Permission::Denied,
+            Some((_, _, true, _)) => Permission::Granted,
+            Some((_, _, false, _)) => Permission::Denied,
         }
     }
 
     pub fn set(&mut self, origin: &str, kind: Kind, allowed: bool) {
+        self.put(origin, kind, allowed, crate::settings::timestamp());
+    }
+
+    pub(crate) fn forget_since(&mut self, since: u64) {
+        self.0.retain(|p| p.3 < since);
+    }
+
+    fn put(&mut self, origin: &str, kind: Kind, allowed: bool, time: u64) {
         self.forget(origin, kind);
         if !is_origin(origin) {
             return;
@@ -144,11 +174,11 @@ impl Permissions {
         if self.0.len() >= MAX_ANSWERS {
             self.0.remove(0);
         }
-        self.0.push((origin.to_owned(), kind, allowed));
+        self.0.push((origin.to_owned(), kind, allowed, time));
     }
 
     /// Asks again the next time. False if there was no answer.
-    fn forget(&mut self, origin: &str, kind: Kind) -> bool {
+    pub(crate) fn forget(&mut self, origin: &str, kind: Kind) -> bool {
         let before = self.0.len();
         self.0.retain(|p| p.0 != origin || p.1 != kind);
         self.0.len() != before
@@ -165,7 +195,7 @@ impl Permissions {
         if self.0.is_empty() {
             return String::new();
         }
-        let rows = self.0.iter().rev().map(|(origin, kind, allowed)| {
+        let rows = self.0.iter().rev().map(|(origin, kind, allowed, _)| {
             let says = if *allowed { "allowed" } else { "blocked" };
             let (origin, kind) = (escape(origin), kind.name());
             format!(
@@ -178,8 +208,12 @@ impl Permissions {
 
     fn to_bytes(&self) -> Vec<u8> {
         let mut out = format!("{HEAD}\n");
-        for (origin, kind, allowed) in &self.0 {
-            out.push_str(&format!("{} {} {origin}\n", if *allowed { "allow" } else { "block" }, kind.name()));
+        for (origin, kind, allowed, time) in &self.0 {
+            out.push_str(&format!(
+                "{time}\t{} {} {origin}\n",
+                if *allowed { "allow" } else { "block" },
+                kind.name()
+            ));
         }
         out.into_bytes()
     }
@@ -192,6 +226,7 @@ impl Permissions {
             return all;
         }
         for line in lines {
+            let (time, line) = crate::settings::dated(line);
             let mut parts = line.splitn(3, ' ');
             let allowed = match parts.next() {
                 Some("allow") => true,
@@ -199,14 +234,14 @@ impl Permissions {
                 _ => continue,
             };
             if let (Some(kind), Some(origin)) = (parts.next().and_then(Kind::named), parts.next()) {
-                all.set(origin, kind, allowed);
+                all.put(origin, kind, allowed, time);
             }
         }
         all
     }
 }
 
-fn is_origin(text: &str) -> bool {
+pub(crate) fn is_origin(text: &str) -> bool {
     let web = |u: &Url| matches!(u.scheme(), "http" | "https") && u.origin().ascii_serialization() == text;
     text.len() <= MAX_ORIGIN && Url::parse(text).is_ok_and(|u| web(&u))
 }
@@ -246,7 +281,7 @@ mod tests {
         assert_eq!((p.0.len(), p.of("https://h1.test", Kind::Clipboard)), (MAX_ANSWERS, Permission::Ask));
         assert_eq!(Permissions::parse(&p.to_bytes()), p);
         let odd = format!("{HEAD}\nallow clipboard null\nallow scent https://a.test\nmaybe clipboard https://a.test\nallow clipboard https://a.test/x\nallow\nblock clipboard https://a.test\n");
-        assert_eq!(Permissions::parse(odd.as_bytes()).0, [("https://a.test".to_owned(), Kind::Clipboard, false)]);
+        assert_eq!(Permissions::parse(odd.as_bytes()).0, [("https://a.test".to_owned(), Kind::Clipboard, false, 0)]);
         assert_eq!(Permissions::parse(b"else\nallow clipboard https://a.test\n"), Permissions::default());
     }
 }

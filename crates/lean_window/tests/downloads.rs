@@ -147,6 +147,13 @@ fn answer(s: &mut TcpStream, path: &str, head: &str, body: &[u8]) {
             std::thread::sleep(Duration::from_secs(30));
         }
         "/stuck" => answer(s, "/broken", head, body),
+        "/paced" => {
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {BIG}\r\n{file}\r\n");
+            for chunk in big().chunks(16384) {
+                if s.write_all(chunk).is_err() {break;}
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         "/endless" => {
             let _ = write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1000000000\r\n{file}\r\n");
             while s.write_all(&[7; 1000]).is_ok() {
@@ -338,6 +345,7 @@ fn cancelled_files_go_away() {
     let ((base, _), mut t) = (serve(), Bench::new("cancel"));
     t.open(&format!("{base}/endless"));
     t.until("bytes", |b| b.downloads().rows().iter().any(|r| r.part.is_some_and(|p| p > 0.0)));
+    t.b.downloads().act(0, Act::Pause);
     t.b.downloads().act(0, Act::Cancel);
     t.until("the end", |b| b.downloads().rows()[0].state == "Cancelled");
     t.b.downloads().act(0, Act::Remove);
@@ -537,7 +545,20 @@ fn the_list_and_what_is_not_whole_survive_a_restart() {
 
     let second = start(&mut t, false);
     let rows = t.rows();
-    assert_eq!(rows.iter().map(|r| (r.name.as_str(), r.acts.as_slice())).collect::<Vec<_>>(), [("a.bin", &[Act::Resume, Act::Remove][..]), ("a.bin", &[Act::Open, Act::Remove][..])]);
+    let saved = if cfg!(target_os = "macos") {
+        vec![Act::Open, Act::Reveal, Act::Remove]
+    } else {
+        vec![Act::Open, Act::Remove]
+    };
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.name.as_str(), r.acts.as_slice()))
+            .collect::<Vec<_>>(),
+        [
+            ("a.bin", &[Act::Resume, Act::Remove][..]),
+            ("a.bin", saved.as_slice())
+        ]
+    );
     std::thread::sleep(Duration::from_millis(600));
     t.b.downloads().act(1, Act::Open);
     assert_eq!(*second.lock().unwrap(), [t.dir.canonicalize().unwrap().join("a.bin")]);
@@ -613,4 +634,25 @@ fn the_keyboard_has_a_menu_for_files() {
     assert!(t.b.choose_menu("Remove a.bin", Instant::now()), "{:?}", t.b.menu());
     assert!(t.rows().is_empty());
     assert_eq!(t.files(), ["a.bin"]);
+}
+
+#[test]
+fn pause_and_resume_without_ranges() {
+    let ((base, _), mut t) = (serve(), Bench::new("pause"));
+    t.open(&format!("{base}/paced"));
+    t.until("bytes", |b| {
+        b.downloads()
+            .rows()
+            .iter()
+            .any(|r| r.part.is_some_and(|p| p > 0.0))
+    });
+    t.b.downloads().act(0, Act::Pause);
+    std::thread::sleep(Duration::from_millis(100));
+    let paused = t.rows();
+    assert_eq!(paused[0].acts, [Act::Resume, Act::Cancel]);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(paused, t.rows());
+    t.b.downloads().act(0, Act::Resume);
+    t.saved(1);
+    assert!(t.read("a.bin") == big());
 }

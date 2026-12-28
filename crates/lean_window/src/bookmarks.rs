@@ -29,10 +29,18 @@ pub(crate) struct Bookmark {
 #[derive(Default)]
 pub(crate) struct Bookmarks {
     list: Vec<Bookmark>,
-    urls: HashSet<String>,
+    urls: HashMap<String, HashSet<String>>,
     bytes: usize,
     /// Goes up with each change.
     revision: u64,
+}
+
+impl Bookmark {
+    // A serialised web address has no literal space. Include the folder
+    // in manager actions so a copy saved with all tabs can be edited alone.
+    fn key(&self) -> String {
+        format!("{} @{}", self.url, self.folder)
+    }
 }
 
 /// What stands in the bookmark bar.
@@ -102,21 +110,45 @@ pub(crate) fn rank(url: &str, title: &str, typed: &str, words: &[&str]) -> Optio
 }
 
 impl Bookmarks {
+    /// An unused name for the tabs of one window.
+    pub fn fresh_folder(&self, name: &str) -> String {
+        let taken: HashSet<_> = self.list.iter().map(|b| in_bar(&b.folder)).collect();
+        let mut folder = name.to_owned();
+        let mut n = 1;
+        while taken.contains(folder.as_str()) {
+            n += 1;
+            folder = format!("{name} {n}");
+        }
+        folder
+    }
+
     pub fn len(&self) -> usize {
         self.list.len()
     }
 
     pub fn contains(&self, url: &str) -> bool {
-        address(url).is_some_and(|u| self.urls.contains(&u))
+        address(url).is_some_and(|u| self.urls.contains_key(&u))
     }
 
     /// Adds one at the end. False if it is there already, is no web address,
     /// or there is no room.
     pub fn add(&mut self, url: &str, title: &str, folder: &str) -> bool {
+        !self.contains(url) && self.add_to_folder(url, title, folder)
+    }
+
+    /// A URL may already be saved elsewhere, once per folder.
+    pub fn add_to_folder(&mut self, url: &str, title: &str, folder: &str) -> bool {
         let Some(url) = address(url) else { return false };
         let (title, folder) = (line(title), line(folder));
         let size = url.len() + title.len() + folder.len();
-        if self.list.len() >= MOST || self.bytes.saturating_add(size) > MAX_ALL || !self.urls.insert(url.clone()) {
+        if self.list.len() >= MOST
+            || self.bytes.saturating_add(size) > MAX_ALL
+            || !self
+                .urls
+                .entry(url.clone())
+                .or_default()
+                .insert(in_bar(&folder).to_owned())
+        {
             return false;
         }
         self.bytes += size;
@@ -125,14 +157,39 @@ impl Bookmarks {
         true
     }
 
-    pub fn remove(&mut self, url: &str) -> bool {
-        let Some(url) = address(url) else { return false };
-        if !self.urls.remove(&url) {
-            return false;
+    fn position(&self, key: &str) -> Option<usize> {
+        let (url, folder) = key
+            .split_once(" @")
+            .map_or((key, None), |(u, f)| (u, Some(f)));
+        let url = address(url)?;
+        if folder.is_none() && self.urls.get(&url).is_some_and(|s| s.contains("")) {
+            return self
+                .list
+                .iter()
+                .position(|b| b.url == url && in_bar(&b.folder).is_empty());
         }
+        self.list
+            .iter()
+            .position(|b| b.url == url && folder.is_none_or(|f| f == b.folder.as_str()))
+    }
+
+    fn unindex(&mut self, b: &Bookmark) {
+        if let Some(folders) = self.urls.get_mut(&b.url) {
+            folders.remove(in_bar(&b.folder));
+            if folders.is_empty() {
+                self.urls.remove(&b.url);
+            }
+        }
+    }
+
+    pub fn remove(&mut self, key: &str) -> bool {
+        let Some(at) = self.position(key) else {
+            return false;
+        };
+        let b = self.list.remove(at);
+        self.unindex(&b);
         self.revision += 1;
-        self.list.retain(|b| b.url != url);
-        self.bytes = self.list.iter().map(|b| b.url.len() + b.title.len() + b.folder.len()).sum();
+        self.bytes -= b.url.len() + b.title.len() + b.folder.len();
         true
     }
 
@@ -141,28 +198,37 @@ impl Bookmarks {
     }
 
     pub fn get(&self, url: &str) -> Option<&Bookmark> {
-        let url = address(url).filter(|u| self.urls.contains(u))?;
-        self.list.iter().find(|b| b.url == url)
+        self.list.get(self.position(url)?)
     }
 
     /// Changes the one with the address `was`, which stays at its place. False if there is none,
     /// the new address is none or that of another one, or there is no room.
     pub fn change(&mut self, was: &str, url: &str, title: &str, folder: &str) -> bool {
-        let (Some(was), Some(url)) = (address(was), address(url)) else { return false };
-        if url != was && self.urls.contains(&url) {
+        let (Some(at), Some(url)) = (self.position(was), address(url)) else {
+            return false;
+        };
+        let (title, folder) = (line(title), line(folder));
+        let b = &self.list[at];
+        let place = in_bar(&folder);
+        if (url != b.url && self.urls.contains_key(&url))
+            || (place != in_bar(&b.folder)
+                && self.urls.get(&url).is_some_and(|s| s.contains(place)))
+        {
             return false;
         }
-        let (title, folder) = (line(title), line(folder));
-        let Some(b) = self.list.iter_mut().find(|b| b.url == was) else { return false };
         let size = |b: &Bookmark| b.url.len() + b.title.len() + b.folder.len();
         let new = Bookmark { url, title, folder };
         let bytes = self.bytes.saturating_sub(size(b)).saturating_add(size(&new));
         if bytes > MAX_ALL {
             return false;
         }
-        self.urls.remove(&was);
-        self.urls.insert(new.url.clone());
-        *b = new;
+        let old = std::mem::replace(&mut self.list[at], new);
+        self.unindex(&old);
+        let b = &self.list[at];
+        self.urls
+            .entry(b.url.clone())
+            .or_default()
+            .insert(in_bar(&b.folder).to_owned());
         (self.bytes, self.revision) = (bytes, self.revision + 1);
         true
     }
@@ -231,7 +297,11 @@ impl Bookmarks {
             for l in lines {
                 let mut fields = l.split('\t');
                 let url = fields.next().unwrap_or("");
-                all.add(url, fields.next().unwrap_or(""), fields.next().unwrap_or(""));
+                all.add_to_folder(
+                    url,
+                    fields.next().unwrap_or(""),
+                    fields.next().unwrap_or(""),
+                );
             }
         }
         all
@@ -271,7 +341,7 @@ impl Bookmarks {
                  <a aria-label=\"Remove {1}\" href=\"{FORM}?remove-bookmark={2}\">Remove</a></small></p>",
                 escape(&b.url),
                 escape(title),
-                encode_query(&b.url)
+                encode_query(&b.key())
             ));
         }
         data_url(&html)
@@ -288,7 +358,7 @@ impl Bookmarks {
              <form method=get action=\"{FORM}\"><input type=hidden name=change-bookmark value=\"{}\">{}{}{}\
              <p><small>Without a folder it stands in the bookmark bar itself.</small></p><p><button>Save</button></p></form>\
              <p><a href=\"{FORM}?bookmarks=list\">Back to the list</a></p></main>",
-            escape(&b.url),
+            escape(&b.key()),
             field("Name", "title", &b.title),
             field("Address", "url", &b.url),
             field("Folder", "folder", &b.folder),
@@ -299,6 +369,21 @@ impl Bookmarks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tab_can_be_saved_again_without_moving_the_original() {
+        let mut all = Bookmarks::default();
+        let url = "https://a.test/";
+        assert!(all.add(url, "Original", ""));
+        assert!(all.add_to_folder(url, "Copy", "Open tabs"));
+        assert!(!all.add_to_folder(url, "Same tab", "Open tabs"));
+        let mut all = Bookmarks::parse(&all.to_bytes());
+        assert_eq!(all.fresh_folder("Open tabs"), "Open tabs 2");
+        assert!(all.change("https://a.test/ @Open tabs", url, "Edited", "Work"));
+        assert!(all.remove("https://a.test/ @Work"));
+        assert_eq!(all.get(url).unwrap().title, "Original");
+        assert!(all.contains(url));
+    }
 
     #[test]
     fn only_web_addresses_are_kept() {

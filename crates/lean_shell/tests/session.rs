@@ -2894,3 +2894,29 @@ fn what_is_typed_into_a_textarea_is_text_of_the_page() {
         assert!(!p.shows("zz"));
     });
 }
+
+#[test]
+fn video_choices_are_for_one_menu_and_one_element() {
+    use lean_ipc::act::VideoAction;
+    with("<style>video{display:block;width:160px;height:90px}</style><video id=a></video><video id=b></video>", |p| {
+        assert!(p.s.has_scripts());
+        let menu = |p: &mut Page, selector: &str| {
+            let (x, y) = p.at(selector);
+            p.under(x, y, Mods::default()).unwrap();
+            p.updates.iter().find_map(|u| match u {
+                Update::Menu(m) => m.video.as_ref().map(|v| v.token),
+                _ => None,
+            }).unwrap()
+        };
+        let old = menu(p, "#a");
+        let current = menu(p, "#b");
+        p.send(Command::Video(old, VideoAction::Controls));
+        p.send(Command::Video(current, VideoAction::Loop));
+        p.send(Command::Video(current, VideoAction::Controls));
+        assert_eq!(p.eval("[a.hasAttribute('controls'),b.hasAttribute('loop'),b.hasAttribute('controls')].join()"), "false,true,false");
+        let token = menu(p, "#b");
+        p.send(Command::Video(token, VideoAction::Controls));
+        assert_eq!(p.eval("b.hasAttribute('controls')"), "true");
+        assert_eq!(p.s.overlay().players.len(), 1);
+    });
+}

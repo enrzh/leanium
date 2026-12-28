@@ -122,7 +122,10 @@ pub use dragging::{Outgoing, OUT_COPY, OUT_LINK};
 pub use dragging::{drag_out, pointer_in};
 pub use languages::languages;
 #[cfg(target_os = "macos")]
-pub use mac_app::{add_menus, ask_before_quitting, ask_early, has_url_to_open, take_app_events, watch_app, AppEvent};
+pub use mac_app::{
+    add_menus, ask_before_quitting, ask_early, default_browser, has_url_to_open,
+    request_default_browser, take_app_events, watch_app, AppEvent,
+};
 pub use motion::reduces_motion;
 pub use network::{has_network, NetworkWatch};
 pub use opener::{open_outside, outside_scheme, program_for, MAX_OUTSIDE};
