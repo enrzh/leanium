@@ -339,12 +339,13 @@ fn layout_on_demand() {
 /// that nothing waits for them; and a link may become a style sheet later.
 #[test]
 fn events_of_linked_sheets() {
-    let html = r#"<!doctype html><link rel=stylesheet href=/plain.css onload="heard('plain')" onerror="heard('wrong')">
+    // A link can fire while a later script is still waiting for the sheets.
+    let html = r#"<!doctype html><script>var all = []; function heard(what) { all.push(what); }</script>
+        <link rel=stylesheet href=/plain.css onload="heard('plain')" onerror="heard('wrong')">
         <link rel=stylesheet href=/paper.css media=print onload="this.media='all'; heard('paper')">
         <link rel=preload as=style href=/late.css onload="this.onload = null; this.rel = 'stylesheet'; heard('late')">
         <link rel=stylesheet href=/none.css onload="heard('wrong')" onerror="heard('none')">
         <link rel=stylesheet href=/none2.css media=print onerror="heard('none2')">
-        <script>var all = []; function heard(what) { all.push(what); }</script>
         <div id=a>x</div><p id=p></p><script>
         const made = document.createElement('link');
         Object.assign(made, { rel: 'stylesheet', href: '/made.css', onload: () => heard('made') });

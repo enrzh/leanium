@@ -305,13 +305,7 @@ impl JsRuntime {
             // V8 divides the young generation into three such parts.
             params = params.set_max_young_generation_size_in_bytes(bytes * 3);
         }
-        let snapshot = crate::snapshot::blob(config.mode);
-        if let Some(blob) = snapshot.clone() {
-            params = params
-                .snapshot_blob(blob)
-                .external_references(std::borrow::Cow::Borrowed(crate::snapshot::references()));
-        }
-        let mut isolate = v8::Isolate::new(params);
+        let (mut isolate, from_snapshot) = crate::snapshot::new_isolate(config.mode, params);
         platform::open_tasks(&isolate, &link.0);
         isolate.set_slot(buffers);
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
@@ -339,7 +333,7 @@ impl JsRuntime {
 
         let context = {
             v8::scope!(let scope, &mut isolate);
-            if snapshot.is_some() {
+            if from_snapshot {
                 // The templates come out of the snapshot with the context.
                 shared.from_snapshot.set(true);
             } else {

@@ -1091,7 +1091,7 @@ mod tests {
         }
         let config = crate::JsConfig::default();
         crate::platform::ensure_initialized(config.mode, None).unwrap();
-        let mut isolate = v8::Isolate::new(v8::CreateParams::default());
+        let (mut isolate, _) = crate::snapshot::new_isolate(config.mode, Default::default());
         let document = lean_dom::Document::new();
         let state = crate::runtime::new_shared(
             &config,

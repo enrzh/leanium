@@ -241,7 +241,7 @@ pub(crate) fn is_made() -> bool {
 }
 
 /// The snapshot to start an isolate from, if one is current.
-pub(crate) fn blob(mode: JsMode) -> Option<v8::StartupData> {
+fn blob(mode: JsMode) -> Option<v8::StartupData> {
     if !enabled() || is_made() || staleness(mode) != Staleness::Current {
         return None;
     }
@@ -251,6 +251,19 @@ pub(crate) fn blob(mode: JsMode) -> Option<v8::StartupData> {
     }
     let data: &'static [u8] = &file(mode)[HEADER..];
     Some(v8::StartupData::from(data))
+}
+
+/// V8 shares read-only pages between live isolates. Even tests using only the
+/// plain default context must use the same snapshot as concurrent runtimes.
+/// The scratch isolate in `references` is dropped before this can return.
+pub(crate) fn new_isolate(mode: JsMode, params: v8::CreateParams) -> (v8::OwnedIsolate, bool) {
+    let Some(data) = blob(mode) else {
+        return (v8::Isolate::new(params), false);
+    };
+    let params = params
+        .snapshot_blob(data)
+        .external_references(Cow::Borrowed(references()));
+    (v8::Isolate::new(params), true)
 }
 
 /// The private key under which the global object holds the hooks list.

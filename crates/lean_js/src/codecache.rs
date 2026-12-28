@@ -314,7 +314,8 @@ mod tests {
         // Each time in an isolate that does not know the script yet. Returns
         // its cache, or whether `cache` was used.
         let run = |cache: Option<&[u8]>| -> Result<Vec<u8>, bool> {
-            let mut isolate = v8::Isolate::new(Default::default());
+            let (mut isolate, _) =
+                crate::snapshot::new_isolate(crate::JsMode::Jit, Default::default());
             v8::scope!(let scope, &mut isolate);
             let context = v8::Context::new(scope, Default::default());
             let scope = &mut v8::ContextScope::new(scope, context);
