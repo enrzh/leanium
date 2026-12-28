@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Blocking network layer for Leanium: http(s), file, data, about:blank, cache"
 
 [dependencies]
+lean_sys = { path = "../lean_sys" }
 ureq = { version = "~3.6", default-features = false, features = ["rustls-no-provider"] }
 webpki-roots = "1" # CDLA-Permissive-2.0, trust anchors only
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
@@ -45,4 +46,3 @@ http3 = ["dep:quinn", "dep:h3", "dep:h3-quinn"]
 [dev-dependencies]
 brotli = { version = "8", default-features = false, features = ["std"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] } # self-signed test certificates
-lean_sys = { path = "../lean_sys" } # only looks at the memory of the process

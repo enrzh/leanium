@@ -1487,7 +1487,7 @@ impl<'a> Builder<'a> {
             }
             a::SELECT => self.select(node, style, class),
             a::PROGRESS | a::METER => {
-                let (value, tint) = crate::controls::gauge(doc, node);
+                let (value, tint) = crate::controls::gauge(self.doc, node);
                 let c = Control {
                     kind: match tag {
                         a::METER => ControlKind::Meter,

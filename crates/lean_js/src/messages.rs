@@ -834,9 +834,9 @@ pub(crate) fn send(
 
 /// Reserves the sender's budget without taking anything from script.
 pub(crate) fn prepare<'s>(
-    scope: &mut v8::PinScope,
+    scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<v8::Value>,
-    buffers: v8::Local<'s, v8::Value>,
+    buffers: v8::Local<v8::Value>,
     ports: v8::Local<v8::Value>,
     restricted: bool,
 ) -> Option<Prepared<'s>> {
