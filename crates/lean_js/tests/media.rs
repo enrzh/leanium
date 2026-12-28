@@ -29,6 +29,7 @@ struct Told {
     private: Vec<String>,
     silent_only: bool,
     session: Option<MediaSessionInfo>,
+    picture: Option<(NodeId, u32)>,
 }
 
 #[derive(Clone, Default)]
@@ -80,6 +81,13 @@ impl JsHost for Host {
     }
     fn media_may_play(&mut self, _: &DomView, _: NodeId, silent: bool, _: bool) -> bool {
         silent || !self.0.borrow().silent_only
+    }
+    fn ask_permission(&mut self, _: u32, ask: lean_js::PermissionAsk) -> bool {
+        let lean_js::PermissionAsk::MenuPicture(node, ticket) = ask else {
+            return false;
+        };
+        self.0.borrow_mut().picture = Some((node, ticket));
+        true
     }
     fn media_open(&mut self, _: &DomView, request: MediaRequest) -> bool {
         let plays = !request.url.ends_with(".bad");
@@ -257,6 +265,22 @@ fn frames_that_load_again() {
     // Twice what it was and once something new; not for a name, nor for a
     // frame that is in no document.
     assert_eq!(host.0.borrow().frames, [frame, frame, frame]);
+}
+
+#[test]
+fn picture_menu_does_not_activate_the_document() {
+    let (mut js, host) = player("<video src=a.mp4></video>");
+    let video = tag(&js, "video");
+    run(&mut js, "v.paused");
+    let id = host.0.borrow().players[0].id;
+    ready(&mut js, id);
+    js.media_control(video, MediaControl::Picture(42));
+    assert_eq!(host.0.borrow().picture, Some((video, 42)));
+    assert_eq!(
+        run(&mut js, "navigator.userActivation.hasBeenActive"),
+        "false"
+    );
+    assert!(!js.is_user_activated());
 }
 
 #[test]

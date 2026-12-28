@@ -29,7 +29,15 @@ impl Maker<'_> {
             Role::Cell | Role::GridCell | Role::RowHeader | Role::ColumnHeader => [
                 number("aria-rowindex"),
                 number("aria-colindex"),
-                number("rowspan").max(number("aria-rowspan")).max(1),
+                if matches!(self.tag(id), "td" | "th")
+                    && self
+                        .attr(id, "rowspan")
+                        .is_some_and(|v| v.trim().parse::<u16>() == Ok(0))
+                {
+                    0
+                } else {
+                    number("rowspan").max(number("aria-rowspan")).max(1)
+                },
                 number("colspan").max(number("aria-colspan")).max(1),
             ],
             _ => [0; 4],
@@ -39,6 +47,8 @@ impl Maker<'_> {
 
 #[derive(Default)]
 struct Table {
+    group: Option<u32>,
+    remaining: u16,
     row: u16,
     column: u16,
     // Last occupied row of each column with a spanning cell.
@@ -46,6 +56,10 @@ struct Table {
 }
 
 pub(super) fn tables(nodes: &mut [Node]) {
+    let mut rows = HashMap::<u32, u16>::new();
+    for row in nodes.iter().filter(|n| n.role == Role::Row) {
+        *rows.entry(row.parent).or_default() += 1;
+    }
     let mut owners = Vec::new();
     let mut tables = HashMap::<usize, Table>::new();
     let mut budget = MAX_NODES * 16;
@@ -63,6 +77,14 @@ pub(super) fn tables(nodes: &mut [Node]) {
         let t = tables.entry(index).or_default();
         match n.role {
             Role::Row => {
+                if t.group != Some(n.parent) {
+                    t.group = Some(n.parent);
+                    t.occupied.clear();
+                }
+                if let Some(left) = rows.get_mut(&n.parent) {
+                    t.remaining = *left;
+                    *left = left.saturating_sub(1);
+                }
                 if n.grid[0] == 0 {
                     n.grid[0] = t.row.saturating_add(1);
                 }
@@ -80,6 +102,9 @@ pub(super) fn tables(nodes: &mut [Node]) {
                         budget -= 1;
                     }
                     n.grid[1] = t.column;
+                }
+                if n.grid[2] == 0 {
+                    n.grid[2] = t.remaining.max(1);
                 }
                 let [r, c, h, w] = n.grid;
                 let last = c.saturating_add(w.saturating_sub(1));
@@ -99,7 +124,7 @@ pub(super) fn tables(nodes: &mut [Node]) {
 
 // The static label has collapsed whitespace. Map its boundaries back
 // to the document without exposing or selecting hidden leading text.
-fn offsets(raw: &str, label: &str) -> Option<Vec<usize>> {
+pub(super) fn offsets(raw: &str, label: &str) -> Option<Vec<usize>> {
     let mut result = Vec::new();
     let mut expected = label.chars();
     for word in raw.split_whitespace() {

@@ -85,6 +85,7 @@ struct Swipe {
     // Keep a gesture through the commit of this load only.
     pending: Option<crate::page::PageId>,
     cancel_load: bool,
+    target: (u64, u32, String),
     /// -1 is back.
     way: isize,
     /// How far, up to 1.
@@ -309,11 +310,21 @@ impl Browser {
             _ => t.history.position(),
         };
         let to = if cancel_load { Some(from) } else { t.history.offset(from, way) }.and_then(|i| t.history.get(i));
-        let Some(of) = to.map(|e| (e.document, e.state)) else { return false };
+        let Some(to) = to else { return false };
+        let of = (to.document, to.state);
+        let target = (to.document, to.state, to.url.clone());
         let sheet = t.sights.0.iter().find(|s| s.0 == of).and_then(|s| Sheet::of(&s.1, area));
         let pending = t.loading.as_ref().map(|l| l.page.id);
         self.pulls.beyond = (Stretch::None, Stretch::None);
-        self.pulls.swipe = Some(Swipe { pending, cancel_load, way, part: 0.0, slides: None, sheet });
+        self.pulls.swipe = Some(Swipe {
+            pending,
+            cancel_load,
+            target,
+            way,
+            part: 0.0,
+            slides: None,
+            sheet,
+        });
         self.pulls.last = Some(now);
         self.close_over_page();
         self.dirty = true;
@@ -363,6 +374,14 @@ impl Browser {
             } else if t.shown.as_ref().is_none_or(|shown| shown.page.id != page) {
                 return;
             }
+        }
+        let Some(t) = self.tab() else { return };
+        let from = match t.loading.as_ref().map(|l| l.kind) {
+            Some(super::Kind::Traverse(i)) => i,
+            _ => t.history.position(),
+        };
+        if !s.still_points_to(&t.history, from) {
+            return;
         }
         self.traverse(s.way, now);
         let loads = self.loading();
@@ -518,4 +537,44 @@ impl Browser {
         };
         Some(Picture::new(pixels, (area.w, area.h), (view.x, view.y)))
     }
+}
+
+impl Swipe {
+    fn still_points_to(&self, history: &crate::history::History, from: usize) -> bool {
+        history
+            .offset(from, self.way)
+            .and_then(|i| history.get(i))
+            .is_some_and(|e| {
+                (e.document, e.state, &e.url) == (self.target.0, self.target.1, &self.target.2)
+            })
+    }
+}
+
+#[test]
+fn redirect_replacing_the_swipe_target_does_not_skip_back() {
+    let mut history = crate::history::History::default();
+    let entry = |document, url: &str| crate::history::Entry {
+        document,
+        url: url.into(),
+        state: 0,
+        scroll: (0.0, 0.0),
+        title: String::new(),
+        initiator: None,
+    };
+    history.push(entry(1, "a"));
+    history.push(entry(2, "b"));
+    let swipe = Swipe {
+        target: (2, 0, "b".into()),
+        pending: Some(3),
+        cancel_load: true,
+        way: -1,
+        part: 1.0,
+        slides: None,
+        sheet: None,
+    };
+    *history.current_mut().unwrap() = entry(3, "b");
+    assert!(!swipe.still_points_to(&history, history.position()));
+    *history.current_mut().unwrap() = entry(2, "b");
+    history.push(entry(3, "c"));
+    assert!(swipe.still_points_to(&history, history.position()));
 }

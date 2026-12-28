@@ -1,6 +1,8 @@
 //! Preserve enumerated ARIA states and one-based web indices.
 use lean_ipc::access::{state, Node as Source, Role};
-use lean_sys::accesskit::{AriaCurrent, AutoComplete, HasPopup, Invalid, Node, Orientation, SortDirection, VerticalOffset};
+use lean_sys::accesskit::{
+    AriaCurrent, AutoComplete, HasPopup, Invalid, Node, Orientation, SortDirection, VerticalOffset,
+};
 
 pub(super) fn apply(n: &mut Node, own: &Source) {
     match own.role {
@@ -90,6 +92,12 @@ pub(super) fn apply(n: &mut Node, own: &Source) {
 // it one label, suppressing the individual announcements below it.
 pub(super) fn atomic(nodes: &[Source]) -> Vec<Option<String>> {
     let mut labels = vec![None; nodes.len()];
+    let mut leaf = vec![true; nodes.len()];
+    for n in nodes.iter().skip(1) {
+        if let Some(parent) = leaf.get_mut(n.parent as usize) {
+            *parent = false;
+        }
+    }
     let mut owners: Vec<Option<usize>> = Vec::with_capacity(nodes.len());
     for (i, n) in nodes.iter().enumerate() {
         let mut owner = owners.get(n.parent as usize).copied().flatten();
@@ -101,11 +109,15 @@ pub(super) fn atomic(nodes: &[Source]) -> Vec<Option<String>> {
             }
         } else if let Some(parent) = owner {
             if let Some(text) = &mut labels[parent] {
-                if n.role == Role::Text && text.len() < 8192 {
+                if leaf[i] && !n.name.is_empty() && text.len() < 8192 {
                     if !text.is_empty() {
                         text.push(' ');
                     }
-                    text.push_str(&n.name[..n.name.floor_char_boundary(8192usize.saturating_sub(text.len()))]);
+                    text.push_str(
+                        &n.name[..n
+                            .name
+                            .floor_char_boundary(8192usize.saturating_sub(text.len()))],
+                    );
                 }
             }
         }
@@ -114,10 +126,16 @@ pub(super) fn atomic(nodes: &[Source]) -> Vec<Option<String>> {
     labels
 }
 
-pub(super) fn relations(n: &mut Node, own: &Source, base: u64, ids: &std::collections::HashSet<u32>) {
-    let [active, controls, details, error, flow] = own
-        .related
-        .map(|id| (id != 0 && id != own.id && ids.contains(&id)).then_some(lean_sys::accesskit::NodeId(base | u64::from(id))));
+pub(super) fn relations(
+    n: &mut Node,
+    own: &Source,
+    base: u64,
+    ids: &std::collections::HashSet<u32>,
+) {
+    let [active, controls, details, error, flow] = own.related.map(|id| {
+        (id != 0 && id != own.id && ids.contains(&id))
+            .then_some(lean_sys::accesskit::NodeId(base | u64::from(id)))
+    });
     if let Some(id) = active {
         n.set_active_descendant(id);
     }
@@ -164,10 +182,18 @@ mod tests {
             },
         ];
         let mut item = Node::new(SystemRole::Group);
-        relations(&mut item, &nodes[0], 1 << 32, &[1, 2, 3].into_iter().collect());
+        relations(
+            &mut item,
+            &nodes[0],
+            1 << 32,
+            &[1, 2, 3].into_iter().collect(),
+        );
         assert_eq!(item.active_descendant(), Some(NodeId((1 << 32) | 2)));
         assert!(item.controls().is_empty());
         assert_eq!(atomic(&nodes)[0].as_deref(), Some("Guten Tag"));
+        nodes[2].role = Role::Button;
+        nodes[2].name = "Fertig".into();
+        assert_eq!(atomic(&nodes)[0].as_deref(), Some("Guten Fertig"));
         nodes[0].states |= state::BUSY;
         assert!(atomic(&nodes)[0].is_none());
     }

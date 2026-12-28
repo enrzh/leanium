@@ -526,7 +526,7 @@ fn what_is_read_aloud_and_checked_arrives() {
     there_and_back(Down::Act(paste("a".into(), "<b>a</b>".into())));
     // Both are as long as one may be.
     there_and_back(Down::Act(paste("a".repeat(MAX_PASTE - 1), "b".into())));
-    let text = Node { id: 2, role: Role::Text, name: "Hello".into(), ..Node::default() };
+    let text = Node { id: 2, role: Role::Text, name: "Hello".into(), metrics: vec![[0., 8., 2., 12.]; 5], ..Node::default() };
     let nodes = vec![Node { id: 1, role: Role::Page, ..Node::default() }, text];
     there_and_back(Up::Access(Tree { nodes, focus: Some(2), cut: false }));
     there_and_back(Up::Tell(Tell::Words(Some(Words { text: "a wrd".into(), ..Words::default() }))));
@@ -687,13 +687,30 @@ fn drags() {
 #[test]
 fn what_plays() {
     use lean_ipc::stage::{Do, Film, Playing, MAX_HEIGHT, MAX_NAME, MAX_WIDTH, NEXT};
-    for d in [Do::Play, Do::Pause, Do::Next, Do::Previous, Do::Seek(1.5), Do::Shown, Do::Toggle, Do::Picture] {
+    for d in [
+        Do::Play,
+        Do::Pause,
+        Do::Next,
+        Do::Previous,
+        Do::Seek(1.5),
+        Do::Shown,
+        Do::Toggle,
+        Do::Picture(1234),
+    ] {
         there_and_back(Down::Act(Act::Stage(d)));
     }
-    let playing = Playing { title: "a".into(), artist: "b".into(), album: String::new(), plays: true, at: 1.5, long: 60.0, actions: NEXT | lean_ipc::stage::VIDEO };
+    let playing = Playing {
+        title: "a".into(),
+        artist: "b".into(),
+        album: String::new(),
+        plays: true,
+        at: 1.5,
+        long: 60.0,
+        actions: NEXT | lean_ipc::stage::VIDEO | lean_ipc::stage::MENU_ONLY,
+    };
     there_and_back(Up::Tell(Tell::Playing(Some(playing.clone()))));
     there_and_back(Up::Tell(Tell::Playing(None)));
-    assert!(is_refused(&Up::Tell(Tell::Playing(Some(Playing { actions: 8, ..playing.clone() })))));
+    assert!(is_refused(&Up::Tell(Tell::Playing(Some(Playing { actions: 16, ..playing.clone() })))));
     assert!(is_refused(&Up::Tell(Tell::Playing(Some(Playing { at: -1.0, ..playing.clone() })))));
     // A long name is cut, not refused.
     assert!(!is_refused(&Up::Tell(Tell::Playing(Some(Playing { title: "a".repeat(MAX_NAME + 9), ..playing })))));

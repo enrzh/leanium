@@ -600,7 +600,33 @@ impl PageSession<'_> {
 
     /// Does something as the user, with the events for it.
     fn change_host(&mut self, kind: &str, data: Option<&str>, transfer: Option<Transfer>, command: &EditCommand) -> Option<Edited> {
+        self.checked_change(kind, data, transfer, command, None)
+    }
+
+    pub(super) fn replace_service(&mut self, old: &lean_ipc::favor::ServiceText, word: &str) {
+        let transfer = Transfer {
+            items: vec![("text/plain".to_owned(), word.to_owned())],
+            ..Transfer::default()
+        };
+        self.checked_change(
+            "insertReplacementText",
+            None,
+            Some(transfer),
+            &EditCommand::Text(word.to_owned()),
+            Some(old),
+        );
+    }
+
+    fn checked_change(
+        &mut self,
+        kind: &str,
+        data: Option<&str>,
+        transfer: Option<Transfer>,
+        command: &EditCommand,
+        service: Option<&lean_ipc::favor::ServiceText>,
+    ) -> Option<Edited> {
         let host = self.host_now()?.node;
+        let original = service.and_then(|_| self.chosen_in(host));
         if self.is_dirty() && matches!(command, EditCommand::Delete { step: EditStep::Line, .. }) {
             self.refresh();
         }
@@ -640,6 +666,12 @@ impl PageSession<'_> {
             return None;
         }
         let was = self.chosen_in(host)?;
+        if let Some(old) = service {
+            self.mirror_host();
+            if Some(was) != original || self.service_text(false).as_ref() != Some(old) {
+                return None;
+            }
+        }
         if kind == "deleteByCut" && was.0 == was.1 {
             // Not the letter in front of it.
             return None;

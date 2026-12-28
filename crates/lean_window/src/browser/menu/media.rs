@@ -20,7 +20,7 @@ fn controls(page: PageId, playing: Playing, small: bool, de: bool) -> Vec<Entry>
             (false, false) => "Picture in Picture",
             (false, true) => "Exit Picture in Picture",
         };
-        add(name, Do::Picture);
+        add(name, Do::Picture(0));
     }
     entries
 }
@@ -67,7 +67,7 @@ mod tests {
         let film = Playing { actions: VIDEO, ..p };
         let de = controls(2, film.clone(), false, true);
         assert_eq!(de[0].label, "Wiedergeben · Test");
-        assert_eq!(de[1].deed, Deed::Media(2, Do::Picture));
+        assert_eq!(de[1].deed, Deed::Media(2, Do::Picture(0)));
         assert_eq!(de[1].label, "Bild im Bild · Test");
         assert_eq!(controls(2, film, true, false)[1].label, "Exit Picture in Picture · Test");
     }

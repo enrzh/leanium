@@ -2107,7 +2107,7 @@ impl PageSession<'_> {
         let host = self.host_now().map(|h| h.node);
         let mut out = Overlay::default();
         out.selection = self.selection_marks();
-        out.service = self.service_text();
+        out.service = self.service_text(true);
         let selects = !out.selection.is_empty();
         if self.input.marks.is_styled && !self.has_chosen() {
             // The page paints those itself.
@@ -2189,13 +2189,28 @@ impl PageSession<'_> {
     fn stops(&self) -> Option<(Vec<Stop>, Rect)> {
         let e = self.input.edit.as_ref()?;
         let (rect, _) = self.rect_of(e.node)?;
+        self.field_stops(e.node, e.kind, e.text.text(), rect, false)
+    }
+
+    fn field_stops(
+        &self,
+        node: NodeId,
+        kind: TextKind,
+        text: &str,
+        rect: Rect,
+        full_line: bool,
+    ) -> Option<(Vec<Stop>, Rect)> {
         let v = self.view.borrow();
-        let st = v.styles.as_ref()?.get(e.node)?.clone();
+        let st = v.styles.as_ref()?.get(node)?.clone();
         let content = content_box(rect, &st);
         let size = st.text.font_size;
         let line = |x: f32, middle: f32| Stop { x, end: x, top: middle - 0.6 * size, height: 1.2 * size };
-        let area = e.kind == TextKind::Area;
-        let moved = v.layout.as_ref().filter(|_| area).and_then(|l| l.field_scroll(e.node, &mut v.index.borrow_mut()));
+        let area = kind == TextKind::Area;
+        let moved = v
+            .layout
+            .as_ref()
+            .filter(|_| area)
+            .and_then(|l| l.field_scroll(node, &mut v.index.borrow_mut()));
         let moved = moved.map_or(Point::default(), |m| m.0);
         let middle = if area { content.y + 0.6 * size - moved.y } else { content.y + content.height / 2.0 };
         let align = match st.text.text_align {
@@ -2206,19 +2221,28 @@ impl PageSession<'_> {
             _ => 0.0,
         };
         let start = content.x + align * content.width - moved.x;
-        let text = e.text.text();
         if text.is_empty() {
             return Some((vec![line(start, middle)], content));
         }
         let mut stops = Vec::with_capacity(text.len() + 1);
         let mut last = line(start, middle);
-        let (shown, rows) = v.layout.as_ref()?.field_lines(v.fonts.as_ref()?, e.node).unwrap_or_default();
+        let layout = v.layout.as_ref()?;
+        let fonts = v.fonts.as_ref()?;
+        let (shown, rows) = if full_line {
+            layout.field_lines_with_limit(fonts, node, lean_ipc::access::MAX_LABEL)?
+        } else {
+            layout.field_lines(fonts, node).unwrap_or_default()
+        };
         let pitch = rows.first().map(|r| r.height).filter(|h| *h >= 1.0).unwrap_or(1.2 * size);
         let mut rows = rows.iter().filter(|r| !r.edges.is_empty()).peekable();
         let mut row: Option<&lean_layout::FieldLine> = None;
         // Where the characters of the value are in what is shown. `text-transform` can make
         // several of one, or none; a dot stands for each of a password.
-        let case = if e.kind == TextKind::Password { TextTransform::None } else { lean_layout::shown_case(&st) };
+        let case = if kind == TextKind::Password {
+            TextTransform::None
+        } else {
+            lean_layout::shown_case(&st)
+        };
         let lang = st.text.lang.as_ref().map_or("", |l| l);
         let mut lengths = lean_layout::shown_lengths(text, case, lang);
         let (mut rest, mut end) = (shown.chars(), 0);
@@ -2234,7 +2258,11 @@ impl PageSession<'_> {
                 let i = r.edges.partition_point(|e| e.0 < at);
                 let middle = rect.y + r.baseline - 0.35 * size;
                 last = line(x_at(r.edges.partition_point(|e| e.0 < end)), middle);
-                stops.push(Stop { end: last.x, ..line(x_at(i), middle) });
+                if full_line {
+                    last.top = rect.y + r.top;
+                    last.height = r.height;
+                }
+                stops.push(Stop { x: x_at(i), ..last });
             } else {
                 // White space at the end of a line that is wrapped, or the end of a line.
                 stops.push(last);

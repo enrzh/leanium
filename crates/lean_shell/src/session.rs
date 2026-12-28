@@ -1491,6 +1491,8 @@ impl<'a> PageSession<'a> {
             has_highlights: false,
             new_highlights: false,
             generation: 0,
+            service: None,
+            copy_styles: Vec::new(),
             geometry: 0,
             heard: Default::default(),
             rebuilt: Default::default(),

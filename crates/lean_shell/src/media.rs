@@ -519,8 +519,9 @@ impl PageMedia {
             self.states().find(|(_, s)| s.playing && s.volume > 0.0 && long(s))
         };
         let old = || last.and_then(of).filter(|s| s.1.playing);
+        let audible = || old().filter(|s| s.1.volume > 0.0);
         let video = || self.players.values().find(|p| p.shown > 0 && p.playing.is_some() && !p.ended).and_then(|p| of(p.element));
-        small.or_else(old).or_else(heard).or_else(video).or_else(|| last.and_then(of))
+        small.or_else(audible).or_else(heard).or_else(old).or_else(video).or_else(|| last.and_then(of))
     }
 
     /// Whether this player has delivered a video frame.

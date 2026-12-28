@@ -242,6 +242,33 @@ fn a_film_for_the_small_window() {
 }
 
 #[test]
+fn notification_failure_after_site_permission_reports_only_error() {
+    let (mut js, host) = runtime(Permission::Granted);
+    eval(
+        &mut js,
+        "said=[]; n=new Notification('x'); n.onshow=n.onerror=e=>said.push(e.type)",
+    );
+    let id = host.1.borrow()[0].0;
+    check(&mut js, &[("said.length", "0")]);
+    js.permission_answered(id, None);
+    js.permission_answered(id, Some("\x01notice"));
+    check(&mut js, &[("said.join()", "error")]);
+}
+
+#[test]
+fn closing_a_pending_notification_suppresses_late_delivery() {
+    let (mut js, host) = runtime(Permission::Granted);
+    eval(
+        &mut js,
+        "said=[]; n=new Notification('x'); n.onshow=n.onerror=e=>said.push(e.type); n.close()",
+    );
+    let id = host.1.borrow()[0].0;
+    assert_eq!(host.1.borrow()[1], (id, PermissionAsk::CloseNotice));
+    js.permission_answered(id, Some("\x01notice"));
+    check(&mut js, &[("said.length", "0")]);
+}
+
+#[test]
 fn notification_clicks_reach_only_the_open_notification_once() {
     let (mut js, host) = runtime(Permission::Granted);
     eval(&mut js, "said = []; a = new Notification('a'); b = new Notification('b'); a.onclick = b.onclick = e => said.push(e.target.title)");
@@ -250,7 +277,8 @@ fn notification_clicks_reach_only_the_open_notification_once() {
     for id in [a, b] {
         js.permission_answered(id, Some("\x01notice"));
     }
-    eval(&mut js, "a.close()");
+    eval(&mut js, "a.close(); a.close()");
+    assert_eq!(host.1.borrow()[2..], [(a, PermissionAsk::CloseNotice)]);
     for id in [a, b, b] {
         js.permission_answered(id, Some("\x01click"));
     }

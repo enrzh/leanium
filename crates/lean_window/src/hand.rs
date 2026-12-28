@@ -198,6 +198,8 @@ pub(crate) fn asked(what: u8, title: String, body: String) -> PermissionAsk {
         11 => PermissionAsk::Pointer(Some(NodeId::DOCUMENT)),
         12 => PermissionAsk::Pointer(None),
         17 => PermissionAsk::Screen,
+        18 => PermissionAsk::CloseNotice,
+        19 => PermissionAsk::MenuPicture(NodeId::DOCUMENT, title.parse().unwrap_or(0)),
         13..=16 => PermissionAsk::Capture { sound: (what - 13) & 1 != 0, pictures: what >= 15 },
         _ => PermissionAsk::Notify { title, body },
     }
@@ -261,6 +263,8 @@ pub fn tell(update: Update) -> Option<Tell> {
                 PermissionAsk::StayAwake(on) => (if on { 4 } else { 5 }, String::new(), String::new()),
                 PermissionAsk::Capture { sound, pictures } => (13 + u8::from(sound) + 2 * u8::from(pictures), String::new(), String::new()),
                 PermissionAsk::Screen => (17, String::new(), String::new()),
+                PermissionAsk::CloseNotice => (18, String::new(), String::new()),
+                PermissionAsk::MenuPicture(_, ticket) => (19, ticket.to_string(), String::new()),
             };
             Tell::Permission { number: wish.number, what, title, body }
         }
@@ -306,7 +310,7 @@ mod tests {
     #[test]
     fn wishes_to_see_and_hear_come_back_as_they_were() {
         let all = [(true, false), (false, true), (true, true)].map(|(sound, pictures)| PermissionAsk::Capture { sound, pictures });
-        for ask in all.into_iter().chain([PermissionAsk::Screen]) {
+        for ask in all.into_iter().chain([PermissionAsk::Screen, PermissionAsk::CloseNotice, PermissionAsk::MenuPicture(NodeId::DOCUMENT, 42)]) {
             let wish = WantsPermission { number: 1, origin: String::new(), ask: ask.clone() };
             let Some(Tell::Permission { what, title, body, .. }) = tell(Update::Permission(Box::new(wish))) else { panic!("no word") };
             assert_eq!(asked(what, title, body), ask);

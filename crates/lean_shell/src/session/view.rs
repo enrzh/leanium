@@ -153,6 +153,16 @@ pub(crate) struct View {
     pub new_highlights: bool,
     /// Counts layouts.
     pub generation: u64,
+    // Copyable page text survives scrolling and paint-only frames.
+    pub(super) service: Option<(super::hit::Selection, Option<String>)>,
+    // Repeated animation updates on the same elements rarely change how their text copies.
+    pub(super) copy_styles: Vec<(
+        NodeId,
+        lean_style::Display,
+        lean_style::UserSelect,
+        lean_style::Visibility,
+        lean_style::WhiteSpace,
+    )>,
     /// The same for the places and sizes of boxes alone.
     pub geometry: u64,
     /// What has happened to the page, for an open search.
@@ -235,6 +245,8 @@ impl View {
     /// Styles the whole document. `freed` are the nodes freed since it was styled
     /// last, if that is known: then what moves goes on.
     pub fn style_all(&mut self, doc: &Document, sheets: Sheets, freed: Option<Vec<NodeId>>) {
+        self.service = None;
+        self.copy_styles.clear();
         self.keep_time();
         let cx = self.cx.clone();
         let cx = sheets.dress(&cx, Some(&self.states));
@@ -246,6 +258,8 @@ impl View {
     /// Brings the styles up to date with a document as `look` has followed it,
     /// as while a script runs.
     pub fn follow(&mut self, doc: &Document, sheets: Sheets) {
+        self.service = None;
+        self.copy_styles.clear();
         self.keep_time();
         let cx = self.cx.clone();
         let states = std::mem::take(&mut self.states_changed);
@@ -297,6 +311,8 @@ impl View {
         if self.old.is_none() && !self.edited {
             self.old = old;
         }
+        self.service = None;
+        self.copy_styles.clear();
         self.generation += 1;
         self.geometry += 1;
         self.heard.add(None);
@@ -403,6 +419,32 @@ impl View {
     /// Brings the layout up to date with changes to the document and its
     /// styles, and with the size of the window.
     pub fn update(&mut self, doc: &Document, sheets: Sheets, changes: &[Change]) {
+        if (self.service.is_some() || !self.copy_styles.is_empty())
+            && (!changes.is_empty() || self.is_resized())
+        {
+            let style = |change: &Change| {
+                let Change::Style(node, _) = change else {
+                    return None;
+                };
+                let s = self.styles.as_ref()?.get(*node)?;
+                Some((
+                    *node,
+                    s.layout.display,
+                    s.text.user_select,
+                    s.text.visibility,
+                    s.text.white_space,
+                ))
+            };
+            let current = if changes.len() <= 64 && !self.is_resized() {
+                changes.iter().map(style).collect::<Option<Vec<_>>>()
+            } else {
+                None
+            };
+            if current.as_ref() != Some(&self.copy_styles) {
+                self.service = None;
+                self.copy_styles = current.unwrap_or_default();
+            }
+        }
         let (size, resized) = (self.viewport(), self.is_resized());
         let (Some(styles), Some(layout)) = (&mut self.styles, &mut self.layout) else {
             return self.lay_out(doc, sheets);
@@ -428,6 +470,8 @@ impl View {
         }
         let settled = settle(layout, styles, fonts, (doc, sheets), &self.cx, &self.states, &self.images);
         if settled {
+            self.service = None;
+            self.copy_styles.clear();
             self.heard.add(None);
         }
         self.keep_offsets();
@@ -1408,7 +1452,20 @@ impl JsHost for LiveHost {
         };
         let Some(origin) = origin else { return false };
         let mut v = self.view.borrow_mut();
-        let has_room = v.wants.len() < MAX_WANTS;
+        // A notification closed in the same task need never reach the system.
+        // Leave room to withdraw older notifications even during a burst of requests.
+        let closing = ask == PermissionAsk::CloseNotice;
+        if closing {
+            if let Some(i) = v
+                .wants
+                .iter()
+                .position(|w| w.number == number && matches!(w.ask, PermissionAsk::Notify { .. }))
+            {
+                v.wants.remove(i);
+                return true;
+            }
+        }
+        let has_room = v.wants.len() < if closing { 2 * MAX_WANTS } else { MAX_WANTS };
         if has_room {
             v.wants.push(WantsPermission { number, origin, ask });
         }

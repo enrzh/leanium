@@ -623,7 +623,7 @@
         else if (what === 3) seek(el, s, value);
         else if (what === 4) el.volume = value;
         else if (what === 5) el.muted = value;
-        else if (what === 6) whenSettled(small().enter(el), () => {}, () => {});
+        else if (what === 6) whenSettled(small().enter(el, value), () => {}, () => {});
       },
       (action, seekTime, seekOffset) => {
         const details = {};
@@ -701,13 +701,13 @@
     };
     internals.small = {
       film: () => now?.film ?? null,
-      async enter(film) {
+      async enter(film, ticket) {
         const { ready, width, height } = media().stateOf(film);
         if (now?.film === film) return now.pane;
         if (ready === 0 || !(width > 0 && height > 0)) throw new DOMException('the film has not been loaded', 'InvalidStateError');
         if (ownAttr(film, 'disablepictureinpicture') !== null) throw new DOMException('the element does not want that', 'InvalidStateError');
         const entry = { film, number: 0, pane: new PictureInPictureWindow(only) };
-        entry.number = permissions().hold(9, () => end(entry), film);
+        entry.number = permissions().hold(ticket ? 17 : 9, () => end(entry), film, ticket);
         if (entry.number === 0) throw new DOMException('the user has to ask for it', 'NotAllowedError');
         sizes.set(entry.pane, { width: 400, height: Math.round(400 * height / width) });
         // The browser has only one.

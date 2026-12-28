@@ -1034,7 +1034,7 @@ mod for_system {
             } else if i > 0 && labels.get(own.parent as usize).is_some_and(Option::is_some) && own.live == access::Live::Off {
                 item.set_live(Live::Off);
             }
-            super::runs::append(out, base | u64::from(own.id), own, item);
+            super::runs::append(out, base | u64::from(own.id), own, item, b.density);
         }
     }
 
@@ -1057,7 +1057,7 @@ mod for_system {
                 if i == 0 {
                     n.set_role(Role::Window);
                 }
-                super::runs::append(&mut out, u64::from(own.id), own, n);
+                super::runs::append(&mut out, u64::from(own.id), own, n, self.scale);
             }
             if let Some(b) = &self.page {
                 // It has what is below the bars.

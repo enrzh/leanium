@@ -37,6 +37,13 @@ impl Sites {
         !self.0.is_empty() && cached.get_or_init(|| host(address)).as_ref().is_some_and(|h| self.0.contains(h))
     }
 
+    /// Apply the menu choice only to the host it named, under the store lock.
+    pub fn set_for(&mut self, address: &str, expected: &str, wanted: bool, profile: &Profile) {
+        if host(address).as_deref() == Some(expected) && self.has(address) != wanted {
+            self.toggle(address, profile);
+        }
+    }
+
     pub fn toggle(&mut self, address: &str, profile: &Profile) {
         let Some(name) = host(address) else { return };
         if self.0.contains(&name) {
@@ -65,6 +72,9 @@ mod tests {
         let profile = Profile::open(&dir).unwrap();
         let mut sites = Sites::load(&profile);
         assert!(sites.has("http://example.org/other"));
+        sites.set_for("https://other.example/", "example.org", true, &profile);
+        sites.set_for("https://example.org/", "example.org", true, &profile);
+        assert!(sites.has("https://example.org/") && !sites.has("https://other.example/"));
         sites.toggle("https://example.org/", &profile);
         assert!(!Sites::load(&profile).has("https://example.org/"));
         drop(profile);

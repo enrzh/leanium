@@ -773,12 +773,14 @@
         later(() => done(false));
         return 0;
       },
-      closeNotice(id) { waiting.delete(id); notices.delete(id); },
+      closeNotice(id) {
+        if (waiting.delete(id) || notices.delete(id)) rare(8).permission(16, id);
+      },
       // The same for what lasts: its number, or 0. It is `over` when the answer comes.
-      hold(what, over, node) {
+      hold(what, over, node, ticket) {
         const id = ++last;
         waiting.set(id, over);
-        if (rare(8).permission(what, id, node)) return id;
+        if (rare(8).permission(what, id, node, ticket)) return id;
         waiting.delete(id);
         return 0;
       },

@@ -11,6 +11,7 @@
 //!
 //! SEAM: frames are only named, not entered.
 
+mod geometry;
 mod structure;
 
 use std::collections::HashMap;
@@ -325,6 +326,7 @@ impl<'a> Maker<'a> {
             "summary" => Role::Disclosure,
             // Those that only arrange things have no borders and no heads.
             "table" if self.is_table(node) => Role::Table,
+            "thead" | "tbody" | "tfoot" if self.in_table(node) => Role::RowGroup,
             "tr" if self.in_table(node) => Role::Row,
             "td" if self.in_table(node) => Role::Cell,
             "th" if self.in_table(node) => {
@@ -846,6 +848,9 @@ impl PageSession<'_> {
                 }
             }
             self.label_selection(&mut tree, doc);
+            if let Some(fonts) = v.fonts.as_ref() {
+                self.run_geometry(&mut tree, doc, layout, fonts, &texts);
+            }
             Some(tree)
         })
     }

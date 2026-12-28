@@ -25,18 +25,28 @@ fn take(routes: &mut Routes, id: &str) -> Option<Arc<AtomicBool>> {
     routes.remove(at)?.1.upgrade()
 }
 
-extern "C-unwind" fn clicked(_: *mut AnyObject, _: Sel, _: *mut AnyObject, response: *mut AnyObject, done: *const Block<dyn Fn()>) {
+extern "C-unwind" fn clicked(
+    _: *mut AnyObject,
+    _: Sel,
+    _: *mut AnyObject,
+    response: *mut AnyObject,
+    done: *const Block<dyn Fn()>,
+) {
     // SAFETY: UNNotificationResponse and its nonnull properties are alive
     // during the delegate call. Only opening the notification is a click.
     unsafe {
         let action: Object = msg_send![response, actionIdentifier];
-        let open: bool = msg_send![&*action, isEqualToString: UNNotificationDefaultActionIdentifier];
+        let open: bool =
+            msg_send![&*action, isEqualToString: UNNotificationDefaultActionIdentifier];
         if open {
             let note: Object = msg_send![response, notification];
             let request: Object = msg_send![&*note, request];
             let name: Object = msg_send![&*request, identifier];
             if let Some(id) = text_of(&name) {
-                let route = take(&mut ROUTES.lock().unwrap_or_else(PoisonError::into_inner), &id);
+                let route = take(
+                    &mut ROUTES.lock().unwrap_or_else(PoisonError::into_inner),
+                    &id,
+                );
                 if let Some(flag) = route {
                     flag.store(true, Ordering::Release);
                     wake();
@@ -47,7 +57,13 @@ extern "C-unwind" fn clicked(_: *mut AnyObject, _: Sel, _: *mut AnyObject, respo
     }
 }
 
-extern "C-unwind" fn present(_: *mut AnyObject, _: Sel, _: *mut AnyObject, _: *mut AnyObject, done: *const Block<dyn Fn(usize)>) {
+extern "C-unwind" fn present(
+    _: *mut AnyObject,
+    _: Sel,
+    _: *mut AnyObject,
+    _: *mut AnyObject,
+    done: *const Block<dyn Fn(usize)>,
+) {
     // SAFETY: the foreground completion block takes UNNotificationPresentationOptions.
     unsafe { (*done).call((4,)) }; // Alert
 }
@@ -76,10 +92,28 @@ fn install() -> Option<Object> {
     // SAFETY: the two UNUserNotificationCenterDelegate methods have the
     // signatures above. The center holds a weak reference to the delegate.
     unsafe {
-        let click: extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *const Block<dyn Fn()>) = clicked;
-        let show: extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *const Block<dyn Fn(usize)>) = present;
-        builder.add_method(sel!(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:), click);
-        builder.add_method(sel!(userNotificationCenter:willPresentNotification:withCompletionHandler:), show);
+        let click: extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *const Block<dyn Fn()>,
+        ) = clicked;
+        let show: extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *const Block<dyn Fn(usize)>,
+        ) = present;
+        builder.add_method(
+            sel!(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:),
+            click,
+        );
+        builder.add_method(
+            sel!(userNotificationCenter:willPresentNotification:withCompletionHandler:),
+            show,
+        );
         let class = builder.register();
         let delegate: Object = msg_send![class, new];
         let () = msg_send![&*center, setDelegate: &*delegate];
@@ -87,16 +121,52 @@ fn install() -> Option<Object> {
     }
 }
 
-fn submit(words: &[String; 3], flag: &Weak<AtomicBool>, fallback: Arc<dyn Fn() + Send + Sync>) -> Option<()> {
+fn withdraw(id: &str) {
+    take(
+        &mut ROUTES.lock().unwrap_or_else(PoisonError::into_inner),
+        id,
+    );
+    let Some(center) = center() else { return };
+    // SAFETY: both methods take an NSArray of NSString request identifiers.
+    unsafe {
+        let ids: Object = msg_send![class!(NSArray), arrayWithObject: &*string(id)];
+        let () = msg_send![&*center, removePendingNotificationRequestsWithIdentifiers: &*ids];
+        let () = msg_send![&*center, removeDeliveredNotificationsWithIdentifiers: &*ids];
+    }
+}
+
+struct Request {
+    id: String,
+    closed: AtomicBool,
+    result: Arc<std::sync::OnceLock<bool>>,
+}
+
+impl Request {
+    fn finish(&self, success: bool) {
+        if self.closed.load(Ordering::Acquire) {
+            // Close may have raced the asynchronous add.
+            withdraw(&self.id);
+        } else {
+            if !success {
+                take(
+                    &mut ROUTES.lock().unwrap_or_else(PoisonError::into_inner),
+                    &self.id,
+                );
+            }
+            let _ = self.result.set(success);
+            wake();
+        }
+    }
+}
+
+fn submit(words: &[String; 3], flag: &Weak<AtomicBool>, state: Arc<Request>) -> Option<()> {
     let center = center()?;
     let content = AnyClass::get(c"UNMutableNotificationContent")?;
     let request = AnyClass::get(c"UNNotificationRequest")?;
-    // SAFETY: the strings are copied by the content and the request. A nil
-    // trigger delivers immediately. The framework copies the completion block.
+    // SAFETY: content and request copy the strings. A nil trigger delivers
+    // immediately and the framework copies the completion block.
     unsafe {
-        let uuid: Object = msg_send![class!(NSUUID), UUID];
-        let name: Object = msg_send![&*uuid, UUIDString];
-        let id = text_of(&name)?;
+        let name = string(&state.id);
         let content: Object = msg_send![content, new];
         let () = msg_send![&*content, setSubtitle: &*string(&words[0])];
         let () = msg_send![&*content, setTitle: &*string(&words[1])];
@@ -104,43 +174,65 @@ fn submit(words: &[String; 3], flag: &Weak<AtomicBool>, fallback: Arc<dyn Fn() +
         let request: Object = msg_send![request, requestWithIdentifier: &*name, content: &*content, trigger: std::ptr::null::<AnyObject>()];
         {
             let mut routes = ROUTES.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.closed.load(Ordering::Acquire) {
+                return Some(());
+            }
             routes.retain(|r| r.1.strong_count() > 0);
             if routes.len() >= 256 {
                 routes.pop_front();
             }
-            routes.push_back((id.clone(), flag.clone()));
+            routes.push_back((state.id.clone(), flag.clone()));
         }
-        let done = RcBlock::new(move |error: *mut AnyObject| {
-            if !error.is_null() {
-                take(&mut ROUTES.lock().unwrap_or_else(PoisonError::into_inner), &id);
-                fallback();
-            }
-        });
-        let () = msg_send![&*center, addNotificationRequest: &*request, withCompletionHandler: &*done];
+        let done = RcBlock::new(move |error: *mut AnyObject| state.finish(error.is_null()));
+        let () =
+            msg_send![&*center, addNotificationRequest: &*request, withCompletionHandler: &*done];
     }
     Some(())
 }
 
-/// Asks for alerts on first use. Calls the fallback if unavailable, refused,
-/// or rejected. The returned flag is set once when the user opens the alert.
-pub fn notify(words: [String; 3], fallback: Arc<dyn Fn() + Send + Sync>) -> Option<Arc<AtomicBool>> {
+fn authorized(granted: bool, error: bool, send: impl FnOnce() -> Option<()>) -> bool {
+    granted && !error && send().is_some()
+}
+
+/// Requests an alert. The result is set after rejection or completion of
+/// the immediate system request. Invoke the returned function to close it.
+pub fn notify(
+    words: [String; 3],
+    click: &Arc<AtomicBool>,
+    result: Arc<std::sync::OnceLock<bool>>,
+) -> Option<Box<dyn Fn() + Send + Sync>> {
     thread_local! {
         static DELEGATE: Option<Object> = install();
     }
-    let Some(center) = DELEGATE.with(|d| d.as_ref().and_then(|_| center())) else {
-        fallback();
-        return None;
+    let center = DELEGATE.with(|d| d.as_ref().and_then(|_| center()))?;
+    // SAFETY: NSUUID returns an immutable identifier and its string.
+    let id = unsafe {
+        let uuid: Object = msg_send![class!(NSUUID), UUID];
+        let name: Object = msg_send![&*uuid, UUIDString];
+        text_of(&name)?
     };
-    let flag = Arc::new(AtomicBool::new(false));
-    let route = Arc::downgrade(&flag);
+    let state = Arc::new(Request {
+        id,
+        closed: AtomicBool::new(false),
+        result,
+    });
+    let route = Arc::downgrade(click);
+    let pending = state.clone();
     let reply = RcBlock::new(move |yes: Bool, error: *mut AnyObject| {
-        if !yes.as_bool() || !error.is_null() || submit(&words, &route, fallback.clone()).is_none() {
-            fallback();
+        if !authorized(yes.as_bool(), !error.is_null(), || {
+            submit(&words, &route, pending.clone())
+        }) {
+            pending.finish(false);
         }
     });
     // SAFETY: UNAuthorizationOptionAlert, with a copied BOOL/NSError block.
-    let () = unsafe { msg_send![&*center, requestAuthorizationWithOptions: 4usize, completionHandler: &*reply] };
-    Some(flag)
+    let () = unsafe {
+        msg_send![&*center, requestAuthorizationWithOptions: 4usize, completionHandler: &*reply]
+    };
+    Some(Box::new(move || {
+        state.closed.store(true, Ordering::Release);
+        withdraw(&state.id);
+    }))
 }
 
 #[cfg(test)]
@@ -148,9 +240,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn denial_never_submits_an_alert() {
+        assert!(!authorized(false, false, || panic!("denied")));
+        assert!(!authorized(true, true, || panic!("authorization error")));
+        assert!(!authorized(true, false, || None));
+    }
+
+    #[test]
     fn only_a_live_request_can_be_opened_once() {
         let flag = Arc::new(AtomicBool::new(false));
-        let mut routes = Routes::from([("a".into(), Arc::downgrade(&flag)), ("b".into(), Weak::new())]);
+        let mut routes = Routes::from([
+            ("a".into(), Arc::downgrade(&flag)),
+            ("b".into(), Weak::new()),
+        ]);
         assert!(take(&mut routes, "b").is_none());
         assert!(take(&mut routes, "unknown").is_none());
         assert!(Arc::ptr_eq(&take(&mut routes, "a").unwrap(), &flag));

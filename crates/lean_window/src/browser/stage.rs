@@ -64,7 +64,8 @@ struct List {
     pages: Vec<(PageId, Playing)>,
     // Never considered by owner() or published to the system.
     private: Vec<(PageId, Playing)>,
-    picture: Option<(PageId, Instant)>,
+    pictures: Vec<(PageId, u32, Instant)>,
+    ticket: u32,
     small: Option<Small>,
     /// For pages, maybe of other windows.
     waiting: Vec<(PageId, Command)>,
@@ -81,7 +82,26 @@ impl List {
 
     /// Whose the keys are.
     fn owner(&self) -> Option<&(PageId, Playing)> {
-        self.pages.iter().rev().find(|p| p.1.plays).or(self.pages.last())
+        let mut eligible = self
+            .pages
+            .iter()
+            .rev()
+            .filter(|p| p.1.actions & lean_ipc::stage::MENU_ONLY == 0);
+        eligible
+            .clone()
+            .find(|p| p.1.plays)
+            .or_else(|| eligible.next())
+    }
+
+    fn redeem(&mut self, page: PageId, ticket: u32, now: Instant) -> bool {
+        let Some(i) = self
+            .pictures
+            .iter()
+            .position(|p| (p.0, p.1) == (page, ticket))
+        else {
+            return false;
+        };
+        now.saturating_duration_since(self.pictures.swap_remove(i).2) < ACTIVATION
     }
 
     fn put(&mut self, page: PageId, playing: Option<Playing>) {
@@ -149,6 +169,7 @@ impl Stage {
         }
         list.waiting.retain(|w| w.0 != page);
         list.private.retain(|p| p.0 != page);
+        list.pictures.retain(|p| p.0 != page);
     }
 
     /// Hands what the user has pressed to the pages that it is for.
@@ -243,6 +264,10 @@ pub(super) struct State {
 }
 
 impl State {
+    fn show_button(&mut self, wanted: bool, question: bool) -> bool {
+        !question && std::mem::replace(&mut self.visible, wanted) != wanted
+    }
+
     fn note(&mut self, stage: &Stage, page: PageId) {
         if !self.pages.iter().any(|p| p.page == page) {
             self.put(OnStage { stage: stage.clone(), page, plays: false });
@@ -303,7 +328,7 @@ impl Browser {
 
     /// A page of `origin` wants its film in the small window, or not any more. An answer says that it
     /// is over.
-    pub(super) fn heed_small(&mut self, index: usize, from_loading: bool, number: u32, origin: &str, on: bool, now: Instant) {
+    pub(super) fn heed_small(&mut self, index: usize, from_loading: bool, number: u32, origin: &str, on: bool, ticket: Option<u32>, now: Instant) {
         let (stage, page) = (self.options.stage.clone(), self.stage_page(index, from_loading));
         if !on {
             if let (Some(stage), Some(page)) = (stage, page) {
@@ -316,14 +341,14 @@ impl Browser {
             return;
         }
         let (front, since) = (index == self.active && self.in_front, self.in_front_since);
-        let shown = self.tabs.get_mut(index).and_then(|t| t.shown.as_mut()).filter(|_| !from_loading && front);
+        let shown = self.tabs.get_mut(index).and_then(|t| t.shown.as_mut()).filter(|_| !from_loading && front && ticket.is_none());
         let touched = shown.and_then(|s| s.touched.take()).filter(|at| *at >= since && now.saturating_duration_since(*at) < ACTIVATION);
         let (Some(stage), Some(page)) = (stage, page) else { return self.answer_wish(index, from_loading, number, None) };
         {
             let mut list = stage.list();
             // The one that is there makes room, and hears of it. If it is of the same page, that has
             // given it up already, whatever comes of the new wish.
-            let menu = list.picture.take_if(|p| p.0 == page).is_some_and(|p| now.saturating_duration_since(p.1) < ACTIVATION);
+            let menu = ticket.is_some_and(|id| list.redeem(page, id, now));
             if menu || touched.is_some() || list.small.as_ref().is_some_and(|s| s.page == page) {
                 stage.close(&mut list, true);
             }
@@ -355,17 +380,18 @@ impl Browser {
     /// Lets go of pages that are gone, and hands the others what is for them.
     pub(super) fn tend_stage(&mut self) {
         let Some(stage) = self.options.stage.clone() else { return };
+        let question = self.bar_question().is_some();
         // A window with no sessions of its own can still control other windows.
         if self.staged.pages.is_empty() {
             let visible = !stage.list().sessions(self.is_private()).is_empty();
-            self.toolbar_dirty |= std::mem::replace(&mut self.staged.visible, visible) != visible;
+            self.toolbar_dirty |= self.staged.show_button(visible, question);
             return;
         }
         let pages: Vec<PageId> = self.tabs.iter().filter_map(|t| t.shown.as_ref()).map(|s| s.page.id).collect();
         self.staged.pages.retain(|p| pages.contains(&p.page));
         let mut list = stage.list();
         let visible = !list.sessions(self.is_private()).is_empty();
-        self.toolbar_dirty |= std::mem::replace(&mut self.staged.visible, visible) != visible;
+        self.toolbar_dirty |= self.staged.show_button(visible, question);
         stage.press(&mut list);
         for (page, command) in list.waiting.extract_if(.., |w| pages.contains(&w.0)) {
             if let Some(s) = self.tabs.iter().filter_map(|t| t.shown.as_ref()).find(|s| s.page.id == page) {
@@ -382,18 +408,26 @@ impl Browser {
         }).collect()
     }
 
-    pub(super) fn media_choice(&self, page: PageId, action: Do, now: Instant) {
+    pub(super) fn media_choice(&self, page: PageId, mut action: Do, now: Instant) {
         let Some(stage) = &self.options.stage else { return };
         let mut list = stage.list();
         if !list.sessions(self.is_private()).iter().any(|p| p.0 == page) || list.waiting.len() >= WAITING {
             return;
         }
-        if action == Do::Picture {
+        if matches!(action, Do::Picture(_)) {
             if list.small.as_ref().is_some_and(|s| s.page == page) {
                 stage.close(&mut list, true);
                 return;
             }
-            list.picture = Some((page, now));
+            list.pictures
+                .retain(|p| now.saturating_duration_since(p.2) < ACTIVATION);
+            if list.pictures.len() >= WAITING {
+                return;
+            }
+            let ticket = list.ticket.wrapping_add(1).max(1);
+            list.ticket = ticket;
+            list.pictures.push((page, ticket, now));
+            action = Do::Picture(ticket);
         }
         list.send(page, Command::Stage(action));
     }
@@ -464,8 +498,70 @@ mod tests {
         }
         let list = stage.list();
         assert_eq!(list.owner().map(|p| p.0), Some(2));
-        assert!(matches!(list.waiting.as_slice(), [(1, Command::Stage(Do::Pause)), (1, Command::Stage(Do::Picture))]));
-        assert_eq!(list.picture, Some((1, now)));
+        assert!(matches!(
+            list.waiting.as_slice(),
+            [
+                (1, Command::Stage(Do::Pause)),
+                (1, Command::Stage(Do::Picture(1)))
+            ]
+        ));
+        assert_eq!(list.pictures, [(1, 1, now)]);
+    }
+
+    #[test]
+    fn media_button_waits_for_the_answer() {
+        let mut state = State::default();
+        assert!(!state.show_button(true, true) && !state.visible);
+        assert!(state.show_button(true, false));
+        assert!(!state.show_button(false, true) && state.visible);
+    }
+
+    #[test]
+    fn picture_tickets_are_per_operation() {
+        let now = Instant::now();
+        let stage = Stage::new(Arc::new(Tools::default()));
+        let window = || {
+            let options = crate::Options {
+                stage: Some(stage.clone()),
+                ..crate::Options::default()
+            };
+            Browser::new(options, (600, 400), 1.0, Arc::new(|| ()))
+        };
+        let (first, second) = (window(), window());
+        for page in [1, 2] {
+            stage.put(
+                page,
+                Some(Playing {
+                    actions: lean_ipc::stage::VIDEO,
+                    ..Playing::default()
+                }),
+            );
+        }
+        first.media_choice(1, Do::Picture(0), now);
+        second.media_choice(2, Do::Picture(0), now);
+        first.media_choice(1, Do::Picture(0), now);
+        let mut list = stage.list();
+        assert!(!list.redeem(1, 2, now));
+        assert!(list.redeem(2, 2, now) && list.redeem(1, 1, now));
+        assert!(!list.redeem(1, 1, now) && !list.redeem(1, 3, now + ACTIVATION));
+    }
+
+    #[test]
+    fn silent_video_is_only_in_the_menu() {
+        let mut list = List::default();
+        list.put(1, song("music", true));
+        list.put(
+            2,
+            Some(Playing {
+                plays: true,
+                actions: lean_ipc::stage::MENU_ONLY,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(list.sessions(false).len(), 2);
+        assert_eq!(list.owner().unwrap().0, 1);
+        list.put(1, None);
+        assert!(list.owner().is_none());
     }
 
     #[test]

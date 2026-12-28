@@ -29,7 +29,7 @@ const COPIES: u8 = 3;
 const FILES: u8 = 7;
 const SHARE: u8 = 10;
 /// How many it is for, see `hand.rs` in `lean_window`.
-const ASKS: u8 = 18;
+const ASKS: u8 = 20;
 
 fn longest(what: u8) -> usize {
     if matches!(what, COPIES | FILES | SHARE) { MAX_PASTE } else { MAX_NOTICE }

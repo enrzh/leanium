@@ -23,6 +23,8 @@ use crate::wire::{Fault, Reader, Writer};
 pub const MAX_NODES: usize = 6000;
 /// Most text in all nodes together, in bytes.
 pub const MAX_TEXT: usize = 512 << 10;
+/// Upper bound for character geometry per tree.
+pub const MAX_METRICS: usize = 16384;
 /// Longest single text.
 pub const MAX_LABEL: usize = 8 << 10;
 /// Nodes in each other.
@@ -343,6 +345,8 @@ pub struct Node {
     pub range: Option<[f32; 3]>,
     /// Anchor and caret in Unicode scalars, in the published value.
     pub selection: Option<[u32; 2]>,
+    /// Per scalar, start x, end x, line top and height relative to the node, in CSS pixels.
+    pub metrics: Vec<[f32; 4]>,
     /// One-based row, column, row span, column span (counts for a table).
     pub grid: [u16; 4],
     /// ARIA state tokens, in the order of the lists in [`TOKENS`].
@@ -380,7 +384,7 @@ pub struct Tree {
 
 impl Tree {
     /// Longest body.
-    pub const MAX: usize = MAX_TEXT + MAX_NODES * 112 + 64;
+    pub const MAX: usize = MAX_TEXT + MAX_NODES * 116 + 16 * MAX_METRICS + 64;
 
     /// How many of the nodes there may be, from the first on: up to one that
     /// would make it too much, or that would make it no tree.
@@ -388,6 +392,7 @@ impl Tree {
         let mut seen = HashSet::new();
         let mut levels: Vec<usize> = Vec::new();
         let mut text = 0;
+        let mut metrics = 0;
         for (i, node) in self.nodes.iter().take(MAX_NODES).enumerate() {
             text += node.weight();
             let level = match levels.get(node.parent as usize) {
@@ -396,6 +401,20 @@ impl Tree {
                 None => return i,
             };
             let long = [&node.name, &node.value, &node.hint].iter().any(|t| t.len() > MAX_LABEL);
+            metrics += node.metrics.len();
+            if !node.metrics.is_empty() {
+                let value = if node.role == Role::Text {
+                    &node.name
+                } else {
+                    &node.value
+                };
+                if metrics > MAX_METRICS
+                    || node.role == Role::PasswordField
+                    || node.metrics.len() != value.chars().count()
+                {
+                    return i;
+                }
+            }
             if let Some([a, b]) = node.selection {
                 let text = if node.role == Role::Text { &node.name } else { &node.value };
                 if node.role == Role::PasswordField || a.max(b) as usize > text.chars().count() {
@@ -444,6 +463,7 @@ impl Tree {
                 to.u8(v);
             }
             area_out(to, &n.area);
+            to.list(&n.metrics, area_out);
         });
         to.option(self.focus, Writer::u32);
         to.bool(self.cut);
@@ -451,6 +471,7 @@ impl Tree {
 
     /// Reads one. What comes out is a tree, whatever has written it.
     pub(crate) fn read(from: &mut Reader<'_>) -> Result<Tree, Fault> {
+        let mut left = MAX_METRICS;
         let nodes = from.list(MAX_NODES, "accessibility tree", |from| {
             let text = |from: &mut Reader<'_>| from.text(MAX_LABEL, "label").map(str::to_owned);
             Ok(Node {
@@ -475,6 +496,14 @@ impl Tree {
                 related: [from.u32()?, from.u32()?, from.u32()?, from.u32()?, from.u32()?],
                 tokens: [from.u8()?, from.u8()?, from.u8()?, from.u8()?, from.u8()?, from.u8()?],
                 area: area_in(from)?,
+                metrics: {
+                    let metrics = from.list(left.min(MAX_LABEL), "character geometry", |from| {
+                        let mut coord = || from.f32().map(|x| x.clamp(-1e7, 1e7));
+                        Ok([coord()?, coord()?, coord()?, coord()?.max(0.0)])
+                    })?;
+                    left -= metrics.len();
+                    metrics
+                },
             })
         })?;
         let tree = Tree { nodes, focus: from.option(Reader::u32)?, cut: from.bool()? };
@@ -602,6 +631,26 @@ mod tests {
         let got = Tree::read(&mut from)?;
         from.finish()?;
         Ok(got)
+    }
+
+    #[test]
+    fn character_geometry_matches_the_value_and_excludes_passwords() {
+        let field = Node {
+            role: Role::TextField,
+            value: "ä".into(),
+            metrics: vec![[8., 2., -1., 12.]],
+            ..node(1, 0)
+        };
+        let mut tree = Tree {
+            nodes: vec![field],
+            ..Tree::default()
+        };
+        assert_eq!(again(&tree).as_ref(), Ok(&tree));
+        tree.nodes[0].role = Role::PasswordField;
+        assert!(again(&tree).is_err());
+        tree.nodes[0].role = Role::TextField;
+        tree.nodes[0].metrics.push([0.; 4]);
+        assert!(again(&tree).is_err());
     }
 
     #[test]

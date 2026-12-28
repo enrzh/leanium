@@ -16,6 +16,8 @@ pub const NEXT: u8 = 1;
 pub const PREVIOUS: u8 = 2;
 /// A player has supplied pictures for this session.
 pub const VIDEO: u8 = 4;
+/// Listed in the browser, ineligible for system controls.
+pub const MENU_ONLY: u8 = 8;
 
 /// What a page plays, or has played and could go on with.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -51,7 +53,7 @@ impl Playing {
         let mut name = || from.text(MAX_NAME, "name").map(str::to_owned);
         let (title, artist, album) = (name()?, name()?, name()?);
         let playing = Playing { title, artist, album, plays: from.bool()?, at: from.f32()?, long: from.f32()?, actions: from.u8()? };
-        let sound = playing.at >= 0.0 && playing.long >= 0.0 && playing.actions <= NEXT | PREVIOUS | VIDEO;
+        let sound = playing.at >= 0.0 && playing.long >= 0.0 && playing.actions <= NEXT | PREVIOUS | VIDEO | MENU_ONLY;
         sound.then_some(playing).ok_or(Fault::Value("what plays"))
     }
 }
@@ -102,7 +104,7 @@ pub enum Do {
     /// The one or the other, by what it does.
     Toggle,
     /// Open the current film in picture-in-picture.
-    Picture,
+    Picture(u32),
     /// The next one.
     Next,
     /// The one before.
@@ -123,7 +125,11 @@ impl Do {
             Do::Seek(at) => (4, Some(at)),
             Do::Shown => (5, None),
             Do::Toggle => (6, None),
-            Do::Picture => (7, None),
+            Do::Picture(ticket) => {
+                to.u8(7);
+                to.u32(ticket);
+                return;
+            }
         };
         to.u8(what);
         if let Some(seconds) = seconds {
@@ -140,7 +146,7 @@ impl Do {
             4 => Do::Seek(from.f32()?),
             5 => Do::Shown,
             6 => Do::Toggle,
-            7 => Do::Picture,
+            7 => Do::Picture(from.u32()?),
             _ => return Err(Fault::Value("what to do with what plays")),
         })
     }

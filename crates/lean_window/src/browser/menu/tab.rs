@@ -9,14 +9,14 @@ use super::super::{Browser, Tab};
 use super::{About, Deed, Entry};
 use crate::ui::{self, Zone};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum TabDeed {
     Reload,
     Duplicate,
     /// Pins it, or no more.
     Pin,
     /// Silences it, or no more.
-    Mute,
+    Mute(Option<String>, Option<crate::page::PageId>, bool),
     ToNewWindow,
     ToOtherWindow,
     Close,
@@ -26,7 +26,7 @@ pub(super) enum TabDeed {
 }
 
 /// What the menu goes by.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Facts {
     /// The place of the tab, and how many there are.
     at: usize,
@@ -35,6 +35,8 @@ struct Facts {
     can_reopen: bool,
     pinned: bool,
     muted: bool,
+    host: Option<String>,
+    page: Option<crate::page::PageId>,
     de: bool,
     /// How many windows of this kind there are; 0 if there can be only one.
     windows: usize,
@@ -53,7 +55,7 @@ fn entries(f: Facts) -> Vec<Entry> {
         ("Reload", true, TabDeed::Reload),
         ("Duplicate", can_copy, TabDeed::Duplicate),
         (if f.pinned { "Unpin Tab" } else { "Pin Tab" }, true, TabDeed::Pin),
-        (sound, true, TabDeed::Mute),
+        (sound, true, TabDeed::Mute(f.host, f.page, !f.muted)),
         ("Move Tab to New Window", count > 1, TabDeed::ToNewWindow),
         ("Move Tab to Other Window", f.windows > 1, TabDeed::ToOtherWindow),
         ("Close Tab", true, TabDeed::Close),
@@ -65,6 +67,14 @@ fn entries(f: Facts) -> Vec<Entry> {
     .filter(|e| f.windows > 0 || !matches!(e.2, TabDeed::ToNewWindow | TabDeed::ToOtherWindow))
     .map(|(label, usable, deed)| Entry { label: label.to_owned(), usable, deed: Deed::Tab(deed) })
     .collect()
+}
+
+fn mute_host(tab: &Tab) -> Option<String> {
+    crate::quiet::host(
+        tab.shown
+            .as_ref()
+            .map_or_else(|| tab.url(), |s| s.info.url.as_str()),
+    )
 }
 
 impl Browser {
@@ -92,6 +102,8 @@ impl Browser {
             can_reopen: self.house.has_closed(),
             pinned: tab.pinned,
             muted: tab.muted,
+            host: mute_host(tab),
+            page: tab.shown.as_ref().map(|s| s.page.id),
             de: self.german(),
             windows: if self.options.windows { self.house.count() } else { 0 },
         };
@@ -110,7 +122,23 @@ impl Browser {
             TabDeed::Reload => self.reload_tab(at, false, now),
             TabDeed::Duplicate => self.duplicate_tab(at, now),
             TabDeed::Pin => self.pin_tab(at),
-            TabDeed::Mute => self.mute_tab(at, now),
+            TabDeed::Mute(host, page, wanted) => {
+                let t = &self.tabs[at];
+                if let Some(host) = host {
+                    let url = t
+                        .shown
+                        .as_ref()
+                        .map_or_else(|| t.url(), |s| s.info.url.as_str());
+                    self.store()
+                        .quiet
+                        .set_for(url, &host, wanted, self.shared.client.profile());
+                } else if let Some(s) = self.tabs[at].shown.as_mut().filter(|s| {
+                    Some(s.page.id) == page && crate::quiet::host(&s.info.url).is_none()
+                }) {
+                    s.live.local_mute = wanted;
+                }
+                self.tend_sounds(now);
+            }
             TabDeed::ToNewWindow => self.tab_to_window(number, now),
             TabDeed::ToOtherWindow => self.throw_tab(number),
             TabDeed::Close => {
