@@ -51,7 +51,8 @@ mod real {
         let guard = |app: &App| Guard::start(app, &args);
         let mut stay = match begin(&program, running, again, Some(&How { check: &is_whole, guard: &guard })) {
             Start::Go(stay) => stay,
-            Start::Leave(other) => other.become_it(&args),
+            Start::Leave(other) => other.become_it(&args).unwrap(),
+            Start::Stop => panic!("mismatched app"),
         };
         let trial = stay.trial();
         let words: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();

@@ -415,10 +415,8 @@ impl Profile {
     /// profile should always be opened with the same one.
     ///
     /// What stays readable: file names (hashes of the cache keys, salted per profile), file
-    /// sizes and times, the `layout` and `lock` files. A file that does not open with the key (a
-    /// wrong key, a plaintext file from before, damage) is treated like any damaged file: it
-    /// reads as empty and is replaced by the next write, so a wrong key costs the profile's
-    /// contents, never a crash.
+    /// sizes and times, the `layout` and `lock` files. A missing or incorrect key fails the open
+    /// before recovery. Once verified, individual damaged files still read as empty.
     ///
     /// Cost (measured, release build, loaded machine): about 0.5 GB/s for the portable cipher, that
     /// is 2 us for a 512-byte file, 14 us for an 8 KiB cache entry, 0.45 ms for 256 KiB; each file
@@ -432,8 +430,13 @@ impl Profile {
     fn open_inner(path: &Path, opts: ProfileOptions, seal: Option<std::sync::Arc<seal::Seal>>, secrets: Option<Box<seal::Seal>>) -> Result<Profile, ProfileError> {
         let dir = path.to_path_buf();
         create_private_dir(&dir)?;
-        tighten_dir(&dir);
-        let lock_file = open_private_rw(&dir.join("lock"))?;
+        let lock_path = dir.join("lock");
+        if !lock_path.try_exists()? {
+            // A restored copy may lack even the lock. Check before creating it,
+            // then again under the lock in case another writer got there first.
+            seal::verify(&dir, seal.as_deref(), secrets.as_deref())?;
+        }
+        let lock_file = open_private_rw(&lock_path)?;
         let mode = match lock_file.try_lock() {
             Ok(()) => ProfileMode::ReadWrite,
             Err(std::fs::TryLockError::WouldBlock) => match opts.on_locked {
@@ -443,19 +446,23 @@ impl Profile {
             Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
         };
         let writable = mode == ProfileMode::ReadWrite;
+        let checked = seal::verify(&dir, seal.as_deref(), secrets.as_deref())?;
+        let layout_path = dir.join("layout");
+        let existing = read_capped(&layout_path, 4096).map(|d| parse_layout(&String::from_utf8_lossy(&d))).transpose().map_err(ProfileError::UnsupportedLayout)?.flatten();
+        tighten_dir(&dir);
         if writable {
             use io::Write;
+            if let Some(key) = seal.as_deref().filter(|_| !checked) {
+                seal::remember(&dir, key)?;
+            }
             let _ = lock_file.set_len(0);
             let _ = writeln!(&lock_file, "{}", std::process::id());
         }
         // Layout and salt.
-        let layout_path = dir.join("layout");
-        let existing = read_capped(&layout_path, 4096).map(|d| parse_layout(&String::from_utf8_lossy(&d)));
         let mut wipe_cache = false;
         let salt = match existing {
-            Some(Err(v)) => return Err(ProfileError::UnsupportedLayout(v)),
-            Some(Ok(Some(s))) => s,
-            _ => {
+            Some(s) => s,
+            None => {
                 // New profile, or a layout file this build cannot read: start the cache afresh.
                 let s = random_salt();
                 if writable {

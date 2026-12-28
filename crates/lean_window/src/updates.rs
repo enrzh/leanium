@@ -431,19 +431,21 @@ fn ask_over(scheme: &str, whole: Duration, client: &Client, cancel: &CancelHandl
 /// the process goes on as that. `plain` is a window for the user, not a script or a command;
 /// `args` are for the old version, should it have to come back. What it returns has to be kept
 /// until the end: it says that somebody uses the app.
-pub fn begin(plain: bool, args: &[OsString]) -> Option<Stay> {
-    let source = Source::built_in()?;
-    let program: PathBuf = std::env::current_exe().ok()?;
+pub fn begin(plain: bool, args: &[OsString]) -> Result<Option<Stay>, &'static str> {
+    let Some(source) = Source::built_in() else { return Ok(None) };
+    let program: PathBuf = std::env::current_exe().map_err(|_| "cannot locate the running window")?;
     let mut all: Vec<OsString> = std::env::args_os().skip(1).collect();
     let before = all.len();
     all.retain(|a| a != EXCHANGED);
     let check = |path: &std::path::Path, version| signature::check(path, version, source.team);
     let guard = |app: &App| Guard::start(app, args);
     let how = How { check: &check, guard: &guard };
-    Some(match swap::begin(&program, running(), all.len() < before, plain.then_some(&how)) {
-        Start::Go(stay) => stay,
+    let stay = match swap::begin(&program, running(), all.len() < before, plain.then_some(&how)) {
+        Start::Go(stay) => Some(stay),
         Start::Leave(other) => other.become_it(&all),
-    })
+        Start::Stop => None,
+    };
+    stay.map(Some).ok_or("cannot safely start the installed version of Leanium")
 }
 
 /// Has the window start again once this process has ended.

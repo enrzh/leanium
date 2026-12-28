@@ -6,7 +6,8 @@
 //!     part-<hash>        the archive while it arrives
 //!     new/Leanium.app    the new version; after the swap the old one
 //!     step               which of the two is the new one, and how often it was started
-//!     refused            the version that did not start
+//!     refused            latest failure for earlier releases
+//!     refused-<version>  one for each version that did not start
 //! ```
 //!
 //! It is on the volume of the app, so that a rename is enough. `step` names the new app by its
@@ -181,6 +182,16 @@ pub struct Room {
     app: PathBuf,
 }
 
+impl Step {
+    pub(crate) fn generation(&self) -> String {
+        format!("{} {} {}", self.to, self.app.0, self.app.1)
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && number_of(&m) == self.app)
+    }
+}
+
 impl Room {
     fn of(app: &App) -> Option<Room> {
         let mut name = std::ffi::OsString::from(".");
@@ -232,9 +243,20 @@ impl Room {
         self.dir.join("new").join(ROOT)
     }
 
+    fn lock_file(&self) -> io::Result<File> {
+        File::options().read(true).write(true).create(true).truncate(false).open(self.dir.join("lock"))
+    }
+
+    /// Trial windows share the app lock but serialize changes to the step.
+    pub(crate) fn wait_lock(&self) -> io::Result<File> {
+        let file = self.lock_file()?;
+        file.lock()?;
+        Ok(file)
+    }
+
     /// Only one program at a time works here, as long as it has this.
     pub(crate) fn lock(&self) -> io::Result<Option<File>> {
-        let file = File::options().read(true).write(true).create(true).truncate(false).open(self.dir.join("lock"))?;
+        let file = self.lock_file()?;
         Ok(file.try_lock().is_ok().then_some(file))
     }
 
@@ -299,27 +321,72 @@ impl Room {
     /// place since: then the step counts for nothing.
     pub fn state(&self) -> Option<State> {
         let step = self.step()?;
-        let is_new = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && number_of(&m) == step.app);
-        if is_new(&self.app) {
+        if step.matches(&self.app) {
             Some(State::Trying(step.to))
-        } else if is_new(&self.other()) && self.refused() != Some(step.to) {
+        } else if step.matches(&self.other()) && !self.refuses(step.to) {
             Some(State::Ready(step.to))
         } else {
             None
         }
     }
 
-    /// The version that did not start.
+    // A started app back in the staging area is never a fresh download, even
+    // if the disk was too full for either the link or the final rename.
+    pub(crate) fn rolled_back(&self, step: Step) -> bool {
+        step.matches(&self.other()) && (step.starts != 0 || step.ended || self.refusal(step.to).is_file())
+    }
+
+    fn refusal(&self, version: Version) -> PathBuf {
+        self.dir.join(format!("refused-{version}"))
+    }
+
+    /// Most recent refusal recorded for readers of the old format.
     pub fn refused(&self) -> Option<Version> {
         Version::parse(self.read("refused")?.trim_end())
     }
 
+    /// The old single refusal still counts. Each later failure has its own name.
+    pub fn refuses(&self, version: Version) -> bool {
+        self.refusal(version).try_exists().unwrap_or(true)
+            || self.step().is_some_and(|s| s.to == version && self.rolled_back(s))
+            || self.refused() == Some(version)
+    }
+
+    // Reuse the durable step. No new contents need to be written on a full disk.
     pub(crate) fn refuse(&self, version: Version) -> io::Result<()> {
+        std::fs::hard_link(self.dir.join("step"), self.refusal(version))?;
+        cut();
+        self.sync()
+    }
+
+    // The restored app may only understand the single-line file. Preserve
+    // that refusal too before replacing it with the most recent failure.
+    fn legacy_refusal(&self, version: Version) -> io::Result<()> {
+        if self.dir.join("refused").try_exists()? {
+            let previous = self.refused().ok_or(io::ErrorKind::InvalidData)?;
+            if !self.refusal(previous).try_exists()? {
+                std::fs::hard_link(self.dir.join("refused"), self.refusal(previous))?;
+                self.sync()?;
+            }
+        }
         self.put("refused", &format!("{version}\n"))
     }
 
-    pub(crate) fn forgive(&self) -> io::Result<()> {
-        remove(&self.dir.join("refused"))
+    /// After exchange, even a volume without hard links can keep the refusal by rename.
+    pub(crate) fn finish_rollback(&self, step: Step) -> io::Result<()> {
+        if self.step() != Some(step) || !step.matches(&self.other()) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let version = step.to;
+        if self.refusal(version).try_exists()? {
+            let _ = self.legacy_refusal(version);
+            self.end_step()?;
+        } else {
+            std::fs::rename(self.dir.join("step"), self.refusal(version))?;
+            self.sync()?;
+            let _ = self.legacy_refusal(version);
+        }
+        self.drop_other()
     }
 
     /// Exchanges the apps. All programs of them change together, in one step.
@@ -336,7 +403,7 @@ impl Room {
     /// Nothing happens while a new version has yet to run well.
     pub fn give_up(&self) {
         let Ok(Some(_lock)) = self.lock() else { return };
-        if !matches!(self.state(), Some(State::Trying(_))) && self.end_step().is_ok() {
+        if !matches!(self.state(), Some(State::Trying(_))) && self.clear_step().is_ok() {
             let _ = self.drop_other();
             for file in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
                 if file.file_name().to_string_lossy().starts_with("part-") {
@@ -346,9 +413,16 @@ impl Room {
         }
     }
 
+    fn clear_step(&self) -> io::Result<()> {
+        if let Some(step) = self.step().filter(|s| self.rolled_back(*s)) {
+            return self.finish_rollback(step);
+        }
+        self.end_step()
+    }
+
     /// Makes an empty folder for a new app. The one that was there goes.
     pub(crate) fn clear(&self) -> io::Result<PathBuf> {
-        self.end_step()?;
+        self.clear_step()?;
         self.drop_other()?;
         let new = self.dir.join("new");
         DirBuilder::new().mode(0o700).create(&new)?;
@@ -447,7 +521,7 @@ pub(crate) mod tests {
         let dir = Folder::new("place-step");
         let app = app(&dir);
         let room = app.room().unwrap();
-        assert_eq!((room.state(), room.refused()), (None, None));
+        assert!(room.state().is_none() && !room.refuses(Version([0, 0, 2])));
         room.clear().unwrap();
         make_app(&room.other(), Version([0, 0, 2]));
         room.is_ready(Version([0, 0, 2])).unwrap();
@@ -468,8 +542,8 @@ pub(crate) mod tests {
         }
         std::fs::write(room.dir().join("step"), &whole).unwrap();
         room.refuse(Version([0, 0, 2])).unwrap();
-        assert_eq!((room.state(), room.refused()), (None, Some(Version([0, 0, 2]))));
-        room.forgive().unwrap();
+        assert!(room.state().is_none() && room.refuses(Version([0, 0, 2])));
+        std::fs::remove_file(room.refusal(Version([0, 0, 2]))).unwrap();
         // The user has replaced what was to be swapped.
         std::fs::rename(room.other(), dir.join("away")).unwrap();
         make_app(&room.other(), Version([0, 0, 2]));

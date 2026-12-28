@@ -53,7 +53,38 @@ fn secrets_come_back_and_cannot_be_exchanged() {
     assert_eq!(p.read_secrets("test", 100).unwrap(), None);
     assert!(p.write_secrets("../x", b"").is_err());
     drop(p);
-    assert!(t.open(2).open_secret("a", &one).is_none());
+    assert!(Profile::open_with_key(&t.0, ProfileOptions::default(), [2; 32]).is_err());
+    assert!(Tmp::new("other").open(2).open_secret("a", &one).is_none());
+}
+
+#[test]
+fn restored_secrets_need_the_original_key_before_even_the_lock_is_recreated() {
+    let t = Tmp::new("restored");
+    t.open(1).write_secrets("test", b"saved").unwrap();
+    for file in ["key-check", "lock", "layout"] {
+        std::fs::remove_file(t.0.join(file)).unwrap();
+    }
+    let path = t.0.join("secret-test");
+    let before = std::fs::read(&path).unwrap();
+    assert!(Profile::open(&t.0).is_err());
+    assert!(Profile::open_with_key(&t.0, ProfileOptions::default(), [2; 32]).is_err());
+    assert!(!t.0.join("lock").exists() && !t.0.join("layout").exists());
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    assert_eq!(t.open(1).read_secrets("test", 100).unwrap().as_deref(), Some(&b"saved"[..]));
+}
+
+#[test]
+fn no_single_key_can_adopt_a_mixed_legacy_profile() {
+    let a = Tmp::new("mixed");
+    let b = Tmp::new("source");
+    a.open(1).write_own("settings", b"one").unwrap();
+    b.open(2).write_secrets("test", b"two").unwrap();
+    std::fs::copy(b.0.join("secret-test"), a.0.join("secret-test")).unwrap();
+    std::fs::remove_file(a.0.join("key-check")).unwrap();
+    for key in [1, 2] {
+        assert!(Profile::open_with_key(&a.0, ProfileOptions::default(), [key; 32]).is_err());
+    }
+    assert!(!a.0.join("key-check").exists());
 }
 
 #[test]

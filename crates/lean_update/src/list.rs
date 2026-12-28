@@ -192,9 +192,9 @@ impl List {
     }
 
     /// The newest version for `system` that is newer than `running`, runs on `os` and is not the
-    /// one that did not start here.
-    pub fn newest(&self, system: &str, os: Version, running: Version, refused: Option<Version>) -> Option<&Entry> {
-        let fits = |a: &&Entry| a.system == system && a.needs <= os && a.version > running && Some(a.version) != refused;
+    /// version of any failed start here.
+    pub fn newest(&self, system: &str, os: Version, running: Version, refused: impl Fn(Version) -> bool) -> Option<&Entry> {
+        let fits = |a: &&Entry| a.system == system && a.needs <= os && a.version > running && !refused(a.version);
         self.apps.iter().filter(fits).max_by_key(|a| a.version)
     }
 }
@@ -295,13 +295,14 @@ mod tests {
         let list = List::read(&signer.sign(&text()), &signer.public()).unwrap();
         let v = |c| Version([0, 0, c]);
         let os = Version([15, 0, 0]);
-        let newest = |system, running, refused| list.newest(system, os, running, refused).map(|e| e.version);
+        let newest = |system, running, refused| list.newest(system, os, running, |v| Some(v) == refused).map(|e| e.version);
         assert_eq!(newest("macos-arm64", v(1), None), Some(v(10)));
         assert_eq!(newest("macos-arm64", v(1), Some(v(10))), Some(v(2)));
+        assert!(list.newest("macos-arm64", os, v(1), |version| [v(2), v(10)].contains(&version)).is_none());
         assert_eq!(newest("macos-arm64", v(10), None), None);
         assert_eq!(newest("macos-arm64", v(11), None), None);
         assert_eq!(newest("macos-x86_64", v(1), None), Some(Version([9, 0, 0])));
         assert_eq!(newest("other", v(1), None), None);
-        assert_eq!(list.newest("macos-arm64", Version([99, 0, 0]), v(1), None).unwrap().version, Version([0, 1, 0]));
+        assert_eq!(list.newest("macos-arm64", Version([99, 0, 0]), v(1), |_| false).unwrap().version, Version([0, 1, 0]));
     }
 }
