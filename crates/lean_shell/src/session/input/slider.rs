@@ -57,19 +57,7 @@ impl Scale {
 
     /// The value that is closest to this one.
     fn fit(&self, value: f64) -> f64 {
-        let value = value.max(self.least).min(self.most);
-        if self.step == 0.0 {
-            return value;
-        }
-        let mut near = rounded(self.base + ((value - self.base) / self.step).round() * self.step);
-        if near > self.most {
-            near = rounded(near - self.step);
-        }
-        if near < self.least {
-            near = rounded(near + self.step);
-        }
-        // Not if there is no step within the limits, nor for sizes that no number has.
-        if (self.least..=self.most).contains(&near) { near } else { value }
+        lean_dom::fit_step(value, self.least, self.most, self.base, self.step)
     }
 
     /// The next value above or below.
@@ -268,6 +256,8 @@ mod tests {
         let fine = Scale::new(Some("0"), Some("1"), Some("0.1"), None, true);
         assert_eq!((fine.fit(0.33), fine.next(0.2, true), fine.next(0.3, false)), (0.3, 0.3, 0.2));
         assert_eq!(fine.next(0.2, true).to_string(), "0.3");
+        let halves = Scale::new(Some("0"), Some("1"), Some("0.2"), None, true);
+        assert_eq!(halves.fit(0.3), 0.4);
         let odd = Scale::new(Some("1"), Some("10"), Some("4"), None, true);
         assert_eq!((odd.fit(10.0), odd.next(9.0, true), odd.next(5.0, false)), (9.0, 9.0, 1.0));
         let any = Scale::new(Some("0"), Some("2"), Some("any"), None, true);

@@ -166,6 +166,12 @@ const ALIASES: &[(&str, PropertyId)] = &[
     ("-webkit-margin-end", P::MarginRight),
     ("-webkit-padding-start", P::PaddingLeft),
     ("-webkit-padding-end", P::PaddingRight),
+    ("-webkit-logical-width", P::Width),
+    ("-webkit-logical-height", P::Height),
+    ("-webkit-min-logical-width", P::MinWidth),
+    ("-webkit-min-logical-height", P::MinHeight),
+    ("-webkit-max-logical-width", P::MaxWidth),
+    ("-webkit-max-logical-height", P::MaxHeight),
     ("inline-size", P::Width),
     ("block-size", P::Height),
     ("min-inline-size", P::MinWidth),
@@ -610,7 +616,11 @@ impl Property {
         let word = |w| name.split('-').any(|n| n == w);
         LOGICAL_SHORTHANDS.contains(&name)
             || ALIASES.iter().any(|a| a.0 == name)
-                && (word("inline") || word("block") || word("start") || word("end"))
+                && (word("inline")
+                    || word("block")
+                    || word("logical")
+                    || word("start")
+                    || word("end"))
     }
 
     /// The longhands this property sets.

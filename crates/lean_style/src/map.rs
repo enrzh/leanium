@@ -83,28 +83,30 @@ impl fmt::Debug for StyleMap {
 }
 
 /// How many pseudo-elements have a style.
-pub(crate) const PSEUDOS: usize = 9;
+pub(crate) const PSEUDOS: usize = 11;
 const PARTS: u32 = 1 << 30;
+const BARS: u32 = 1 << 31;
 
-/// Set in the node of an entry for `::backdrop`, `::first-letter` and
+/// Both bits are set in the node of an entry for `::backdrop`, `::first-letter` and
 /// `::first-line`, which so few elements have that the others do not keep room
 /// for them.
-const SELDOM: u32 = 1 << 31;
+const SELDOM: u32 = BARS | PARTS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PseudoStyles {
-    /// The index of the node, optionally tagged with [`SELDOM`] or [`PARTS`].
+    /// The index of the node, tagged with the kind of entry in its top two bits.
     node: u32,
     /// `::before`, `::after` and `::marker`, or `::backdrop`,
-    /// `::first-letter` and `::first-line`, or scrollbar and two control parts.
+    /// `::first-letter` and `::first-line`, scrollbar and two control parts,
+    /// or the scrollbar thumb and track.
     pub styles: [u32; 3],
 }
 
 impl PseudoStyles {
     /// The sparse entries for the pseudo-elements of a node.
-    pub fn of(id: NodeId, all: [u32; PSEUDOS]) -> [Self; 3] {
+    pub fn of(id: NodeId, all: [u32; PSEUDOS]) -> [Self; 4] {
         let node = id.index() as u32;
-        let [before, after, marker, backdrop, letter, line, bar, track, thumb] = all;
+        let [before, after, marker, backdrop, letter, line, bar, track, thumb, front, back] = all;
         [
             PseudoStyles {
                 node,
@@ -118,6 +120,10 @@ impl PseudoStyles {
                 node: node | PARTS,
                 styles: [bar, track, thumb],
             },
+            PseudoStyles {
+                node: node | BARS,
+                styles: [front, back, NONE],
+            },
         ]
     }
 
@@ -128,7 +134,7 @@ impl PseudoStyles {
 
     /// The index of the node.
     pub fn index(&self) -> usize {
-        (self.node & !(SELDOM | PARTS)) as usize
+        (self.node & !SELDOM) as usize
     }
 
     /// What entries are sorted by.
@@ -233,7 +239,9 @@ impl StyleMap {
     /// Whether any element has a `::backdrop`, a `::first-letter` or a
     /// `::first-line`; they come last.
     pub(crate) fn has_seldom(&self) -> bool {
-        self.pseudo.last().is_some_and(|p| p.node & SELDOM != 0)
+        self.pseudo
+            .last()
+            .is_some_and(|p| p.node & SELDOM == SELDOM)
     }
 
     /// Whether any element has a style for `::first-letter`.
@@ -248,7 +256,7 @@ impl StyleMap {
 
     fn has_some(&self, seldom: usize) -> bool {
         let all = self.pseudo.iter().rev();
-        let mut all = all.take_while(|p| p.node & SELDOM != 0);
+        let mut all = all.take_while(|p| p.node & SELDOM == SELDOM);
         all.any(|p| p.styles[seldom] != NONE)
     }
 
@@ -263,14 +271,25 @@ impl StyleMap {
         let [bar, track, thumb] = self
             .entry(id.index() as u32 | PARTS)
             .map_or([NONE; 3], |p| p.styles);
+        let [front, back, _] = self
+            .entry(id.index() as u32 | BARS)
+            .map_or([NONE; 3], |p| p.styles);
         [
-            before, after, marker, backdrop, letter, line, bar, track, thumb,
+            before, after, marker, backdrop, letter, line, bar, track, thumb, front, back,
         ]
     }
 
     /// The WebKit scrollbar pseudo-element of a box.
     pub fn scrollbar(&self, id: NodeId) -> Option<&Rc<ComputedStyle>> {
         self.at(self.entry(id.index() as u32 | PARTS)?.styles[0])
+    }
+
+    /// WebKit scrollbar thumb and track, independent of form control parts.
+    pub fn scrollbar_parts(&self, id: NodeId) -> [Option<&Rc<ComputedStyle>>; 2] {
+        let Some(p) = self.entry(id.index() as u32 | BARS) else {
+            return [None; 2];
+        };
+        [self.at(p.styles[0]), self.at(p.styles[1])]
     }
 
     /// Track and thumb, progress bar and value, or file button and nothing.

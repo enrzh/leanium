@@ -537,6 +537,7 @@ pub struct BoxShadow {
 pub struct DisplayList {
     pub(crate) print: Option<Box<crate::pdf::Sources>>,
     stream: Stream,
+    pub(crate) palette_layers: usize,
     /// Something was put into a group.
     groups: bool,
     text_styles: PageVec<TextStyle>,

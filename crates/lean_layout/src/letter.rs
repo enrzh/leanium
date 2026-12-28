@@ -178,3 +178,32 @@ mod tests {
         assert_eq!(first_letter(""), None);
     }
 }
+
+/// Approximate cap height where the builder has no access to the face yet.
+/// A float reserves the requested number of lines for surrounding text.
+pub(crate) fn size_initial(
+    style: &mut lean_style::ComputedStyle,
+    base: &lean_style::TextStyle,
+    drop: lean_style::InitialLetter,
+) {
+    use lean_style::{Direction, Display, Float, LineHeight};
+    use std::rc::Rc;
+    let line = match base.line_height {
+        LineHeight::Normal => 1.2 * base.font_size,
+        LineHeight::Number(n) => n * base.font_size,
+        LineHeight::Px(n) => n,
+    }
+    .clamp(0.0, 100000.0);
+    let lines = drop.0.min(100.0);
+    let sink = drop.1.map_or(lines.floor(), f32::from).min(100.0);
+    let text = Rc::make_mut(&mut style.text);
+    text.font_size = (base.font_size + (lines - 1.0) * line / 0.72).min(100000.0);
+    text.line_height = LineHeight::Px(sink * line);
+    let layout = Rc::make_mut(&mut style.layout);
+    layout.display = Display::Block;
+    layout.float = if base.direction == Direction::Rtl {
+        Float::Right
+    } else {
+        Float::Left
+    };
+}

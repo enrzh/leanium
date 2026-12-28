@@ -1195,6 +1195,15 @@ impl<'a> Builder<'a> {
             }
             _ => raw,
         };
+        let drop = self.styles[style as usize].extra().initial_letter;
+        let style = if drop.0 > 0.0 && self.flow() == WritingMode::HorizontalTb {
+            let base = &self.styles[inner as usize].text;
+            let mut cap = (*self.styles[style as usize]).clone();
+            crate::letter::size_initial(&mut cap, base, drop);
+            push_style(&mut self.styles, Rc::new(cap))
+        } else {
+            style
+        };
         Some(self.adapt(style, false))
     }
 
@@ -1457,12 +1466,20 @@ impl<'a> Builder<'a> {
                     true => (attr(a::PLACEHOLDER).unwrap_or("").to_owned(), true),
                     false => (text, false),
                 };
+                let count = |n, fallback| {
+                    number(n)
+                        .filter(|v| v.is_finite() && *v >= 1.0)
+                        .map(f32::floor)
+                        .unwrap_or(fallback)
+                        .min(1000.0)
+                };
                 let c = Control {
                     kind: ControlKind::TextArea,
-                    cols: number(a::COLS).unwrap_or(20.0).clamp(1.0, 1000.0),
-                    rows: number(a::ROWS).unwrap_or(2.0).clamp(1.0, 1000.0),
+                    cols: count(a::COLS, 20.0),
+                    rows: count(a::ROWS, 2.0),
                     measure: (0, 0),
                     value: 0.0,
+                    tint: None,
                     hint: NONE,
                     parts: [NONE; 2],
                 };
@@ -1470,13 +1487,7 @@ impl<'a> Builder<'a> {
             }
             a::SELECT => self.select(node, style, class),
             a::PROGRESS | a::METER => {
-                let max = number(a::MAX).filter(|m| *m > 0.0).unwrap_or(1.0);
-                let min = number(a::MIN).filter(|_| tag == a::METER).unwrap_or(0.0);
-                let value = match number(a::VALUE) {
-                    Some(v) if max > min => ((v - min) / (max - min)).clamp(0.0, 1.0),
-                    Some(_) => 0.0,
-                    None => -1.0,
-                };
+                let (value, tint) = crate::controls::gauge(doc, node);
                 let c = Control {
                     kind: match tag {
                         a::METER => ControlKind::Meter,
@@ -1486,6 +1497,7 @@ impl<'a> Builder<'a> {
                     rows: 0.0,
                     measure: (0, 0),
                     value,
+                    tint,
                     hint: NONE,
                     parts: [NONE; 2],
                 };
@@ -1594,6 +1606,7 @@ impl<'a> Builder<'a> {
             rows: 1.0,
             measure: (0, 0),
             value: 0.0,
+            tint: None,
             hint: NONE,
             parts: [NONE; 2],
         };
@@ -1606,7 +1619,7 @@ impl<'a> Builder<'a> {
                 self.replaced(node, style, class, r);
             }
             "file" => {
-                c.kind = ControlKind::Push;
+                c.kind = ControlKind::File;
                 // The value attribute cannot select a file.
                 let name = doc
                     .typed_value(node)
@@ -1632,28 +1645,36 @@ impl<'a> Builder<'a> {
                 self.control(node, style, class, c, "", false);
             }
             "range" => {
-                let num = |n, d: f32| {
-                    attr(n)
-                        .and_then(|v| v.trim().parse::<f32>().ok())
-                        .unwrap_or(d)
-                };
-                let (min, max) = (num(a::MIN, 0.0), num(a::MAX, 100.0));
-                let own = value.and_then(|v| v.trim().parse::<f32>().ok());
-                let v = own.unwrap_or((min + max) / 2.0);
                 c.kind = ControlKind::Range;
-                c.value = if max > min {
-                    ((v - min) / (max - min)).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+                c.value = crate::controls::range(doc, node);
                 self.control(node, style, class, c, "", false);
             }
             "color" => {
                 c.kind = ControlKind::Color;
+                c.tint = Some(crate::controls::swatch(
+                    value,
+                    doc.attr_by_name(node, "alpha").is_some(),
+                ));
                 self.control(node, style, class, c, "", false);
+            }
+            "date" | "month" | "week" | "time" | "datetime-local" => {
+                let pattern = crate::controls::date_pattern(&kind);
+                c.measure = self.keep_text(pattern);
+                if kind == "date" {
+                    c.kind = ControlKind::Date;
+                }
+                self.control(
+                    node,
+                    style,
+                    class,
+                    c,
+                    value.filter(|v| !v.is_empty()).unwrap_or(pattern),
+                    false,
+                );
             }
             _ => {
                 c.cols = attr(a::SIZE)
+                    .filter(|_| kind != "number")
                     .and_then(|v| v.trim().parse::<f32>().ok())
                     .filter(|v| *v >= 1.0)
                     .unwrap_or(20.0)
@@ -1665,15 +1686,12 @@ impl<'a> Builder<'a> {
                     }
                     Some(v) => self.control(node, style, class, c, v, false),
                     None => {
-                        // How to write it, where the page cannot say so.
-                        let p = match kind.as_str() {
-                            "date" => "YYYY-MM-DD",
-                            "month" => "YYYY-MM",
-                            "time" => "hh:mm",
-                            "datetime-local" => "YYYY-MM-DD hh:mm",
-                            _ => attr(a::PLACEHOLDER).unwrap_or(""),
-                        };
-                        self.control(node, style, class, c, p, true);
+                        let p = attr(a::PLACEHOLDER).unwrap_or("");
+                        if p.contains(['\r', '\n']) {
+                            self.control(node, style, class, c, &p.replace(['\r', '\n'], ""), true);
+                        } else {
+                            self.control(node, style, class, c, p, true);
+                        }
                     }
                 }
             }
@@ -1681,42 +1699,23 @@ impl<'a> Builder<'a> {
     }
 
     fn select(&mut self, node: NodeId, style: u32, class: Class) {
-        let doc = self.doc;
-        let (mut first, mut chosen, mut longest) = (None, None, (0, None));
-        for o in doc
-            .descendants(node)
-            .filter(|&n| doc.tag(n) == Some(a::OPTION))
-            .take(5000)
-        {
-            first = first.or(Some(o));
-            if doc.attr(o, a::SELECTED).is_some() {
-                chosen = Some(o);
-            }
-            let len: usize = doc
-                .children(o)
-                .filter_map(|t| doc.text(t))
-                .map(str::len)
-                .sum();
-            if longest.1.is_none() || len > longest.0 {
-                longest = (len, Some(o));
-            }
-        }
-        let label = |o: Option<NodeId>| {
-            let t = o.map(|o| doc.text_content(o)).unwrap_or_default();
-            t.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
-        };
-        let measure = self.keep_text(&label(longest.1));
+        let custom = self.styles[style as usize].rare.appearance == Appearance::BaseSelect;
+        let options = crate::controls::options(self.doc, node, custom);
         let c = Control {
-            kind: ControlKind::Select,
+            kind: if options.rows.is_some() {
+                ControlKind::List
+            } else {
+                ControlKind::Select
+            },
             cols: 0.0,
-            rows: 1.0,
-            measure,
-            value: 0.0,
+            rows: options.rows.unwrap_or(1) as f32,
+            measure: self.keep_text(&options.samples),
+            value: options.selected_row.map_or(0.0, |row| (row + 1) as f32),
+            tint: None,
             hint: NONE,
             parts: [NONE; 2],
         };
-        let first = first.filter(|_| !doc.shows_no_option(node));
-        self.control(node, style, class, c, &label(chosen.or(first)), false);
+        self.control(node, style, class, c, &options.shown, false);
     }
 
     fn control(
@@ -1743,11 +1742,20 @@ impl<'a> Builder<'a> {
             return;
         }
         let (mut inner, mut lines) = (style, NONE);
+        if decorates(&self.styles[style as usize]) {
+            lines = push(
+                &mut self.tree.decos,
+                Deco {
+                    parent: NONE,
+                    style,
+                },
+            );
+        }
         if c.hint != NONE {
             inner = self.adapt(c.hint, false);
             if decorates(&self.styles[c.hint as usize]) {
                 let d = Deco {
-                    parent: NONE,
+                    parent: lines,
                     style: c.hint,
                 };
                 lines = push(&mut self.tree.decos, d);
@@ -1762,11 +1770,16 @@ impl<'a> Builder<'a> {
         // A context of its own, so that it does not disturb the open ones.
         let outer = std::mem::take(&mut self.ctx);
         self.ctx.push(Ctx::new(child, inner, Kind::Block));
-        if c.kind == ControlKind::Push && c.parts[0] != NONE {
+        if c.kind == ControlKind::File && c.parts[0] != NONE {
             let button = c.parts[0];
             if self.styles[button as usize].layout.display != Display::None {
                 self.open(Kind::Block, Class::Inline, button, None, BFC);
-                self.text_run("Choose File", button, NONE, None, None);
+                let label = if self.doc.attr(node, a::MULTIPLE).is_some() {
+                    "Choose Files"
+                } else {
+                    "Choose File"
+                };
+                self.text_run(label, button, NONE, None, None);
                 self.close_ctx();
             }
         }
@@ -3045,7 +3058,9 @@ fn is_odd(st: &ComputedStyle) -> bool {
 pub fn box_kind(st: &ComputedStyle) -> Kind {
     match st.layout.display {
         Display::Inline => Kind::Inline,
-        Display::Flex | Display::InlineFlex => Kind::Flex,
+        Display::Flex | Display::InlineFlex | Display::WebkitBox | Display::WebkitInlineBox => {
+            Kind::Flex
+        }
         Display::Grid | Display::InlineGrid | Display::GridLanes | Display::InlineGridLanes => {
             Kind::Grid
         }

@@ -87,6 +87,8 @@ pub struct BarStyle {
     pub hide_horizontal: bool,
     /// Use a narrower thumb and track.
     pub thin: bool,
+    /// Vertical width and horizontal height in CSS pixels. Zero uses the system size.
+    pub sizes: [u8; 2],
     /// Thumb and track, or the system colours.
     pub colors: Option<[u32; 2]>,
 }
@@ -96,6 +98,8 @@ impl BarStyle {
         to.bool(self.hide_vertical);
         to.bool(self.hide_horizontal);
         to.bool(self.thin);
+        to.u8(self.sizes[0]);
+        to.u8(self.sizes[1]);
         to.option(self.colors, |to, [thumb, track]| {
             to.u32(thumb);
             to.u32(track);
@@ -107,6 +111,7 @@ impl BarStyle {
             hide_vertical: from.bool()?,
             hide_horizontal: from.bool()?,
             thin: from.bool()?,
+            sizes: [from.u8()?, from.u8()?],
             colors: from.option(|from| Ok([from.u32()?, from.u32()?]))?,
         })
     }

@@ -400,7 +400,9 @@ pub(crate) fn auto_string(input: &mut Parser, _: &Cx) -> Res<Option<Rc<str>>> {
     if try_word(input, "auto") {
         return Ok(None);
     }
-    Ok(Some((&**input.expect_string()?).into()))
+    // This string can be shaped at every possible word break.
+    let text = input.expect_string()?;
+    Ok((text.len() <= 128).then(|| (&**text).into()))
 }
 
 /// `hyphenate-limit-chars`: letters of the word, before and after the hyphen;
@@ -519,6 +521,37 @@ pub(crate) fn font_size_adjust(input: &mut Parser, cx: &Cx) -> Res<Option<FontSi
         false => Some(positive_number(input, cx)?),
     };
     Ok(Some(FontSizeAdjust { metric, value }))
+}
+
+/// Size in lines and optional sink for an initial letter. Zero size means normal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InitialLetter(pub f32, pub Option<u16>);
+
+impl Field for InitialLetter {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        self.0.feed(h);
+        self.1.hash(h);
+    }
+}
+
+pub(crate) fn initial_letter(input: &mut Parser, cx: &Cx) -> Res<InitialLetter> {
+    if try_word(input, "normal") {
+        return Ok(InitialLetter(0.0, None));
+    }
+    let size = number(input, cx)?;
+    if size < 1.0 {
+        return err();
+    }
+    let sink = if input.is_exhausted() {
+        None
+    } else {
+        let n = integer(input, cx)?;
+        if n < 1 {
+            return err();
+        }
+        Some(n.min(65535) as u16)
+    };
+    Ok(InitialLetter(size, sink))
 }
 
 /// `font-palette`.
@@ -1096,6 +1129,11 @@ show! {
             m => format!("{} {value}", m.as_str()),
         }
     });
+    InitialLetter: |v, _c| match (v.0, v.1) {
+        (0.0, _) => "normal".into(),
+        (size, None) => with_unit(size, ""),
+        (size, Some(n)) => format!("{} {n}", with_unit(size, "")),
+    };
     FontPalette: |v, _c| match v {
         FontPalette::Normal => "normal".into(),
         FontPalette::Light => "light".into(),

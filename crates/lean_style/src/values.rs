@@ -319,10 +319,12 @@ keywords! {
     Display {
         None = "none",
         Contents = "contents",
-        Block = "block" | "-webkit-box",
+        Block = "block",
+        WebkitBox = "-webkit-box",
         FlowRoot = "flow-root",
         Inline = "inline" | "ruby" | "math",
-        InlineBlock = "inline-block" | "-webkit-inline-box",
+        InlineBlock = "inline-block",
+        WebkitInlineBox = "-webkit-inline-box",
         ListItem = "list-item",
         Flex = "flex" | "-webkit-flex",
         InlineFlex = "inline-flex" | "-webkit-inline-flex",
@@ -446,6 +448,10 @@ keywords! {
     Continue {
         Normal = "normal", Collapse = "collapse", Discard = "discard", Legacy = "-webkit-legacy",
     }
+    /// Main-axis distribution in a legacy flexible box.
+    BoxPack { Start = "start", End = "end", Center = "center", Justify = "justify", }
+    /// Cross-axis alignment in a legacy flexible box.
+    BoxAlign { Start = "start", End = "end", Center = "center", Baseline = "baseline", Stretch = "stretch", }
     /// `-webkit-box-orient`.
     BoxOrient { Horizontal = "horizontal" | "inline-axis", Vertical = "vertical" | "block-axis", }
     /// `flex-direction`.
@@ -480,7 +486,7 @@ keywords! {
         Auto = "auto", None = "none", Textfield = "textfield", MenulistButton = "menulist-button",
         Button = "button", Checkbox = "checkbox", Listbox = "listbox", Menulist = "menulist",
         Meter = "meter", ProgressBar = "progress-bar", Radio = "radio", Searchfield = "searchfield",
-        Textarea = "textarea",
+        Textarea = "textarea", BaseSelect = "base-select",
     }
     /// `image-rendering`.
     ImageRendering {
@@ -577,7 +583,13 @@ impl Display {
         use Display::*;
         matches!(
             self,
-            Inline | InlineBlock | InlineFlex | InlineGrid | InlineGridLanes | InlineTable
+            Inline
+                | InlineBlock
+                | WebkitInlineBox
+                | InlineFlex
+                | InlineGrid
+                | InlineGridLanes
+                | InlineTable
         )
     }
 
@@ -587,6 +599,7 @@ impl Display {
         match self {
             Inline | InlineBlock | TableRowGroup | TableHeaderGroup | TableFooterGroup
             | TableRow | TableCell | TableColumnGroup | TableColumn | TableCaption => Block,
+            WebkitInlineBox => WebkitBox,
             InlineFlex => Flex,
             InlineGrid => Grid,
             InlineGridLanes => GridLanes,
@@ -596,18 +609,21 @@ impl Display {
     }
 
     pub(crate) fn is_in_line(self) -> bool {
-        use Display::*;
-        matches!(
-            self,
-            Inline | InlineBlock | InlineFlex | InlineGrid | InlineGridLanes | InlineTable
-        )
+        self.is_inline_level()
     }
 
     pub(crate) fn blockifies_children(self) -> bool {
         use Display::*;
         matches!(
             self,
-            Flex | InlineFlex | Grid | InlineGrid | GridLanes | InlineGridLanes
+            WebkitBox
+                | WebkitInlineBox
+                | Flex
+                | InlineFlex
+                | Grid
+                | InlineGrid
+                | GridLanes
+                | InlineGridLanes
         )
     }
 }
@@ -1952,6 +1968,8 @@ pub enum ClipPath {
     /// The data of `path()` in pixels from the corner of the border box, and
     /// whether it is `evenodd`.
     Path(Rc<str>, bool),
+    /// A local SVG clip path reference, including its leading hash.
+    Fragment(Rc<str>),
     /// Another shape, which is not supported and does not clip.
     Other,
 }
@@ -2190,6 +2208,9 @@ impl Field for Rc<[Color; 2]> {
 impl Field for Rc<ClipPath> {
     fn feed<H: Hasher>(&self, h: &mut H) {
         discriminant(&**self).hash(h);
+        if let ClipPath::Fragment(url) = &**self {
+            url.hash(h);
+        }
         if let ClipPath::Inset(sides, _) = &**self {
             sides.iter().for_each(|s| s.feed(h));
         }
@@ -2197,7 +2218,7 @@ impl Field for Rc<ClipPath> {
     fn heap(&self) -> usize {
         let points = match &**self {
             ClipPath::Polygon(points, _) => size_of_val(&**points),
-            ClipPath::Path(data, _) => data.heap(),
+            ClipPath::Path(data, _) | ClipPath::Fragment(data) => data.heap(),
             _ => 0,
         };
         16 + size_of::<ClipPath>() + points

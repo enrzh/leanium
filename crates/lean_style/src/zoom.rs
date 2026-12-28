@@ -333,7 +333,7 @@ zoom_parts! {
         ClipPath::Ellipse(r, at) => { r.zoom(z); at.zoom(z) }
         ClipPath::Polygon(points, _) => points.iter_mut().for_each(|p| p.zoom(z)),
         // The numbers of a path stay as they are written.
-        ClipPath::Path(..) | ClipPath::Other => {}
+        ClipPath::Path(..) | ClipPath::Fragment(_) | ClipPath::Other => {}
     };
     ClipRect: v, z => [&mut v.top, &mut v.right, &mut v.bottom, &mut v.left].into_iter().for_each(|l| l.zoom(z));
     ImageSide: v, z => if let ImageSide::Length(l) = v { l.zoom(z) };

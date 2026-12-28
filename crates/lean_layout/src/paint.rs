@@ -1,6 +1,8 @@
 //! Painting order (CSS 2.2 appendix E): walks the box tree and records the
 //! visible part into a display list.
 
+mod emphasis;
+
 use std::cell::RefMut;
 
 use lean_paint::{
@@ -729,14 +731,7 @@ impl<'a> Painter<'a> {
             }
             id = b.parent;
         }
-        let minor = |a: usize, b: usize, c: usize| {
-            m[a] * (m[b + 1] * m[c + 3] - m[b + 3] * m[c + 1])
-                - m[b] * (m[a + 1] * m[c + 3] - m[a + 3] * m[c + 1])
-                + m[c] * (m[a + 1] * m[b + 3] - m[a + 3] * m[b + 1])
-        };
-        let z = minor(0, 4, 12);
-        let det =
-            m[2] * minor(4, 8, 12) - m[6] * minor(0, 8, 12) + m[10] * z - m[14] * minor(0, 4, 8);
+        let (det, z) = crate::projection::determinant(&m);
         z.is_finite() && det.is_finite() && z * det < 0.0
     }
 
@@ -859,7 +854,9 @@ impl<'a> Painter<'a> {
             cut = true;
         }
         let opacity = st.rare.opacity;
-        if self.probe.is_some() {
+        if st.is_spatial() && self.projected(id, r) {
+            // The projected face handled painting or hit testing.
+        } else if self.probe.is_some() {
             self.look_into(id, x, y, r);
         } else if held && self.parts(id, cut) {
             self.record_apart(id, (x, y), fixed);
@@ -1218,6 +1215,14 @@ impl<'a> Painter<'a> {
         let (cx, cy) = (x - dx, y - dy);
         let (mut w, mut h) = (k.w - all(1), k.h - all(2));
         let (mut left, mut up) = (all(3), all(0));
+        // Captions belong to the wrapper, outside the table grid that
+        // constrains sticky cells, rows and row groups.
+        if k.kind == Kind::Table && matches!(b.kind, Kind::Cell | Kind::Row | Kind::RowGroup) {
+            if let Some(area) = t.tables.get(k.aux as usize) {
+                up += area.y;
+                h = area.y + area.h - all(2);
+            }
+        }
         if c == p {
             // Of the box that scrolls it, all there is to scroll to counts.
             if let Some(s) = self.r.scroller(p) {
@@ -1867,6 +1872,13 @@ impl<'a> Painter<'a> {
                 self.inked(info, text, f, (x + dx, y + dy), c, stroke, None);
             }
         }
+        if !matches!(
+            look.fine().text_emphasis_style,
+            lean_style::EmphasisStyle::None
+        ) {
+            let mark = dim(color(look.fine().text_emphasis_color, look));
+            self.emphasis(info, text, f, Point::new(x, y), look, mark);
+        }
         if font.letters != Letters::Along {
             use DecorationLines as Lines;
             let middle = Point::new(x, y - font.drop);
@@ -2113,12 +2125,17 @@ impl<'a> Painter<'a> {
         if letters > Letters::Mixed || letters == Letters::Mixed && !text.is_ascii() {
             return self.standing(info, text, f, Point::new(x, y), c, d);
         }
+        let palette = match self.st(f.id).fine().font_palette {
+            lean_style::FontPalette::Light => Some(false),
+            lean_style::FontPalette::Dark => Some(true),
+            _ => None,
+        };
         if !f.rtl {
             let at = Point::new(x, y);
             // Lines go through Chinese and such, whose letters reach far down.
             return match d.is_some_and(|d| d.skip_ink) && !text.is_ascii() {
-                false => self.line_of_words::<false>(info, text, f.h, at, c, d),
-                true => self.line_of_words::<true>(info, text, f.h, at, c, d),
+                false => self.line_of_words::<false>(info, text, f.h, at, c, d, palette),
+                true => self.line_of_words::<true>(info, text, f.h, at, c, d, palette),
             };
         }
         let runs = self.texts.shape(info, true, text, self.fonts);
@@ -2128,7 +2145,12 @@ impl<'a> Painter<'a> {
             let r = &runs[n - 1 - i];
             self.list.clusters(r, text);
             if f.h == 0.0 {
-                self.list.shaped_run(r, Point::new(x, y), c, d);
+                if r.has_layers {
+                    self.list
+                        .palette_run(self.fonts, r, Point::new(x, y), c, palette, d);
+                } else {
+                    self.list.shaped_run(r, Point::new(x, y), c, d);
+                }
                 x += r.advance;
                 continue;
             }
@@ -2255,6 +2277,7 @@ impl<'a> Painter<'a> {
         at: Point,
         c: Color,
         d: Option<Decoration>,
+        palette: Option<bool>,
     ) -> f32 {
         let mut glyphs = std::mem::take(&mut self.glyphs);
         glyphs.clear();
@@ -2318,7 +2341,7 @@ impl<'a> Painter<'a> {
                     ends = part.chars().any(is_wide) != solid;
                 }
                 let new = (r.font_id, r.size_px);
-                if let Some((id, size)) = font.filter(|f| *f != new || ends) {
+                if let Some((id, size)) = font.filter(|f| *f != new || ends || r.has_layers) {
                     let origin = Point::new(at.x + from, at.y);
                     self.list.text_run(
                         id,
@@ -2333,6 +2356,20 @@ impl<'a> Painter<'a> {
                 }
                 self.list.clusters(r, word);
                 solid ^= ends;
+                if r.has_layers {
+                    self.list.palette_run(
+                        self.fonts,
+                        r,
+                        Point::new(at.x + pen, at.y),
+                        c,
+                        palette,
+                        line(solid),
+                    );
+                    pen += r.advance;
+                    from = pen;
+                    font = None;
+                    continue;
+                }
                 font = Some(new);
                 // Its own variables, which can stay in registers.
                 let (start, mut x) = (from, pen);

@@ -2,7 +2,7 @@
 //! text area up and down, and sideways too if its lines do not wrap.
 //!
 //! They are not among the scrollers of the tree: those are only found again when more than
-//! the text of a control changes. The user can turn only a text area with the wheel, see
+//! the text of a control changes. The user can move text areas and lists with the wheel, see
 //! [`area_box`](LayoutResult::area_box).
 
 use lean_dom::NodeId;
@@ -33,8 +33,8 @@ impl LayoutResult {
         let t = &self.tree;
         let b = t.boxes.get(id as usize).filter(|b| b.kind == Kind::Control)?;
         let area = match t.controls.get(b.aux as usize)?.kind {
-            ControlKind::Text => false,
-            ControlKind::TextArea => true,
+            ControlKind::Text | ControlKind::Date => false,
+            ControlKind::TextArea | ControlKind::List => true,
             _ => return None,
         };
         // Other boxes with vertical lines do not matter, so `Tree::turns` says too much.
@@ -91,7 +91,39 @@ impl LayoutResult {
         Some((self.scroll_of(id), Size::new(room.right - room.left, room.down)))
     }
 
-    /// A text area whose text does not fit, as something that the user can scroll.
+    pub(crate) fn selected_line(&self, id: u32) -> Option<&Line> {
+        let b = self.tree.b(id);
+        if b.kind != Kind::Control || b.first == NONE {
+            return None;
+        }
+        let c = self.tree.controls.get(b.aux as usize)?;
+        if c.kind != ControlKind::List || c.value < 1.0 {
+            return None;
+        }
+        self.tree.lines_of(b.first).get(c.value as usize - 1)
+    }
+
+    /// The option row relative to the list box, including its current scroll.
+    pub fn list_row(&self, node: NodeId, row: usize, index: &mut BoxIndex) -> Option<Rect> {
+        let id = *self.boxes_of(node, index).first()?;
+        let b = self.tree.b(id);
+        if b.kind != Kind::Control
+            || b.first == NONE
+            || self.tree.controls.get(b.aux as usize)?.kind != ControlKind::List
+        {
+            return None;
+        }
+        let block = self.tree.b(b.first);
+        let line = self.tree.lines_of(b.first).get(row)?;
+        Some(Rect::new(
+            block.x,
+            block.y + line.y - self.scroll_of(id).y,
+            block.w,
+            line.h,
+        ))
+    }
+
+    /// A list or text area whose text does not fit, as something that the user can scroll.
     pub fn area_box(&self, node: NodeId, index: &mut BoxIndex) -> Option<ScrollBox> {
         self.area_of(*self.boxes_of(node, index).first()?)
     }
@@ -99,7 +131,7 @@ impl LayoutResult {
     pub(crate) fn area_of(&self, id: u32) -> Option<ScrollBox> {
         let t = &self.tree;
         let b = t.boxes.get(id as usize).filter(|b| b.kind == Kind::Control)?;
-        if t.controls.get(b.aux as usize)?.kind != ControlKind::TextArea {
+        if !matches!(t.controls.get(b.aux as usize)?.kind, ControlKind::TextArea | ControlKind::List) {
             return None;
         }
         let room = self.field_room(id)?;
@@ -125,7 +157,10 @@ impl LayoutResult {
     pub(crate) fn field_cut(&self, id: u32, x: f32, y: f32) -> Option<Rect> {
         self.field_room(id)?;
         let b = self.tree.b(id);
-        if self.tree.controls.get(b.aux as usize)?.kind != ControlKind::Text {
+        if !matches!(
+            self.tree.controls.get(b.aux as usize)?.kind,
+            ControlKind::Text | ControlKind::Date
+        ) {
             return None;
         }
         let k = self.tree.b(b.first);

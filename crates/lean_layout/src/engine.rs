@@ -430,6 +430,8 @@ pub struct Engine<'a> {
     asked: u32,
     /// What is rare in each style, see [`rare`](Self::rare).
     rare: Vec<Cell<u8>>,
+    /// Width by original style and first-line font style.
+    pub hyphen_widths: HashMap<(u32, u32), f32>,
     // Boxed, as they are taken out for every block of text.
     #[allow(clippy::vec_box)]
     pub scratch: Vec<Box<crate::inline::Scratch>>,
@@ -514,6 +516,7 @@ impl<'a> Engine<'a> {
             repeat_basis: None,
             asked: 0,
             rare: vec![Cell::new(0); styles.len()],
+            hyphen_widths: HashMap::new(),
             scratch: Vec::new(),
             grids: HashMap::new(),
             areas: HashMap::new(),
@@ -1014,19 +1017,16 @@ impl<'a> Engine<'a> {
     /// The height of an item that fills the only line of a flex container
     /// that is `around` high inside.
     fn stretched_item(&self, id: u32, around: Option<f32>) -> Option<f32> {
-        use lean_style::{Align, FlexDirection, FlexWrap, LengthOrAuto};
+        use lean_style::{Align, FlexWrap, LengthOrAuto};
         let (b, st) = (self.t.b(id), self.st(id));
         let p = b.parent;
         if b.has(ABS) || p == NONE || self.t.b(p).kind != Kind::Flex {
             return None;
         }
         let r = &self.st(p).rare;
-        let row = matches!(
-            r.flex_direction,
-            FlexDirection::Row | FlexDirection::RowReverse
-        );
+        let row = self.lies(p);
         let align = match st.rare.align_self {
-            Align::Auto => r.align_items,
+            Align::Auto => crate::legacy_box::align(self.st(p)),
             a => a,
         };
         let g = st.margin();
@@ -1274,6 +1274,8 @@ impl<'a> Engine<'a> {
             if c.kind != ControlKind::Select {
                 w = w.max(1.0);
             }
+        } else if c.kind == ControlKind::File {
+            w = 19.0 * font.size;
         } else if c.cols > 0.0 {
             // About what other browsers make of `size` and `cols`.
             let x = width("x");
@@ -1283,9 +1285,16 @@ impl<'a> Engine<'a> {
             };
         } else if c.measure.1 > 0 {
             let (a, n) = (c.measure.0 as usize, c.measure.1 as usize);
-            w = width(self.t.text.get(a..a + n).unwrap_or("")).ceil();
+            let samples = self.t.text.get(a..a + n).unwrap_or("");
+            w = samples.lines().map(&mut width).fold(0.0, f32::max).ceil();
+            if c.kind == ControlKind::List {
+                w += 20.0;
+            }
         } else if b.first != NONE {
             w = self.content_sizes(b.first).1;
+        }
+        if c.kind == ControlKind::Date && self.arrow(id) {
+            w += 20.0;
         }
         if c.kind == ControlKind::Select && self.arrow(id) {
             w += 16.0;
@@ -1298,7 +1307,7 @@ impl<'a> Engine<'a> {
     pub fn sized_by_content(&self, id: u32) -> bool {
         use ControlKind::*;
         self.st(id).extra().field_sizing == FieldSizing::Content
-            && matches!(self.t.controls.get(self.t.b(id).aux as usize), Some(c) if matches!(c.kind, Text | TextArea | Select))
+            && matches!(self.t.controls.get(self.t.b(id).aux as usize), Some(c) if matches!(c.kind, Text | TextArea | Date | Select | File))
     }
 
     /// Whether a drop-down list looks like one.
@@ -2001,7 +2010,7 @@ impl<'a> Engine<'a> {
             .t
             .controls
             .get(b.aux as usize)
-            .is_some_and(|c| c.kind == ControlKind::Push && c.parts[0] != NONE);
+            .is_some_and(|c| c.kind == ControlKind::File && c.parts[0] != NONE);
         if h.is_none() && b.first != NONE && (button || self.sized_by_content(id)) {
             let cw = (w - e.x()).max(0.0);
             let c = self.layout_root(b.first, cw, None, Cb { w: cw, h: None }, false);
@@ -2010,7 +2019,7 @@ impl<'a> Engine<'a> {
         let kind = self.t.controls.get(b.aux as usize).map(|c| c.kind);
         let inner = h.map_or(natural, |h| (h - e.y()).max(0.0));
         let font = self.font(b.style);
-        let area = kind == Some(ControlKind::TextArea);
+        let area = matches!(kind, Some(ControlKind::TextArea | ControlKind::List));
         let space = if area {
             0.0
         } else {
@@ -2029,9 +2038,13 @@ impl<'a> Engine<'a> {
             (c.x, c.y) = (e.left() + inset, e.top() + y);
         }
         let base = match kind {
-            Some(ControlKind::Text | ControlKind::Select | ControlKind::Push) => {
-                Some(e.top() + space + font.above)
-            }
+            Some(
+                ControlKind::Text
+                | ControlKind::Date
+                | ControlKind::Select
+                | ControlKind::File
+                | ControlKind::Push,
+            ) => Some(e.top() + space + font.above),
             // These stand on the baseline without their margin.
             Some(ControlKind::Check | ControlKind::Radio) => Some(h.unwrap_or(natural + e.y())),
             // Only those that ask for one have a line.

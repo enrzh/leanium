@@ -621,8 +621,9 @@ impl Painter<'_> {
                     self.list.push_transform(whole.concat(&turn));
                     let bar =
                         |x: f32, y: f32, w: f32, h: f32| Rect::new(x * k, y * k, w * k, h * k);
-                    self.list.fill_rect(bar(0.0, -1.8, 8.0, 1.8), Color::WHITE);
-                    self.list.fill_rect(bar(0.0, -5.0, 1.8, 5.0), Color::WHITE);
+                    let mark = crate::controls::contrast(accent);
+                    self.list.fill_rect(bar(0.0, -1.8, 8.0, 1.8), mark);
+                    self.list.fill_rect(bar(0.0, -5.0, 1.8, 5.0), mark);
                     self.list.pop_transform();
                 } else {
                     let round = CornerRadii::uniform(2.5);
@@ -638,6 +639,20 @@ impl Painter<'_> {
                     self.list.border(ring(accent, round, r.width / 13.0 * 3.5));
                 } else {
                     self.list.border(ring(GRAY, round, 1.0));
+                }
+            }
+            ControlKind::Date if native && r.width >= 18.0 && r.height >= 14.0 => {
+                let (x, y) = (r.right() - 16.0, mid - 5.0);
+                for (dx, dy, w, h) in [
+                    (0., 0., 11., 2.),
+                    (0., 9., 11., 1.),
+                    (0., 0., 1., 10.),
+                    (10., 0., 1., 10.),
+                    (2., -2., 1., 3.),
+                    (8., -2., 1., 3.),
+                    (4., 4., 3., 3.),
+                ] {
+                    self.list.fill_rect(Rect::new(x + dx, y + dy, w, h), ink);
                 }
             }
             ControlKind::Select if native => {
@@ -730,11 +745,7 @@ impl Painter<'_> {
                     part(self, 1, knob, CornerRadii::uniform(8.0), accent);
                 } else {
                     let done = Rect::new(bar.x, bar.y, bar.width * v, height);
-                    let fill = if c.kind == ControlKind::Meter {
-                        Color::rgb(16, 124, 16)
-                    } else {
-                        accent
-                    };
+                    let fill = c.tint.unwrap_or(accent);
                     part(self, 1, done, round, fill);
                     if bar_opacity < 1.0 {
                         self.list.pop_layer();
@@ -743,7 +754,7 @@ impl Painter<'_> {
             }
             ControlKind::Color => {
                 let area = shrink(r, [5.0; 4]);
-                self.list.fill_rect(area, ink);
+                self.list.fill_rect(area, c.tint.unwrap_or(Color::BLACK));
             }
             _ => {}
         }

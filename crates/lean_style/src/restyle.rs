@@ -860,9 +860,10 @@ impl StyleMap {
             self.elements -= 1;
             self.lost.push(i as u32);
             if let Some(id) = NodeId::from_index(i).filter(|_| !self.pseudo.is_empty()) {
-                let [most, seldom, parts] = PseudoStyles::of(id, [NONE; PSEUDOS]);
+                let [most, seldom, parts, bars] = PseudoStyles::of(id, [NONE; PSEUDOS]);
                 pseudo.push(most);
                 pseudo.push(parts);
+                pseudo.push(bars);
                 if self.has_seldom() {
                     pseudo.push(seldom);
                 }

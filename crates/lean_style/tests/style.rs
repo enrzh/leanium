@@ -2654,6 +2654,12 @@ fn math_functions() {
 }
 
 #[test]
+fn local_clip_paths_keep_their_fragment() {
+    let st = inline("clip-path:url('#cut')");
+    assert!(matches!(st.rare.clip_path.as_deref(), Some(ClipPath::Fragment(u)) if &**u == "#cut"));
+}
+
+#[test]
 fn data_urls_keep_their_white_space() {
     let p = sheet("#x { background-image: url('data:image/svg+xml,<svg \\\n\twidth=\"1\">') }");
     let want = BackgroundImage::Url("data:image/svg+xml,<svg %09width=\"1\">".into(), 1.0);
@@ -2819,6 +2825,14 @@ fn logical_properties_follow_the_writing_mode() {
         both(
             "inline-size: 1em; min-block-size: 2px; max-inline-size: 3px",
             &format!("{w}: 1em; min-{h}: 2px; max-{w}: 3px"),
+        );
+        both(
+            "-webkit-logical-width:1em;-webkit-min-logical-height:2px;-webkit-max-logical-width:3px",
+            &format!("{w}:1em;min-{h}:2px;max-{w}:3px"),
+        );
+        both(
+            "-webkit-logical-height:3em;-webkit-min-logical-width:2px;-webkit-max-logical-height:8em",
+            &format!("{h}:3em;min-{w}:2px;max-{h}:8em"),
         );
         let (x, y) = if vertical { ("y", "x") } else { ("x", "y") };
         both(
@@ -5821,11 +5835,16 @@ fn control_parts_only_match_their_own_controls() {
          ::-webkit-progress-value{width:24px}
          ::file-selector-button{width:32px}
          ::-webkit-file-upload-button{height:16px}
+         ::-webkit-scrollbar-thumb{width:7px} ::-webkit-scrollbar-track{width:13px}
          ::-webkit-scrollbar{display:none}</style>
          <input type=range id=r><input type=file id=f><progress id=p></progress><div id=d></div>",
     );
     let parts = |id| p.map.control_parts(p.node(id));
     let width = |s: &ComputedStyle| s.layout.width.resolve(100.0);
+    let [thumb, track] = p.map.scrollbar_parts(p.node("r"));
+    assert_eq!(width(thumb.unwrap()), Some(7.0));
+    assert_eq!(width(track.unwrap()), Some(13.0));
+    assert!(!p.map.has_first_letters());
     assert_eq!(width(parts("r")[1].unwrap()), Some(12.0));
     assert_eq!(width(parts("p")[1].unwrap()), Some(24.0));
     let button = parts("f")[0].unwrap();
@@ -6134,4 +6153,49 @@ fn view_transition_named_and_wildcard_keyframes() {
     assert!((card.rare.opacity - 0.5).abs() < 0.001);
     assert_eq!(sample("view-transition-new(other)").0.rare.opacity, 0.2);
     assert_eq!(sample("view-transition-old(card)").0.rare.opacity, 1.0);
+}
+
+#[test]
+fn legacy_box_values_are_independent_longhands() {
+    let s = inline("display:-webkit-inline-box;-webkit-box-pack:justify;-webkit-box-align:center;-webkit-box-flex:1.5");
+    for (name, value) in [
+        ("display", "-webkit-inline-box"),
+        ("-webkit-box-pack", "justify"),
+        ("-webkit-box-align", "center"),
+        ("-webkit-box-flex", "1.5"),
+    ] {
+        assert!(supports_property(name, value));
+        assert_eq!(property_value(&s, name).as_deref(), Some(value));
+    }
+    assert!(!supports_property("-webkit-box-align", "justify"));
+    assert!(!supports_property("-webkit-box-pack", "space-between"));
+    assert!(!supports_property("-webkit-box-flex", "-1"));
+}
+
+#[test]
+fn disclosure_and_control_defaults() {
+    let p = Page::new("<details><summary id=a>A</summary><summary id=b>B</summary></details><dialog></dialog><textarea wrap=off></textarea><select style='appearance:base-select'></select>");
+    assert_eq!(p.style("a").layout.display, Display::ListItem);
+    assert_eq!(p.style("b").layout.display, Display::None);
+    assert_eq!(p.style("dialog").layout.display, Display::None);
+    assert_eq!(p.style("textarea").text.white_space, WhiteSpace::Pre);
+    assert_eq!(p.style("textarea").extra().resize, Resize::Both);
+    assert_eq!(p.style("select").rare.appearance, Appearance::BaseSelect);
+}
+
+#[test]
+fn initial_letter_values() {
+    for (value, css) in [
+        ("2.5 2", "2.5 2"),
+        ("2", "2"),
+        ("1 0", "normal"),
+        ("0.5", "normal"),
+    ] {
+        let style = inline(&format!("initial-letter:{value}"));
+        assert_eq!(
+            property_value(&style, "initial-letter").as_deref(),
+            Some(css)
+        );
+    }
+    assert!(supports_property("text-emphasis", "dot red"));
 }

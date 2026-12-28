@@ -229,6 +229,8 @@ pub(crate) enum PseudoElement {
     FirstLine,
     FileButton,
     Scrollbar,
+    ScrollbarThumb,
+    ScrollbarTrack,
     SliderThumb,
     SliderTrack,
     ProgressBar,
@@ -332,6 +334,8 @@ impl PseudoElement {
             _ if is("first-letter") => PseudoElement::FirstLetter,
             _ if is("first-line") => PseudoElement::FirstLine,
             _ if is("file-selector-button") => PseudoElement::FileButton,
+            _ if is("-webkit-scrollbar-thumb") => PseudoElement::ScrollbarThumb,
+            _ if is("-webkit-scrollbar-track") => PseudoElement::ScrollbarTrack,
             _ if is("-webkit-scrollbar") => PseudoElement::Scrollbar,
             _ if is("-webkit-slider-thumb") => PseudoElement::SliderThumb,
             _ if is("-webkit-slider-runnable-track") => PseudoElement::SliderTrack,
@@ -591,8 +595,6 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
 
     fn parse_pseudo_element(&self, name: &str) -> SelRes<PseudoElement> {
         const KNOWN: &[&str] = &[
-            "-webkit-scrollbar-thumb",
-            "-webkit-scrollbar-track",
             "-webkit-scrollbar-track-piece",
             "-webkit-scrollbar-button",
             "-webkit-scrollbar-corner",

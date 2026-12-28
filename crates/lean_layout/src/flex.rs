@@ -21,6 +21,7 @@ use lean_sys::PageVec;
 use crate::boxes::*;
 use crate::engine::{finite, rare, Cb, Edges, Engine, Laid};
 use crate::finish::scrolls;
+use crate::legacy_box;
 use crate::sized::{is_auto, waits, Waits};
 use crate::subgrid::{
     may_stretch, mirror_align, mirrored, reverse_lines, reverse_tracks, reversed_tracks, Found,
@@ -944,22 +945,22 @@ impl<'a> Engine<'a> {
                 Direction::Ltr => taffy::Direction::Ltr,
                 Direction::Rtl => taffy::Direction::Rtl,
             },
-            align_items: items(mirror_align(r.align_items, my)),
+            align_items: items(mirror_align(legacy_box::align(st), my)),
             justify_items: items(mirror_align(r.justify_items, mx)),
             align_content: content(mirror_align(r.align_content, my)),
             justify_content: content(mirror_align(
                 match self.t.b(id).kind != Kind::Grid
                     && matches!(
-                        r.flex_direction,
+                        legacy_box::direction(st),
                         FlexDirection::Column | FlexDirection::ColumnReverse
                     ) {
                     // Columns only run to a side if lines are vertical.
                     true => {
                         let to = Turn::inside(st);
                         let left = to != Turn::RightLeft;
-                        side(r.justify_content, left, !left || to == Turn::None)
+                        side(legacy_box::pack(st), left, !left || to == Turn::None)
                     }
-                    false => side(r.justify_content, !rtl, rtl),
+                    false => side(legacy_box::pack(st), !rtl, rtl),
                 },
                 mx,
             )),
@@ -967,7 +968,7 @@ impl<'a> Engine<'a> {
                 width: lp(&r.column_gap, w),
                 height: lp(&r.row_gap, h),
             },
-            flex_direction: match r.flex_direction {
+            flex_direction: match legacy_box::direction(st) {
                 FlexDirection::Row => taffy::FlexDirection::Row,
                 FlexDirection::RowReverse => taffy::FlexDirection::RowReverse,
                 FlexDirection::Column => taffy::FlexDirection::Column,
@@ -1133,6 +1134,16 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Whether the item starts at its own size and cannot grow past it.
+    fn fixed_basis(&self, id: u32) -> bool {
+        let parent = self.t.b(id).parent;
+        let st = self.st(id);
+        if parent != NONE && legacy_box::legacy(self.st(parent)) {
+            return st.extra().box_flex == 0.0;
+        }
+        st.rare.flex_grow == 0.0 && matches!(st.rare.flex_basis, FlexBasis::Auto)
+    }
+
     /// `justify-self` and `align-self`, with the sides that are not those of the
     /// container as `start` or `end`.
     fn own_sides(&self, id: u32, grid: bool) -> [Align; 2] {
@@ -1142,6 +1153,9 @@ impl<'a> Engine<'a> {
             NONE => return out,
             p => self.st(p),
         };
+        if legacy_box::legacy(p) {
+            return [Align::Auto, Align::Auto];
+        }
         let from = [p.rare.justify_items, p.rare.align_items];
         let column = !grid
             && matches!(
@@ -1406,8 +1420,8 @@ impl<'a> Engine<'a> {
                 false => taffy::BoxSizing::BorderBox,
             },
             overflow: match b.has(CLIP) {
-                // Paint containment and overflow:clip (even on just one
-                // axis) clip without making the automatic minimum zero.
+                // Paint containment and overflow:clip preserve the automatic
+                // minimum. Fields and frames have a size to shrink from.
                 true if !field && !scrolls(st) => taffy::Point {
                     x: taffy::Overflow::Clip,
                     y: taffy::Overflow::Clip,
@@ -1463,7 +1477,7 @@ impl<'a> Engine<'a> {
             && s.size.height.is_auto()
             && !s.max_size.height.is_auto()
             && s.max_size.width.is_auto()
-            && (grid || !row || r.flex_grow == 0.0 && matches!(r.flex_basis, FlexBasis::Auto))
+            && (grid || !row || self.fixed_basis(id))
             && matches!(l.width, Dim::Length(_))
         {
             s.max_size.width = if deferred(&l.width) {
@@ -1516,6 +1530,13 @@ impl<'a> Engine<'a> {
                 }
             }
         } else {
+            if b.parent != NONE && legacy_box::legacy(self.st(b.parent)) {
+                let factor = finite(st.extra().box_flex);
+                s.flex_grow = factor;
+                s.flex_shrink = factor;
+                s.flex_basis = Dimension::auto();
+                return s;
+            }
             s.flex_basis = match &r.flex_basis {
                 FlexBasis::Auto => known.map_or(Dimension::auto(), Dimension::length),
                 FlexBasis::Content => Dimension::content(),
@@ -1645,7 +1666,7 @@ impl<'a> Engine<'a> {
         let row = self.lies(b.parent);
         // Along the line `taffy` keeps items from getting too small. What has
         // another width there later has another height, too.
-        let stays = grid || row && r.flex_grow == 0.0 && matches!(r.flex_basis, FlexBasis::Auto);
+        let stays = grid || row && self.fixed_basis(id);
         if stays && given(&l.width) && open(&l.height, &l.min_height) {
             let wide = self.width_value(id, &l.width, w, 0.0, e)?;
             let wide = self.clamp_width(id, wide, w, 0.0, e);
@@ -1900,7 +1921,7 @@ impl<'a> Engine<'a> {
         let side = match (self.own_sides(id, grid)[across], p) {
             (Align::Auto, NONE) => Align::Auto,
             (Align::Auto, p) if across == 0 => self.st(p).rare.justify_items,
-            (Align::Auto, p) => self.st(p).rare.align_items,
+            (Align::Auto, p) => legacy_box::align(self.st(p)),
             (side, _) => side,
         };
         matches!(side, Align::Auto | Align::Normal | Align::Stretch)
@@ -2214,7 +2235,7 @@ impl<'a> Engine<'a> {
         // `taffy` takes the first item even if that is at the other end.
         let back = !grid
             && (matches!(
-                r.flex_direction,
+                legacy_box::direction(self.st(id)),
                 FlexDirection::RowReverse | FlexDirection::ColumnReverse
             ) || matches!(
                 r.flex_wrap,
@@ -2234,7 +2255,7 @@ impl<'a> Engine<'a> {
                 let b = self.t.b(c);
                 let line = seen.iter().rev().find(|s| s.0 == c).and_then(|s| s.1);
                 let line = line.map(|v| {
-                    if b.has(CLIP) {
+                    if scrolls(self.st(c)) {
                         v.clamp(0.0, b.h.max(0.0))
                     } else {
                         v
@@ -2508,14 +2529,12 @@ impl<'a> Engine<'a> {
             );
         }
         let r = &self.st(id).rare;
-        let row = matches!(
-            r.flex_direction,
-            FlexDirection::Row | FlexDirection::RowReverse
-        );
+        let row = self.lies(id);
         let gap = r.column_gap.to_px().map_or(0.0, finite);
         let gaps = gap * list.len().saturating_sub(1) as f32;
         let one_line = row && r.flex_wrap == FlexWrap::Nowrap;
-        let align = r.align_items;
+        let legacy = legacy_box::legacy(self.st(id));
+        let align = legacy_box::align(self.st(id));
         // The height of the line, if it does not depend on the content.
         let line = match one_line {
             true => self.known_heights(id, &e).0,
@@ -2531,9 +2550,19 @@ impl<'a> Engine<'a> {
             if row {
                 (a, z) = self.by_basis(c, (a, z));
             }
-            // Flexbox §9.9.3 uses the outer min-content contribution.
-            // A scroller's zero automatic minimum permits shrinking during
-            // flexing, but does not erase its intrinsic content size here.
+            // Flexbox §9.9.3 keeps a scroller's intrinsic contribution even
+            // when its automatic minimum is zero. Only legacy boxes use
+            // -webkit-box-flex to shrink that contribution.
+            if row && legacy {
+                let k = self.st(c);
+                if k.extra().box_flex > 0.0
+                    && is_auto(&k.layout.width)
+                    && k.layout.min_width == Dim::Auto
+                    && scrolls(k)
+                {
+                    a = a.min(self.edges(c, 0.0).x());
+                }
+            }
             widest = (widest.0.max(a), widest.1.max(z));
             sum = (sum.0 + a, sum.1 + z);
         }
@@ -2649,7 +2678,7 @@ impl<'a> Engine<'a> {
     pub fn lies(&self, id: u32) -> bool {
         id != NONE
             && matches!(
-                self.st(id).rare.flex_direction,
+                legacy_box::direction(self.st(id)),
                 FlexDirection::Row | FlexDirection::RowReverse
             )
     }
@@ -2660,6 +2689,11 @@ impl<'a> Engine<'a> {
     fn by_basis(&mut self, id: u32, (min, max): (f32, f32)) -> (f32, f32) {
         let st = self.st(id);
         let r = &st.rare;
+        let parent = self.t.b(id).parent;
+        if parent != NONE && legacy_box::legacy(self.st(parent)) {
+            // The old model always starts at the item's own size.
+            return (min, max);
+        }
         let (grows, shrinks) = (r.flex_grow > 0.0, r.flex_shrink > 0.0);
         let basis = match &r.flex_basis {
             FlexBasis::Length(l) => l.to_px(),
@@ -2709,7 +2743,7 @@ impl<'a> Engine<'a> {
     fn stretched_width(&mut self, id: u32, line: f32, align: Align) -> Option<f32> {
         let st = self.st(id);
         st.rare.aspect_ratio.ratio?;
-        let own = match st.rare.align_self {
+        let own = match self.own_sides(id, false)[1] {
             Align::Auto => align,
             own => own,
         };

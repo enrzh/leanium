@@ -311,7 +311,7 @@ fn favors_and_deeds_arrive_as_sent() {
     there_and_back(Up::Favor(Favor::List(None)));
     let area = [1.0, 2.0, 3.0, 4.0];
     let marks = Marks { fixed: true, caret: Some(area), caret_ink: [1, 2, 3, 4], ink: [5, 6, 7], ring: None, selection: vec![area], found: vec![area; 3], found_now: vec![area], composed: Vec::new(), bars: Vec::new(), players: Vec::new() };
-    let bar = ScrollMark { style: lean_ipc::favor::BarStyle { thin: true, colors: Some([123, 456]), hide_vertical: false, hide_horizontal: true }, area, clip: area, content: 900.0, offset: 12.5, vertical: true, both: false, wide: true, dark: false, fixed: true, held: false, age: 40 };
+    let bar = ScrollMark { style: lean_ipc::favor::BarStyle { thin: true, sizes: [8, 12], colors: Some([123, 456]), hide_vertical: false, hide_horizontal: true }, area, clip: area, content: 900.0, offset: 12.5, vertical: true, both: false, wide: true, dark: false, fixed: true, held: false, age: 40 };
     let player = PlayerMark { area, fixed: false, playing: true, at: 1.5, duration: 60.0, volume: 0.5 };
     there_and_back(Up::Favor(Favor::Marks(Marks { bars: vec![bar; 2], players: vec![player], ..Marks::default() })));
     there_and_back(Up::Favor(Favor::Marks(marks)));

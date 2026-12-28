@@ -75,7 +75,7 @@
 mod animations;
 mod bindings;
 mod canvas;
-mod canvas_color;
+use lean_dom::canvas_color;
 mod canvas_path;
 mod calls;
 mod capture;

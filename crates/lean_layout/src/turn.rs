@@ -320,6 +320,7 @@ pub fn inner_style(st: &ComputedStyle, lead: bool) -> ComputedStyle {
     let display = match st.layout.display {
         _ if lead => Display::Block,
         Display::Flex | Display::InlineFlex => Display::Flex,
+        Display::WebkitBox | Display::WebkitInlineBox => Display::WebkitBox,
         Display::Grid | Display::InlineGrid => Display::Grid,
         Display::GridLanes | Display::InlineGridLanes => Display::GridLanes,
         Display::Table | Display::InlineTable => Display::Table,
@@ -370,6 +371,8 @@ pub fn inner_style(st: &ComputedStyle, lead: bool) -> ComputedStyle {
             block_ellipsis: from.block_ellipsis.clone(),
             continue_: from.continue_,
             box_orient: from.box_orient,
+            box_pack: from.box_pack,
+            box_align: from.box_align,
             ..Default::default()
         }));
     }

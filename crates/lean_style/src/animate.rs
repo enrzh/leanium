@@ -3189,7 +3189,7 @@ impl StyleMap {
             return false;
         }
         styles[which] = to;
-        let [most, seldom, _] = PseudoStyles::of(node, styles);
+        let [most, seldom, ..] = PseudoStyles::of(node, styles);
         let entry = if which < 3 { most } else { seldom };
         self.update_pseudo(vec![entry]);
         true
@@ -4053,4 +4053,24 @@ fn script_frames(
 }
 
 /// Scrollbars and control parts do not animate independently.
-const _: () = assert!(AnimatedPart::ALL.len() - 1 == PSEUDOS - 3);
+const _: () = assert!(AnimatedPart::ALL.len() - 1 == PSEUDOS - 5);
+
+#[test]
+fn animation_slots_match_both_pseudo_groups() {
+    let node = NodeId::from_index(1).unwrap();
+    let [most, seldom, ..] = PseudoStyles::of(node, std::array::from_fn(|i| i as u32 + 1));
+    for part in AnimatedPart::ALL.into_iter().skip(1) {
+        let i = part as usize - 1;
+        assert_eq!([most, seldom][i / 3].styles[i % 3], part as u32);
+    }
+}
+
+#[test]
+fn control_and_scrollbar_slots_are_outside_animation_parts() {
+    let mut slots = [NONE; PSEUDOS];
+    slots[AnimatedPart::ALL.len() - 1..].fill(42);
+    let [most, seldom, controls, bars] = PseudoStyles::of(NodeId::from_index(1).unwrap(), slots);
+    assert!(most.is_empty() && seldom.is_empty());
+    assert_eq!(controls.styles, [42; 3]);
+    assert_eq!(bars.styles, [42, 42, NONE]);
+}

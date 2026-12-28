@@ -1228,7 +1228,18 @@ pub(crate) fn adjust(s: &mut ComputedStyle, is_root: bool, parent: &ComputedStyl
     }
     let l = &*s.layout;
     let blockify = is_root || out_of_flow || l.float != Float::None || is_item;
+    // A clamped vertical WebKit box lays out lines in block flow. Its
+    // inline children must not be blockified as flex items.
+    let clamped = || {
+        let x = s.extra();
+        x.box_orient == BoxOrient::Vertical
+            && x.continue_ == Continue::Legacy
+            && x.line_clamp.count().is_some()
+    };
     let display = match l.display {
+        Display::WebkitBox if clamped() => Display::Block,
+        Display::WebkitInlineBox if clamped() && blockify => Display::Block,
+        Display::WebkitInlineBox if clamped() => Display::InlineBlock,
         // The root cannot be removed from the box tree by `contents`.
         Display::Contents if is_root => Display::Block,
         d if blockify => d.blockified(),

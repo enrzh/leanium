@@ -580,6 +580,27 @@ impl Writer<'_> {
                 _ => {}
             }
         }
+        // The SVG decoder sees only this subtree, not the page's sheets.
+        // Keep local references on the group around embedded HTML as well.
+        if let Some(s) = style {
+            let mut reference = |name: &str, url: &str| {
+                if let Some(id) = url.strip_prefix('#') {
+                    if !id.is_empty()
+                        && id
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || "-_.:".contains(c))
+                    {
+                        let _ = write!(css, "{name}:url(#{id});");
+                    }
+                }
+            };
+            if let Some(lean_style::ClipPath::Fragment(url)) = s.rare.clip_path.as_deref() {
+                reference("clip-path", url);
+            }
+            if let [lean_style::BackgroundImage::Url(url, _)] = &s.rare.mask_image[..] {
+                reference("mask", url);
+            }
+        }
         if let Some(x) = style.and_then(|s| s.rare.extra.as_deref()) {
             if name == "mask" && x.mask_type == MaskType::Alpha {
                 css.push_str("mask-type:alpha;");

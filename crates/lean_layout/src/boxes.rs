@@ -230,13 +230,16 @@ pub struct Replaced {
 pub enum ControlKind {
     Text,
     TextArea,
+    Date,
     Select,
+    List,
     Check,
     Radio,
     Range,
     Color,
     Progress,
     Meter,
+    File,
     /// Button-like `<input>`.
     Push,
 }
@@ -250,7 +253,9 @@ pub struct Control {
     pub rows: f32,
     /// The text that sets the width, in `Tree::text`.
     pub measure: (u32, u32),
-    /// Checked state, or a fraction for bars and sliders; negative is "unknown".
+    /// Native colour well or meter region.
+    pub tint: Option<lean_paint::Color>,
+    /// Checked state, one-based selected list row, or a fraction for bars and sliders; negative is "unknown".
     pub value: f32,
     /// The style of the `::placeholder` that it has now, or `NONE`.
     pub hint: u32,

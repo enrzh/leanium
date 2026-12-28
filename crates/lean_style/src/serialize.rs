@@ -398,6 +398,7 @@ pub(crate) fn shape(c: &ClipPath) -> String {
             format!("polygon({}{points})", rule(*r))
         }
         ClipPath::Path(d, r) => format!("path({}\"{d}\")", rule(*r)),
+        ClipPath::Fragment(url) => format!("url({})", string(url)),
         ClipPath::Other => "none".into(),
     }
 }
@@ -620,6 +621,8 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
         | AlignSelf(v) => v.computed().as_str().into();
         BorderTopStyle | BorderRightStyle | BorderBottomStyle | BorderLeftStyle | ColumnRuleStyle
         | OutlineStyle(v) => v.as_str().into();
+        BoxPack(v) => v.as_str().into();
+        BoxAlign(v) => v.as_str().into();
         BoxOrient(v) => v.as_str().into();
         TextOverflow(v) => match v {
             crate::values::TextOverflow::Clip => "clip".into(),
@@ -633,7 +636,7 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
         };
         Continue(v) => v.as_str().into();
         TextDecorationSkipInk | TextAlignLast | TextJustify | TextRendering | LineBreak | FontKerning | FontOpticalSizing | FontVariantAlternates | FontVariantPosition | FontVariantEmoji | InterpolateSize | PrintColorAdjust | ForcedColorAdjust | FontSmoothing | TextSecurity | Resize | OverflowAnchor | FieldSizing | TransformStyle | BackfaceVisibility | TransformBox | BoxDecorationBreak | TextBoxTrim | MaskBorderMode | VectorEffect | MaskType | BaselineSource(v) => v.as_str().into();
-        ColorScheme | TextEmphasisStyle | TextEmphasisColor | TextEmphasisPosition | TextFillColor | TextStrokeColor | HangingPunctuation | TextBoxEdge | Orphans | Widows | FontVariantLigatures | FontVariantNumeric | FontVariantEastAsian | FontSizeAdjust | FontPalette | TextSizeAdjust | HyphenateLimitChars | TapHighlightColor | TouchAction | BorderImageSource | BorderImageSlice | BorderImageWidth | BorderImageOutset | BorderImageRepeat | MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset | MaskBorderRepeat | OffsetPath | OffsetDistance | OffsetRotate | OffsetPosition | TextDecorationInset | OverflowClipMargin | Zoom | ShapeOutside | ShapeMargin | ShapeImageThreshold(v) => crate::more::Show::show(&v, current);
+        ColorScheme | TextEmphasisStyle | TextEmphasisColor | TextEmphasisPosition | TextFillColor | TextStrokeColor | HangingPunctuation | TextBoxEdge | Orphans | Widows | FontVariantLigatures | FontVariantNumeric | FontVariantEastAsian | FontSizeAdjust | InitialLetter | FontPalette | TextSizeAdjust | HyphenateLimitChars | TapHighlightColor | TouchAction | BorderImageSource | BorderImageSlice | BorderImageWidth | BorderImageOutset | BorderImageRepeat | MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset | MaskBorderRepeat | OffsetPath | OffsetDistance | OffsetRotate | OffsetPosition | TextDecorationInset | OverflowClipMargin | Zoom | ShapeOutside | ShapeMargin | ShapeImageThreshold(v) => crate::more::Show::show(&v, current);
         PerspectiveOrigin(v) => position(&v);
         CaretColor(v) => v.map_or("auto".into(), color);
         TextUnderlineOffset(v) => v.map_or("auto".into(), |v| length(&v));
@@ -761,7 +764,7 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
         FontSize | WordSpacing | BorderTopWidth | BorderRightWidth | BorderBottomWidth
         | BorderLeftWidth | ColumnRuleWidth | OutlineWidth | OutlineOffset | ScrollMarginTop
         | ScrollMarginRight | ScrollMarginBottom | ScrollMarginLeft(v) => px(v);
-        Opacity | FlexGrow | FlexShrink(v) => number(v);
+        Opacity | BoxFlex | FlexGrow | FlexShrink(v) => number(v);
         // Less than zero is a distance.
         TabSize(v) => if v < 0.0 { px(-v) } else { number(v) };
         FontWeight(v) => v.to_string();

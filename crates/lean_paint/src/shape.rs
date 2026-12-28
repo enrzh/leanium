@@ -12,6 +12,11 @@ use std::ops::Range;
 use std::sync::Arc;
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
+/// Extended grapheme clusters in logical order, with their byte offsets.
+pub fn graphemes(text: &str) -> impl DoubleEndedIterator<Item = (usize, &str)> + '_ {
+    text.grapheme_indices(true)
+}
+
 /// Whether what a reader takes for one letter (a grapheme cluster) ends, or the
 /// text begins, at this offset.
 pub fn is_letter_end(text: &str, at: usize) -> bool {
@@ -42,6 +47,8 @@ pub struct Glyph {
 /// A stretch of text in one font, script and direction.
 #[derive(Clone, PartialEq, Debug)]
 pub struct ShapedRun {
+    /// Whether this face has layered colour glyphs.
+    pub has_layers: bool,
     /// The font of all glyphs.
     pub font_id: FontId,
     /// The font size.
@@ -548,6 +555,7 @@ fn shape_item(
     add_spacing(&mut glyphs, text, options);
     inner.buffer = Some(buffer);
     Some(ShapedRun {
+        has_layers: font.tables().colr().is_ok(),
         font_id,
         css_size,
         size_px: size,

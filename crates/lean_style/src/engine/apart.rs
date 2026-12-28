@@ -68,6 +68,8 @@ impl StyleMap {
             PseudoElement::Placeholder => self.placeholder(doc, id),
             PseudoElement::Backdrop => self.backdrop(id),
             PseudoElement::Scrollbar => self.scrollbar(id),
+            PseudoElement::ScrollbarThumb => self.scrollbar_parts(id)[0],
+            PseudoElement::ScrollbarTrack => self.scrollbar_parts(id)[1],
             p if p.is_kept() => p
                 .control_slot(doc, id)
                 .and_then(|i| self.control_parts(id)[i]),

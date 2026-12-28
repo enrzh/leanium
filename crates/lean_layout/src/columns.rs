@@ -308,6 +308,7 @@ impl Engine<'_> {
         // Rows of columns alternate with what goes across.
         let shift = if rtl { (n - 1) as f32 * -step } else { 0.0 };
         let mut rows: Vec<Row> = Vec::new();
+        let total = pieces.len();
         let (mut at, mut from, mut y) = (0, 0.0f32, 0.0f32);
         while at < pieces.len() {
             let end = pieces[at..].iter().position(|p| p.span);
@@ -318,7 +319,9 @@ impl Engine<'_> {
                 let from = from.min(first.top);
                 let left = (room - y).max(1.0);
                 let (high, least) = match h {
-                    Some(_) if auto_fill => (left, 0.0),
+                    // A spanner balances the preceding columns even when
+                    // the final row fills sequentially.
+                    Some(_) if auto_fill && end == total => (left, 0.0),
                     _ => balance(row, (from, until), n, left, step),
                 };
                 let mut starts = Vec::new();

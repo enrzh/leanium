@@ -212,6 +212,8 @@ fn subgrids_take_tracks() {
     );
     // A gap of its own has its middle where that of the other grid is.
     assert_eq!(sub("gap:20px", last), [135.0, 45.0, 65.0, 35.0]);
+    // 10% of the 140 by 80 subgrid, centred on the parent gutters.
+    assert_eq!(sub("gap:10%", last), [132.0, 39.0, 68.0, 41.0]);
     assert_eq!(sub("direction:rtl", last), [60.0, 40.0, 60.0, 40.0]);
     // There are no tracks beyond these.
     let far = "<div id=x style='grid-column:7'></div>";

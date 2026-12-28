@@ -491,10 +491,23 @@ impl View {
         }
     }
 
+    pub(super) fn box_offset(&self, node: NodeId) -> Point {
+        self.scrolls
+            .get(&node)
+            .copied()
+            .or_else(|| {
+                self.layout
+                    .as_ref()?
+                    .area_box(node, &mut self.index.borrow_mut())
+                    .map(|b| b.offset)
+            })
+            .unwrap_or_default()
+    }
+
     /// Scrolls the content of an element. Returns the offset it has now.
     pub fn scroll_box(&mut self, node: NodeId, to: Point) -> Point {
+        let old = self.box_offset(node);
         let Some(layout) = &mut self.layout else { return Point::new(0.0, 0.0) };
-        let old = self.scrolls.get(&node).copied().unwrap_or_default();
         let now = layout.scroll_to(node, to);
         if now != old {
             self.note_scroll(Some(node), old);

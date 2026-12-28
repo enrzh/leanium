@@ -42,6 +42,7 @@ mod build;
 mod chosen;
 mod clamp;
 mod columns;
+mod controls;
 mod counters;
 mod engine;
 mod field;
@@ -61,6 +62,7 @@ mod hit_tests;
 mod hostile;
 mod inline;
 mod leads;
+mod legacy_box;
 mod letter;
 #[cfg(test)]
 mod letter_tests;
@@ -75,6 +77,7 @@ mod overflow;
 mod overflow_tests;
 mod paint;
 mod paint_box;
+mod projection;
 pub use paint_box::{slider_thumb_height, slider_thumb_width};
 mod pieces;
 #[cfg(test)]
