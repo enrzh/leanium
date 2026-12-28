@@ -95,6 +95,27 @@ fn pieces(bytes: Vec<u8>) -> impl Iterator<Item = Saved> {
     })
 }
 
+/// A numbered reply is always terminal, even when the file exceeds the transfer limit.
+pub fn print_told(job: u64, result: Save) -> impl Iterator<Item = Saved> {
+    let (head, bytes) = match result {
+        Save::Failed { why, .. } => (Saved::PrintFailed { job, why }, Vec::new()),
+        other => match outgoing(Update::Save(other)) {
+            Outgoing::File(File { name, bytes, .. }) => {
+                let length = bytes.len() as u64;
+                (Saved::Printed { job, name, length }, bytes)
+            }
+            _ => (Saved::PrintFailed { job, why: "Could not transfer the printed file".into() }, Vec::new()),
+        },
+    };
+    std::iter::once(head).chain(pieces(bytes))
+}
+
+#[test]
+fn print_error_reaches_the_browser_with_its_number() {
+    let error = Save::Failed { name: "page.pdf".into(), why: "budget".into() };
+    assert_eq!(print_told(12, error).collect::<Vec<_>>(), [Saved::PrintFailed { job: 12, why: "budget".into() }]);
+}
+
 /// How the browser hears of a long form: the head, and its body after that.
 pub fn form_told(mut post: Post) -> impl Iterator<Item = Saved> {
     let body = std::mem::take(&mut post.body);
@@ -276,7 +297,7 @@ pub fn command(deed: Deed) -> Command {
         }
         Deed::Find(words) => Command::Find(words),
         Deed::FindNext { back } => Command::FindNext { back },
-        Deed::Print { keep, backgrounds, percent } => Command::PrintWith { keep, backgrounds, percent },
+        Deed::Print { job, keep, backgrounds, percent } => Command::PrintWith { job, keep, backgrounds, percent },
     }
 }
 

@@ -65,6 +65,7 @@ struct Asked {
 
 /// A file that the page has made.
 struct Made {
+    job: Option<u64>,
     name: String,
     mime: String,
     /// The document that has made it.
@@ -127,7 +128,8 @@ pub(super) struct Desk {
     /// Those that will not come, no more than [`MAX_DONE`].
     lost: Vec<Lost>,
     /// When the user has asked for a PDF of the page that is not here yet.
-    printing: Option<Instant>,
+    printing: Option<(u64, Instant)>,
+    print_result: Option<Update>,
     /// It is that of far frames, and nothing is saved without a press.
     pub(super) is_strict: bool,
     /// The press that the next file is for, in a far frame.
@@ -146,7 +148,7 @@ impl Desk {
                 if kept && !new_tab {
                     self.made.retain(|m| !m.leaves());
                 }
-                Made { name: String::new(), mime, by, left: length, kept, large: false, touched: None, page, form: None, bytes: Vec::new(), behind: 0 }
+                Made { job: None, name: String::new(), mime, by, left: length, kept, large: false, touched: None, page, form: None, bytes: Vec::new(), behind: 0 }
             }
             // From a far frame only with a press, as all that it has to say to the tab.
             (Saved::Form { post, length }, None) => {
@@ -155,14 +157,23 @@ impl Desk {
                 if kept && !post.new_tab {
                     self.made.retain(|m| !m.leaves());
                 }
-                Made { name: String::new(), mime: String::new(), by: post.by, left: length.into(), kept, large: false, touched, page: None, form: Some(post), bytes: Vec::new(), behind: 0 }
+                Made { job: None, name: String::new(), mime: String::new(), by: post.by, left: length.into(), kept, large: false, touched, page: None, form: Some(post), bytes: Vec::new(), behind: 0 }
+            }
+            (Saved::PrintFailed { job, why }, None) => {
+                self.print_failed(job, why);
+                return Ok(());
+            }
+            (Saved::Printed { job, name, length }, None) => {
+                let kept = self.is_printing(job) && self.has_room(length);
+                Made { job: Some(job), name, mime: "application/pdf".into(), by: FIRST, left: length, kept, large: false,
+                    touched: None, page: None, form: None, bytes: Vec::new(), behind: 0 }
             }
             (Saved::Head { name, mime, length, by }, None) => {
                 let touched = self.press.take();
                 let may = touched.is_some() || !self.is_strict;
                 let kept = may && self.has_room(length);
                 let large = length > MAX_FILE as u64;
-                Made { name, mime, by, left: length, kept, large, touched, page: None, form: None, bytes: Vec::new(), behind: 0 }
+                Made { job: None, name, mime, by, left: length, kept, large, touched, page: None, form: None, bytes: Vec::new(), behind: 0 }
             }
             (Saved::Piece(bytes), Some(mut made)) => {
                 made.left = made.left.checked_sub(bytes.len() as u64).ok_or("a file is longer than it said")?;
@@ -182,6 +193,12 @@ impl Desk {
         };
         if made.left > 0 {
             self.coming = Some(made);
+        } else if let Some(job) = made.job {
+            if made.kept {
+                self.printed(job, made.name, Some(made.bytes));
+            } else {
+                self.print_failed(job, CROWDED.into());
+            }
         } else if made.kept {
             made.bytes.shrink_to_fit();
             made.behind = self.links;
@@ -217,20 +234,30 @@ impl Desk {
     }
 
     /// Whether the user waits for a PDF of the page.
-    pub(super) fn is_printing(&self) -> bool {
-        self.printing.is_some_and(|at| at.elapsed() < PRINTING)
+    pub(super) fn is_printing(&self, job: u64) -> bool {
+        self.printing.is_some_and(|(id, at)| id == job && at.elapsed() < PRINTING)
     }
 
-    /// The browser has made that itself, as parts of it are not for the page to see. From
-    /// here on it is like one that the page has made.
-    pub(super) fn printed(&mut self, name: String, file: Option<Vec<u8>>) {
-        // Without one there was a fault, which may be said again.
-        let Some(bytes) = file else { return self.printing = None };
-        if self.has_room(bytes.len() as u64) {
-            let mime = "application/pdf".to_owned();
-            self.made.push(Made { name, mime, by: FIRST, left: 0, kept: true, large: false, touched: None, page: None, form: None, bytes, behind: 0 });
-        } else {
-            self.lose(name, FIRST, CROWDED);
+    fn print_failed(&mut self, job: u64, why: String) {
+        if job == 0 && !self.is_strict {
+            self.lose("page.pdf".into(), FIRST, "Could not print the page");
+        } else if self.printing.take_if(|(id, _)| *id == job).is_some() {
+            self.print_result = Some(Update::Printed(job, Save::Failed { name: "page.pdf".into(), why }));
+        }
+    }
+
+    /// Both process-generated and browser-composited files end here.
+    pub(super) fn printed(&mut self, job: u64, name: String, file: Option<Vec<u8>>) {
+        let Some(bytes) = file else { return self.print_failed(job, "Could not compose the printed page".into()) };
+        if !self.has_room(bytes.len() as u64) {
+            return self.print_failed(job, CROWDED.into());
+        }
+        let mime = "application/pdf".to_owned();
+        if job == 0 {
+            self.made.push(Made { job: None, name, mime, by: FIRST, left: 0, kept: true, large: false, touched: None, page: None, form: None, bytes, behind: 0 });
+        } else if let Some((_, at)) = self.printing.take_if(|(id, _)| *id == job) {
+            let answer = Answer::of(&name, &mime, bytes, Some(at));
+            self.print_result = Some(Update::Printed(job, Save::Take(Offer::from(answer))));
         }
     }
 
@@ -462,6 +489,7 @@ impl Remote<'_> {
     /// The files that have arrived meanwhile, and the pages to be shown.
     pub(super) fn saved(&mut self) -> Vec<Update> {
         let mut out = Vec::new();
+        out.extend(self.process.desk.print_result.take());
         for made in self.process.desk.ready() {
             if let Some(page) = made.page {
                 out.extend(self.lead_to(page, made.by, &made.mime, made.bytes));
@@ -471,13 +499,10 @@ impl Remote<'_> {
                 out.extend(self.post(Post { body: made.bytes, ..form }));
                 continue;
             }
-            // The user has asked for this one, not the page.
-            let printed = self.process.desk.printing.take_if(|_| made.by == FIRST && made.mime == "application/pdf").filter(|at| at.elapsed() < PRINTING);
-            if printed.is_none() && !self.process.documents.get(made.by).is_some_and(|who| who.may_save()) {
+            if !self.process.documents.get(made.by).is_some_and(|who| who.may_save()) {
                 continue;
             }
-            // Else one for each press, as for links.
-            let touched = printed.or_else(|| self.pressed.take().filter(|at| at.elapsed() < ACTIVATION));
+            let touched = self.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
             if touched.is_none() && made.bytes.len() > MAX_UNASKED {
                 self.process.desk.lose(made.name, made.by, UNASKED);
             } else {
@@ -517,12 +542,11 @@ impl Remote<'_> {
             Command::Find(words) => Deed::Find(words.clone()),
             Command::FindNext { back } => Deed::FindNext { back: *back },
             Command::Print { keep } => {
-                self.process.desk.printing = Some(Instant::now());
-                Deed::Print { keep: *keep, backgrounds: false, percent: 100 }
+                Deed::Print { job: 0, keep: *keep, backgrounds: false, percent: 100 }
             }
-            Command::PrintWith { keep, backgrounds, percent } => {
-                self.process.desk.printing = Some(Instant::now());
-                Deed::Print { keep: *keep, backgrounds: *backgrounds, percent: *percent }
+            Command::PrintWith { job, keep, backgrounds, percent } => {
+                self.process.desk.printing = Some((*job, Instant::now()));
+                Deed::Print { job: *job, keep: *keep, backgrounds: *backgrounds, percent: *percent }
             }
             _ => return None,
         })
@@ -709,4 +733,57 @@ mod tests {
         let list = List { area: [-50.0, -500.0, 10.0, 10.0], fixed: true, options: Vec::new(), selected: None };
         assert_eq!(popup(list).rect, Rect::new(0.0, 0.0, 10.0, 10.0));
     }
+}
+
+#[test]
+fn print_failure_ends_only_its_request() {
+    let mut desk = Desk {
+        printing: Some((7, Instant::now())),
+        ..Default::default()
+    };
+    desk.save(Saved::PrintFailed {
+        job: 6,
+        why: "late".into(),
+    })
+    .unwrap();
+    desk.save(Saved::Lost {
+        name: "other".into(),
+        by: FIRST,
+        large: true,
+    })
+    .unwrap();
+    desk.save(Saved::Head {
+        name: "other.pdf".into(),
+        mime: "application/pdf".into(),
+        length: 0,
+        by: FIRST,
+    })
+    .unwrap();
+    assert!(desk.is_printing(7));
+    desk.save(Saved::PrintFailed { job: 7, why: "budget".into() }).unwrap();
+    assert!(!desk.is_printing(7));
+    assert!(matches!(desk.print_result.take(), Some(Update::Printed(7, Save::Failed { why, .. })) if why == "budget"));
+    desk.printing = Some((8, Instant::now()));
+    desk.printed(8, String::new(), None);
+    assert!(matches!(desk.print_result, Some(Update::Printed(8, Save::Failed { .. }))));
+}
+
+#[test]
+fn print_file_keeps_its_number_across_pieces() {
+    let mut desk = Desk {
+        printing: Some((9, Instant::now())),
+        ..Default::default()
+    };
+    desk.save(Saved::Printed {
+        job: 9,
+        name: "out.pdf".into(),
+        length: 2,
+    })
+    .unwrap();
+    desk.save(Saved::Piece(vec![1, 2])).unwrap();
+    assert!(matches!(
+        desk.print_result,
+        Some(Update::Printed(9, Save::Take(_)))
+    ));
+    assert!(desk.ready().is_empty());
 }

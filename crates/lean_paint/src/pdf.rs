@@ -66,6 +66,9 @@ pub struct Pdf {
     pictures: String,
     shadings: String,
     alpha: [bool; 256],
+    // Raster fallback work across all sheets, including repeated prefix replay.
+    pixels: usize,
+    work: usize,
 }
 
 impl Pdf {
@@ -99,6 +102,8 @@ impl Pdf {
             pictures: String::new(),
             shadings: String::new(),
             alpha: [false; 256],
+            pixels: 128_000_000,
+            work: 256 << 20,
         })
     }
 

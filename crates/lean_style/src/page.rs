@@ -27,8 +27,8 @@ fn orient((w, h): (f32, f32), landscape: Option<bool>) -> (f32, f32) {
 }
 
 impl Rule {
-    pub fn merge(&mut self, rule: &Rule) {
-        if rule.size.is_some() {
+    pub fn merge(&mut self, rule: &Rule, allow_size: bool) {
+        if allow_size && rule.size.is_some() {
             self.size = rule.size.clone();
         }
         for (m, value) in self.margins.iter_mut().zip(&rule.margins) {
@@ -162,4 +162,15 @@ fn print_geometry_uses_matching_rules() {
     crate::collect_sheets(&doc, &cx).page_geometry(&cx, &mut size, &mut margins);
     assert_eq!(size, (1056., 816.));
     assert_eq!(margins, [96., 264., 0., 16.]);
+}
+
+#[test]
+fn print_size_ignores_nested_size_queries_but_keeps_margins() {
+    let doc=lean_dom::parse_html(b"<style>@page{size:5in 7in}@media (orientation:landscape){@media print{@page{size:letter;margin:2px}}}</style><style media='(min-width:1px)'>@page{size:A4}</style>",None);
+    let mut cx = crate::StyleContext::new(800., 600.);
+    cx.media = crate::MediaType::Print;
+    let (mut size, mut margins) = ((1., 1.), [1.; 4]);
+    crate::collect_sheets(&doc, &cx).page_geometry(&cx, &mut size, &mut margins);
+    assert_eq!(size, (480., 672.));
+    assert_eq!(margins, [2.; 4]);
 }

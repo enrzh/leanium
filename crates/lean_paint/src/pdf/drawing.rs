@@ -1,5 +1,5 @@
 use super::*;
-use crate::images::{Images, Source};
+use crate::images::Images;
 use tiny_skia::{Path, PathBuilder, PathSegment};
 
 fn matrix(s: &mut String, t: Affine) -> Option<()> {
@@ -296,6 +296,15 @@ impl Pdf {
         if n == 0 || m == 0 || n.saturating_mul(m) > 4096 {
             return Some(false);
         }
+        // A partial tile must not expose the rest of the source.
+        if d.src.is_some()
+            || x < d.area.x
+            || y < d.area.y
+            || x + (n - 1) as f32 * dx + t.tile.width > d.area.right()
+            || y + (m - 1) as f32 * dy + t.tile.height > d.area.bottom()
+        {
+            return Some(false);
+        }
         rect(s, d.area)?;
         s.push_str("W n\n");
         for j in 0..m {
@@ -333,13 +342,8 @@ impl Pdf {
         let id = if let Some(&id) = self.images.get(&entry.serial()) {
             id
         } else {
-            let jpeg = match &entry.source {
-                Source::File(bytes) => crate::decode::pdf_jpeg(bytes).map(|space| (space, bytes)),
-                _ => None,
-            };
-            let id = if let Some((space, data)) = jpeg {
-                self.picture(w, h, space, "DCTDecode", data, "")?
-            } else {
+            // Encoded files can contain EXIF, comments and thumbnails.
+            let id = {
                 if entry.vector.is_some() || u64::from(w) * u64::from(h) > 16_777_216 {
                     return Some(false);
                 }
@@ -355,17 +359,7 @@ impl Pdf {
             write!(self.pictures, "/I{id} {id} 0 R ").ok()?;
             id
         };
-        let mut r = d.dest;
-        if let Some(src) = d.src {
-            if src.is_empty() {
-                return Some(true);
-            }
-            rect(s, r)?;
-            s.push_str("W n\n");
-            let (x, y) = (r.width / src.width, r.height / src.height);
-            r = Rect::new(r.x - src.x * x, r.y - src.y * y, w as f32 * x, h as f32 * y);
-        }
-        place(s, id, r)?;
+        place(s, id, d.dest)?;
         Some(true)
     }
 }
@@ -391,14 +385,17 @@ impl Pdf {
         let mut stack = Vec::new();
         let mut forms = Vec::new();
         let mut commands = list.packed();
-        let mut clips = 0usize;
-        let mut pixels = 128_000_000usize;
-        let mut work = 256usize << 20;
+        let mut clips = Vec::new();
+        let mut masked = 0usize;
         let mut cost = None;
         loop {
             let start = commands.place();
             let Some(cmd) = commands.next() else { break };
-            if s.len() > self.file.limit || stack.len() > 1024 || clips > 128 || forms.len() > 32 {
+            if s.len() > self.file.limit
+                || stack.len() > 1024
+                || clips.len() > 128
+                || forms.len() > 32
+            {
                 return None;
             }
             let ts = base.concat(&t);
@@ -411,7 +408,7 @@ impl Pdf {
                     s.push_str("q\n");
                     rounded(s, r, CornerRadii::ZERO, t)?;
                     s.push_str("W n\n");
-                    clips += 1;
+                    clips.push((cmd, ts));
                     continue;
                 }
                 PushClipRoundedRect(n) => {
@@ -419,29 +416,34 @@ impl Pdf {
                     s.push_str("q\n");
                     rounded(s, r.rect, r.radii, t)?;
                     s.push_str("W n\n");
-                    clips += 1;
+                    clips.push((cmd, ts));
                     continue;
                 }
                 PushClipPath(n) => {
                     s.push_str("q\n");
                     let parts = &list.clip_paths().get(n as usize)?.parts;
-                    for p in parts {
-                        let mut b = PathBuilder::new();
-                        crate::canvas2d::add_path(&mut b, &p.path);
-                        if let Some(line) = b.finish() {
-                            path(s, &line, t.concat(&p.transform))?;
-                        }
+                    let [part] = parts.as_slice() else {
+                        // Each part has its own winding rule. Let the raster
+                        // clip mask union their coverage before compositing.
+                        masked += 1;
+                        clips.push((cmd, ts));
+                        continue;
+                    };
+                    let mut b = PathBuilder::new();
+                    crate::canvas2d::add_path(&mut b, &part.path);
+                    if let Some(line) = b.finish() {
+                        path(s, &line, t.concat(&part.transform))?;
                     }
-                    s.push_str(if parts.len() == 1 && parts[0].even_odd {
-                        "W* n\n"
-                    } else {
-                        "W n\n"
-                    });
-                    clips += 1;
+                    s.push_str(if part.even_odd { "W* n\n" } else { "W n\n" });
+                    clips.push((cmd, ts));
                     continue;
                 }
                 PopClip => {
-                    clips = clips.checked_sub(1)?;
+                    if let (PushClipPath(n), _) = clips.pop()? {
+                        if list.clip_paths().get(n as usize)?.parts.len() != 1 {
+                            masked = masked.checked_sub(1)?;
+                        }
+                    }
                     s.push_str("Q\n");
                     continue;
                 }
@@ -479,7 +481,34 @@ impl Pdf {
                 .bounds(&cmd)
                 .map(|r| ts.map_rect(&r).round_out())
                 .unwrap_or(IRect::EMPTY);
+            let visible = |r: Rect| {
+                let inside = |outer: Rect, inner: Rect| {
+                    inner.x >= outer.x
+                        && inner.y >= outer.y
+                        && inner.right() <= outer.right()
+                        && inner.bottom() <= outer.bottom()
+                };
+                let dest = ts.map_rect(&r);
+                inside(sheet.to_rect(), dest)
+                    && clips.iter().all(|(clip, transform)| match clip {
+                        PushClipRect(c) if transform.is_scale_translate() => {
+                            inside(transform.map_rect(c), dest)
+                        }
+                        _ => false,
+                    })
+            };
             let vector = match cmd {
+                PushFilter(_) | PushMask(_) | PushOpacity(_) | PushBlend(_) => {
+                    let (end, bounds, _) = list.group_bounds(ts, commands.place());
+                    commands = list.packed_at(end);
+                    area = bounds;
+                    if let PushFilter(n) = cmd {
+                        area = area.inflate(crate::raster::filters_reach(list.filters(n), &ts));
+                    }
+                    backdrop |= list.has_backdrops();
+                    false
+                }
+                _ if masked != 0 => false,
                 FillRect(r, c) => {
                     self.fill(s, r, c)?;
                     true
@@ -493,8 +522,14 @@ impl Pdf {
                 }
                 Border(n) => self.border(s, list.border_at(n)?)?,
                 TextRun(n) => self.text(s, list, n, fonts)?,
-                Image(n) => self.image(s, images, *list.images().get(n as usize)?)?,
-                TiledImage(n) => self.tiled(s, images, *list.tiled_images().get(n as usize)?)?,
+                Image(n) => {
+                    let d = *list.images().get(n as usize)?;
+                    d.src.is_none() && visible(d.dest) && self.image(s, images, d)?
+                }
+                TiledImage(n) => {
+                    let d = *list.tiled_images().get(n as usize)?;
+                    visible(d.area) && self.tiled(s, images, d)?
+                }
                 LinearGradient(n) => {
                     let g = list.gradients().get(n as usize)?;
                     self.gradient(
@@ -513,16 +548,6 @@ impl Pdf {
                         && g.tile.is_none()
                         && self.gradient(s, g.area, g.kind, list.gradient_stops(g))?
                 }
-                PushFilter(_) | PushMask(_) | PushOpacity(_) | PushBlend(_) => {
-                    let (end, bounds, _) = list.group_bounds(ts, commands.place());
-                    commands = list.packed_at(end);
-                    area = bounds;
-                    if let PushFilter(n) = cmd {
-                        area = area.inflate(crate::raster::filters_reach(list.filters(n), &ts));
-                    }
-                    backdrop |= list.has_backdrops();
-                    false
-                }
                 _ => false,
             };
             if vector {
@@ -532,12 +557,21 @@ impl Pdf {
             s.truncate(at);
             // Backdrop-dependent operations need the prefix as it stood at
             // this command. Other patches are transparent isolated layers.
-            let r = area.intersect(&sheet);
+            let mut r = area.intersect(&sheet);
+            for (clip, transform) in &clips {
+                if let PushClipRect(rect) = clip {
+                    r = r.intersect(&transform.map_rect(rect).round_out());
+                }
+            }
             if r.is_empty() {
                 continue;
             }
-            pixels = pixels.checked_sub(r.width() as usize * r.height() as usize)?;
-            work = work.checked_sub(*cost.get_or_insert_with(|| list.memory_usage().max(4096)))?;
+            self.pixels = self
+                .pixels
+                .checked_sub(r.width() as usize * r.height() as usize)?;
+            self.work = self
+                .work
+                .checked_sub(*cost.get_or_insert_with(|| list.memory_usage().max(4096)))?;
             let (from, transform, bg) = if backdrop {
                 (0, base, Color::WHITE)
             } else {
@@ -551,6 +585,7 @@ impl Pdf {
                 transform,
                 from..commands.place(),
                 bg,
+                if backdrop { &[] } else { &clips },
             )?;
             let id = self.rgba(p.width(), p.height(), p.data())?;
             write!(self.pictures, "/I{id} {id} 0 R ").ok()?;
@@ -559,6 +594,6 @@ impl Pdf {
             place(s, id, r.to_rect())?;
             s.push_str("Q\n");
         }
-        (forms.is_empty() && clips == 0 && stack.is_empty()).then_some(())
+        (forms.is_empty() && clips.is_empty() && stack.is_empty()).then_some(())
     }
 }

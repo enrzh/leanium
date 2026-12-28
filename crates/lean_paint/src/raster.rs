@@ -35,7 +35,7 @@ use std::sync::Arc as Shared;
 use tiny_skia::{LineCap, Path, PathBuilder, Pixmap, PixmapRef, Stroke, StrokeDash};
 
 #[path = "lines.rs"]
-mod lines;
+pub(crate) mod lines;
 
 /// Why nothing could be rendered.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -191,6 +191,7 @@ pub(crate) fn patch(
     ts: Affine,
     range: std::ops::Range<u32>,
     background: Color,
+    clips: &[(Command, Affine)],
 ) -> Option<Pixmap> {
     paint_within(
         list,
@@ -200,7 +201,7 @@ pub(crate) fn patch(
         background,
         rect,
         Budget::new(&rect),
-        Some((ts, range)),
+        Some((ts, range, clips)),
     )
     .ok()
     .map(|p| p.0)
@@ -215,13 +216,13 @@ fn paint_within(
     background: Color,
     rect: IRect,
     budget: Budget,
-    patch: Option<(Affine, std::ops::Range<u32>)>,
+    patch: Option<(Affine, std::ops::Range<u32>, &[(Command, Affine)])>,
 ) -> Result<(Pixmap, Budget), RenderError> {
     if !(scale.is_finite() && scale > 0.0) {
         return Err(RenderError::BadScale);
     }
     let partial = patch.is_some();
-    let (ts, range) = patch.unwrap_or((Affine::scale(scale, scale), 0..u32::MAX));
+    let (ts, range, clips) = patch.unwrap_or((Affine::scale(scale, scale), 0..u32::MAX, &[]));
     let (whole, beyond) = with_backdrops(list, ts, rect);
     let mut surface = Surface::new(whole).ok_or(RenderError::BadSize)?;
     if background.a > 0 {
@@ -264,6 +265,11 @@ fn paint_within(
         painter.transforms.clear();
         painter.ts = ts;
         if partial {
+            for &(clip, transform) in clips {
+                painter.ts = transform;
+                painter.apply_clip(clip);
+            }
+            painter.ts = ts;
             painter.run_range::<true>(range.clone());
         } else {
             painter.run();
@@ -691,17 +697,7 @@ impl Painter<'_> {
                 break;
             }
             match command {
-                Command::PushClipRect(rect) => self.push_clip(rect, CornerRadii::ZERO),
-                Command::PushClipRoundedRect(n) => match list.rounded_at(n) {
-                    Some(r) => self.push_clip(r.rect, r.radii),
-                    None => self.clips.push(self.clip.clone()),
-                },
-                Command::PushClipPath(n) => {
-                    self.clips.push(self.clip.clone());
-                    if let Some(p) = list.clip_paths().get(n as usize) {
-                        self.clip_to_path(p);
-                    }
-                }
+                Command::PushClipRect(_) | Command::PushClipRoundedRect(_) | Command::PushClipPath(_) => self.apply_clip(command),
                 Command::PopClip => self.pop_clip(),
                 Command::PushTransform(n) => {
                     self.transforms.push(self.ts);
@@ -878,6 +874,24 @@ impl Painter<'_> {
     }
 
     // --- Clips and groups ---
+
+    fn apply_clip(&mut self, command: Command) {
+        let list = self.list;
+        match command {
+            Command::PushClipRect(rect) => self.push_clip(rect, CornerRadii::ZERO),
+            Command::PushClipRoundedRect(n) => match list.rounded_at(n) {
+                Some(r) => self.push_clip(r.rect, r.radii),
+                None => self.clips.push(self.clip.clone()),
+            },
+            Command::PushClipPath(n) => {
+                self.clips.push(self.clip.clone());
+                if let Some(p) = list.clip_paths().get(n as usize) {
+                    self.clip_to_path(p);
+                }
+            }
+            _ => {}
+        }
+    }
 
     fn push_clip(&mut self, rect: Rect, radii: CornerRadii) {
         self.clips.push(self.clip.clone());

@@ -440,7 +440,7 @@ pub enum Command {
         /// The one before.
         back: bool,
     },
-    /// Makes a PDF file, which comes as [`Update::Save`].
+    /// Makes a PDF file as [`Update::Save`]. Failures use [`Update::Printed`] with number zero.
     Print {
         /// It is to be saved, so what is filled in there is not lost any more. A printer
         /// keeps nothing.
@@ -448,6 +448,8 @@ pub enum Command {
     },
     /// Print with the window's paper options.
     PrintWith {
+        /// Number assigned by the window.
+        job: u64,
         /// Save as PDF.
         keep: bool,
         /// Include CSS backgrounds.
@@ -524,6 +526,8 @@ pub enum Command {
 pub enum Update {
     /// Save something as a file.
     Save(Save),
+    /// Result of a numbered print request, or an unnumbered failure (zero).
+    Printed(u64, Save),
     /// Leave this page.
     Navigate {
         /// Where to.
@@ -2621,8 +2625,8 @@ impl<'a> PageSession<'a> {
                 self.hold_pointer(number, answer.as_deref());
                 self.stir(|js| js.permission_answered(number, answer.as_deref()));
             }
-            Command::Print { keep } => self.print(Some(now), keep, false, 100),
-            Command::PrintWith { keep, backgrounds, percent } => self.print(Some(now), keep, backgrounds, percent),
+            Command::Print { keep } => self.print(0, Some(now), keep, false, 100),
+            Command::PrintWith { job, keep, backgrounds, percent } => self.print(job, Some(now), keep, backgrounds, percent),
             Command::Fill { field, name, password } => self.fill_login(field, &name, &password),
             Command::FillNew { field, password } => self.fill_new(field, &password),
             Command::Access(on) => self.read_aloud(on),
@@ -2840,7 +2844,7 @@ impl<'a> PageSession<'a> {
                 let boxed = || self.sandboxed("allow-modals") || self.sandboxed("allow-downloads");
                 if touched.is_some() && touched != self.printed && !boxed() {
                     self.printed = touched;
-                    self.print(touched, true, false, 100);
+                    self.print(0, touched, true, false, 100);
                 }
             }
             "world" => self.hear_world(arg(0)),

@@ -475,7 +475,7 @@ pub(super) struct Far {
     job: Option<print::Job>,
     /// The number of the last one.
     jobs: u32,
-    pub(super) file: Option<(String, Option<Vec<u8>>)>,
+    pub(super) file: Option<(u64, String, Option<Vec<u8>>)>,
     /// Frames may need larger or smaller pictures.
     closer: bool,
     /// Frames that look different.
@@ -956,7 +956,7 @@ impl Far {
                 self.places(None, places);
             }
             Word::Around(spots) => self.page_has(spots),
-            Word::Picture(..) | Word::Pixels(_) if about == 0 => self.sheet(word),
+            Word::Sheet(None) | Word::Picture(..) | Word::Pixels(_) if about == 0 => self.sheet(word),
             Word::Kept(turn, stays) => self.kept(None, turn, stays),
             word => {
                 if let Ok(number) = u32::try_from(about) {
@@ -1310,8 +1310,8 @@ impl Remote<'_> {
         if std::mem::take(&mut self.far.marked) {
             post.send(PageEvent::Overlay(self.marks()));
         }
-        if let Some((name, file)) = self.far.file.take() {
-            self.process.desk.printed(name, file);
+        if let Some((job, name, file)) = self.far.file.take() {
+            self.process.desk.printed(job, name, file);
         }
         if self.compose_again() {
             // Nothing else has the window draw once the new tiles are there.

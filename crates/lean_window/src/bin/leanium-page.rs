@@ -633,7 +633,10 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
             }
             Some((0, Down::Far(Word::Sheet(at)))) => {
                 page.sheet(at)?;
-                continue;
+                if at.is_some() {
+                    continue;
+                }
+                // Run and report effects of afterprint as for any other event.
             }
             // About a frame that is gone.
             Some((_, Down::Far(_))) => {}
@@ -767,6 +770,11 @@ impl Page<'_, '_> {
             match favors::outgoing(update) {
                 Outgoing::Favor(favor) => send(self.port, self.command, Up::Favor(favor))?,
                 Outgoing::Nothing => {}
+                Outgoing::Other(Update::Printed(job, result)) => {
+                    for part in favors::print_told(job, result) {
+                        send(self.port, self.command, Up::Saved(part))?;
+                    }
+                }
                 Outgoing::Other(Update::Access(tree)) => send(self.port, self.command, Up::Access(Arc::unwrap_or_clone(tree)))?,
                 Outgoing::Other(Update::Kept(turn, stays)) => send(self.port, 0, Up::Far(Word::Kept(turn, stays)))?,
                 Outgoing::Other(Update::Fullscreen(ask)) => send(self.port, 0, Up::Far(Word::Screen(screen_told(ask.as_ref()))))?,
@@ -803,9 +811,15 @@ impl Page<'_, '_> {
             }
         }
         // One at a time.
-        if let Some(sheets) = self.session.take_sheets().filter(|_| self.sheets.is_none()) {
-            send(self.port, 0, Up::Far(Word::Sheets(Box::new(sheets.current.clone()))))?;
-            self.sheets = Some(sheets);
+        if let Some(sheets) = self.session.take_sheets() {
+            if self.sheets.is_some() {
+                let job = sheets.current.job;
+                self.session.finish_print();
+                send(self.port, self.command, Up::Saved(Saved::PrintFailed { job, why: "Another print job is active".into() }))?;
+            } else {
+                send(self.port, 0, Up::Far(Word::Sheets(Box::new(sheets.current.clone()))))?;
+                self.sheets = Some(sheets);
+            }
         }
         let now = Instant::now();
         let quiet = !(self.visible && (self.unsent || self.session.is_dirty() || self.session.wants_animation())) && !self.session.is_fetching()
@@ -846,10 +860,12 @@ impl Page<'_, '_> {
     /// Sends a strip of a sheet, or drops all of them.
     fn sheet(&mut self, at: Option<(u32, u32)>) -> Result<(), String> {
         let Some(at) = at else {
-            self.sheets = None;
+            if self.sheets.take().is_some() { self.session.finish_print(); }
             return Ok(());
         };
-        let Some(words) = self.sheets.as_mut().and_then(|s| sheets::strip(self.brush.take(), &self.session, s, at)) else { return Ok(()) };
+        let Some(words) = self.sheets.as_mut().and_then(|s| sheets::strip(self.brush.take(), s, at)) else {
+            return send(self.port, 0, Up::Far(Word::Sheet(None)));
+        };
         words.into_iter().try_for_each(|word| send(self.port, 0, Up::Far(word)))
     }
 

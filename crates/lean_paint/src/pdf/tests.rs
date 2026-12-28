@@ -53,7 +53,9 @@ fn print_paths_and_shading_survive_a_local_blur_and_blend() {
 
 #[test]
 fn print_reuses_jpeg_and_alpha_across_sheets() {
-    let jpeg = encode_rgb(&[128; 12], 2, 2, Some(90)).unwrap();
+    let mut jpeg = encode_rgb(&[128; 12], 2, 2, Some(90)).unwrap();
+    // A JPEG comment survives even a lossless copy of the encoded scan.
+    jpeg.splice(2..2, [0xff, 0xfe, 0, 9].into_iter().chain(*b"private"));
     let images = ImageStore::default();
     let a = images.add(jpeg.clone()).unwrap();
     let b = images.add_rgba(1, 1, vec![255, 0, 0, 64]).unwrap();
@@ -80,13 +82,13 @@ fn print_reuses_jpeg_and_alpha_across_sheets() {
     let bytes = pdf.finish().unwrap();
     let doc = String::from_utf8_lossy(&bytes);
     assert_eq!(doc.matches("/Subtype /Image").count(), 3);
-    assert_eq!(doc.matches("/DCTDecode").count(), 1);
+    assert!(!doc.contains("/DCTDecode") && !doc.contains("private"));
     assert_eq!(
         bytes
             .windows(jpeg.len())
             .filter(|w| *w == jpeg.as_slice())
             .count(),
-        1
+        0
     );
     assert_eq!(doc.matches(" Do\n").count(), 12);
 }
@@ -192,7 +194,145 @@ fn print_patch_obeys_both_command_boundaries() {
         Affine::IDENTITY,
         0..cmds.place(),
         Color::TRANSPARENT,
+        &[],
     )
     .unwrap();
     assert_eq!(patch.data(), &[0, 0, 0, 0, 255, 255, 255, 255]);
+}
+
+#[test]
+fn print_crop_never_embeds_the_source() {
+    let images = ImageStore::default();
+    let id = images.add_rgba(32, 4, vec![255; 32 * 4 * 4]).unwrap();
+    let mut list = DisplayList::new();
+    list.image(
+        id,
+        Rect::new(0., 0., 4., 4.),
+        Some(Rect::new(8., 0., 4., 4.)),
+        Sampling::Smooth,
+    );
+    let mut pdf = job();
+    sheet(&mut pdf, &list, &FontContext::new(), &images);
+    let bytes = pdf.finish().unwrap();
+    let doc = String::from_utf8_lossy(&bytes);
+    assert!(doc.contains("/Width 4 /Height 4") && !doc.contains("/Width 32 "));
+}
+
+#[test]
+fn print_clip_parts_use_union_mask() {
+    let mut clip = ClipPath::circle(Point::new(10., 10.), 8.);
+    let mut other = clip.parts[0].clone();
+    other.even_odd = true;
+    other.transform = Affine::new(-1., 0., 0., 1., 20., 0.);
+    clip.parts.push(other);
+    let mut list = DisplayList::new();
+    list.push_clip_path(clip);
+    list.fill_rect(Rect::new(0., 0., 20., 20.), Color::BLACK);
+    list.pop_clip();
+    let mut pdf = job();
+    sheet(&mut pdf, &list, &FontContext::new(), &ImageStore::default());
+    let bytes = pdf.finish().unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("/SMask"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn print_styled_lines_use_raster_geometry() {
+    let fonts = FontContext::new();
+    for style in [
+        LineStyle::Double,
+        LineStyle::Dotted,
+        LineStyle::Dashed,
+        LineStyle::Wavy,
+    ] {
+        let mut list = DisplayList::new();
+        list.keep_clusters();
+        for run in fonts.shape_with("g", &FontRequest::default(), 16., &ShapeOptions::default()) {
+            list.clusters(&run, "g");
+            list.shaped_run(
+                &run,
+                Point::new(20., 40.),
+                Color::BLACK,
+                Some(Decoration {
+                    lines: DecorationLines::UNDERLINE,
+                    color: Color::BLACK,
+                    style,
+                    skip_ink: true,
+                    ..Default::default()
+                }),
+            );
+        }
+        let mut pdf = job();
+        sheet(&mut pdf, &list, &fonts, &ImageStore::default());
+        assert!(String::from_utf8_lossy(&pdf.finish().unwrap()).contains("/Subtype /Image"));
+    }
+}
+
+#[test]
+fn print_rect_clip_crops_pixels_and_charges_the_whole_job() {
+    let images = ImageStore::default();
+    let id = images.add_rgba(32, 4, vec![255; 32 * 4 * 4]).unwrap();
+    let mut list = DisplayList::new();
+    list.push_clip_rect(Rect::new(8., 0., 4., 4.));
+    list.image(id, Rect::new(0., 0., 32., 4.), None, Sampling::Smooth);
+    list.pop_clip();
+    let fonts = FontContext::new();
+    let mut pdf = job();
+    pdf.pixels = 16;
+    sheet(&mut pdf, &list, &fonts, &images);
+    assert_eq!(pdf.pixels, 0);
+    assert!(pdf
+        .sheet(&list, &fonts, &images, (200., 200.), 1., std::iter::empty())
+        .is_none());
+    let doc = String::from_utf8_lossy(&pdf.file.bytes);
+    assert!(doc.contains("/Width 4 /Height 4") && !doc.contains("/Width 32 "));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn print_links_exclude_clipped_ink_and_empty_space() {
+    let fonts = FontContext::new();
+    let mut list = DisplayList::new();
+    list.keep_clusters();
+    list.print_owner(1);
+    for (text, y) in [("word", 40.), ("word", 80.), ("   ", 100.)] {
+        list.push_clip_rect(Rect::new(0., 0., 25., if y == 80. { 50. } else { 110. }));
+        for run in fonts.shape(text, &FontRequest::default(), 16.) {
+            list.clusters(&run, text);
+            list.shaped_run(&run, Point::new(20., y), Color::BLACK, None);
+        }
+        list.pop_clip();
+    }
+    let links = list.print_links(&fonts, Rect::new(0., 0., 200., 200.), Some);
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].0.right(), 25.);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn print_solid_underline_leaves_a_gap_across_ink() {
+    let fonts = FontContext::new();
+    let mut list = DisplayList::new();
+    list.keep_clusters();
+    for run in fonts.shape("  H  ", &FontRequest::default(), 24.) {
+        list.clusters(&run, "  H  ");
+        list.shaped_run(
+            &run,
+            Point::new(10., 40.),
+            Color::BLACK,
+            Some(Decoration {
+                lines: DecorationLines::UNDERLINE,
+                color: Color::BLACK,
+                offset: Some(-8.),
+                thickness: Some(1.),
+                skip_ink: true,
+                ..Default::default()
+            }),
+        );
+    }
+    let mut pdf = job();
+    sheet(&mut pdf, &list, &fonts, &ImageStore::default());
+    let bytes = pdf.finish().unwrap();
+    let doc = String::from_utf8_lossy(&bytes);
+    assert_eq!(doc.matches(" 1 re\nf Q").count(), 2);
 }

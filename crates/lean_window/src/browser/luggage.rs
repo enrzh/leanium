@@ -19,7 +19,7 @@ pub(super) struct Luggage {
     drawer: Option<Drawer>,
     search: Option<Search>,
     capture: Option<super::capture::Allowed>,
-    prints: Option<(PageId, Instant)>,
+    prints: Option<(PageId, Instant, u64, bool)>,
     staged: Option<OnStage>,
 }
 

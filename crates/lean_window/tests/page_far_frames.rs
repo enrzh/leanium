@@ -1090,7 +1090,11 @@ fn a_far_frame_stays_with_the_box_around_it() {
 /// A far frame with one of a third site in it, and one that is out of sight.
 const PRINTED: Pages = &[
     ("/", "", "<title>sheets</title><style>@page{size:360px 40px;margin:0}</style><body style='background:#00f'><iframe src='FAR/red' width=300 height=200 style='margin:50px 0 0 20px'></iframe>
-        <iframe src='FAR/yellow' width=300 height=100 style='margin:1800px 0 200px 20px'></iframe><script>0</script>"),
+        <iframe src='FAR/yellow' width=300 height=100 style='margin:1800px 0 200px 20px'></iframe>
+        <canvas id=stamp width=20 height=20 style='position:absolute;top:450px;left:10px'></canvas>
+        <script>const ctx=document.querySelector('#stamp').getContext('2d');
+        ctx.fillStyle='#ff00ff';ctx.fillRect(0,0,20,20);
+        addEventListener('afterprint',()=>{ctx.clearRect(0,0,20,20);window.finished=true})</script>"),
     ("/red", "", "<body style='background:#f00'><iframe src='THIRD/green' width=100 height=100 style='margin:50px'></iframe>"),
     ("/green", "", "<body style='background:#0f0'>"),
     ("/yellow", "", "<body style='background:#ff0'>"),
@@ -1149,6 +1153,8 @@ fn far_frames_are_printed_with_the_page() {
         let is = count(color);
         assert!((is / area - 1.0f32).abs() < 0.05, "{color:?}: {is} instead of {area}");
     }
+    assert!(count([255, 0, 255]) > 300., "canvas before afterprint");
+    assert_eq!(t.eval("String(window.finished)"), "true");
     // The page goes on, and so do its frames.
     assert_eq!(t.eval("document.title"), "sheets");
     t.colored((30, 60), 0xff_0000);

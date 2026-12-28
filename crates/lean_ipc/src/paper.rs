@@ -20,6 +20,8 @@ pub const STRIP: u32 = 1024;
 /// What a page has laid out for paper.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Sheets {
+    /// Request number, zero for script printing.
+    pub job: u64,
     /// The name for the file.
     pub name: String,
     /// Pixels for a CSS pixel.
@@ -38,6 +40,7 @@ pub struct Sheets {
 
 impl Sheets {
     pub(crate) fn write(&self, to: &mut Writer) {
+        to.u64(self.job);
         to.text(&self.name[..self.name.floor_char_boundary(MAX_NAME)]);
         to.f32(self.scale);
         for value in self.geometry {
@@ -52,6 +55,7 @@ impl Sheets {
     }
 
     pub(crate) fn read(from: &mut Reader<'_>) -> Result<Sheets, Fault> {
+        let job = from.u64()?;
         let (name, scale) = (from.text(MAX_NAME, "name")?.to_owned(), from.f32()?);
         if !(0.01..=8.0).contains(&scale) {
             return Err(Fault::Value("scale of a sheet"));
@@ -75,6 +79,7 @@ impl Sheets {
             return Err(Fault::Value("size of a sheet"));
         }
         Ok(Sheets {
+            job,
             name,
             scale,
             geometry,

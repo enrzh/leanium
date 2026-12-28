@@ -12,6 +12,8 @@ struct Letter {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Sources {
     pending: Vec<Letter>,
+    owner: u32,
+    owners: HashMap<u32, u32>,
     runs: HashMap<u32, (Vec<Letter>, bool)>,
     rtl: bool,
     count: usize,
@@ -20,6 +22,9 @@ pub(crate) struct Sources {
 impl Sources {
     pub(crate) fn finish_run(&mut self, at: u32) {
         if !self.pending.is_empty() {
+            if self.owner != 0 {
+                self.owners.insert(at, self.owner);
+            }
             self.runs
                 .insert(at, (std::mem::take(&mut self.pending), self.rtl));
         }
@@ -27,6 +32,14 @@ impl Sources {
 }
 
 impl DisplayList {
+    /// DOM node of the foreground glyphs being recorded, zero for none.
+    #[inline]
+    pub fn print_owner(&mut self, node: u32) {
+        if let Some(p) = &mut self.print {
+            p.owner = node;
+        }
+    }
+
     /// Retain the source of shaped glyphs while recording a PDF sheet.
     pub fn keep_clusters(&mut self) {
         self.print = Some(Box::default());
@@ -197,6 +210,12 @@ impl Pdf {
         fonts: &FontContext,
     ) -> Option<bool> {
         let (r, glyphs) = list.text_at(at)?;
+        if list
+            .decoration(&r)
+            .is_some_and(|d| d.style != LineStyle::Solid)
+        {
+            return Some(false);
+        }
         if r.stroke > 0. || !(r.size > 0. && r.size.is_finite()) {
             return Some(false);
         }
@@ -225,7 +244,7 @@ impl Pdf {
             }
             s.push_str("BT\n");
             let mut font = None;
-            for (g, l) in glyphs.zip(letters) {
+            for (g, l) in glyphs.clone().zip(letters) {
                 let (n, k) = self.fonts.code(&mut self.file, &face, g.id, l, r.size)?;
                 if font != Some(n) {
                     writeln!(s, "/F{n} {} Tf", r.size).ok()?;
@@ -269,14 +288,163 @@ impl Pdf {
                         .offset
                         .filter(|_| line == DecorationLines::UNDERLINE)
                         .unwrap_or(y - t / 2.);
-                    self.fill(
-                        s,
-                        Rect::new(r.origin.x, r.origin.y + top, r.width, t),
-                        d.color,
-                    )?;
+                    let mut gaps = Vec::new();
+                    if d.skip_ink && line != DecorationLines::LINE_THROUGH {
+                        let face = fonts.share(r.font)?;
+                        let room = t.min(13.);
+                        for g in glyphs.clone() {
+                            if let Some((l, right)) =
+                                face.glyph_path(g.id, r.size).and_then(|path| {
+                                    crate::raster::lines::path_ink(&path, top - g.y, top + t - g.y)
+                                })
+                            {
+                                gaps.push((g.x + l - room, g.x + right + room));
+                            }
+                        }
+                        gaps.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                    }
+                    let mut from = 0f32;
+                    for (left, right) in gaps.into_iter().chain([(r.width, r.width)]) {
+                        let end = left.min(r.width);
+                        if end > from {
+                            self.fill(
+                                s,
+                                Rect::new(r.origin.x + from, r.origin.y + top, end - from, t),
+                                d.color,
+                            )?;
+                        }
+                        from = from.max(right);
+                    }
                 }
             }
         }
         Some(true)
+    }
+}
+
+fn intersection(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
+    Rect::new(
+        x,
+        y,
+        (a.right().min(b.right()) - x).max(0.),
+        (a.bottom().min(b.bottom()) - y).max(0.),
+    )
+}
+
+impl DisplayList {
+    /// Link targets from painted foreground runs. Omit uncertain hits (complex
+    /// clips, effects, later overlapping paint) and bound overlap checks.
+    pub fn print_links(
+        &self,
+        fonts: &FontContext,
+        page: Rect,
+        mut anchor: impl FnMut(u32) -> Option<u32>,
+    ) -> Vec<(Rect, u32)> {
+        use Command::*;
+        let Some(sources) = &self.print else {
+            return Vec::new();
+        };
+        let mut links: Vec<(Rect, u32)> = Vec::new();
+        let mut transform = Affine::IDENTITY;
+        let mut stack = Vec::new();
+        let mut clips = Vec::new();
+        let mut clip = page;
+        let mut layers = 0usize;
+        let mut work = 2_000_000usize;
+        for cmd in self.packed() {
+            match cmd {
+                PushTransform(_) | PopTransform => self.follow(&cmd, &mut transform, &mut stack),
+                PushClipRect(r) if transform.is_scale_translate() => {
+                    clips.push((clip, false));
+                    clip = intersection(clip, transform.map_rect(&r));
+                }
+                PushClipRect(_) | PushClipPath(_) | PushClipRoundedRect(_) => {
+                    clips.push((clip, true));
+                    layers += 1;
+                }
+                PopClip => {
+                    let (old, complex) = clips.pop().unwrap_or((page, false));
+                    clip = old;
+                    if complex {
+                        layers = layers.saturating_sub(1);
+                    }
+                }
+                PushOpacity(_) | PushBlend(_) | PushFilter(_) | PushMask(_) => layers += 1,
+                PopLayer => layers = layers.saturating_sub(1),
+                _ => {
+                    let mut owner = None;
+                    let r = if let TextRun(n) = cmd {
+                        let Some((run, glyphs)) = self.text_at(n) else {
+                            continue;
+                        };
+                        if run.color.a == 0 || glyphs.size_hint().0 == 0 {
+                            continue;
+                        }
+                        if layers == 0 && transform.is_scale_translate() {
+                            owner = sources.owners.get(&n).and_then(|&node| anchor(node));
+                        }
+                        // A clip may expose only the leading or spaces of a run.
+                        // Accumulate the surviving ink, never the entire advance.
+                        if let Some(face) = owner.and_then(|_| fonts.share(run.font)) {
+                            let mut ink: Option<Rect> = None;
+                            for g in glyphs {
+                                let Some(path) = face.glyph_path(g.id, run.size) else {
+                                    continue;
+                                };
+                                let b = path.bounds();
+                                let bounds = Rect::new(
+                                    run.origin.x + g.x + b.left(),
+                                    run.origin.y + g.y + b.top(),
+                                    b.width(),
+                                    b.height(),
+                                );
+                                let part = intersection(clip, transform.map_rect(&bounds));
+                                if !part.is_empty() {
+                                    ink = Some(ink.map_or(part, |old| {
+                                        Rect::from_edges(
+                                            old.x.min(part.x),
+                                            old.y.min(part.y),
+                                            old.right().max(part.right()),
+                                            old.bottom().max(part.bottom()),
+                                        )
+                                    }));
+                                }
+                            }
+                            let Some(ink) = ink else { continue };
+                            ink
+                        } else {
+                            owner = None;
+                            let m = fonts.metrics(run.font, run.size);
+                            intersection(
+                                clip,
+                                transform.map_rect(&Rect::new(
+                                    run.origin.x,
+                                    run.origin.y - m.ascent,
+                                    run.width,
+                                    m.ascent + m.descent,
+                                )),
+                            )
+                        }
+                    } else {
+                        let Some(r) = self.bounds(&cmd) else { continue };
+                        intersection(clip, transform.map_rect(&r))
+                    };
+                    if r.is_empty() {
+                        continue;
+                    }
+                    let Some(left) = work.checked_sub(links.len()) else {
+                        return Vec::new();
+                    };
+                    work = left;
+                    links
+                        .retain(|(old, id)| Some(*id) == owner || intersection(*old, r).is_empty());
+                    if let Some(id) = owner {
+                        links.push((r, id));
+                    }
+                }
+            }
+        }
+        links
     }
 }

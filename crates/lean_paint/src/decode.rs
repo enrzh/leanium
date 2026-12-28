@@ -238,26 +238,6 @@ fn buffer(len: usize) -> PageVec<u8> {
     v
 }
 
-/// Only ordinary, unoriented JPEGs need no conversion for a PDF image.
-pub(crate) fn pdf_jpeg(data: &[u8]) -> Option<&'static str> {
-    if !data.starts_with(&[255, 216, 255]) || !data.ends_with(&[255, 217]) {
-        return None;
-    }
-    let d = open_jpeg(data).ok()?;
-    if d.icc_profile().is_some()
-        || d.exif()
-            .and_then(|e| Orientation::from_exif_chunk(e))
-            .is_some_and(|o| o != Orientation::NoTransforms)
-    {
-        return None;
-    }
-    match d.input_colorspace()? {
-        ColorSpace::Luma => Some("DeviceGray"),
-        ColorSpace::YCbCr | ColorSpace::RGB => Some("DeviceRGB"),
-        _ => None,
-    }
-}
-
 fn read_jpeg(data: &[u8], scale: Scale) -> Option<Picture> {
     let mut d = open_jpeg(data).ok()?;
     let size = d.dimensions()?;

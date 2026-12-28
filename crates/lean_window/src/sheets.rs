@@ -11,11 +11,10 @@ use crate::far_page::cover;
 /// Paints a strip, and says all of it. `None` if there is no such strip, or no room for it.
 pub fn strip(
     rasterizer: &Rasterizer,
-    session: &lean_shell::session::PageSession<'_>,
     sheets: &mut Sheets,
     (sheet, strip): (u32, u32),
 ) -> Option<Vec<Word>> {
-    let (current, of) = sheets.prepare(session, sheet)?;
+    let (current, of) = sheets.prepare(sheet)?;
     let (width, height) = current.strip(sheet, strip)?;
     let scale = current.scale;
     let more = (sheet > 0 && strip == 0).then(|| {

@@ -121,7 +121,7 @@ impl Far {
     pub(in crate::page::remote) fn print(&mut self, paper: Sheets, may: bool) {
         if let Some(job) = &mut self.job {
             // The first strip of each subsequent sheet begins with its dimensions.
-            if job.asked && job.at == (paper.number, 0) && job.paper.number.checked_add(1) == Some(paper.number)
+            if job.paper.job == paper.job && job.asked && job.at == (paper.number, 0) && job.paper.number.checked_add(1) == Some(paper.number)
                 && paper.geometry == job.paper.geometry && paper.scale == job.paper.scale {
                 job.paper.number = paper.number;
                 job.paper.slice = paper.slice;
@@ -192,7 +192,7 @@ impl Far {
     /// The page begins a strip, or has more of it. What was not asked for is dropped.
     pub(super) fn sheet(&mut self, word: Word) {
         let Some(job) = self.job.as_mut().filter(|j| j.asked) else { return };
-        let Some((width, height)) = job.paper.strip(job.at.0, job.at.1) else { return };
+        let Some((width, height)) = job.paper.strip(job.at.0, job.at.1) else { return self.end_print(None) };
         let length = width as usize * height as usize * 4;
         match (word, job.coming.take()) {
             (Word::Picture(w, h), None) if (w, h) == (width, height) => job.coming = Some(Vec::new()),
@@ -278,7 +278,7 @@ impl Far {
     fn end_print(&mut self, file: Option<Vec<u8>>) {
         self.rest_again();
         if let Some(job) = self.job.take() {
-            self.file = Some((job.paper.name, file));
+            self.file = Some((job.paper.job, job.paper.name, file));
         }
         // It holds what is on them.
         self.say_page(Word::Sheet(None));

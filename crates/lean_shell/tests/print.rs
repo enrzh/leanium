@@ -139,3 +139,17 @@ fn print_reader_finds_text_and_link() {
     assert!(words.text.contains("Leanium"), "{:?}", words.text);
     assert_eq!(words.links.len(), 1);
 }
+
+#[test]
+fn print_links_require_visible_uncovered_text() {
+    let bytes = print_html("<!doctype html><style>body{margin:0}a{display:block}</style>
+        <a href='https://example.org/a'>visible</a>
+        <a href='https://example.org/b' style='opacity:0'>transparent</a>
+        <a href='https://example.org/c' style='visibility:hidden'>hidden</a>
+        <div style='overflow:hidden;height:1px'><div style='padding-top:20px'><a href='https://example.org/d'>clipped</a></div></div>
+        <div style='position:relative'><a href='https://example.org/e'>covered</a>
+        <span style='position:absolute;top:0;left:0'>overlapping text</span></div>",600.);
+    let doc = String::from_utf8_lossy(&bytes);
+    assert_eq!(doc.matches("/Subtype /Link").count(), 1);
+    assert!(doc.contains("/URI <68747470733A2F2F6578616D706C652E6F72672F61>"));
+}

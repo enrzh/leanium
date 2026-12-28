@@ -179,6 +179,16 @@ pub fn painter<'a>(
     view: &View,
     point: Option<Point>,
 ) -> Painter<'a> {
+    painter_with_cache(r, fonts, view, point, vec![None; r.styles.len()])
+}
+
+pub(crate) fn painter_with_cache<'a>(
+    r: &'a LayoutResult,
+    fonts: &'a FontContext,
+    view: &View,
+    point: Option<Point>,
+    blank: Vec<Option<bool>>,
+) -> Painter<'a> {
     let clean = |r: Rect| {
         Rect::new(
             finite(r.x),
@@ -218,7 +228,7 @@ pub fn painter<'a>(
         texts: r.texts.borrow_mut(),
         glyphs: Vec::new(),
         last_border: None,
-        blank: vec![None; r.styles.len()],
+        blank,
         square: NONE,
         backgrounds: true,
     }
@@ -1391,7 +1401,7 @@ impl<'a> Painter<'a> {
     // ----- passes -----
 
     /// Paints a box and everything in it as a unit.
-    fn atomic(&mut self, id: u32, x: f32, y: f32) {
+    pub(crate) fn atomic(&mut self, id: u32, x: f32, y: f32) {
         deep(|| {
             let b = *self.t.b(id);
             let r = self.rect(id, x, y);
@@ -1881,7 +1891,9 @@ impl<'a> Painter<'a> {
             self.list
                 .text_run(run.font_id, run.size_px, ink, at, f.w, none, Some(*d));
         }
+        self.list.print_owner(b.node);
         let end = self.inked(info, text, f, (x, y), ink, stroke, first);
+        self.list.print_owner(0);
         self.after(info, f, (x, end), y, ink);
         if flips {
             self.list.pop_transform();

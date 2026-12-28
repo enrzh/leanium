@@ -251,6 +251,22 @@ pub enum Favor {
 /// says. One file comes after the other.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Saved {
+    /// A requested PDF, followed by its pieces.
+    Printed {
+        /// Request number from the browser.
+        job: u64,
+        /// Suggested file name.
+        name: String,
+        /// Number of bytes in the following pieces.
+        length: u64,
+    },
+    /// A terminal failure of a print request.
+    PrintFailed {
+        /// Request number, zero for script printing.
+        job: u64,
+        /// Explanation for the user.
+        why: String,
+    },
     /// What it is.
     Head {
         /// What the page would call it; may be empty.
@@ -305,6 +321,17 @@ impl Saved {
 
     pub(crate) fn write(&self, to: &mut Writer) {
         match self {
+            Saved::Printed { job, name, length } => {
+                to.u8(5);
+                to.u64(*job);
+                to.text(cut(name, MAX_NAME));
+                to.u64(*length);
+            }
+            Saved::PrintFailed { job, why } => {
+                to.u8(6);
+                to.u64(*job);
+                to.text(cut(why, MAX_NAME));
+            }
             Saved::Head { name, mime, length, by } => {
                 to.u8(0);
                 to.text(cut(name, MAX_NAME));
@@ -363,6 +390,8 @@ impl Saved {
                 }
                 Saved::Form { post, length }
             }
+            5 => Saved::Printed { job: from.u64()?, name: text(from, MAX_NAME)?, length: from.u64()? },
+            6 => Saved::PrintFailed { job: from.u64()?, why: text(from, MAX_NAME)? },
             _ => return Err(Fault::Value("saved")),
         })
     }
@@ -390,6 +419,8 @@ pub enum Deed {
     },
     /// Make a PDF of the page and send it as [`Saved`].
     Print {
+        /// Browser request number.
+        job: u64,
         /// The user saves it, and does not only print it.
         keep: bool,
         /// Paint CSS backgrounds.
@@ -749,8 +780,9 @@ impl Deed {
                 to.u8(3);
                 to.bool(*back);
             }
-            Deed::Print { keep, backgrounds, percent } => {
+            Deed::Print { job, keep, backgrounds, percent } => {
                 to.u8(4);
+                to.u64(*job);
                 to.bool(*keep);
                 to.bool(*backgrounds);
                 to.u16(*percent);
@@ -770,7 +802,7 @@ impl Deed {
             },
             2 => Deed::Find(text(from, MAX_WORDS)?),
             3 => Deed::FindNext { back: from.bool()? },
-            4 => Deed::Print { keep: from.bool()?, backgrounds: from.bool()?, percent: from.u16()? },
+            4 => Deed::Print { job: from.u64()?, keep: from.bool()?, backgrounds: from.bool()?, percent: from.u16()? },
             _ => return Err(Fault::Value("deed")),
         })
     }
