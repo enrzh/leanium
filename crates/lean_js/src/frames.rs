@@ -1320,7 +1320,11 @@ fn post(scope: Scope, args: Args, _rv: Ret) {
     let Some(wanted) = to_text(scope, args.get(4)) else {
         return;
     };
-    let Some(packet) = messages::pack(scope, args.get(1), args.get(2), args.get(3)) else {
+    // Reserve room before pack takes ownership of transferred endpoints.
+    if target.as_ref().is_some_and(|t| t.queues.borrow().tasks.len() >= t.limits.timers) {
+        return throw_dom(scope, "QuotaExceededError", "too many tasks are waiting");
+    }
+    let Some(packet) = messages::pack(scope, args.get(1), args.get(2), args.get(3), args.get(5).is_true()) else {
         return;
     };
     let Some(target) = target else {
@@ -1382,6 +1386,8 @@ fn posted(scope: Scope, _args: Args, mut rv: Ret) {
             },
         ];
         rv.set(v8::Array::new_with_elements(scope, &list).into());
+    } else {
+        rv.set_bool(false);
     }
 }
 

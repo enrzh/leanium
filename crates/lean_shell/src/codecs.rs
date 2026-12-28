@@ -18,16 +18,88 @@ pub(crate) fn kind_of(codec: &str, webm: bool) -> Option<usize> {
     if codec == "opus" || webm && codec == "vorbis" && decodes_vorbis() {
         return Some(AUDIO);
     }
+    if !webm && avc(codec) {
+        return Some(VIDEO);
+    }
     // By our own decoder, so everywhere.
     if webm && matches!(codec, "vp8" | "vp8.0") {
         return Some(VIDEO);
     }
     let known = match codec.split_once('.') {
+        Some(("hvc1" | "hev1", rest)) if !webm => hevc(rest).then_some(Codec::Hevc),
         Some(("vp09", rest)) => vp9(rest).then_some(Codec::Vp9),
         Some(("av01", rest)) => av1(rest).then_some(Codec::Av1),
         _ => (webm && matches!(codec, "vp9" | "vp9.0")).then_some(Codec::Vp9),
     };
     known.filter(|&codec| decodes(codec)).map(|_| VIDEO)
+}
+
+// RFC 6381 profile_idc, constraint flags and level_idc. Extended with
+// constraint_set1 also conforms to Main. Level 1b has two representations.
+fn avc(codec: &str) -> bool {
+    let Some(("avc1" | "avc3", digits)) = codec.split_once('.') else {
+        return false;
+    };
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Ok(value) = u32::from_str_radix(digits, 16) else {
+        return false;
+    };
+    let (profile, flags, level) = (value >> 16, (value >> 8) & 255, value & 255);
+    let known = matches!(profile, 66 | 77 | 100) || profile == 88 && flags & 64 != 0;
+    known
+        && flags & 3 == 0
+        && (matches!(level, 10..=13 | 20..=22 | 30..=32 | 40..=42 | 50..=52)
+            || level == 9 && profile == 100)
+}
+
+// HEVC Main and Main 10, general profile space. Only claim 10-bit on
+// Apple silicon. The output path is SDR.
+fn hevc(rest: &str) -> bool {
+    let mut fields = rest.split('.');
+    let (Some(profile), Some(compat), Some(tier)) = (fields.next(), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if !matches!(profile, "1" | "2") || compat.len() > 8 || !hex(compat) {
+        return false;
+    }
+    let Some(level) = tier.strip_prefix(['l', 'h']) else {
+        return false;
+    };
+    if !is_number(level) || level.starts_with('0') {
+        return false;
+    }
+    let Ok(level) = level.parse::<u8>() else {
+        return false;
+    };
+    let profile = if profile == "1" { 1 } else { 2 };
+    lean_sys::video::hevc_profile(profile, tier.starts_with('h'), level)
+        && fields
+            .enumerate()
+            .all(|(i, f)| i < 6 && f.len() == 2 && hex(f))
+}
+
+#[test]
+fn mp4_profiles() {
+    for name in ["avc1.42e01e", "avc3.640034", "avc3.58401f"] {
+        assert!(avc(name));
+    }
+    for name in [
+        "avc1.640019",
+        "avc3.6400ff",
+        "avc3.6e0028",
+        "avc3.640328",
+        "avc3.+20011",
+    ] {
+        assert!(!avc(name));
+    }
+    assert!(hevc("1.6.l93.b0"));
+    for name in ["1.6.h93", "4.1.l93", "1.6.l255", "1.6.l93.zz"] {
+        assert!(!hevc(name));
+    }
 }
 
 /// Whether the numbers of colours are not of a film that needs a screen of more

@@ -225,6 +225,8 @@ pub enum FilmCodec {
     Av1 = 1,
     /// By the decoder of `lean_decode`.
     Vp8 = 2,
+    /// HEVC with hvcC.
+    Hevc = 3,
 }
 
 /// From the browser. All go the same lane, so that they stay in order.
@@ -411,6 +413,7 @@ impl Message for Order {
                     0 => FilmCodec::Vp9,
                     1 => FilmCodec::Av1,
                     2 => FilmCodec::Vp8,
+                    3 => FilmCodec::Hevc,
                     _ => return Err(Fault::Value("codec")),
                 },
                 config: from.bytes(MAX_CONFIG, "description")?.to_vec(),

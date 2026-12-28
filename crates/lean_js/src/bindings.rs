@@ -894,7 +894,7 @@ const RARE: &[(u32, &str)] = &[
     (
         6,
         "closePort startPort ports posted post broadcast join leave lockOrder worker terminate import \
-         isModule send close shareBlob chosenFiles filesSet readFile service",
+         isModule workletMode send close shareBlob chosenFiles filesSet readFile service",
     ),
     (
         7,
@@ -1076,6 +1076,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "sheetText", set_sheet_text);
     add(s, natives, "cookie", cookie);
     add(s, natives, "kind", kind_of);
+    add(s, natives, "workletMode", worklet_mode);
     add(s, natives, "isModule", is_module_worker);
     add(s, natives, "task", queue_task);
     add(s, natives, "clone", clone_value);
@@ -3870,7 +3871,10 @@ fn environment(scope: Scope, _args: Args, mut rv: Ret) {
         inside.map_or(undefined, |i| {
             v8::Integer::new_from_unsigned(scope, i.port_id.get()).into()
         }),
-        inside.map_or(undefined, |i| js_str(scope, &i.name).into()),
+        inside.map_or(undefined, |i| match i.worklet_rate() {
+            Some(rate) => v8::Number::new(scope, rate).into(),
+            None => js_str(scope, &i.name).into(),
+        }),
         js_str(scope, origin.text()).into(),
         // Whether there is a `MediaSource`.
         v8::Boolean::new(scope, feeds).into(),
@@ -3986,6 +3990,18 @@ fn kind_of(_scope: Scope, args: Args, mut rv: Ret) {
     rv.set_int32(kind);
 }
 
+// addModule serializes graph loads in this scope.
+fn worklet_mode(scope: Scope, args: Args, _rv: Ret) {
+    let mode = match number_arg(scope, &args, 0) {
+        1 => FetchCredentials::Omit,
+        2 => FetchCredentials::Include,
+        _ => FetchCredentials::SameOrigin,
+    };
+    if let Some(i) = ffi::shared(scope).inside.as_ref().filter(|i| i.worklet_rate().is_some()) {
+        i.worklet_mode.set(Some(mode));
+    }
+}
+
 /// Whether this is a worker made with a module.
 fn is_module_worker(scope: Scope, _args: Args, mut rv: Ret) {
     let inside = ffi::shared(scope).inside.as_ref();
@@ -4023,7 +4039,7 @@ fn close_port(scope: Scope, args: Args, _rv: Ret) {
 /// `send(port, value, buffers, ports)`
 fn send_message(scope: Scope, args: Args, _rv: Ret) {
     let port = number_arg(scope, &args, 0);
-    messages::send(scope, port, args.get(1), args.get(2), args.get(3));
+    messages::send(scope, port, args.get(1), args.get(2), args.get(3), args.get(4).is_true());
 }
 
 /// `join(name)`: the number of a new broadcast channel.
@@ -4064,7 +4080,8 @@ fn create_worker(scope: Scope, args: Args, mut rv: Ret) {
         _ => None,
     };
     let module = args.get(1).is_true();
-    match workers::create(ffi::shared(scope), &url, module, name, credentials, source) {
+    let rate = args.get(5).number_value(scope).filter(|r| (3000.0..=384_000.0).contains(r));
+    match workers::create(ffi::shared(scope), &url, module, name, credentials, source, rate) {
         Ok((worker, port)) => {
             let ids = [worker, port].map(|id| v8::Integer::new_from_unsigned(scope, id).into());
             rv.set(v8::Array::new_with_elements(scope, &ids).into());

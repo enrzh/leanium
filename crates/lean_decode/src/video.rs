@@ -42,7 +42,9 @@ impl Decoder {
         if !fits(width, height) {
             return None;
         }
-        let sets = |sets: &[Vec<u8>]| (1..=MAX_SETS).contains(&sets.len()) && sets.iter().all(|s| s.len() <= MAX_SET);
+        let sets = |sets: &[Vec<u8>]| {
+            sets.len() <= MAX_SETS && sets.iter().all(|s| s.len() <= MAX_SET)
+        };
         let order = match coding {
             Coding::Avc { length, sps, pps } if matches!(length, 1 | 2 | 4) && sets(sps) && sets(pps) => {
                 Order::Film { sps: sps.clone(), pps: pps.clone(), prefix: *length, width, height }
@@ -50,6 +52,8 @@ impl Decoder {
             Coding::Avc { .. } => return None,
             Coding::Vp8 => Order::Coded { codec: FilmCodec::Vp8, config: Vec::new(), width, height },
             Coding::Vp9 => Order::Coded { codec: FilmCodec::Vp9, config: Vec::new(), width, height },
+            Coding::Hevc(config) if config.len() <= MAX_CONFIG => Order::Coded { codec: FilmCodec::Hevc, config: config.clone(), width, height },
+            Coding::Hevc(_) => return None,
             Coding::Av1(config) if config.len() <= MAX_CONFIG => Order::Coded { codec: FilmCodec::Av1, config: config.clone(), width, height },
             Coding::Av1(_) => return None,
         };

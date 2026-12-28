@@ -18,7 +18,7 @@ const PATIENCE: Duration = Duration::from_secs(1);
 /// What is done once the page is left.
 pub(super) enum After {
     Close,
-    Load(Box<Navigation>, Kind),
+    Load(Box<Navigation>, Kind, super::services::Reply),
     /// The window is closed.
     Quit,
 }
@@ -182,7 +182,7 @@ impl Browser {
                     self.ask_the_next(now);
                 }
             }
-            After::Load(to, kind) => self.load(index, *to, kind, now),
+            After::Load(to, kind, reply) => self.load_for_service(index, *to, kind, now, reply),
         }
     }
 }

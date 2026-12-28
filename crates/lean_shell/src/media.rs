@@ -115,14 +115,13 @@ pub(crate) fn can_play_type(mime: &str) -> MediaSupport {
         _ => return MediaSupport::No,
     };
     match codecs {
-        None if essence == "audio/mpeg" => MediaSupport::Probably,
+        None if matches!(essence.as_str(), "audio/mpeg" | "audio/aac") => MediaSupport::Probably,
         None => MediaSupport::Maybe,
         Some(list)
             if list.split(',').all(|c| {
                 let c = c.trim();
-                let h264 = c.starts_with("avc1.") || c.starts_with("avc3.");
                 let other = codecs::kind_of(c, false).filter(|_| mp4);
-                allowed.contains(&c) || h264 && film || other.is_some_and(|kind| film || kind == AUDIO)
+                allowed.contains(&c) || other.is_some_and(|kind| film || kind == AUDIO)
             }) =>
         {
             MediaSupport::Probably

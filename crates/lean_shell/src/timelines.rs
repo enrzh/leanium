@@ -70,6 +70,9 @@ impl Places<'_> {
     /// it, 1 at its end. `None` if there is no such timeline, or nothing to
     /// scroll there.
     pub fn along(&self, node: NodeId, line: &Line, scopes: &mut Scopes) -> Option<f64> {
+        if !self.doc.is_alive(node) || !self.doc.is_connected(node) {
+            return None;
+        }
         let source = match &line.timeline {
             Timeline::Auto | Timeline::None => return None,
             Timeline::Named(name) => self.named(node, name, scopes)?,
@@ -120,7 +123,7 @@ impl Places<'_> {
     }
 
     /// What scrolls an element: `None` for the page.
-    fn nearest(&self, node: NodeId) -> Option<NodeId> {
+    pub(crate) fn nearest(&self, node: NodeId) -> Option<NodeId> {
         let mut found = None;
         carriers(self.doc, self.styles, node, |n, _| {
             found = self.own_port(n);

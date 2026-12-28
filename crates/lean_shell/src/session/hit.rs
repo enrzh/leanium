@@ -48,6 +48,9 @@ impl PageSession<'_> {
     /// What is at a point of the viewport.
     pub(super) fn hit(&self, point: (f32, f32)) -> Option<HitResult> {
         let v = &mut *self.view.borrow_mut();
+        if v.transition.as_ref().is_some_and(|t| t.suppressed) {
+            return None;
+        }
         let size = v.viewport();
         let fonts = v.fonts.get_or_insert_with(FontContext::new);
         let layout = v.layout.as_ref()?;

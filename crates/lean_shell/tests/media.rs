@@ -351,3 +351,51 @@ fn web_audio_decodes_and_computes() {
     }
     assert!(asked >= 1);
 }
+
+#[test]
+fn worker_media_source_plays_on_the_page() {
+    let (log, _) = run(
+        r#"<!doctype html><p id=log></p><video id=v muted></video><script>
+      const note = t => document.getElementById('log').textContent += t + ';';
+      const v = document.getElementById('v');
+      const w = new Worker(URL.createObjectURL(new Blob([`
+        const ms = new MediaSource();
+        ms.onsourceopen = async () => {
+          const b = ms.addSourceBuffer('video/mp4; codecs="avc3.4d400a,mp4a.40.2"');
+          const bytes = new Uint8Array(await (await fetch('${location.origin}/both-frag.mp4')).arrayBuffer());
+          for (let i = 0; i < 3; ++i) {
+            b.appendBuffer(bytes.subarray(i * bytes.length / 3, (i + 1) * bytes.length / 3));
+            await new Promise(resolve => b.onupdateend = resolve);
+          }
+          ms.endOfStream();
+          postMessage(ms.duration.toFixed(2));
+        };
+        postMessage(ms.handle, [ms.handle]);
+      `], {type:'text/javascript'})));
+      w.onmessage = ({data}) => {
+        if (typeof data === 'string') return note(data);
+        v.srcObject = data;
+        v.muted = true;
+        v.play().catch(e => note(e.name));
+      };
+      v.onended = () => note(v.videoWidth + 'x' + v.videoHeight);
+      for (const codec of ['avc3.4d400a', 'avc1.6400ff', 'hvc1.1.6.L93.B0']) {
+        const contentType = 'video/mp4; codecs=' + codec;
+        const video = {contentType, width:1280, height:720, bitrate:1e6, framerate:30};
+        const can = MediaSource.isTypeSupported(contentType);
+        navigator.mediaCapabilities.decodingInfo({type:'media-source', video}).then(i => {
+          if (can === i.supported && can === (v.canPlayType(contentType) === 'probably')) note(codec);
+        });
+      }
+    </script>"#,
+    );
+    for part in [
+        "0.88;",
+        "64x32;",
+        "avc3.4d400a;",
+        "avc1.6400ff;",
+        "hvc1.1.6.L93.B0;",
+    ] {
+        assert!(log.contains(part), "{log}");
+    }
+}

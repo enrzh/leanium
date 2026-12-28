@@ -1040,6 +1040,13 @@ pub trait JsHost {
         Some(Vec::new())
     }
 
+    /// Capture the old or new view, sample a frame (milliseconds), or end.
+    /// Old returns capture success. New and frame return whether more frames
+    /// are needed, or None if capture failed.
+    fn view_transition(&mut self, _view: &DomView, phase: &str, _elapsed: f64) -> Option<bool> {
+        Some(phase == "old")
+    }
+
     /// The value of a CSS property for `getComputedStyle`. `None` reads as
     /// the empty string.
     ///
@@ -1113,6 +1120,25 @@ pub trait JsHost {
     /// page first uses animations.
     fn animates(&mut self) -> bool {
         false
+    }
+
+    /// Sample an anonymous timeline, or attach it to the given animation.
+    fn scroll_timeline(
+        &mut self,
+        view: &DomView,
+        node: NodeId,
+        text: &str,
+        id: AnimationNumber,
+        start: f64,
+    ) -> Option<f64> {
+        let _ = (view, node, text, id, start);
+        None
+    }
+
+    /// Nearest scrolling ancestor of a view timeline subject.
+    fn view_source(&mut self, view: &DomView, node: NodeId) -> Option<NodeId> {
+        let _ = (view, node);
+        None
     }
 
     /// Script starts an animation. It comes above all others of the element and

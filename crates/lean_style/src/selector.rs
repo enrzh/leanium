@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::Arc;
 
 use cssparser::{Parser, ToCss};
 use lean_dom::{atoms, Atom, AttrRef, Document, FlatChildren, Namespace, NodeId, QuirksMode};
@@ -216,7 +216,7 @@ impl selectors::parser::NonTSPseudoClass for PseudoClass {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PseudoElement {
     Before,
     After,
@@ -236,7 +236,9 @@ pub(crate) enum PseudoElement {
     /// One of [`APART`], whose styles only scripts ask for.
     Apart(u8),
     /// `::highlight(name)`, see [`highlight_named`].
-    Highlight(u32),
+    Highlight(Arc<str>),
+    /// Kind and selector name (None for the universal selector).
+    View(u8, Option<Arc<str>>),
     /// Parsed, not computed.
     Other,
 }
@@ -249,22 +251,21 @@ const APART: [&str; 4] = [
     "spelling-error",
 ];
 
-/// Names of highlights that all sheets of the process may have together. Others match nothing.
-const MAX_HIGHLIGHTS: usize = 20_000;
-
-/// The pseudo-element `::highlight(name)`. The same name has the same number in all sheets.
+/// Keep names only as long as their selectors or cached answers live.
 pub(crate) fn highlight_named(name: &str) -> PseudoElement {
-    static NAMES: LazyLock<Mutex<HashMap<Box<str>, u32>>> = LazyLock::new(Mutex::default);
-    let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(known) = names.get(name) {
-        return PseudoElement::Highlight(*known);
-    }
-    if names.len() >= MAX_HIGHLIGHTS || name.len() > 1000 {
+    if name.len() > 1000 {
         return PseudoElement::Other;
     }
-    let number = names.len() as u32;
-    names.insert(name.into(), number);
-    PseudoElement::Highlight(number)
+    PseudoElement::Highlight(name.into())
+}
+
+#[test]
+fn pseudo_names_do_not_exhaust_a_process_pool() {
+    for n in 0..20_001 {
+        let name = format!("item{n}");
+        assert!(PseudoElement::view("view-transition-new", &name).is_some());
+    }
+    assert!(matches!(highlight_named("later"), PseudoElement::Highlight(_)));
 }
 
 /// Whether `::placeholder` applies to an element. These never show a marker, so
@@ -275,7 +276,7 @@ pub(crate) fn is_text_control(doc: &Document, id: NodeId) -> bool {
 
 impl PseudoElement {
     /// Only one kind of control can own the two slots on a given element.
-    pub fn control_slot(self, doc: &Document, id: NodeId) -> Option<usize> {
+    pub fn control_slot(&self, doc: &Document, id: NodeId) -> Option<usize> {
         let input = |kind: &str| {
             doc.tag(id) == Some(atoms::INPUT)
                 && doc
@@ -292,10 +293,37 @@ impl PseudoElement {
         }
     }
 
+    fn view(kind: &str, name: &str) -> Option<Self> {
+        let kinds = [
+            "view-transition-group",
+            "view-transition-image-pair",
+            "view-transition-old",
+            "view-transition-new",
+        ];
+        let i = kinds.iter().position(|k| kind.eq_ignore_ascii_case(k))?;
+        let number = match name {
+            "*" => None,
+            _ => match highlight_named(name) {
+                Self::Highlight(n) => Some(n),
+                _ => return None,
+            },
+        };
+        Some(Self::View(i as u8, number))
+    }
+
+    pub fn applies(&self, target: &Self) -> bool {
+        self == target
+            || matches!((self, target), (Self::View(a, None), Self::View(b, _)) if a == b)
+    }
+
     /// By its name without colons.
     pub fn by_name(name: &str) -> Option<Self> {
+        if let Some((kind, arg)) = name.split_once('(') {
+            return Self::view(kind, arg.strip_suffix(')')?.trim());
+        }
         let is = |s: &str| name.eq_ignore_ascii_case(s);
         Some(match () {
+            _ if is("view-transition") => Self::View(4, None),
             _ if is("before") => PseudoElement::Before,
             _ if is("after") => PseudoElement::After,
             _ if is("marker") => PseudoElement::Marker,
@@ -315,8 +343,14 @@ impl PseudoElement {
     }
 
     /// Whether a [`StyleMap`](crate::StyleMap) has the styles for it.
-    pub fn is_kept(self) -> bool {
-        !matches!(self, PseudoElement::Apart(_) | PseudoElement::Highlight(_) | PseudoElement::Other)
+    pub fn is_kept(&self) -> bool {
+        !matches!(
+            self,
+            Self::View(..)
+                | PseudoElement::Apart(_)
+                | PseudoElement::Highlight(_)
+                | PseudoElement::Other
+        )
     }
 
     /// Whether it inherits from that of the element around.
@@ -571,7 +605,6 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             "-webkit-calendar-picker-indicator",
             "details-content",
             "cue",
-            "view-transition",
             "checkmark",
             "picker-icon",
             "column",
@@ -608,15 +641,27 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             let name = input.expect_ident_cloned()?;
             return Ok(highlight_named(&name));
         }
+        if let Some(any) = PseudoElement::view(name, "*") {
+            let target = if input.try_parse(|p| p.expect_delim('*')).is_ok() {
+                any
+            } else if let Ok(arg) = input.try_parse(|p| p.expect_ident_cloned()) {
+                PseudoElement::view(name, &arg).unwrap_or(PseudoElement::Other)
+            } else {
+                input.next()?;
+                PseudoElement::Other
+            };
+            // Class filters are parsed but do not match yet.
+            if input.is_exhausted() {
+                return Ok(target);
+            }
+            while input.next().is_ok() {}
+            return Ok(PseudoElement::Other);
+        }
         const KNOWN: &[&str] = &[
             "cue",
             "cue-region",
             "picker",
             "scroll-button",
-            "view-transition-group",
-            "view-transition-image-pair",
-            "view-transition-old",
-            "view-transition-new",
             "view-transition-group-children",
         ];
         if !KNOWN.iter().any(|s| name.eq_ignore_ascii_case(s)) {

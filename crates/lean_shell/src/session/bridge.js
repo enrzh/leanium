@@ -129,6 +129,7 @@
 
   // A tab may be opened in the back.
   let visible = seenAtFirst !== 'hidden';
+  internals.viewHidden = !visible;
   const D = window.Document.prototype;
   // Documents that scripts have made are never seen.
   getters(D, {
@@ -197,7 +198,11 @@
         apply(send, list, [new MediaQueryListEvent('change', { media: list.media, matches: l.matches })]);
       });
     },
-    seen(on) { visible = on; },
+    seen(on) {
+      visible = on;
+      internals.viewHidden = !on;
+      if (!on) internals.stopView?.();
+    },
     // `beforeprint` and `afterprint`.
     printing(type) { apply(send, window, [new Event(type)]); },
     // Asks whether the page wants to hold the user back.

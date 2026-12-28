@@ -286,3 +286,44 @@ fn a_crash_while_opening_is_told() {
     assert_eq!(Decoder::open(Arc::new(Deadly(wav(1000), Default::default()))).err(), Some(Denied::Lost));
     assert_eq!(Decoder::open(Arc::new(b"OggS and so on".to_vec())).err(), Some(Denied::Unfit));
 }
+
+#[test]
+fn avc3_follows_in_band_parameter_sets() {
+    let _alone = alone();
+    let coding = Coding::Avc {
+        length: 4,
+        sps: vec![],
+        pps: vec![],
+    };
+    let mut film = lean_decode::video::Decoder::open(&coding, 64, 32).unwrap();
+    // Move the SPS and PPS from each avcC ahead of its first IDR. Main to High.
+    let main = include_bytes!("../../lean_shell/tests/data/red-frag.mp4");
+    let high = include_bytes!("../../lean_shell/tests/data/red.mp4");
+    for (sps, pps, idr) in [
+        (&main[519..542], &main[545..550], &main[1638..1669]),
+        (&high[559..583], &high[586..592], &high[2216..2248]),
+    ] {
+        let mut frame = Vec::new();
+        for nal in [sps, pps, idr] {
+            frame.extend((nal.len() as u32).to_be_bytes());
+            frame.extend_from_slice(nal);
+        }
+        let picture = film.decode(&frame).expect("key picture");
+        let (w, h, _) = picture.rgba().unwrap();
+        assert_eq!((w, h), (64, 32));
+    }
+}
+
+#[test]
+fn packets_of_mp3() {
+    let _alone = alone();
+    let mut packet = vec![255, 251, 144, 0];
+    let (config, size) = lean_sys::aac::Config::mp3(&packet).unwrap();
+    packet.resize(size, 0);
+    let mut decoder = aac::Decoder::open(&config).unwrap();
+    let mut out = Vec::new();
+    for _ in 0..4 {
+        assert!(decoder.decode(&packet, &mut out));
+    }
+    assert_eq!(out.len(), 4 * 1152 * 2);
+}

@@ -49,6 +49,7 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
         "rect": layout_rect,
         "skipped": skipped,
         "computed": computed_style,
+        "viewTransition": view_transition,
         "media": match_media,
         "imageSize": image_size,
         "imageSource": image_source,
@@ -1035,6 +1036,22 @@ fn skipped(scope: Scope, args: Args, mut rv: Ret) {
     if state.is_connected(node) {
         let view = state.view();
         rv.set_bool(shared.host.borrow_mut().is_skipped(&view, node));
+    }
+}
+
+fn view_transition(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(phase) = to_text(scope, args.get(0)) else {
+        return;
+    };
+    let elapsed = args.get(1).number_value(scope).unwrap_or_default();
+    let shared = ffi::shared(scope);
+    let state = &mut *shared.state.borrow_mut();
+    let result = shared
+        .host
+        .borrow_mut()
+        .view_transition(&state.view(), &phase, elapsed);
+    if let Some(running) = result {
+        rv.set_bool(running);
     }
 }
 

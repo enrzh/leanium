@@ -115,6 +115,7 @@ pub fn serve(what: Option<&str>) -> Result<(), String> {
                 None => finish(&link),
             },
             FilmCodec::Vp9 => film(link, &Coding::Vp9, width, height),
+            FilmCodec::Hevc => film(link, &Coding::Hevc(config), width, height),
             FilmCodec::Av1 => film(link, &Coding::Av1(config), width, height),
         },
         (Decodes::Sound, Order::Sound(length)) => sound(link, length),

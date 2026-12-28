@@ -160,6 +160,7 @@ pub(crate) fn ask(page: &PageSecurity, asked: &Asked) -> Result<Option<Reply>, S
         Destination::Media => "video",
         Destination::Object => "object",
         Destination::Connect => "",
+        Destination::AudioWorklet => "audioworklet",
         Destination::Worker => "worker",
     };
     let referrer = asked.referrer.map(|r| {

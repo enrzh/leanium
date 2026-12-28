@@ -168,6 +168,8 @@ impl ServiceWorker {
         family.databases(&origin.map_err(|e| e.to_string())?, || Some(databases));
         let (outer, inner) = Endpoint::pair(&family);
         let handle = WorkerHandle(Arc::new(Common {
+            cluster: None,
+            worklet_rate: None,
             id: 1,
             url: source.url.clone(),
             mail: Arc::default(),
@@ -196,6 +198,7 @@ impl ServiceWorker {
             service: true,
             shared,
             canvases: None,
+            feeds: false,
         };
         let stack = crate::platform::stack_size() + (3 << 20);
         let thread = std::thread::Builder::new().name("service worker".to_owned()).stack_size(stack);
@@ -217,7 +220,7 @@ impl ServiceWorker {
             Report::Error(error) => ServiceReport::Error(error),
             Report::Fetch(what) => ServiceReport::Fetch(what),
             Report::Abort(id) => ServiceReport::Abort(id),
-            Report::Need { kind, url } => ServiceReport::Need { kind, url },
+            Report::Need { kind, url, .. } => ServiceReport::Need { kind, url },
             Report::Service(note) => ServiceReport::Note(note),
             Report::Ended => ServiceReport::Ended,
             // It has none.
@@ -236,6 +239,7 @@ impl ServiceWorker {
                 self.order(Order::Socket(request.id, SocketEvent::Failed(why), None));
                 return None;
             }
+            Report::Source(..) | Report::Supports(..) => return None,
             Report::Failed(_) | Report::Cache(..) | Report::Blob(..) | Report::Socket(_) | Report::Untrusted(..) => return None,
         })
     }
@@ -380,8 +384,9 @@ pub(super) fn deliver(scope: &mut v8::PinScope, note: ServiceNote) {
             }
             found
         };
-        let Some((value, ports)) = found else { return };
-        args.extend([value, ports]);
+        if let Some((value, ports)) = found {
+            args.extend([value, ports]);
+        }
     }
     event_loop::call(scope, &hook, &args);
 }
@@ -412,7 +417,7 @@ fn tell(scope: Scope, args: Args, mut rv: Ret) {
         if ports > ParcelRoom::MAX_PORTS {
             return crate::bindings::throw_dom(scope, "QuotaExceededError", "too many ports in a message");
         }
-        let Some(packet) = messages::pack(scope, args.get(4), args.get(5), args.get(6)) else { return };
+        let Some(packet) = messages::pack(scope, args.get(4), args.get(5), args.get(6), args.get(7).is_true()) else { return };
         if ports > 0 {
             // From now on something can come through a port while the page rests.
             crate::frames::set_waker(ffi::shared(scope));

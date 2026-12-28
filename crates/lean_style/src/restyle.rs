@@ -240,7 +240,6 @@ pub(crate) fn damage_of(id: P, old: &ComputedStyle, new: &ComputedStyle) -> Dama
         | P::Resize
         | P::TouchAction
         | P::OverflowAnchor
-        | P::ViewTransitionName
         | P::InterpolateSize
         | P::TapHighlightColor
         | P::SizeFromKeyword
@@ -331,6 +330,7 @@ pub(crate) fn damage_of(id: P, old: &ComputedStyle, new: &ComputedStyle) -> Dama
         | P::EmptyCells
         | P::Opacity
         | P::MixBlendMode
+        | P::ViewTransitionName
         | P::ZIndex
         | P::TextDecorationLine
         | P::TextDecorationStyle

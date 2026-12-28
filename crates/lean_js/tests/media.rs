@@ -86,8 +86,15 @@ impl JsHost for Host {
         self.0.borrow_mut().players.push(request);
         plays
     }
+    fn worker_script(&mut self, request: &lean_js::WorkerRequest) -> Result<(), String> {
+        if request.known {
+            Ok(())
+        } else {
+            Err("only blob workers".into())
+        }
+    }
     fn media_source_supports(&mut self, mime: &str) -> bool {
-        mime.starts_with("video/mp4; codecs=")
+        mime == "audio/mpeg" || mime.starts_with("video/mp4; codecs=")
     }
     // What the first byte says is what comes of it.
     fn media_source(&mut self, id: MediaId, order: SourceOrder) -> SourceAnswer {
@@ -746,4 +753,70 @@ fn webrtc_uses_the_codecs_of_each_direction() {
           .then(all => log.push(all.map(i => +i.supported).join('')));
     "#);
     assert!(log(&mut js).ends_with("1010110"));
+}
+
+#[test]
+fn a_worker_media_source_owns_its_buffers() {
+    use std::time::{Duration, Instant};
+    let (mut js, host) = player("<video muted></video>");
+    assert_eq!(
+        run(
+            &mut js,
+            r#"
+        var result = [], worker = new Worker(URL.createObjectURL(new Blob([`
+          const source = new MediaSource(), handle = source.handle;
+          try { postMessage(handle); } catch (e) { postMessage(e.name); }
+          postMessage({handle}, [handle]);
+          try { postMessage(handle, [handle]); } catch (e) { postMessage(e.name); }
+          source.onsourceopen = () => {
+            const b = source.addSourceBuffer('audio/mpeg');
+            try { b.mode = 'segments'; } catch (e) { postMessage(e.name); }
+            let n = 0;
+            b.onupdateend = () => {
+              if (++n < 3) b.appendBuffer(new Uint8Array([3]));
+              else {
+                source.endOfStream();
+                postMessage([b.mode, b.buffered.end(0), source.readyState].join('/'));
+              }
+            };
+            b.appendBuffer(new Uint8Array([0]));
+          };
+        `], {type:'text/javascript'})));
+        worker.onmessage = e => {
+          if (e.data.handle instanceof MediaSourceHandle) {
+            v.srcObject = e.data.handle;
+            result.push(e.ports.length);
+          } else result.push(e.data);
+        };
+        MediaSource.canConstructInDedicatedWorker && !('handle' in MediaSource.prototype)
+    "#
+        ),
+        "true"
+    );
+    let start = Instant::now();
+    while run(&mut js, "result.length === 5 && v.buffered.length === 1") != "true" {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{}",
+            run(&mut js, "result.join()")
+        );
+        js.run_until_idle(Duration::from_millis(50));
+        js.wait_for_messages(Duration::from_millis(2));
+    }
+    assert_eq!(
+        run(&mut js, "result.join()"),
+        "DataCloneError,0,DataCloneError,TypeError,sequence/4/ended"
+    );
+    assert_eq!(host.commands().matches("Append {").count(), 3);
+    ready(&mut js, host.last());
+    assert_eq!(
+        run(&mut js, "v.currentTime = 2; worker.terminate(); v.seeking"),
+        "true"
+    );
+    while run(&mut js, "!v.seeking && v.error !== null") != "true" {
+        assert!(start.elapsed() < Duration::from_secs(15));
+        js.run_until_idle(Duration::from_millis(50));
+        js.wait_for_messages(Duration::from_millis(2));
+    }
+    assert!(host.commands().contains("close"));
 }

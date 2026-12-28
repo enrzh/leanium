@@ -38,6 +38,8 @@ mod orders;
 mod serve;
 mod shared;
 mod shelf;
+mod windows;
+pub use windows::{service_windows, ServiceWindows, WindowAction};
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -234,6 +236,7 @@ struct State {
     shared: Vec<Arc<shared::Shared>>,
     /// Who starts a process for a worker, if they run in some.
     starter: Option<Starter>,
+    windows: Option<Arc<dyn ServiceWindows>>,
 }
 
 /// All service workers of a profile.
@@ -714,6 +717,25 @@ impl Guest {
         }
         let url_of = |text: &str| Url::parse(text).ok().filter(|u| self.origin.is_origin_of(u));
         match what.as_str() {
+            "show" => {
+                let registration = text(0).parse().ok();
+                drop(state);
+                let shown = self.framing.is_none()
+                    && self.hub.show(
+                        &self.place,
+                        registration,
+                        texts.get(1..).unwrap_or_default(),
+                    );
+                if shown {
+                    self.post.tell("done", id, Vec::new());
+                } else {
+                    self.post.tell(
+                        "fail",
+                        id,
+                        vec!["TypeError".into(), "notification denied".into()],
+                    );
+                }
+            }
             "controller" => {
                 let controller = part.seats.iter().find(|s| s.id == self.id).and_then(|s| s.controller);
                 return Ok(controller.filter(|c| part.versions.contains_key(c)).map(|c| part.about(Some(c)).join("\n")).unwrap_or_default());
@@ -789,6 +811,10 @@ impl Hub {
             return fail("InvalidStateError", "the registration is gone");
         };
         match what {
+            "focus" | "navigate" | "open" | "show" => {
+                drop(state);
+                self.window_request(running, what, id, texts);
+            }
             "skip" => {
                 if let Some(v) = part.versions.get_mut(&version) {
                     v.skips = true;

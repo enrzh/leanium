@@ -81,7 +81,7 @@ pub use anchor::{
 };
 pub use animate::{
     AnimatedPart, AnimationError, AnimationEvent, AnimationEventKind, AnimationFrame, AnimationId,
-    AnimationInfo, AnimationSource, Composited, PlayState, ReplaceState, Tick,
+    AnimationInfo, AnimationSource, Composited, PlayState, ReplaceState, Tick, ViewEffect,
 };
 pub use collect::{collect_sheets, SheetCache, SheetSet};
 pub use containers::ContainerSize;

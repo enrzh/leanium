@@ -283,6 +283,7 @@
       if (time > s.duration) time = s.duration;
       time = Math.max(0, time);
       s.position = time;
+      s.feed?.position?.(time);
       s.ticked = -Infinity;
       event(el, s, 'seeking');
       tell(s, SEEK, time);
@@ -363,6 +364,7 @@
         const now = native.now();
         if (now - s.ticked < 250) return;
         s.ticked = now;
+        s.feed?.position?.(at);
         event(el, s, 'timeupdate');
       },
       // That of a `MediaSource` is known here first.
@@ -383,6 +385,7 @@
       function seeked(el, s, at) {
         if (!s.seeking) return;
         s.position = at;
+        s.feed?.position?.(at);
         s.seeking = false;
         event(el, s, 'timeupdate');
         event(el, s, 'seeked');
@@ -498,6 +501,8 @@
       set srcObject(v) {
         if (v !== null && v !== undefined && !internals.isBlob(v) && internals.feedOf?.(v) === undefined && internals.streamOf?.(v) === undefined) throw new TypeError('the object cannot be played');
         const s = stateOf(this, false);
+        const handle = internals.sourceHandle?.(v);
+        if (handle) handle.assigned = true;
         s.object = v ?? null;
         load(this, s);
       },

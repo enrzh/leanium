@@ -78,6 +78,21 @@ pub struct Line {
     pub end: RangeEdge,
 }
 
+impl Line {
+    /// An anonymous timeline supplied by a script, with the normal range.
+    pub fn anonymous(text: &str) -> Option<Self> {
+        let (env, style) = (crate::parse::Env::default(), Default::default());
+        let mut input = Parser::new(text);
+        let timeline = timeline(&mut input, &Cx::probe(&env, &style)).ok()?;
+        input.expect_exhausted().ok()?;
+        matches!(timeline, Timeline::Scroll(..) | Timeline::View(..)).then_some(Self {
+            timeline,
+            start: RangeEdge::Normal,
+            end: RangeEdge::Normal,
+        })
+    }
+}
+
 fn dashed(i: &mut Parser) -> Res<Rc<str>> {
     ident(i, |s| (s.len() > 2 && s.starts_with("--")).then(|| s.into()))
 }
@@ -242,4 +257,18 @@ pub(crate) fn timelines_text(list: &[Timeline]) -> String {
             }
         }),
     }
+}
+
+#[test]
+fn anonymous_script_timelines() {
+    assert!(matches!(
+        Line::anonymous("scroll(self inline)").unwrap().timeline,
+        Timeline::Scroll(LineScroller::Own, LineAxis::Inline)
+    ));
+    assert!(matches!(
+        Line::anonymous("view(y 5% 10px)").unwrap().timeline,
+        Timeline::View(LineAxis::Y, _)
+    ));
+    assert!(Line::anonymous("view(y) garbage").is_none());
+    assert!(Line::anonymous("--named").is_none());
 }

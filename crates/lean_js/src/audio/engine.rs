@@ -35,7 +35,8 @@ pub(crate) mod kind {
     pub const SPLITTER: u32 = 15;
     pub const MERGER: u32 = 16;
     pub const MEDIA: u32 = 17;
-    pub const LAST: u32 = MEDIA;
+    pub const WORKLET: u32 = 18;
+    pub const LAST: u32 = WORKLET;
 }
 
 /// Of one parameter: at first, least, most, and whether it has one value for a block.
@@ -62,8 +63,9 @@ pub(crate) fn ranges(kind: u32, rate: f32) -> Vec<Range> {
 }
 
 /// What a new node has besides its kind.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Extra {
+    pub processor: Option<Box<super::worklet::Processor>>,
     /// For some kinds; else 1.
     pub inputs: usize,
     pub outputs: usize,
@@ -169,6 +171,7 @@ pub(crate) struct Engine {
     held: Arc<AtomicUsize>,
     /// Sources that are over since this was last looked at.
     pub ended: Vec<u32>,
+    pub worklet_failed: bool,
     /// Blocks since something was to be heard.
     pub quiet: usize,
     wires: usize,
@@ -187,6 +190,7 @@ impl Engine {
             lost: false,
             held,
             ended: Vec::new(),
+            worklet_failed: false,
             quiet: 0,
             wires: 0,
         }
@@ -293,7 +297,12 @@ impl Engine {
     }
 
     fn add(&mut self, id: u32, number: u32, extra: Extra, shown: Vec<Arc<Shown>>) {
+        let limits = extra.processor.as_ref().map_or_else(|| ranges(number, self.rate as f32), |p| p.ranges.clone());
         let kind = match number {
+            kind::WORKLET => match extra.processor {
+                Some(p) => Kind::Worklet(p),
+                None => return,
+            },
             kind::DESTINATION => Kind::Through,
             kind::LISTENER => Kind::Listener,
             kind::GAIN => Kind::Gain,
@@ -320,7 +329,7 @@ impl Engine {
             kind::MEDIA => Kind::Media(Vec::new()),
             _ => return,
         };
-        let params = ranges(number, self.rate as f32).into_iter().zip(shown).map(|((_, min, max, slow), shown)| Param::new(shown, min, max, slow));
+        let params = limits.into_iter().zip(shown).map(|((_, min, max, slow), shown)| Param::new(shown, min, max, slow));
         let mixing = match number {
             kind::STEREO | kind::PANNER | kind::COMPRESSOR | kind::CONVOLVER => Mixing { count: 2, mode: 1, is_discrete: false },
             kind::DESTINATION => Mixing { count: extra.outputs.clamp(1, MAX_CHANNELS), mode: 2, is_discrete: false },
@@ -328,8 +337,13 @@ impl Engine {
             kind::SPLITTER => Mixing { count: extra.outputs.clamp(1, MAX_CHANNELS), mode: 2, is_discrete: true },
             _ => Mixing { count: 2, mode: 0, is_discrete: false },
         };
-        let outputs = if number == kind::SPLITTER { extra.outputs.clamp(1, MAX_CHANNELS) } else { 1 };
+        let outputs = match number {
+            kind::WORKLET => extra.outputs.min(8),
+            kind::SPLITTER => extra.outputs.clamp(1, MAX_CHANNELS),
+            _ => 1,
+        };
         let inputs = match number {
+            kind::WORKLET => extra.inputs.min(8),
             kind::MERGER => extra.inputs.clamp(1, MAX_CHANNELS),
             kind::PLAYER | kind::OSCILLATOR | kind::CONSTANT | kind::MEDIA | kind::LISTENER => 0,
             _ => 1,
@@ -449,7 +463,7 @@ impl Engine {
                     _ => false,
                 };
                 let rests = n.quiet.saturating_mul(BLOCK) > n.kind.tail(self.rate);
-                n.is_lost && !plays && (!is_taken || (!is_fed && rests && !matches!(n.kind, Kind::Media(_) | Kind::Shaper(_))))
+                n.is_lost && !plays && (!is_taken || (!is_fed && rests && !matches!(n.kind, Kind::Media(_) | Kind::Shaper(_) | Kind::Worklet(_))))
             };
             let gone: Vec<usize> = self.nodes.iter().enumerate().filter(|(i, n)| n.as_deref().is_some_and(|n| is_gone(*i, n))).map(|(i, _)| i).collect();
             if gone.is_empty() {
@@ -570,6 +584,7 @@ impl Engine {
         let held = self.held.clone();
         let moment = Moment { t, frame, listener: &listener, held: &held };
         let order = std::mem::take(&mut self.order);
+        let mut deadline = None;
         let mut inputs: Vec<Bus> = Vec::new();
         let mut added = Bus::default();
         let one = Mixing { count: 1, mode: 2, is_discrete: false };
@@ -596,11 +611,20 @@ impl Engine {
             } else {
                 inputs.resize_with(node.inputs.len(), Bus::default);
                 for (wires, input) in node.inputs.iter().zip(&mut inputs) {
-                    self.gather(wires, node.mixing, input);
+                    if wires.is_empty() && matches!(node.kind, Kind::Worklet(_)) {
+                        input.channels.clear();
+                        input.is_silent = true;
+                    } else {
+                        self.gather(wires, node.mixing, input);
+                    }
                 }
                 let is_silent = inputs.iter().all(|i| i.is_silent);
                 node.quiet = if is_silent { node.quiet.saturating_add(1) } else { 0 };
-                if node.kind.run(&node.params, &inputs, &mut node.outs, &moment) {
+                if let Kind::Worklet(p) = &mut node.kind {
+                    if !self.worklet_failed {
+                        self.worklet_failed = !p.run(self.frame, &inputs, &node.params, &mut node.outs, &held, &mut deadline, self.rate);
+                    }
+                } else if node.kind.run(&node.params, &inputs, &mut node.outs, &moment) {
                     over.push(place);
                 }
                 is_quiet &= node.outs.iter().all(|o| o.is_silent || !node.is_source());
@@ -653,6 +677,7 @@ impl Engine {
                 Kind::Player(p) => p.times,
                 Kind::Oscillator(o) => o.times,
                 Kind::Constant(times) => *times,
+                Kind::Worklet(p) if !p.stopped => return None,
                 Kind::Stream(stream) if stream.wanted() => return None,
                 Kind::Media(taps) if taps.iter().any(|t| t.plays()) => return None,
                 _ => {

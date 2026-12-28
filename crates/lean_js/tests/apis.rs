@@ -275,15 +275,65 @@ fn caches_give_a_page_nothing_from_inside() {
 }
 
 #[test]
-fn view_transitions_only_change() {
+fn view_transition_promises_and_wait() {
     let (mut js, _) = page("<p id=p>");
     let out = after(
         &mut js,
-        "const t = document.startViewTransition(() => { out.push('in'); p.textContent = 1; }); out.push('out');
-         t.finished.then(() => out.push('end')); document.startViewTransition().ready.then(() => out.push('none'));
-         document.startViewTransition(async () => { throw 7 }).updateCallbackDone.catch((e) => out.push(e));",
+        "
+        let release;
+        const t = document.startViewTransition(() => { out.push('update'); return 42 });
+        out.push(document.activeViewTransition === t, t.ready !== t.finished);
+        t.updateCallbackDone.then(x => out.push(x === undefined));
+        t.ready.then(() => {
+            out.push('ready');
+            t.waitUntil(new Promise(r => release = r));
+        });
+        t.finished.then(() => out.push('end', document.activeViewTransition === null));
+    ",
     );
-    assert_eq!(out, "out,in,end,none,7");
+    assert_eq!(out, "true,true,update,true,ready");
+    js.eval("release()", "test").unwrap();
+    wait(&mut js);
+    assert_eq!(run(&mut js, "out.slice(-2).join()"), "end,true");
+}
+
+#[test]
+fn view_transition_skip_and_failure() {
+    let (mut js, _) = page("");
+    let out = after(
+        &mut js,
+        "
+        const t = document.startViewTransition(() => out.push('update'));
+        t.ready.catch(e => out.push(e.name));
+        t.finished.then(() => out.push('end'));
+        t.skipTransition();
+        t.skipTransition();
+    ",
+    );
+    assert_eq!(out, "AbortError,update,end");
+    let out = after(
+        &mut js,
+        "
+        const bad = document.startViewTransition(() => { throw 7 });
+        for (const p of [bad.ready, bad.finished, bad.updateCallbackDone])
+            p.catch(e => out.push(e));
+    ",
+    );
+    assert_eq!(out, "7,7,7");
+}
+
+#[test]
+fn view_transition_replacement_keeps_the_first_update() {
+    let (mut js, _) = page("");
+    let out = after(
+        &mut js,
+        "
+        const first = document.startViewTransition(() => out.push('first'));
+        first.ready.catch(e => out.push(e.name));
+        document.startViewTransition(() => out.push('second')).finished.then(() => out.push('end'));
+    ",
+    );
+    assert_eq!(out, "AbortError,first,second,end");
 }
 
 #[test]

@@ -1892,6 +1892,32 @@ impl JsHost for ShellHost {
         moves.is_on
     }
 
+    fn scroll_timeline(
+        &mut self,
+        dom: &DomView,
+        node: NodeId,
+        text: &str,
+        id: AnimationNumber,
+        start: f64,
+    ) -> Option<f64> {
+        let line = lean_style::Line::anonymous(text)?;
+        if id != 0 {
+            self.with_web(Some(dom), |web, styles, _| {
+                web.follow(styles, id, node, line, start)
+            });
+            return None;
+        }
+        self.ask(dom, |p| {
+            p.along(node, &line, &mut crate::timelines::Scopes::default())
+        })
+    }
+
+    fn view_source(&mut self, dom: &DomView, node: NodeId) -> Option<NodeId> {
+        self.ask(dom, |p| {
+            p.nearest(node).or_else(|| dom.document.document_element())
+        })
+    }
+
     fn animate(&mut self, dom: &DomView, request: AnimationRequest) -> Option<AnimationNumber> {
         {
             // See the one of live pages.

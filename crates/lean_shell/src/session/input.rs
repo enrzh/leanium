@@ -223,6 +223,18 @@ pub(super) struct Input {
 }
 
 impl Input {
+    /// A release swallowed while the old picture is visible cannot end a gesture later.
+    pub(super) fn cancel_pointer(&mut self) {
+        self.pressed = None;
+        self.buttons = 0;
+        self.frame_buttons = 0;
+        self.selecting = false;
+        self.selecting_page = false;
+        self.sliding = None;
+        self.pull = None;
+        self.drags = Default::default();
+    }
+
     /// The user has been asked for files.
     pub(super) fn is_choosing(&self) -> bool {
         self.choosing.is_some() || self.files_frame.is_some()

@@ -113,7 +113,11 @@ impl PageSecurity {
     /// Whether a worker may be made from a blob of the page, or import one. It is
     /// not requested. JSON is data, for which the policies of the worker count.
     pub(crate) fn allows_worker(&self, kind: WorkerScriptKind, url: &str) -> Result<(), String> {
-        let used = if kind == WorkerScriptKind::JsonImport { CspUse::Connect } else { CspUse::Worker };
+        let used = match kind {
+            WorkerScriptKind::AudioWorklet => CspUse::Script,
+            WorkerScriptKind::JsonImport => CspUse::Connect,
+            _ => CspUse::Worker,
+        };
         let subject = CspSubject::default();
         let result = Url::parse(url).map_err(|e| e.to_string()).and_then(|u| self.check_url(used, &u, subject));
         result.inspect_err(|why| self.warn(format!("{}: {why}", super::page::short(url))))
@@ -128,6 +132,7 @@ impl PageSecurity {
             FetchCredentials::Include => Credentials::Include,
         };
         let (destination, mode, credentials) = match request.kind {
+            WorkerScriptKind::AudioWorklet => (Destination::AudioWorklet, RequestMode::Cors, credentials),
             WorkerScriptKind::Classic => (Destination::Worker, RequestMode::SameOrigin, Credentials::SameOrigin),
             WorkerScriptKind::Module => (Destination::Worker, RequestMode::SameOrigin, credentials),
             WorkerScriptKind::Import => (Destination::WorkerImport, RequestMode::NoCors, Credentials::SameOrigin),
@@ -392,6 +397,18 @@ impl PageSecurity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_worklet_uses_script_policy_and_cors() {
+        let headers = [("content-security-policy".into(), "worker-src *; script-src 'none'".into())];
+        let page = PageSecurity::new(&Url::parse("https://a.test/").unwrap(), &headers, None);
+        let url = Url::parse("https://b.test/m.js").unwrap();
+        let kind = WorkerScriptKind::AudioWorklet;
+        assert!(page.allows_worker(kind, url.as_str()).is_err());
+        let request = WorkerRequest { id: 1, worker: 1, kind, url: url.to_string(), referrer: String::new(), credentials: FetchCredentials::Omit, known: false };
+        let r = PageSecurity::worker_request(&request, url);
+        assert_eq!((r.destination, r.mode, r.credentials), (Destination::AudioWorklet, RequestMode::Cors, Credentials::Omit));
+    }
 
     /// Until the engine has passed its second review.
     #[test]

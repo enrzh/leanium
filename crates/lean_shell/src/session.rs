@@ -56,6 +56,7 @@ mod screen;
 mod sheets;
 mod stage;
 mod states;
+mod transition;
 mod undo;
 pub(crate) mod view;
 mod worlds;
@@ -958,6 +959,11 @@ impl Arrived {
         self.security = page.clone();
     }
 
+    /// Service client of the arriving top-level document, assigned by the browser.
+    pub fn service_client_id(&self) -> Option<String> {
+        self.security.service_client_id()
+    }
+
     pub(crate) fn security(&self) -> &PageSecurity {
         &self.security
     }
@@ -1513,6 +1519,7 @@ impl<'a> PageSession<'a> {
             layout: None,
             old: None,
             edited: false,
+            transition: None,
             scrolls: HashMap::new(),
             has_highlights: false,
             new_highlights: false,
@@ -2152,7 +2159,11 @@ impl<'a> PageSession<'a> {
     pub fn paint<R>(&self, f: impl FnOnce(&LayoutResult, &FontContext, &ImageStore) -> R) -> Option<R> {
         let v = &mut *self.view.borrow_mut();
         let fonts = v.fonts.get_or_insert_with(FontContext::new);
-        v.layout.as_ref().map(|l| f(l, fonts, &v.images.store))
+        let layout = v.layout.as_mut()?;
+        layout.set_transition(v.transition.as_ref().map(|t| t.images.clone()));
+        let result = f(layout, fonts, &v.images.store);
+        layout.set_transition(None);
+        Some(result)
     }
 
     /// The layout before the current one, for finding out what changed; `None`
@@ -2167,6 +2178,7 @@ impl<'a> PageSession<'a> {
     /// Viewport rectangles of the outermost `position: fixed` elements.
     pub fn fixed_boxes(&self) -> Vec<Rect> {
         let v = self.view.borrow();
+        if v.transition.is_some() { return Vec::new(); }
         let (Some(styles), Some(layout)) = (&v.styles, &v.layout) else { return Vec::new() };
         let is_fixed = |st: &lean_style::ComputedStyle| st.layout.position == lean_style::Position::Fixed;
         if !styles.styles().iter().any(|s| is_fixed(s)) {
@@ -2443,6 +2455,9 @@ impl<'a> PageSession<'a> {
         if canvases.is_drawn() {
             out.append(&mut canvases.take_damage());
         }
+        if let Some(t) = &mut v.transition {
+            t.dirty |= !out.is_empty();
+        }
         out
     }
 
@@ -2550,6 +2565,13 @@ impl<'a> PageSession<'a> {
         }
         if let Command::Covered(on) = command {
             return self.cover(on);
+        }
+        if matches!(command, Command::Mouse { .. } | Command::Wheel { .. } | Command::Key { .. }
+            | Command::Paste { .. } | Command::Compose { .. } | Command::Drag { .. } | Command::Touch(..) | Command::Enter(..) | Command::Respell(_))
+            && self.view.borrow().transition.as_ref().is_some_and(|t| t.suppressed)
+        {
+            self.input.cancel_pointer();
+            return;
         }
         let moves_keyboard = command.moves_keyboard();
         self.pace.urgent |= !matches!(command, Command::Eval(_));

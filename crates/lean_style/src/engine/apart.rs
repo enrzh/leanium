@@ -59,7 +59,7 @@ impl StyleMap {
             Some((_, name)) => highlight_named(name.strip_suffix(')')?.trim()),
             None => PseudoElement::by_name(name)?,
         };
-        let kept = match which {
+        let kept = match &which {
             PseudoElement::Before => return self.before(id).cloned(),
             PseudoElement::After => return self.after(id).cloned(),
             PseudoElement::FirstLetter => return self.first_letter(id).cloned(),
@@ -80,7 +80,7 @@ impl StyleMap {
         if let Some(known) = answers.iter().find(|a| a.0 == id && a.1 == which) {
             return known.2.clone();
         }
-        let style = self.find_apart(doc, cx, sheets, id, which);
+        let style = self.find_apart(doc, cx, sheets, id, which.clone());
         if answers.len() >= MAX_ANSWERS {
             answers.clear();
         }
@@ -99,7 +99,9 @@ impl StyleMap {
         ids: &[NodeId],
     ) -> Vec<Option<Rc<ComputedStyle>>> {
         let which = PseudoElement::by_name("selection");
-        which.map_or(Vec::new(), |w| self.find_all_apart(doc, cx, sheets, ids, w))
+        which.map_or(Vec::new(), |w| {
+            self.find_all_apart(doc, cx, sheets, ids, w, None)
+        })
     }
 
     /// The same for `::highlight()` with this name.
@@ -113,7 +115,7 @@ impl StyleMap {
     ) -> Vec<Option<Rc<ComputedStyle>>> {
         match highlight_named(name) {
             PseudoElement::Other => Vec::new(),
-            which => self.find_all_apart(doc, cx, sheets, ids, which),
+            which => self.find_all_apart(doc, cx, sheets, ids, which, None),
         }
     }
 
@@ -125,8 +127,25 @@ impl StyleMap {
         id: NodeId,
         which: PseudoElement,
     ) -> Option<Rc<ComputedStyle>> {
-        let all = self.find_all_apart(doc, cx, sheets, &[id], which);
+        let all = self.find_all_apart(doc, cx, sheets, &[id], which, None);
         all.into_iter().next().flatten()
+    }
+
+    /// Cascades one view-transition pseudo-element and resolves its keyframes
+    /// once, while the sheet and matching context are available.
+    pub fn view_effect(
+        &self,
+        doc: &Document,
+        cx: &StyleContext,
+        sheets: &SheetSet,
+        root: NodeId,
+        name: &str,
+    ) -> crate::ViewEffect {
+        let mut effect = crate::ViewEffect::default();
+        if let Some(which @ PseudoElement::View(..)) = PseudoElement::by_name(name) {
+            self.find_all_apart(doc, cx, sheets, &[root], which, Some(&mut effect));
+        }
+        effect
     }
 
     fn find_all_apart(
@@ -136,10 +155,11 @@ impl StyleMap {
         sheets: &SheetSet,
         ids: &[NodeId],
         which: PseudoElement,
+        mut effect: Option<&mut crate::ViewEffect>,
     ) -> Vec<Option<Rc<ComputedStyle>>> {
         let mut tree = Tree::new(doc, cx.states);
         tree.flat = self.is_flat() && cx.shadow.is_some();
-        let mut engine = Engine::with(&tree, cx, sheets, false, Some(which));
+        let mut engine = Engine::with(&tree, cx, sheets, false, Some(which.clone()));
         if engine.shadows.is_none() && engine.rules.is_empty() {
             return Vec::new();
         }
@@ -234,6 +254,9 @@ impl StyleMap {
                     Some(&known) => known,
                     None => {
                         let mut i = styler.style(key, &matcher.lists).0;
+                        if let Some(out) = effect.take() {
+                            *out = styler.view_effect(id, i, key, &matcher.lists);
+                        }
                         if last != NONE {
                             i = highlight_in(styler, last, i);
                         }

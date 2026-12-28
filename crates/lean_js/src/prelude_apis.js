@@ -930,28 +930,94 @@
 
   // ----- view transitions -----
 
-  // The change happens, and nothing moves.
+  const { setTimeout: viewTimeout, clearTimeout: clearViewTimeout } = window;
+  let activeView = null;
   section('ViewTransition', () => {
     class ViewTransition {
-      #done; #ready; #types;
+      static { internals.stopView = () => activeView?.#skip('AbortError'); }
+      #done = Promise.withResolvers(); #ready = Promise.withResolvers(); #end = Promise.withResolvers(); #types;
+      #updated = false; #waiting = 0; #running = false; #timer;
       constructor(key, update, types) {
         guard(key);
         this.#types = new PageSet(each(types));
-        this.#done = new Promise((resolve) => { native.task(() => resolve(update?.())); });
-        this.#ready = whenSettled(this.#done, () => {});
-        whenSettled(this.#ready, undefined, () => {});
+        whenSettled(this.#done.promise, undefined, () => {});
+        whenSettled(this.#end.promise, undefined, () => {});
+        activeView?.#skip('AbortError');
+        activeView = this;
+        native.task(() => {
+          if (activeView === this) {
+            if (internals.viewHidden) this.#skip('AbortError');
+            else if (!native.viewTransition('old')) this.#skip('InvalidStateError');
+            else if (activeView === this) this.#timer = viewTimeout(() => this.#skip('TimeoutError'), 4000);
+          }
+          let result;
+          try { result = Promise.resolve(update?.()); }
+          catch (e) { this.#failed(e); return; }
+          whenSettled(result, () => this.#changed(), (e) => this.#failed(e));
+        });
       }
-      get updateCallbackDone() { return whenSettled(this.#done, () => {}); }
-      get ready() { return this.#ready; }
-      get finished() { return this.#ready; }
+      #failed(e) {
+        this.#done.reject(e);
+        this.#ready.reject(e);
+        this.#end.reject(e);
+        this.#release();
+      }
+      #changed() {
+        this.#updated = true;
+        this.#done.resolve();
+        if (activeView !== this) { this.#end.resolve(); return; }
+        clearViewTimeout(this.#timer);
+        const running = native.viewTransition('new');
+        if (running === undefined) { this.#skip('InvalidStateError'); return; }
+        this.#running = running;
+        this.#ready.resolve();
+        const start = native.now();
+        const tick = () => {
+          if (activeView !== this) return;
+          if (this.#running) this.#running = native.viewTransition('frame', native.now() - start);
+          if (!this.#running && !this.#waiting) {
+            this.#release();
+            this.#end.resolve();
+          } else if (this.#running) nextFrame(tick);
+        };
+        this.#timer = viewTimeout(() => this.#skip('TimeoutError'), 30000);
+        if (running) nextFrame(tick);
+        else native.task(tick);
+      }
+      #release() {
+        if (activeView !== this) return;
+        activeView = null;
+        clearViewTimeout(this.#timer);
+        native.viewTransition('end');
+      }
+      #skip(name) {
+        if (activeView !== this) return;
+        this.#release();
+        this.#ready.reject(new DOMException('The view transition was skipped', name));
+        if (this.#updated) this.#end.resolve();
+      }
+      get updateCallbackDone() { return this.#done.promise; }
+      get ready() { return this.#ready.promise; }
+      get finished() { return this.#end.promise; }
       get types() { return this.#types; }
-      skipTransition() {}
-      waitUntil() {}
+      skipTransition() { this.#skip('AbortError'); }
+      waitUntil(promise) {
+        if (activeView !== this) return;
+        ++this.#waiting;
+        const settled = () => {
+          if (!--this.#waiting && this.#updated && !this.#running && activeView === this) {
+            this.#release();
+            this.#end.resolve();
+          }
+        };
+        whenSettled(Promise.resolve(promise), settled, settled);
+      }
     }
     tag(ViewTransition);
     return { ViewTransition };
   });
   define(Document.prototype, {
+    get activeViewTransition() { return activeView; },
     startViewTransition(options) {
       const update = typeof options === 'function' ? options : options?.update;
       const f = update === undefined || update === null ? undefined : callbackArg(update);

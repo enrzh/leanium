@@ -31,6 +31,7 @@ pub fn stacks(st: &ComputedStyle, item: bool) -> bool {
         || matches!(st.layout.position, Position::Fixed | Position::Sticky)
         || st.layout.z_index != ZIndex::Auto && (positioned || item)
         || st.is_isolated()
+        || st.extra().view_transition_name.is_some()
 }
 
 /// The level that a stacking context is painted on. Only positioned boxes and

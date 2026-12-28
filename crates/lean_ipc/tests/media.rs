@@ -22,6 +22,7 @@ fn orders() -> Vec<Order> {
         Order::Read(4096),
         Order::Film { sps: vec![vec![1, 2], vec![3]], pps: vec![vec![]], prefix: 4, width: 64, height: 32 },
         Order::Coded { codec: FilmCodec::Vp8, config: vec![0x81; 9], width: 64, height: 32 },
+        Order::Coded { codec: FilmCodec::Hevc, config: vec![1; 23], width: 128, height: 64 },
         Order::Packets(1, vec![0x12, 0x10]),
         Order::Packet(vec![7; MAX_PACKET]),
         Order::Frame(9),

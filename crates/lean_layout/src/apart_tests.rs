@@ -787,3 +787,21 @@ fn why_sticky_boxes_stay() {
     let fixed = "<div class=s><i style='position:fixed;top:0'>x</i></div>";
     assert_eq!(of(fixed), [Stays::MovesInside]);
 }
+
+#[test]
+fn view_transition_separates_named_boxes_from_the_root() {
+    let live = Live::new("<!doctype html><style>body{margin:0}div{background:red;height:30px;view-transition-name:card}</style><div></div>");
+    let parts = live
+        .page
+        .snapshots(&fonts(), view(0.0, 0.0).viewport)
+        .unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[1].name.as_ref(), "card");
+    assert_eq!(&pixels(&parts[0].list)[..4], &[255, 255, 255, 255]);
+    assert_eq!(&pixels(&parts[1].list)[..4], &[255, 0, 0, 255]);
+    let dup = Live::new("<!doctype html><style>div{height:30px;view-transition-name:card}</style><div></div><div></div>");
+    assert!(dup
+        .page
+        .snapshots(&fonts(), view(0.0, 0.0).viewport)
+        .is_none());
+}

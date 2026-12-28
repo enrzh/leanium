@@ -83,6 +83,7 @@ pub struct Painter<'a> {
     pub r: &'a LayoutResult,
     pub t: &'a Tree,
     pub list: DisplayList,
+    pub(crate) captures: Option<Vec<crate::Snapshot>>,
     /// The part of the list's area that can be seen.
     pub visible: Rect,
     /// Scroll position.
@@ -204,6 +205,7 @@ pub(crate) fn painter_with_cache<'a>(
         r,
         t: &r.tree,
         list: DisplayList::new(),
+        captures: None,
         visible: match point {
             Some(p) => around(p),
             None => Rect::new(0.0, 0.0, visible.width, visible.height).inflate(more),
@@ -306,6 +308,12 @@ impl<'a> Painter<'a> {
     }
 
     fn draw_over(&mut self, embedder_dark: Option<bool>) {
+        if self.probe.is_none() && self.captures.is_none() && self.r.transition.is_some() {
+            if self.pins != Pins::Over {
+                self.paint_transition();
+            }
+            return;
+        }
         if self.backgrounds && self.probe.is_none() && self.pins != Pins::Over {
             self.canvas(self.visible, embedder_dark);
         }
@@ -826,6 +834,7 @@ impl<'a> Painter<'a> {
             self.back_to(around);
             return;
         }
+        let capture = self.begin_capture(id, r);
         let clips = self.ancestor_clips(l, fixed.0, fixed.1);
         for (id, r) in clips.iter().rev() {
             self.clip(*id, *r);
@@ -905,6 +914,11 @@ impl<'a> Painter<'a> {
         }
         for _ in clips {
             self.unclip();
+        }
+        if let Some(at) = capture {
+            if let Some(part) = self.captures.as_mut().and_then(|v| v.get_mut(at)) {
+                std::mem::swap(&mut self.list, &mut part.list);
+            }
         }
         self.back_to(around);
     }

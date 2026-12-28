@@ -81,6 +81,7 @@ mod lost;
 mod marks;
 mod menu;
 mod notices;
+mod services;
 mod outside;
 mod panes;
 mod addresses;
@@ -363,6 +364,7 @@ struct Live {
 
 /// A page on its way. The current page stays visible until it can be shown.
 struct Loading {
+    service: services::Reply,
     page: PageHandle,
     url: String,
     /// See [`Entry::initiator`].
@@ -967,6 +969,7 @@ pub struct Browser {
     panes: panes::State,
     /// Notifications of extensions.
     cards: notices::State,
+    service_focus: bool,
     /// The key that comes next, by itself.
     bare: extend::Bare,
     /// Two fingers that make the page larger.
@@ -1202,6 +1205,7 @@ impl Browser {
             dragging: drag::State::default(),
             panes: panes::State::default(),
             cards: notices::State::default(),
+            service_focus: false,
             bare: Default::default(),
             pinch: pinch::State::default(),
             pulls: swipe::State::default(),
@@ -1504,6 +1508,7 @@ impl Browser {
             self.cover_wakes(),
             self.panes.wake_at(now),
             self.cards.wake_at(),
+            self.house.services.wake_at(),
         ]
         .into_iter()
         .flatten()
@@ -1905,7 +1910,11 @@ impl Browser {
     }
 
     fn load(&mut self, index: usize, to: Navigation, kind: Kind, now: Instant) {
-        if self.holds_back(index, now, || leave::After::Load(Box::new(to.clone()), kind)) {
+        self.load_for_service(index, to, kind, now, services::Reply::default());
+    }
+
+    fn load_for_service(&mut self, index: usize, to: Navigation, kind: Kind, now: Instant, mut service: services::Reply) {
+        if self.holds_back(index, now, || leave::After::Load(Box::new(to.clone()), kind, std::mem::take(&mut service))) {
             return;
         }
         if index == self.active {
@@ -1951,6 +1960,7 @@ impl Browser {
         }
         // Replacing `loading` drops the handle of the old load, which cancels it.
         t.loading = Some(Loading {
+            service,
             url: to.url.clone(),
             posted: to.post.is_some(),
             wanted: match &to.initiator {
@@ -2492,6 +2502,7 @@ impl Browser {
         }
         self.tend_tab_search(now);
         self.tend_queries(now);
+        self.tend_services(now);
         self.tend_panes(now);
         self.house.look(self.window, now, self.tabs.iter().map(Tab::pages), || self.saved_window());
         self.keep_session(now);
@@ -3201,6 +3212,7 @@ impl Browser {
             return;
         };
         let Some(Loading {
+            service,
             page,
             initiator,
             kind,
@@ -3217,6 +3229,7 @@ impl Browser {
         else {
             return;
         };
+        service.finish(page.service_client());
         t.save_scroll();
         let entry = Entry {
             url: info.url.clone(),

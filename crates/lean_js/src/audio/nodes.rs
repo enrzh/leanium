@@ -759,6 +759,7 @@ impl Drop for Stream {
 // ----- all kinds -----
 
 pub(crate) enum Kind {
+    Worklet(Box<super::worklet::Processor>),
     /// The destination and everything that hands on what comes.
     Through,
     Stream(Stream),
@@ -829,7 +830,7 @@ impl Kind {
         match self {
             Kind::Through => out.clone_from(input),
             Kind::Stream(stream) => stream.send(input, rate),
-            Kind::Listener | Kind::Splitter => {}
+            Kind::Listener | Kind::Splitter | Kind::Worklet(_) => {}
             Kind::Gain => {
                 let gain = &params[0];
                 out.clear(input.channels.len());

@@ -776,3 +776,130 @@ fn an_animation_does_not_look_at_the_styles() {
         }
     });
 }
+
+#[test]
+fn view_transition_blends_then_releases_both_pictures() {
+    with(
+        "<style>body{background:red}</style><script>let state=''</script>",
+        |p| {
+            let bytes = |p: &Page| {
+                p.s.paint(|_, _, images| images.memory_usage().raw_bytes)
+                    .unwrap()
+            };
+            let initial = bytes(p);
+            p.eval("const t=document.startViewTransition(()=>document.body.style.background='blue'); t.ready.then(()=>state='ready'); t.finished.then(()=>state='done'); 0");
+            p.until("ready", |p| p.eval("state") == "ready");
+            assert!(bytes(p) >= initial + 2 * 400 * 300 * 4);
+            p.run(65);
+            let [red, green, blue] = p.pixel(20, 20);
+            assert!(red > 0 && blue > 0 && green < 3, "{red} {green} {blue}");
+            p.until("finished", |p| p.eval("state") == "done");
+            assert_eq!(p.pixel(20, 20), [0, 0, 255]);
+            assert_eq!(bytes(p), initial);
+        },
+    );
+}
+
+#[test]
+fn view_transition_blocks_hidden_controls_and_refreshes_new_pixels() {
+    with("<style>body{background:red}::view-transition-group(root){animation-duration:2s}</style><script>let resume, ready=false, clicks=0</script>", |p| {
+        p.eval("const t=document.startViewTransition(()=>{document.body.innerHTML='<button style=width:100px;height:60px>go</button>'; document.body.onclick=()=>clicks++; return new Promise(r=>resume=r)}); t.ready.then(()=>ready=true); 0");
+        p.until("old picture", |p| p.eval("typeof resume") == "function");
+        let click = |p: &mut Page| {
+            for kind in [MouseKind::Down(0), MouseKind::Up(0)] {
+                p.send(Command::Mouse { kind, point: (10., 10.), mods: Mods::default() });
+            }
+        };
+        click(p);
+        assert_eq!(p.eval("clicks"), "0");
+        p.eval("resume()");
+        p.until("new picture", |p| p.eval("ready") == "true");
+        p.eval("document.body.style.background='blue'");
+        p.run(120);
+        assert!(p.pixel(150, 100)[2] > 0);
+        assert!(p.s.paint(|_, _, i| i.memory_usage().raw_bytes).unwrap() > 0);
+        click(p);
+        assert_eq!(p.eval("clicks"), "1");
+    });
+}
+
+#[test]
+fn view_transition_named_animation_and_skip() {
+    with(
+        "<style>#a{width:50px;height:40px;background:red;view-transition-name:card}
+        ::view-transition-old(card){animation:stay 4s both}
+        ::view-transition-new(card){animation:hide 4s both}
+        @keyframes stay{from,to{opacity:1}} @keyframes hide{from,to{opacity:0}}
+        </style><div id=a></div><script>let state=''</script>",
+        |p| {
+            p.eval("const t=document.startViewTransition(()=>a.style.background='blue'); t.ready.then(()=>state='ready'); t.finished.then(()=>state='done'); 0");
+            p.until("ready", |p| p.eval("state") == "ready");
+            p.run(300);
+            assert_eq!(p.eval("getComputedStyle(document.documentElement,'::view-transition-new(card)').opacity"), "0");
+            assert_eq!(p.pixel(20, 20), [255, 0, 0]);
+            p.eval("t.skipTransition()");
+            p.until("finished", |p| p.eval("state") == "done");
+            assert_eq!(p.pixel(20, 20), [0, 0, 255]);
+            assert_eq!(p.s.paint(|_, _, i| i.memory_usage().raw_bytes), Some(0));
+        },
+    );
+}
+
+#[test]
+fn view_transition_reduced_motion_updates_without_images() {
+    let mut o = options();
+    o.reduced_motion = true;
+    with_options("<script>let state=''</script>", o, |p| {
+        p.eval("const t=document.startViewTransition(()=>document.body.style.background='red'); t.ready.then(()=>state+='ready'); t.finished.then(()=>state+='done'); 0");
+        p.until("done", |p| p.eval("state") == "readydone");
+        assert_eq!(p.pixel(20, 20), [255, 0, 0]);
+        assert_eq!(p.s.paint(|_, _, i| i.memory_usage().raw_bytes), Some(0));
+    });
+}
+
+#[test]
+fn view_transition_duplicate_after_async_update_releases_old_capture() {
+    with("<style>div{height:20px;view-transition-name:item}</style><div></div><script>let state='',resume</script>", |p| {
+        p.eval("const t=document.startViewTransition(async()=>{state='waiting';await new Promise(r=>resume=r);document.body.append(document.createElement('div'))}); t.ready.catch(e=>state=e.name); t.finished.then(()=>state+=' done'); 0");
+        p.until("old capture", |p| p.eval("state") == "waiting");
+        assert!(p.s.paint(|_, _, i| i.memory_usage().raw_bytes).unwrap() > 0);
+        p.eval("resume()");
+        p.until("invalid names", |p| p.eval("state") == "InvalidStateError done");
+        assert_eq!(p.s.paint(|_, _, i| i.memory_usage().raw_bytes), Some(0));
+    });
+}
+
+#[test]
+fn script_timelines_follow_the_same_boxes_as_css() {
+    let html = "<style>@keyframes grow{from{width:0}to{width:100px}}
+        #s{width:100px;height:100px;overflow:auto;scroll-timeline:--s}
+        #subject{height:100px;margin:100px 0 0} #tail{height:100px}
+        body{timeline-scope:--s} #a{animation:grow linear both;animation-timeline:--s}
+        #a,#b,#c{height:5px}</style>
+        <div id=s><div id=subject></div><div id=tail></div></div>
+        <div id=a></div><div id=b></div><div id=c></div><script>1</script>";
+    with(html, |p| {
+        p.eval("const line = new ScrollTimeline({source:s}), view = new ViewTimeline({subject});
+            const widths = {width:['0px','100px']};
+            const anim = b.animate(widths, {timeline:line,fill:'both'});
+            const other = new Animation(new KeyframeEffect(c,widths,{duration:500,fill:'both'}),view);
+            other.play()");
+        for at in [0, 100, 200, 0] {
+            p.eval(&format!("s.scrollTop = {at}"));
+            p.run(60);
+            let n = at / 2;
+            assert_eq!(p.eval("[line.currentTime,view.currentTime,anim.currentTime,a.offsetWidth,b.offsetWidth,c.offsetWidth].join()"),
+                format!("{n}%,{n}%,{n}%,{n},{n},{n}"));
+            p.rests();
+        }
+        p.eval("anim.playbackRate=-1; anim.startTime=1000; s.scrollTop=50");
+        p.run(60);
+        assert_eq!(p.eval("[anim.currentTime,b.offsetWidth].join()"), "75%,75");
+        assert_eq!(
+            p.eval(
+                "view.source === s && view.subject === subject && view instanceof ScrollTimeline"
+            ),
+            "true"
+        );
+    });
+}
