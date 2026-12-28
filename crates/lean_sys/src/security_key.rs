@@ -56,13 +56,18 @@ fn packets(
     true
 }
 
+fn fido(bus: BusType, page: u16, usage: u16) -> bool {
+    matches!(bus, BusType::Usb) && page == 0xf1d0 && usage == 1
+}
+
 impl Usb {
-    /// Allocate a channel using a fresh random challenge. Only the FIDO usage on USB qualifies.
-    pub fn open(nonce: [u8; 8], live: &dyn Fn() -> bool) -> Option<Self> {
+    /// Allocate up to eight FIDO USB channels for concurrent touch selection.
+    pub fn open(nonce: [u8; 8], live: &dyn Fn() -> bool) -> Option<Vec<Self>> {
+        let mut keys = Vec::new();
         let api = HidApi::new().ok()?;
         for entry in api
             .device_list()
-            .filter(|d| d.bus_type() == BusType::Usb && d.usage_page() == 0xf1d0 && d.usage() == 1)
+            .filter(|d| fido(d.bus_type(), d.usage_page(), d.usage()))
             .take(8)
         {
             if !live() {
@@ -86,10 +91,10 @@ impl Usb {
             }
             key.channel.copy_from_slice(&answer[8..12]);
             if key.channel != BROADCAST && key.channel != [0; 4] {
-                return Some(key);
+                keys.push(key);
             }
         }
-        None
+        (!keys.is_empty()).then_some(keys)
     }
 
     /// One CTAP2 command, including its command byte. Returns the CTAP status and response.
@@ -155,12 +160,15 @@ impl Usb {
 pub struct Sheet {
     alert: Retained<AnyObject>,
     field: Option<Retained<AnyObject>>,
+    picker: Option<Retained<AnyObject>>,
     answer: Rc<Cell<Option<isize>>>,
 }
 
 /// The stage visible to the user.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Prompt {
+pub enum Prompt<'a> {
+    /// Choose a single account on this key.
+    Account(&'a [String]),
     /// Ask before any device access.
     Allow,
     /// Enter the existing security key PIN.
@@ -194,7 +202,7 @@ impl Sheet {
     }
 
     /// Show a nonblocking sheet. The origin and RP ID come from the browser.
-    pub fn show(window: &impl HasWindowHandle, site: &str, prompt: Prompt) -> Option<Self> {
+    pub fn show(window: &impl HasWindowHandle, site: &str, prompt: Prompt<'_>) -> Option<Self> {
         MainThreadMarker::new()?;
         let RawWindowHandle::AppKit(handle) = window.window_handle().ok()?.as_raw() else {
             return None;
@@ -212,6 +220,7 @@ impl Sheet {
                 }
                 let alert: Retained<AnyObject> = msg_send![AnyClass::get(c"NSAlert")?, new];
                 let title = match prompt {
+                    Prompt::Account(_) => "Choose an account",
                     Prompt::Allow => "Use a USB security key?",
                     Prompt::Pin => "Enter your security key PIN",
                     Prompt::Touch => "Insert and touch your USB security key",
@@ -234,22 +243,35 @@ impl Sheet {
                 } else {
                     None
                 };
+                let picker = if let Prompt::Account(names) = prompt {
+                    let menu: Retained<AnyObject> =
+                        msg_send![AnyClass::get(c"NSPopUpButton")?, new];
+                    let () = msg_send![&*menu, setFrameSize:CGSize::new(340.,28.)];
+                    for name in names {
+                        let () = msg_send![&*menu, addItemWithTitle:&*string(name)];
+                    }
+                    let () = msg_send![&*alert, setAccessoryView:&*menu];
+                    Some(menu)
+                } else {
+                    None
+                };
+                let touch = prompt == Prompt::Touch;
                 let answer = Rc::new(Cell::new(None));
                 let result = answer.clone();
-                let block = RcBlock::new(move |code: isize| {
-                    result.set(Some(if prompt == Prompt::Touch { 0 } else { code }))
-                });
+                let block =
+                    RcBlock::new(move |code: isize| result.set(Some(if touch { 0 } else { code })));
                 let () = msg_send![&*alert, beginSheetModalForWindow:&*parent, completionHandler:&*block];
                 Some(Self {
                     alert,
                     field,
+                    picker,
                     answer,
                 })
             }
         })
     }
 
-    /// Pending, cancelled, or confirmed (empty text for consent).
+    /// Pending, cancelled, or confirmed (empty for consent, decimal index for a choice).
     pub fn poll(&self) -> Option<Option<Zeroizing<String>>> {
         autoreleasepool(|_| {
             // SAFETY: main-thread AppKit objects retained by this sheet. Never read a
@@ -258,6 +280,10 @@ impl Sheet {
                 if let Some(code) = self.answer.get() {
                     if code != 1000 {
                         return Some(None);
+                    }
+                    if let Some(menu) = &self.picker {
+                        let at: isize = msg_send![&**menu, indexOfSelectedItem];
+                        return Some(Some(Zeroizing::new(at.to_string())));
                     }
                     let Some(field) = &self.field else {
                         return Some(Some(Zeroizing::new(String::new())));
@@ -308,6 +334,12 @@ impl Drop for Sheet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn webauthn_usb_only() {
+        assert!(fido(BusType::Usb, 0xf1d0, 1));
+        assert!(!fido(BusType::Bluetooth, 0xf1d0, 1));
+        assert!(!fido(BusType::Usb, 1, 1));
+    }
     #[test]
     fn webauthn_hid_frames() {
         let mut frames = Vec::new();

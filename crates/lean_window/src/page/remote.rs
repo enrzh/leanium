@@ -1047,8 +1047,13 @@ impl Remote<'_> {
             // Those numbers are for far frames.
             Tell::Permission { number, .. } if far::asks::is_far(number) => return None,
             Tell::Permission { number, what, title, body } => {
-                let ask = hand::asked(what, title, body);
-                let origin = self.process.documents.first().asks_as(&ask)?;
+                let mut ask = hand::asked(what, title, body);
+                let judge = if let PermissionAsk::SecurityKey { by, cross, .. } = &mut ask {
+                    let caller = self.process.documents.get_near(*by)?;
+                    *cross = caller.cross_origin_frame();
+                    caller
+                } else { self.process.documents.first() };
+                let origin = judge.asks_as(&ask)?;
                 Update::Permission(Box::new(WantsPermission { number, origin, ask }))
             }
             // For the site that the browser has loaded, whatever the page says, and only if

@@ -5,7 +5,7 @@
 //! Only the document of a tab may ask, and only if its origin says whom the user would trust:
 //! `https`, or this machine. One in a frame may keep the screen on and ask for the place too, if
 //! all around let it (see `fullscreen`). The user is asked in the name of the page then, which
-//! has let the frame do that.
+//! has let the frame do that. For WebAuthn, the caller keeps its own origin through the chain.
 
 pub use lean_js::{Permission, PermissionAsk, POINTER_HELD};
 
@@ -41,7 +41,10 @@ impl PageSecurity {
                 (hears || !sound) && (sees || !pictures)
             },
             PermissionAsk::SecurityKey { options: None, .. } => true,
-            PermissionAsk::SecurityKey { create, .. } => if *create { self.security_key.0 } else { self.security_key.1 },
+            PermissionAsk::SecurityKey { create, .. } => {
+                let allowed = if *create { self.rights.register.allowed } else { self.rights.authenticate.allowed };
+                allowed && self.framing().is_none_or(|f| f.is_safe())
+            },
             PermissionAsk::Screen => self.allows_sharing(),
             PermissionAsk::Notifications | PermissionAsk::Notify { .. } | PermissionAsk::Files(_) | PermissionAsk::Small(_) => true,
             PermissionAsk::Pointer(_) | PermissionAsk::Share(_) => true,
@@ -53,6 +56,11 @@ impl PageSecurity {
 }
 
 impl Judge {
+    /// Whether this document has any cross-origin ancestor.
+    pub fn cross_origin_frame(&self) -> bool {
+        self.security.cross_origin_frame()
+    }
+
     /// The origin by which the document may ask the user for this, if it may. The user is asked
     /// by that of the tab.
     pub fn asks_as(&self, ask: &PermissionAsk) -> Option<String> {
@@ -80,7 +88,7 @@ mod tests {
     fn webauthn_policies_are_independent() {
         let headers = [("Permissions-Policy".into(), "publickey-credentials-get=(), publickey-credentials-create=(self)".into())];
         let allowed = |url, create| PageSecurity::new(&lean_style::Url::parse(url).unwrap(), &headers, None)
-            .asks_as(&PermissionAsk::SecurityKey { create, options: Some("{}".into()) }).is_some();
+            .asks_as(&PermissionAsk::SecurityKey { by: 0, cross: false, create, options: Some("{}".into()) }).is_some();
         assert!(allowed("https://a.test/", true));
         assert!(!allowed("https://a.test/", false));
         assert!(!allowed("http://a.test/", true));

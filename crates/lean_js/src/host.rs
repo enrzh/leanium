@@ -1899,6 +1899,10 @@ pub enum PermissionAsk {
     Share(String),
     /// USB WebAuthn options, or cancellation of the same numbered request.
     SecurityKey {
+        /// Browser document number, filled by the shell for IPC.
+        by: u32,
+        /// Whether an ancestor has a different origin, determined by the host.
+        cross: bool,
         /// Registration rather than assertion.
         create: bool,
         /// Bounded JSON without an origin, or None to cancel.
@@ -1948,7 +1952,7 @@ impl PermissionAsk {
     pub fn is_free(&self) -> bool {
         match self {
             PermissionAsk::Capture { .. } | PermissionAsk::Notify { .. } | PermissionAsk::StayAwake(_) | PermissionAsk::Place | PermissionAsk::Small(None) | PermissionAsk::Pointer(None) => true,
-            PermissionAsk::SecurityKey { options: None, .. } => true,
+            PermissionAsk::SecurityKey { .. } => true,
             // Only the dialogs need a click.
             PermissionAsk::Files(text) => !matches!(text.split('\n').next(), Some("open" | "save" | "folder")),
             _ => false,

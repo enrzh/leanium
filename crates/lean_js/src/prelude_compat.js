@@ -13,7 +13,7 @@
   };
   section('Credential CredentialsContainer ' + keyInterfaces, () => {
     class Credential {
-      constructor(key) { guard(key); }
+      constructor(key) { guardHeir(key); }
       get id() { throw new TypeError('Illegal invocation'); }
       get type() { throw new TypeError('Illegal invocation'); }
     }

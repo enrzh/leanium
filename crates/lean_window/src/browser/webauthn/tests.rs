@@ -145,3 +145,200 @@ fn webauthn_make_then_get() {
     assert_eq!(ctap::run(&uv, &mut dev), Err(DENIED));
     assert_eq!(dev.sent.last().unwrap(), &[4]);
 }
+
+#[test]
+fn webauthn_account_warning_and_embedded_client_data() {
+    let mut o = options();
+    o["username"] = json!("alice\n");
+    o["display"] = json!("Alice");
+    let r =
+        Request::from_document(ORIGIN, true, &o.to_string(), Some("https://outer.test")).unwrap();
+    let data: serde_json::Value = serde_json::from_str(&r.client).unwrap();
+    assert_eq!(data["origin"], ORIGIN);
+    assert_eq!(data["crossOrigin"], true);
+    assert_eq!(data["topOrigin"], "https://outer.test");
+    let prompt = r.prompt(ORIGIN);
+    assert!(prompt.contains("“alice” (Alice)") && prompt.contains("permanently replace"));
+}
+
+struct Script {
+    replies: std::collections::VecDeque<Vec<u8>>,
+    sent: Vec<Vec<u8>>,
+}
+impl Script {
+    fn new(replies: Vec<Vec<u8>>) -> Self {
+        Self {
+            replies: replies.into(),
+            sent: vec![],
+        }
+    }
+}
+impl Device for Script {
+    fn exchange(&mut self, cmd: &[u8]) -> Result<Vec<u8>> {
+        self.sent.push(cmd.to_vec());
+        self.replies.pop_front().ok_or(DENIED)
+    }
+    fn pin(&mut self) -> Result<Zeroizing<String>> {
+        panic!("unexpected PIN")
+    }
+    fn choose(&mut self, names: Vec<String>) -> Result<usize> {
+        assert_eq!(names, ["1. alice", "2. bob"]);
+        Ok(1)
+    }
+}
+fn ok(value: Value) -> Vec<u8> {
+    let mut bytes = vec![0];
+    value.encode(&mut bytes);
+    bytes
+}
+fn info() -> Vec<u8> {
+    ok(M(vec![
+        (I(1), A(vec![t("FIDO_2_1")])),
+        (I(4), M(vec![(t("rk"), Bool(true))])),
+        (I(7), I(1)),
+        (I(8), I(1)),
+    ]))
+}
+#[test]
+fn webauthn_selection_requires_presence_before_pin() {
+    let old = ok(M(vec![
+        (I(1), A(vec![t("FIDO_2_0")])),
+        (I(4), M(vec![(t("clientPin"), Bool(true))])),
+    ]));
+    for (device, command, status) in [(info(), 11, 0), (old, 2, 0x31)] {
+        let mut denied = Script::new(vec![device.clone(), vec![0x27]]);
+        assert_eq!(ctap::select(&mut denied, true), Err(DENIED));
+        let mut yes = Script::new(vec![device, vec![status]]);
+        ctap::select(&mut yes, true).unwrap();
+        assert_eq!(yes.sent[1][0], command);
+        if command == 2 {
+            let probe = Value::read(&mut &yes.sent[1][1..]).unwrap();
+            assert_eq!(probe.at(6).unwrap(), &b(&[]));
+        }
+    }
+}
+fn assertion(id: &[u8], name: &str, count: i64) -> Vec<u8> {
+    let mut auth = sha(b"example.com");
+    auth.extend([1, 0, 0, 0, 1]);
+    let mut fields = vec![
+        (
+            I(1),
+            M(vec![(t("id"), b(id)), (t("type"), t("public-key"))]),
+        ),
+        (I(2), B(auth)),
+        (I(3), b(&[7])),
+        (I(4), M(vec![(t("id"), b(&[1])), (t("name"), t(name))])),
+    ];
+    if count != 1 {
+        fields.push((I(5), I(count)));
+    }
+    ok(M(fields))
+}
+#[test]
+fn webauthn_only_returns_the_chosen_account() {
+    let mut o = options();
+    o["ids"] = json!([]);
+    let r = Request::parse(ORIGIN, false, &o.to_string()).unwrap();
+    let mut dev = Script::new(vec![
+        info(),
+        assertion(&[1], "alice", 2),
+        assertion(&[2], "bob", 1),
+    ]);
+    let result: serde_json::Value =
+        serde_json::from_str(&ctap::run(&r, &mut dev).unwrap()).unwrap();
+    assert_eq!(result["id"], "Ag");
+    assert_eq!(dev.sent[2], [8]);
+    let mut excessive = Script::new(vec![info(), assertion(&[1], "alice", 17)]);
+    assert_eq!(ctap::run(&r, &mut excessive), Err(DENIED));
+    assert_eq!(excessive.sent.len(), 2);
+}
+#[test]
+fn webauthn_batches_keep_exclusions_and_never_enable_discovery() {
+    let mut o = options();
+    o["ids"] = json!(["AQI", "AQ", "Ag"]);
+    for create in [true, false] {
+        let r = Request::parse(ORIGIN, create, &o.to_string()).unwrap();
+        let mut dev = Script::new(vec![info(), vec![0x2e], assertion(&[2], "bob", 1)]);
+        let result = ctap::run(&r, &mut dev);
+        if create {
+            assert_eq!(result, Err("InvalidStateError"));
+        } else {
+            assert!(result.is_ok());
+        }
+        assert_eq!(dev.sent.len(), 3);
+        for (i, cmd) in dev.sent.iter().enumerate().skip(1) {
+            assert_eq!(cmd[0], 2);
+            let request = Value::read(&mut &cmd[1..]).unwrap();
+            let A(ids) = request.at(3).unwrap() else {
+                panic!()
+            };
+            assert_eq!(ids.len(), 1);
+            assert_eq!(ids[0].get(t("id")), Some(&b(&[i as u8])));
+        }
+    }
+    o["ids"] = json!(["AQI"]);
+    let mut dev = Script::new(vec![info()]);
+    assert_eq!(
+        ctap::run(
+            &Request::parse(ORIGIN, false, &o.to_string()).unwrap(),
+            &mut dev
+        ),
+        Err(DENIED)
+    );
+    assert_eq!(dev.sent.len(), 1);
+}
+#[test]
+fn webauthn_credential_id_boundary() {
+    for n in [1023, 1024] {
+        let mut o = options();
+        let id = vec![1; n];
+        o["ids"] = json!([URL64.encode(&id)]);
+        assert_eq!(
+            Request::parse(ORIGIN, false, &o.to_string()).is_ok(),
+            n == 1023
+        );
+        o["ids"] = json!([]);
+        let r = Request::parse(ORIGIN, false, &o.to_string()).unwrap();
+        let mut dev = Script::new(vec![info(), assertion(&id, "alice", 1)]);
+        assert_eq!(ctap::run(&r, &mut dev).is_ok(), n == 1023);
+        let make = Request::parse(ORIGIN, true, &o.to_string()).unwrap();
+        let mut auth = sha(b"example.com");
+        auth.extend([65, 0, 0, 0, 1]);
+        auth.extend([0; 16]);
+        auth.extend((n as u16).to_be_bytes());
+        auth.extend(&id);
+        M(vec![
+            (I(1), I(2)),
+            (I(3), I(-7)),
+            (I(-1), I(1)),
+            (I(-2), b(&[1; 32])),
+            (I(-3), b(&[2; 32])),
+        ])
+        .encode(&mut auth);
+        let mut dev = Script::new(vec![info(), ok(M(vec![(I(2), B(auth))]))]);
+        assert_eq!(ctap::run(&make, &mut dev).is_ok(), n == 1023);
+    }
+}
+
+#[test]
+fn webauthn_batches_fit_the_message_and_stop_on_errors() {
+    let mut o = options();
+    o["ids"] = json!([URL64.encode([1; 600]), URL64.encode([2; 600])]);
+    let r = Request::parse(ORIGIN, false, &o.to_string()).unwrap();
+    let caps = ok(M(vec![(I(1), A(vec![t("FIDO_2_0")]))]));
+    let mut dev = Script::new(vec![
+        caps.clone(),
+        vec![0x2e],
+        assertion(&[2; 600], "bob", 1),
+    ]);
+    ctap::run(&r, &mut dev).unwrap();
+    assert_eq!(dev.sent.len(), 3);
+    assert!(dev.sent.iter().all(|cmd| cmd.len() <= 1024));
+    let make = Request::parse(ORIGIN, true, &o.to_string()).unwrap();
+    let mut dev = Script::new(vec![caps, vec![0x2e], vec![0x27]]);
+    assert_eq!(ctap::run(&make, &mut dev), Err(DENIED));
+    assert_eq!(
+        dev.sent.iter().map(|cmd| cmd[0]).collect::<Vec<_>>(),
+        [4, 2, 2]
+    );
+}

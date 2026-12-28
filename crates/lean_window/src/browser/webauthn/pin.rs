@@ -53,7 +53,9 @@ pub(super) fn auth(device: &mut dyn Device, hash: &[u8]) -> Result<Vec<u8>> {
     let secret =
         Zeroizing::new(agreement::agree_ephemeral(private, &peer, sha).map_err(|_| DENIED)?);
     let mut encrypted = {
-        let pin = device.pin()?;
+        let input = device.pin()?;
+        let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
+        let pin = Zeroizing::new(nfc.normalize_iter(input.chars()).collect::<String>());
         if pin.chars().count() < 4 || pin.len() > 63 || pin.contains('\0') {
             return Err(DENIED);
         }
@@ -107,7 +109,7 @@ mod tests {
 
     impl Device for Peer {
         fn pin(&mut self) -> Result<Zeroizing<String>> {
-            Ok(Zeroizing::new("1234".into()))
+            Ok(Zeroizing::new("123e\u{301}".into()))
         }
 
         fn exchange(&mut self, data: &[u8]) -> Result<Vec<u8>> {
@@ -143,7 +145,7 @@ mod tests {
                     .unwrap()
                     .decrypt_padded::<NoPadding>(&mut pin)
                     .unwrap();
-                assert_eq!(pin, sha(b"1234")[..16]);
+                assert_eq!(pin, sha("123é".as_bytes())[..16]);
                 let mut token = [0x0b; 32];
                 encrypt(&secret, &mut token)?;
                 M(vec![(I(2), b(&token))]).encode(&mut out);

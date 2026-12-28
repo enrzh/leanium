@@ -34,12 +34,12 @@
     };
     class AuthenticatorResponse {
       #client;
-      constructor(key, data) { guard(key); this.#client = decode(data.client); }
+      constructor(key, data) { guardHeir(key); this.#client = decode(data.client); }
       get clientDataJSON() { return this.#client; }
     }
     class AuthenticatorAttestationResponse extends AuthenticatorResponse {
       #data; #object;
-      constructor(key, data) { super(key, data); this.#data = data; this.#object = decode(data.object); }
+      constructor(key, data) { guard(key); super(heir, data); this.#data = data; this.#object = decode(data.object); }
       get attestationObject() { return this.#object; }
       getTransports() { return ['usb']; }
       getAuthenticatorData() { return decode(this.#data.auth); }
@@ -49,7 +49,7 @@
     class AuthenticatorAssertionResponse extends AuthenticatorResponse {
       #auth; #signature; #user;
       constructor(key, data) {
-        super(key, data);
+        guard(key); super(heir, data);
         this.#auth = decode(data.auth);
         this.#signature = decode(data.signature);
         this.#user = data.user == null ? null : decode(data.user);
@@ -61,7 +61,7 @@
     class PublicKeyCredential extends Credential {
       #data; #raw; #response;
       constructor(key, data) {
-        super(key);
+        guard(key); super(heir);
         this.#data = data;
         this.#raw = decode(data.id);
         this.#response = data.object ? new AuthenticatorAttestationResponse(key, data) : new AuthenticatorAssertionResponse(key, data);
@@ -103,33 +103,36 @@
       if (!name) throw fail('SecurityError');
       return name;
     };
-    const preference = (s) => {
-      if (s !== 'preferred' && s !== 'required' && s !== 'discouraged') invalid();
-      return s;
-    };
+    const preference = (s, fallback = 'preferred') =>
+      s === 'preferred' || s === 'required' || s === 'discouraged' ? s : fallback;
     const options = (create, p) => {
       const challenge = encode(p.challenge, 4096);
       if (!challenge) invalid();
       const timeout = Math.min(120000, Math.max(1, Math.trunc(Number(p.timeout) || 60000)));
       const ids = sequence((create ? p.excludeCredentials : p.allowCredentials) ?? [], (v) => {
         if (v.type !== 'public-key') invalid();
-        const id = encode(v.id, 1024);
+        const id = encode(v.id, 1023);
         return id || invalid();
       });
       if (!create) return { challenge, timeout, ids, rp: rpId(p.rpId), uv: preference(p.userVerification ?? 'preferred') };
       const a = p.authenticatorSelection ?? {};
       if (a.authenticatorAttachment === 'platform') throw fail();
-      if (a.authenticatorAttachment != null && a.authenticatorAttachment !== 'cross-platform') invalid();
-      const algorithms = sequence(p.pubKeyCredParams, (v) => {
-        if (v.type !== 'public-key' || !Number.isInteger(v.alg)) invalid();
+      const extensions = p.extensions;
+      if (extensions?.enforceCredentialProtectionPolicy && extensions.credentialProtectionPolicy !== undefined)
+        throw fail('NotSupportedError');
+      const params = sequence(p.pubKeyCredParams, (v) => {
+        if (v.type !== 'public-key') return null;
+        if (!Number.isInteger(v.alg)) invalid();
         return v.alg;
       });
+      const algorithms = listFilter(params, (alg) => alg !== null);
+      if (params.length && !algorithms.length) throw fail('NotSupportedError');
       const uid = encode(p.user.id, 64);
       if (!uid) invalid();
       return { challenge, timeout, ids, rp: rpId(p.rp.id), name: text(p.rp.name),
         uid, username: text(p.user.name), display: text(p.user.displayName),
-        algorithms: algorithms.length ? algorithms : [-7, -257], props: !!p.extensions?.credProps,
-        rk: preference(a.residentKey ?? (a.requireResidentKey ? 'required' : 'discouraged')),
+        algorithms: algorithms.length ? algorithms : [-7, -257], props: !!extensions?.credProps,
+        rk: preference(a.residentKey, a.requireResidentKey ? 'required' : 'discouraged'),
         uv: preference(a.userVerification ?? 'preferred') };
     };
     let active = false;
@@ -140,10 +143,10 @@
       if (o.mediation === 'silent') return null;
       if (o.mediation !== undefined && o.mediation !== 'optional' && o.mediation !== 'required') invalid();
       const data = options(create, o.publicKey);
-      if (signal?.aborted) throw signal.reason;
+      if (signal != null) internals.checkAbort(signal);
       if (active) throw fail('InvalidStateError');
       active = true;
-      let id, timer, abort;
+      let id, timer, unwatch;
       try {
         const answer = await ownPromise(new Promise((resolve, reject) => {
           id = permissions().hold(create ? 16 : 17, resolve, stringify(data));
@@ -153,10 +156,8 @@
             rare(8).permission(18, id);
             reject(reason);
           };
-          abort = () => { if (signal.aborted) cancel(signal.reason); };
-          signal?.addEventListener('abort', abort, { once: true });
+          if (signal != null) unwatch = internals.onAbort(signal, cancel);
           timer = setTimeout(() => cancel(fail()), data.timeout);
-          if (signal?.aborted) abort();
         }));
         if (answer === null) throw fail();
         if (answer[0] !== '{') throw fail(answer);
@@ -164,7 +165,7 @@
       } finally {
         if (id) permissions().drop(id);
         if (timer !== undefined) clearTimeout(timer);
-        if (abort) signal?.removeEventListener('abort', abort);
+        unwatch?.();
         active = false;
       }
     };

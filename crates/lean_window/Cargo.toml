@@ -34,6 +34,8 @@ base64 = "0.22"
 ring = "0.17"
 aes = "0.9"
 cbc = "0.2"
+# NFC for PIN input, already in the dependency graph (Unicode-3.0).
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 zeroize = "1"
 lean_dom = { path = "../lean_dom" }
 # Messages to the process of a page (--page-processes).

@@ -53,6 +53,10 @@ pub struct Lent {
     pub wakes: Lets,
     /// Ask where the user is.
     pub places: Lets,
+    /// Register public key credentials.
+    pub register: Lets,
+    /// Authenticate with public key credentials.
+    pub authenticate: Lets,
 }
 
 /// The frame that asks for a document. The one that it is in is named by the
@@ -102,11 +106,11 @@ impl Lent {
     pub(crate) const MAX: usize = 3 * (MAX_LET * (MAX_LET_ORIGIN + 4) + 8);
 
     pub(crate) fn write(&self, to: &mut Writer) {
-        [&self.fullscreen, &self.wakes, &self.places].into_iter().for_each(|lets| lets.write(to));
+        [&self.fullscreen, &self.wakes, &self.places, &self.register, &self.authenticate].into_iter().for_each(|lets| lets.write(to));
     }
 
     pub(crate) fn read(from: &mut Reader<'_>) -> Result<Lent, Fault> {
-        Ok(Lent { fullscreen: Lets::read(from)?, wakes: Lets::read(from)?, places: Lets::read(from)? })
+        Ok(Lent { fullscreen: Lets::read(from)?, wakes: Lets::read(from)?, places: Lets::read(from)?, register: Lets::read(from)?, authenticate: Lets::read(from)? })
     }
 }
 

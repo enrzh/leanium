@@ -155,7 +155,7 @@ fn something_is_handed_to_another_program() {
 }
 
 #[test]
-fn a_frame_asks_for_the_screen_and_the_place_alone() {
+fn a_frame_asks_for_the_screen_and_the_place() {
     let (mut js, host) = runtime(Permission::Granted);
     let doc = lean_dom::parse_html(b"<p>x", None);
     let init = FrameInit::new(Box::new(host.clone()), doc, "https://example.com/inner");
@@ -181,6 +181,14 @@ fn a_frame_asks_for_the_screen_and_the_place_alone() {
     js.in_frame(id, |js| js.permission_answered(place, Some("1.5 -2.5 10 - - - - 1000"))).unwrap();
     js.run_until_idle(Duration::from_millis(50));
     js.in_frame(id, |js| check(js, &[("said.join()", "screen,1.5")])).unwrap();
+    js.in_frame(id, |js| {
+        js.eval("navigator.credentials.get({publicKey:{challenge:new Uint8Array([1])}}).catch(e=>said.push(e.name))", "t.js").unwrap();
+    }).unwrap();
+    let (number, ask) = host.1.borrow_mut().remove(0);
+    assert!(matches!(ask, PermissionAsk::SecurityKey { create: false, options: Some(_), .. }));
+    js.in_frame(id, |js| js.permission_answered(number, None)).unwrap();
+    js.run_until_idle(Duration::from_millis(50));
+    js.in_frame(id, |js| check(js, &[("said.at(-1)", "NotAllowedError")])).unwrap();
 }
 
 #[test]
@@ -242,20 +250,18 @@ fn a_film_for_the_small_window() {
 }
 
 #[test]
-fn webauthn_activation_response_and_abort() {
+fn webauthn_without_activation_response_and_abort() {
     let (mut js, host) = runtime(Permission::Denied);
     eval(&mut js, "p = PublicKeyCredential.parseRequestOptionsFromJSON({challenge:'AP8',allowCredentials:[{type:'public-key',id:'AQ'}]});
         ask = (signal) => navigator.credentials.get({publicKey:p,signal}).then(v=>out=v,e=>out=e.name); ask()");
-    check(&mut js, &[("out", "NotAllowedError")]);
-    assert!(host.1.borrow().is_empty());
-    click(&mut js);
-    eval(&mut js, "ask()");
+    eval(&mut js, "leaks=[]; for (const C of [PublicKeyCredential,AuthenticatorAssertionResponse]) {
+        Object.setPrototypeOf(C,new Proxy(Object.getPrototypeOf(C),{construct(t,args,n){leaks.push(args[0]);return Reflect.construct(t,args,n)}})) }");
     let (number, what) = host.1.borrow_mut().remove(0);
-    assert!(matches!(what, PermissionAsk::SecurityKey { create: false, options: Some(s) } if s.contains("AP8") && !s.contains("origin")));
+    assert!(matches!(what, PermissionAsk::SecurityKey { create: false, options: Some(s), .. } if s.contains("AP8") && !s.contains("origin")));
     js.permission_answered(number, Some(r#"{"id":"AQ","signature":"Ag","client":"Aw","auth":"BA","user":null}"#));
     check(&mut js, &[("[out instanceof Credential,out instanceof PublicKeyCredential,out.response instanceof AuthenticatorAssertionResponse,out.toJSON().response.signature,out.response.userHandle===null].join()", "true,true,true,Ag,true")]);
-    click(&mut js);
-    eval(&mut js, "controller = new AbortController(); ask(controller.signal); controller.abort()");
+    check(&mut js, &[("leaks.length===2 && leaks.every(k=>{try{new CredentialsContainer(k);return false}catch{return true}})", "true")]);
+    eval(&mut js, "controller = new AbortController(); controller.signal.addEventListener('abort',e=>e.stopImmediatePropagation()); ask(controller.signal); controller.abort()");
     check(&mut js, &[("out", "AbortError")]);
     let asked = host.1.borrow();
     assert!(matches!(&asked[..], [(a, PermissionAsk::SecurityKey { options: Some(_), .. }), (b, PermissionAsk::SecurityKey { options: None, .. })] if a == b));
@@ -264,19 +270,35 @@ fn webauthn_activation_response_and_abort() {
 #[test]
 fn webauthn_creation_json_and_timeout() {
     let (mut js, host) = runtime(Permission::Denied);
-    click(&mut js);
     eval(&mut js, r#"pk = PublicKeyCredential.parseCreationOptionsFromJSON({
         challenge:'AP8',rp:{name:'Example'},user:{id:'AQ',name:'user',displayName:'User'},
-        pubKeyCredParams:[{type:'public-key',alg:-7}],extensions:{credProps:true},
+        pubKeyCredParams:[{type:'future',alg:1},{type:'public-key',alg:-7}],extensions:{credProps:true},
+        authenticatorSelection:{residentKey:'future',userVerification:'future',authenticatorAttachment:'future'},
         excludeCredentials:[{type:'public-key',id:'Ag'}]});
         navigator.credentials.create({publicKey:pk}).then(v=>out=v,e=>out=e.name)"#);
     let (number, what) = host.1.borrow_mut().remove(0);
-    assert!(matches!(what, PermissionAsk::SecurityKey { create: true, options: Some(s) } if s.contains(r#""ids":["Ag"]"#)));
+    assert!(matches!(what, PermissionAsk::SecurityKey { create: true, options: Some(s), .. } if s.contains(r#""ids":["Ag"]"#) && s.contains(r#""algorithms":[-7]"#) && s.contains(r#""uv":"preferred""#) && s.contains(r#""rk":"discouraged""#)));
     js.permission_answered(number, Some(r#"{"id":"AQ","auth":"Ag","object":"Aw","client":"BA","rk":true,"alg":-7}"#));
     check(&mut js, &[("[out.response instanceof AuthenticatorAttestationResponse,out.response.getTransports(),out.getClientExtensionResults().credProps.rk,JSON.parse(JSON.stringify(out)).response.attestationObject].join()", "true,usb,true,Aw")]);
-    click(&mut js);
+    eval(&mut js, "pk.extensions={credentialProtectionPolicy:'userVerificationRequired',enforceCredentialProtectionPolicy:true};
+        navigator.credentials.create({publicKey:pk}).catch(e=>out=e.name)");
+    check(&mut js, &[("out", "NotSupportedError")]);
+    assert!(host.1.borrow().is_empty());
     eval(&mut js, "navigator.credentials.get({publicKey:{challenge:pk.challenge,timeout:1}}).catch(e=>out=e.name)");
     js.run_timers_at(js.now() + 100.0, Duration::from_millis(50));
     check(&mut js, &[("out", "NotAllowedError")]);
     assert!(matches!(host.1.borrow().last(), Some((_, PermissionAsk::SecurityKey { options: None, .. }))));
+}
+
+#[test]
+fn webauthn_credential_id_boundary() {
+    let (mut js, host) = runtime(Permission::Denied);
+    eval(&mut js, "ask = n => navigator.credentials.get({publicKey:{challenge:new Uint8Array([1]),
+        allowCredentials:[{type:'public-key',id:new Uint8Array(n)}]}}).catch(e=>out=e.name); ask(1024)");
+    check(&mut js, &[("out", "TypeError")]);
+    assert!(host.1.borrow().is_empty());
+    eval(&mut js, "ask(1023)");
+    let (number, ask) = host.1.borrow_mut().remove(0);
+    assert!(matches!(ask, PermissionAsk::SecurityKey { options: Some(_), .. }));
+    js.permission_answered(number, None);
 }

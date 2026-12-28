@@ -12,7 +12,55 @@ use zeroize::Zeroizing;
 
 pub(super) trait Device {
     fn exchange(&mut self, command: &[u8]) -> Result<Vec<u8>>;
+    fn choose(&mut self, _names: Vec<String>) -> Result<usize> {
+        Err(DENIED)
+    }
     fn pin(&mut self) -> Result<Zeroizing<String>>;
+}
+
+const NO_CREDENTIALS: &str = "CTAP_NO_CREDENTIALS";
+
+fn wire(command: u8, fields: Vec<(Value, Value)>) -> Vec<u8> {
+    let mut request = vec![command];
+    if !fields.is_empty() {
+        M(fields).encode(&mut request);
+    }
+    request
+}
+
+// CTAP 2.1 §6.9. Older PIN devices acknowledge presence with a PIN status
+// for an empty pinAuth. Never use a real RP or a credential-creating probe.
+pub(super) fn select(device: &mut dyn Device, multiple: bool) -> Result<Value> {
+    let info = call(device, 4, vec![], 1024)?;
+    let A(versions) = info.at(1)? else {
+        return Err(DENIED);
+    };
+    let pin = info.get(I(4)).and_then(|v| v.get(t("clientPin")));
+    if !multiple && pin != Some(&Bool(true)) {
+        return Ok(info);
+    }
+    if versions
+        .iter()
+        .any(|v| matches!(v,T(s) if matches!(s.as_str(),"FIDO_2_1"|"FIDO_2_2")))
+    {
+        if device.exchange(&[11])? == [0] {
+            return Ok(info);
+        }
+    } else if pin.is_some() {
+        let probe = wire(
+            2,
+            vec![
+                (I(1), t("selection.invalid")),
+                (I(2), b(&[0; 32])),
+                (I(6), b(&[])),
+                (I(7), I(1)),
+            ],
+        );
+        if matches!(device.exchange(&probe)?.as_slice(), [0x31 | 0x35]) {
+            return Ok(info);
+        }
+    }
+    Err(DENIED)
 }
 
 pub(super) fn call(
@@ -21,10 +69,7 @@ pub(super) fn call(
     fields: Vec<(Value, Value)>,
     max: usize,
 ) -> Result<Value> {
-    let mut request = vec![command];
-    if !fields.is_empty() {
-        M(fields).encode(&mut request);
-    }
+    let request = wire(command, fields);
     if request.len() > max.min(7609) {
         return Err(DENIED);
     }
@@ -35,6 +80,7 @@ pub(super) fn call(
     match status {
         0 => (),
         0x19 if command == 1 => return Err("InvalidStateError"),
+        0x2e if command == 2 => return Err(NO_CREDENTIALS),
         0x26 => return Err(UNSUPPORTED),
         _ => return Err(DENIED),
     }
@@ -52,9 +98,14 @@ fn descriptors(ids: &[Vec<u8>]) -> Value {
         .collect())
 }
 
+#[cfg(test)]
 pub(super) fn run(r: &Request, device: &mut dyn Device) -> Result<String> {
+    let info = select(device, false)?;
+    run_selected(r, device, info)
+}
+
+pub(super) fn run_selected(r: &Request, device: &mut dyn Device, info: Value) -> Result<String> {
     let o = &r.options;
-    let info = call(device, 4, vec![], 1024)?;
     let A(versions) = info.at(1)? else {
         return Err(DENIED);
     };
@@ -79,11 +130,23 @@ pub(super) fn run(r: &Request, device: &mut dyn Device) -> Result<String> {
         Some(x) => usize::try_from(x.int()?).map_err(|_| DENIED)?,
         None => 1024,
     };
-    // Never truncate an exclusion or turn an allow list into discovery.
-    if let Some(n) = info.get(I(7)) {
-        if r.ids.len() as i64 > n.int()? {
-            return Err(DENIED);
-        }
+    let limit = |key, default| match info.get(I(key)) {
+        Some(v) => usize::try_from(v.int()?)
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or(DENIED),
+        None => Ok(default),
+    };
+    let count = limit(7, 64)?;
+    let length = limit(8, 1023)?;
+    let ids: Vec<_> = r
+        .ids
+        .iter()
+        .filter(|id| id.len() <= length)
+        .cloned()
+        .collect();
+    if !r.create && !r.ids.is_empty() && ids.is_empty() {
+        return Err(DENIED);
     }
     let hash = sha(r.client.as_bytes());
     let verify =
@@ -117,9 +180,6 @@ pub(super) fn run(r: &Request, device: &mut dyn Device) -> Result<String> {
         vec![(I(1), t(&o.rp)), (I(2), b(&hash))]
     };
     let k = if r.create { 5 } else { 3 };
-    if !r.ids.is_empty() {
-        fields.push((I(k), descriptors(&r.ids)));
-    }
     if !options.is_empty() {
         fields.push((I(k + 2), M(options)));
     }
@@ -133,12 +193,138 @@ pub(super) fn run(r: &Request, device: &mut dyn Device) -> Result<String> {
         fields.push((I(k + 3), B(pin::auth(device, &hash)?)));
         fields.push((I(k + 4), I(1)));
     }
-    let reply = call(device, if r.create { 1 } else { 2 }, fields, max)?;
+    let (reply, used) = listed(
+        device,
+        r.create,
+        fields,
+        &ids,
+        count,
+        max.min(7609),
+        &o.rp,
+        &hash,
+    )?;
+    if r.create {
+        return response(r, reply, rk, uv || use_pin, used);
+    }
+    let n = reply.get(I(5)).map(Value::int).transpose()?.unwrap_or(1);
+    if !(1..=16).contains(&n) {
+        return Err(DENIED);
+    }
+    if n == 1 {
+        return response(r, reply, false, uv || use_pin, used);
+    }
+    let mut names = Vec::new();
+    let mut answers = Vec::new();
+    let mut next = reply;
+    for i in 1..=n {
+        if i > 1 {
+            next = call(device, 8, vec![], max)?;
+        }
+        let user = next.get(I(4));
+        let name = ["name", "displayName"]
+            .iter()
+            .find_map(|field| match user?.get(t(field)) {
+                Some(T(s)) if !s.is_empty() => Some(super::label(s)),
+                _ => None,
+            })
+            .unwrap_or_else(|| "Account".into());
+        names.push(format!("{i}. {name}"));
+        answers.push(response(r, next.clone(), false, uv || use_pin, used)?);
+    }
+    let at = device.choose(names)?;
+    answers.into_iter().nth(at).ok_or(DENIED)
+}
+
+fn with_ids(fields: &[(Value, Value)], key: i64, ids: &[Vec<u8>]) -> Vec<(Value, Value)> {
+    let mut out = fields.to_vec();
+    if !ids.is_empty() {
+        out.insert((key - 1) as usize, (I(key), descriptors(ids)));
+    }
+    out
+}
+
+// Only NO_CREDENTIALS permits skipping a batch. For registration, probe
+// every exclusion before the single irreversible makeCredential command.
+fn listed<'a>(
+    device: &mut dyn Device,
+    create: bool,
+    fields: Vec<(Value, Value)>,
+    ids: &'a [Vec<u8>],
+    count: usize,
+    max: usize,
+    rp: &str,
+    hash: &[u8],
+) -> Result<(Value, &'a [Vec<u8>])> {
+    let key = if create { 5 } else { 3 };
+    let cmd = if create { 1 } else { 2 };
+    let size = |part: &[Vec<u8>]| wire(cmd, with_ids(&fields, key, part)).len();
+    if ids.len() <= count && size(ids) <= max {
+        return call(device, cmd, with_ids(&fields, key, ids), max)
+            .map(|v| (v, ids))
+            .map_err(|e| if e == NO_CREDENTIALS { DENIED } else { e });
+    }
+    let mut left = ids;
+    while !left.is_empty() {
+        let mut n = count.min(left.len());
+        while n > 1 && size(&left[..n]) > max {
+            n /= 2;
+        }
+        let (part, rest) = left.split_at(n);
+        left = rest;
+        // An ID too large even on its own cannot be sent. An exclusion
+        // must still be checked, so only allow lists can skip that ID.
+        if !create && n == 1 && size(part) > max {
+            continue;
+        }
+        let batch = if create {
+            let mut opts = vec![(t("up"), Bool(false))];
+            if fields
+                .iter()
+                .any(|(k, v)| *k == I(7) && v.get(t("uv")) == Some(&Bool(true)))
+            {
+                opts.push((t("uv"), Bool(true)));
+            }
+            let mut probe = vec![
+                (I(1), t(rp)),
+                (I(2), b(hash)),
+                (I(3), descriptors(part)),
+                (I(5), M(opts)),
+            ];
+            for (k, v) in &fields {
+                if let I(i @ 8..=9) = k {
+                    probe.push((I(*i - 2), v.clone()));
+                }
+            }
+            probe
+        } else {
+            with_ids(&fields, 3, part)
+        };
+        match call(device, 2, batch, max) {
+            Err(NO_CREDENTIALS) => continue,
+            Err(e) => return Err(e),
+            Ok(_) if create => return Err("InvalidStateError"),
+            Ok(v) => return Ok((v, part)),
+        }
+    }
+    if !create {
+        return Err(DENIED);
+    }
+    call(device, 1, fields, max).map(|v| (v, ids))
+}
+
+fn response(
+    r: &Request,
+    reply: Value,
+    rk: bool,
+    verified: bool,
+    used: &[Vec<u8>],
+) -> Result<String> {
+    let o = &r.options;
     let mut auth = reply.at(2)?.bytes()?.to_owned();
     if auth.len() < 37
         || auth[..32] != sha(o.rp.as_bytes())
         || auth[32] & 1 == 0
-        || (uv || use_pin) && auth[32] & 4 == 0
+        || verified && auth[32] & 4 == 0
         || (auth[32] & 64 != 0) != r.create
         || auth[32] & 0x18 == 0x10
     {
@@ -152,7 +338,7 @@ pub(super) fn run(r: &Request, device: &mut dyn Device) -> Result<String> {
         }
         auth[37..53].fill(0);
         let len = usize::from(u16::from_be_bytes([auth[53], auth[54]]));
-        if !(1..=1024).contains(&len) {
+        if !(1..=1023).contains(&len) {
             return Err(DENIED);
         }
         let id = auth.get(55..55 + len).ok_or(DENIED)?;
@@ -178,18 +364,14 @@ pub(super) fn run(r: &Request, device: &mut dyn Device) -> Result<String> {
             "alg":alg,"spki":URL64.encode(public),"rk":o.props.then_some(rk)}).to_string())
     } else {
         check_extensions(auth[32], &auth[37..])?;
-        // Never silently choose between different accounts.
-        if reply.get(I(5)).is_some_and(|v| v != &I(1)) {
-            return Err(DENIED);
-        }
         let id = match reply.get(I(1)) {
             Some(desc) if desc.get(t("type")) == Some(&t("public-key")) => {
                 desc.get(t("id")).ok_or(DENIED)?.bytes()?
             }
-            None if r.ids.len() == 1 => r.ids[0].as_slice(),
+            None if used.len() == 1 => used[0].as_slice(),
             _ => return Err(DENIED),
         };
-        if !(1..=1024).contains(&id.len()) || !r.ids.is_empty() && !r.ids.iter().any(|v| v == id) {
+        if !(1..=1023).contains(&id.len()) || !used.is_empty() && !used.iter().any(|v| v == id) {
             return Err(DENIED);
         }
         let user = reply

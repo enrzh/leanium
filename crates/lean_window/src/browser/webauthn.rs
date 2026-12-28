@@ -98,8 +98,32 @@ fn binary(s: &str, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn label(s: &str) -> String {
+    s.chars().filter(|&c| !c.is_control() && !matches!(c,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{200e}'|'\u{200f}')).take(80).collect()
+}
+
 impl Request {
+    #[cfg(any(test, target_os = "macos"))]
+    fn prompt(&self, origin: &str) -> String {
+        let o = &self.options;
+        let action = if self.create {
+            "Create a credential"
+        } else {
+            "Sign in"
+        };
+        let mut text = format!("{action} for {}\nRequested by {origin}", o.rp);
+        if self.create && o.rk != "discouraged" {
+            text.push_str(&format!("\nAccount “{}” ({})\nContinuing may permanently replace this account’s existing passkey on the key, even if registration fails.",label(&o.username),label(&o.display)));
+        }
+        text
+    }
+
+    #[cfg(test)]
     fn parse(origin: &str, create: bool, text: &str) -> Result<Self> {
+        Self::from_document(origin, create, text, None)
+    }
+
+    fn from_document(origin: &str, create: bool, text: &str, top: Option<&str>) -> Result<Self> {
         if text.len() > 131072 {
             return Err(DENIED);
         }
@@ -117,7 +141,7 @@ impl Request {
         let ids = o
             .ids
             .iter()
-            .map(|s| binary(s, 1024))
+            .map(|s| binary(s, 1023))
             .collect::<Result<_>>()?;
         let user = if create {
             if !pref(&o.rk)
@@ -138,8 +162,15 @@ impl Request {
         // CollectedClientData: preserve the limited-verification prefix and member order.
         let kind = if create { "create" } else { "get" };
         let origin = serde_json::to_string(origin).map_err(|_| SECURITY)?;
+        let context = match top {
+            Some(top) => format!(
+                r#"true,"topOrigin":{}"#,
+                serde_json::to_string(top).map_err(|_| SECURITY)?
+            ),
+            None => "false".into(),
+        };
         let client = format!(
-            r#"{{"type":"webauthn.{kind}","challenge":"{}","origin":{origin},"crossOrigin":false}}"#,
+            r#"{{"type":"webauthn.{kind}","challenge":"{}","origin":{origin},"crossOrigin":{context}}}"#,
             o.challenge
         );
         Ok(Self {

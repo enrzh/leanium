@@ -383,6 +383,11 @@ impl Partition {
 }
 
 impl PageSecurity {
+    /// WebAuthn also counts a cross-origin intermediate frame.
+    pub(crate) fn cross_origin_frame(&self) -> bool {
+        self.framing.as_ref().is_some_and(|f| f.around.iter().any(|a| a.origin != self.origin))
+    }
+
     /// Whether the document is part of a page of another site.
     pub(crate) fn is_third_party(&self) -> bool {
         self.partition().is_some()

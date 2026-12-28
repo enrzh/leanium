@@ -1382,12 +1382,17 @@ impl JsHost for LiveHost {
         if may { services.notifications } else { Permission::Denied }
     }
 
-    fn ask_permission(&mut self, number: u32, ask: PermissionAsk) -> bool {
+    fn ask_permission(&mut self, number: u32, mut ask: PermissionAsk) -> bool {
         let origin = {
             let services = &mut *self.services.borrow_mut();
             // One thing for each click or key.
-            let is_free = ask.is_free();
-            let framed = matches!(ask, PermissionAsk::StayAwake(_) | PermissionAsk::Place);
+            if let PermissionAsk::SecurityKey { by, cross, .. } = &mut ask {
+                let page = &services.page.security;
+                *by = page.document_number().unwrap_or(if services.frames.seat.me == TOP { lean_ipc::frame_want::FIRST } else { lean_ipc::frame_want::UNKNOWN });
+                *cross = page.cross_origin_frame();
+            }
+            let is_free = ask.is_free() && !matches!(ask, PermissionAsk::SecurityKey { create: true, cross: true, .. });
+            let framed = matches!(ask, PermissionAsk::StayAwake(_) | PermissionAsk::Place | PermissionAsk::SecurityKey { .. });
             if services.frames.seat.me != TOP && !framed || !is_free && services.just_touched().is_none() {
                 return false;
             }

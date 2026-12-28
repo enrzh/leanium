@@ -19,6 +19,7 @@ type Pin = Zeroizing<String>;
 
 enum Event {
     Pin(Sender<Pin>),
+    Account(Vec<String>, Sender<Pin>),
     Done(Result<String>),
 }
 struct Key {
@@ -26,15 +27,31 @@ struct Key {
     events: Sender<Event>,
     live: Arc<AtomicBool>,
     end: Instant,
+    selecting: Option<Arc<AtomicBool>>,
 }
 impl Key {
     fn live(&self) -> bool {
-        self.live.load(Ordering::Acquire) && Instant::now() < self.end
+        self.live.load(Ordering::Acquire)
+            && Instant::now() < self.end
+            && self
+                .selecting
+                .as_ref()
+                .is_none_or(|s| !s.load(Ordering::Acquire))
     }
 }
 impl Device for Key {
     fn exchange(&mut self, data: &[u8]) -> Result<Vec<u8>> {
         self.usb.call(data, &|| self.live()).ok_or(DENIED)
+    }
+    fn choose(&mut self, names: Vec<String>) -> Result<usize> {
+        let (send, recv) = mpsc::channel();
+        self.events
+            .send(Event::Account(names, send))
+            .map_err(|_| DENIED)?;
+        recv.recv_timeout(self.end.saturating_duration_since(Instant::now()))
+            .map_err(|_| DENIED)?
+            .parse()
+            .map_err(|_| DENIED)
     }
     fn pin(&mut self) -> Result<Pin> {
         let (send, recv) = mpsc::channel();
@@ -54,16 +71,45 @@ fn perform(
     while running() {
         let mut nonce = [0; 8];
         SystemRandom::new().fill(&mut nonce).map_err(|_| DENIED)?;
-        if let Some(usb) = Usb::open(nonce, &running) {
-            return ctap::run(
-                &request,
-                &mut Key {
+        if let Some(keys) = Usb::open(nonce, &running) {
+            // Race only presence tests. No candidate can ask for a PIN.
+            let selected = Arc::new(AtomicBool::new(false));
+            let mut workers = Vec::new();
+            let multiple = keys.len() > 1;
+            for usb in keys {
+                let won = selected.clone();
+                let mut key = Key {
                     usb,
-                    events,
-                    live,
+                    events: events.clone(),
+                    live: live.clone(),
                     end,
-                },
-            );
+                    selecting: Some(won.clone()),
+                };
+                if !multiple {
+                    let info = ctap::select(&mut key, false)?;
+                    return ctap::run_selected(&request, &mut key, info);
+                }
+                if let Ok(worker) =
+                    std::thread::Builder::new().spawn(lean_sys::same_job(move || {
+                        let info = ctap::select(&mut key, true).ok()?;
+                        if won.swap(true, Ordering::AcqRel) {
+                            return None;
+                        }
+                        key.selecting = None;
+                        Some((key, info))
+                    }))
+                {
+                    workers.push(worker);
+                }
+            }
+            let mut winner = None;
+            for worker in workers {
+                if let Ok(Some(key)) = worker.join() {
+                    winner = Some(key);
+                }
+            }
+            let (mut key, info) = winner.ok_or(DENIED)?;
+            return ctap::run_selected(&request, &mut key, info);
         }
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -89,6 +135,7 @@ pub(in crate::browser) struct Job {
     request: Option<Request>,
     sheet: Option<Sheet>,
     pin: Option<Sender<Pin>>,
+    accounts: Option<Vec<String>>,
     events: Option<Receiver<Event>>,
 }
 
@@ -108,6 +155,7 @@ impl Job {
                 let value = answer.ok_or(DENIED)?;
                 self.sheet = None;
                 if let Some(sender) = self.pin.take() {
+                    self.accounts = None;
                     sender.send(value).map_err(|_| DENIED)?;
                 } else {
                     let request = self.request.take().ok_or(DENIED)?;
@@ -133,6 +181,12 @@ impl Job {
         if let Some(events) = &self.events {
             match events.try_recv() {
                 Ok(Event::Done(result)) => return result.map(Some),
+                Ok(Event::Account(names, sender)) => {
+                    self.sheet = None;
+                    self.accounts = Some(names);
+                    self.pin = Some(sender);
+                    return Ok(None);
+                }
                 Ok(Event::Pin(sender)) => {
                     self.sheet = None;
                     self.pin = Some(sender);
@@ -145,6 +199,8 @@ impl Job {
         if self.sheet.is_none() {
             let prompt = if self.request.is_some() {
                 Prompt::Allow
+            } else if let Some(names) = &self.accounts {
+                Prompt::Account(names)
             } else if self.pin.is_some() {
                 Prompt::Pin
             } else {
@@ -165,6 +221,7 @@ impl Browser {
         origin: String,
         create: bool,
         options: Option<String>,
+        cross: bool,
         now: Instant,
     ) {
         let Some(text) = options else {
@@ -177,32 +234,32 @@ impl Browser {
                 .take_if(|job| !loading && Some(job.page) == page && job.number == number);
             return;
         };
-        let Some(page) = self.is_at(index, loading, now) else {
+        let Some(page) = self.focused_page(index, loading) else {
             return self.answer_wish(index, loading, number, None);
         };
         let Ok(url) = lean_style::Url::parse(self.url()) else {
             return self.answer_wish(index, false, number, None);
         };
-        if url.origin().ascii_serialization() != origin || self.security_key.is_some() {
+        let top = url.origin().ascii_serialization();
+        if (!cross && top != origin)
+            || (cross && create && self.is_at(index, loading, now).is_none())
+            || self.security_key.is_some()
+        {
             return self.answer_wish(index, false, number, None);
         }
         self.leave_fullscreen();
-        if let Some(s) = self.shown_mut() {
-            s.touched = None;
-        }
-        let request = match Request::parse(&origin, create, &text) {
-            Ok(r) => r,
-            Err(name) => return self.answer_wish(index, false, number, Some(name.into())),
-        };
+        let request =
+            match Request::from_document(&origin, create, &text, cross.then_some(top.as_str())) {
+                Ok(r) => r,
+                Err(name) => return self.answer_wish(index, false, number, Some(name.into())),
+            };
         if BUSY.swap(true, Ordering::AcqRel) {
             return self.answer_wish(index, false, number, None);
         }
-        let action = if create {
-            "Create a credential"
-        } else {
-            "Sign in"
-        };
-        let site = format!("{action} for {}\nRequested by {origin}", request.options.rp);
+        let mut site = request.prompt(&origin);
+        if cross {
+            site.push_str(&format!("\nEmbedded by {top}"));
+        }
         self.security_key = Some(Job {
             page,
             number,
@@ -213,6 +270,7 @@ impl Browser {
             request: Some(request),
             sheet: None,
             pin: None,
+            accounts: None,
             events: None,
         });
     }
