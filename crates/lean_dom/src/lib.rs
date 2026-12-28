@@ -165,6 +165,7 @@
 #![warn(missing_docs)]
 
 mod atom;
+mod child_text;
 mod document;
 mod encoding;
 mod guard;

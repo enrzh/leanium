@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::rc::Rc;
 
-use lean_dom::{atoms as a, Document, NodeId, NodeKind, QuirksMode};
+use lean_dom::{atoms as a, Document, NodeId, QuirksMode};
 use url::Url;
 
 use crate::anchor::PositionTry;
@@ -166,9 +166,16 @@ pub fn collect_sheets(doc: &Document, cx: &StyleContext) -> SheetSet {
 /// `<base href>` against the document's URL.
 fn document_base(doc: &Document, url: Option<&Url>) -> Option<Rc<Url>> {
     let root = doc.document_element()?;
+    if !doc.may_have_tag(a::BASE) {
+        return url.cloned().map(Rc::new);
+    }
     let href_of = |n: NodeId| {
         let is_base = doc.tag(n) == Some(a::BASE) && doc.is_html_element(n);
-        doc.attr(n, a::HREF).filter(|_| is_base)
+        if is_base {
+            doc.attr(n, a::HREF)
+        } else {
+            None
+        }
     };
     // The first one counts wherever it is. Parts of pages that are put in by script bring theirs
     // along to the body.
@@ -190,17 +197,6 @@ fn absolute(base: Option<&Url>, href: &str) -> Option<String> {
         Some(b) => b.join(href).ok().map(String::from),
         None => Some(href.to_owned()),
     }
-}
-
-fn style_text(doc: &Document, id: NodeId) -> String {
-    let mut css = String::new();
-    for c in doc
-        .children(id)
-        .filter(|&c| doc.kind(c) == Some(NodeKind::Text))
-    {
-        css.push_str(doc.text(c).unwrap_or(""));
-    }
-    css
 }
 
 /// Sheets by their text and base, for trees that have the same ones.
@@ -270,6 +266,9 @@ impl<'a> Collector<'a> {
 
     /// Adds the sheets of the tree of the document.
     fn run(&mut self, doc: &Document) {
+        if !doc.may_have_tag(a::STYLE) && !doc.may_have_tag(a::LINK) {
+            return;
+        }
         for id in doc.descendants(doc.root()) {
             if let Some(sheet) = self.sheet_of(doc, id) {
                 self.owner = doc.parent_element(id);
@@ -323,7 +322,7 @@ impl<'a> Collector<'a> {
                 {
                     return None;
                 }
-                Some(self.parse(&style_text(doc, id)))
+                Some(self.parse(&doc.child_text(id)))
             }
             Some(a::LINK) if doc.is_html_element(id) => {
                 let rel = doc.attr(id, a::REL).unwrap_or("");
@@ -380,7 +379,11 @@ impl<'a> Collector<'a> {
             return None;
         }
         self.loads += 1;
-        let loaded = self.cx.loader.and_then(|l| l.load(url)).map(|css| self.parse_loaded(url, &css));
+        let loaded = self
+            .cx
+            .loader
+            .and_then(|l| l.load_cow(url))
+            .map(|css| self.parse_loaded(url, &css));
         self.cache.insert(url.to_owned(), loaded.clone());
         loaded
     }

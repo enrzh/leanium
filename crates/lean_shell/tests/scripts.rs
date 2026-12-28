@@ -240,6 +240,15 @@ fn order_of_execution() {
 }
 
 #[test]
+fn inline_module_survives_waiting_for_its_import() {
+    let html = "<!doctype html><script type=module>import value from './v.js'; document.title = value + ' ready'</script>";
+    let routes = vec![route("/v.js", JS, "export default 'module'")];
+    let (page, _) = load_with(html, routes, &options());
+    assert_eq!(report(&page).errors, []);
+    assert_eq!(page.title().as_deref(), Some("module ready"));
+}
+
+#[test]
 fn modules() {
     let html = r#"<!doctype html><script type=importmap>{"imports": {"lib": "/lib.js"}}</script>
         <script type=module src="/main.js"></script><p id=out></p>"#;

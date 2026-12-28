@@ -348,13 +348,8 @@ fn decode_script(result: Result<SubresourceResponse, String>) -> Result<(String,
     if !(200..300).contains(&resp.status) {
         return Err(format!("HTTP {}", resp.status));
     }
-    let encoding = resp
-        .charset
-        .as_deref()
-        .and_then(|l| encoding_rs::Encoding::for_label(l.as_bytes()))
-        .unwrap_or(encoding_rs::UTF_8);
-    let (text, _, _) = encoding.decode(&resp.body);
-    Ok((text.into_owned(), resp.final_url))
+    let text = crate::source_text::decode(resp.body, resp.charset.as_deref());
+    Ok((text, resp.final_url))
 }
 
 /// The final URL of a module and its source, in the order `lean_js` wants.

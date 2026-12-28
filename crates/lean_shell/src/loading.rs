@@ -1118,12 +1118,12 @@ impl Driver {
         self.js.mark_script_started(script.node);
         if script.module {
             let inline = match &script.source {
-                Source::Ready(Ok((text, _))) => Some(text.clone()),
+                Source::Ready(Ok((text, _))) => Some(text.as_str()),
                 Source::Ready(Err(_)) => return,
                 _ => None,
             };
             let url = script.request.as_ref().map_or(&*self.page_url, |r| &r.url).to_string();
-            let Some(module) = self.js.add_module_script(script.node, &url, inline.as_deref()) else { return };
+            let Some(module) = self.js.add_module_script(script.node, &url, inline) else { return };
             script.source = Source::Module(module);
             self.collect();
             self.deliver();

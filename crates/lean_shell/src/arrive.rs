@@ -464,17 +464,28 @@ impl Text {
         if let Some(decoder) = &mut self.decoder {
             return decode(decoder, bytes, last, out);
         }
-        self.start.extend_from_slice(bytes);
-        if let Some((encoding, bom)) = detect(&self.start, self.hint.as_deref(), self.kind, last) {
-            let start = std::mem::take(&mut self.start);
-            if self.kind == Kind::Text {
-                // To the end nothing is markup after that.
-                out.push_str("<!doctype html><body><plaintext>");
+        // The first delivery can already contain the entire document. Only
+        // buffer it when detection needs bytes from another delivery.
+        let start = if self.start.is_empty() {
+            bytes
+        } else {
+            self.start.extend_from_slice(bytes);
+            self.start.as_slice()
+        };
+        let Some((encoding, bom)) = detect(start, self.hint.as_deref(), self.kind, last) else {
+            if self.start.is_empty() {
+                self.start.extend_from_slice(bytes);
             }
-            let mut decoder = encoding.new_decoder_without_bom_handling();
-            decode(&mut decoder, &start[bom..], last, out);
-            self.decoder = Some(decoder);
+            return;
+        };
+        if self.kind == Kind::Text {
+            // To the end nothing is markup after that.
+            out.push_str("<!doctype html><body><plaintext>");
         }
+        let mut decoder = encoding.new_decoder_without_bom_handling();
+        decode(&mut decoder, &start[bom..], last, out);
+        self.start = Vec::new();
+        self.decoder = Some(decoder);
     }
 }
 
@@ -591,6 +602,16 @@ mod tests {
         assert!(check_markup(b"", Some("nonsense")).is_ok());
         // The start of the bomb is reason enough to wait for the rest.
         assert!((1..2000).all(|n| n < 100 || is_dense(&bomb.as_bytes()[..n * 30])));
+    }
+
+    #[test]
+    fn first_delivery_can_end_inside_a_character() {
+        let mut text = Text::new(Some("utf-8".into()), Kind::Html);
+        let mut out = String::new();
+        text.push(b"<p>\xe2", false, &mut out);
+        assert_eq!(out, "<p>");
+        text.push(b"\x82\xac", true, &mut out);
+        assert_eq!(out, "<p>€");
     }
 
     #[test]

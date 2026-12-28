@@ -101,9 +101,11 @@ impl Before {
     fn new(doc: &Document, scripted: bool) -> Before {
         let capacity = doc.node_capacity();
         // The parser frees nothing, so there are gaps only if script has.
-        let gaps = scripted && doc.node_count() + 1 != capacity;
-        let ids = (0..if gaps { capacity } else { 0 }).filter_map(NodeId::from_index);
-        let vacant = ids.filter(|n| !doc.is_alive(*n)).collect();
+        let vacant = if scripted {
+            doc.reusable_ids().collect()
+        } else {
+            Vec::new()
+        };
         let path = if scripted { Vec::new() } else { way(doc).map(|n| (n, doc.parent(n), doc.attrs(n).len())).collect() };
         let texts = path.iter().filter_map(|p: &(NodeId, _, _)| Some((p.0, doc.text(p.0)?.len()))).collect();
         Before { capacity, vacant, path, texts }
@@ -165,7 +167,8 @@ impl Feed {
 
     /// Has the caller add text. `complete` says that no more will come.
     pub fn append<R>(&mut self, complete: bool, add: impl FnOnce(&mut String) -> R) -> R {
-        if self.at > PIECE || self.at == self.text.len() {
+        // Charge moving the unread tail to bytes consumed since the last move.
+        if self.at == self.text.len() || (self.at > PIECE && self.at >= self.text.len() - self.at) {
             self.text.drain(..self.at);
             self.cutter.shift(self.at);
             self.gone += self.at;
@@ -383,6 +386,9 @@ impl Tail {
         let mut new: Vec<NodeId> = self.open.take().into_iter().collect();
         let again = new.len();
         new.extend(before.vacant.iter().copied().filter(|n| doc.is_alive(*n)));
+        // The free list is in allocation order. Keep the old arena order for
+        // policy checks and discovery, sorting only slots actually reused.
+        new[again..].sort_unstable();
         new.extend((before.capacity..doc.node_capacity()).filter_map(NodeId::from_index).filter(|n| doc.is_alive(*n)));
 
         let grown = if new.iter().any(|n| doc.tag(*n) == Some(a::META)) { security.with_meta(doc) } else { None };
@@ -450,6 +456,35 @@ mod tests {
             assert!(seen.contains(&n), "{:?}", doc.tag_name(n));
         }
         doc
+    }
+
+    #[test]
+    fn reused_slots_are_reported_in_arena_order() {
+        let url = Url::parse("https://a.test/").unwrap();
+        let mut security = Arc::new(PageSecurity::new(&url, &[], None));
+        let (mut feed, mut doc) = Feed::new(true, Kind::Html);
+        feed.scripted = true;
+        let slots = [doc.create_element("i"), doc.create_element("i")];
+        for id in slots {
+            doc.remove(id).unwrap();
+        }
+        feed.append(true, |s| s.push_str("<html><head></head><body>"));
+        assert_eq!(feed.run(&mut doc, &mut security, None), Stop::End);
+        assert!(feed.take_news().starts_with(&slots));
+    }
+
+    #[test]
+    fn compaction_preserves_absolute_scan_offsets() {
+        let (mut feed, _) = Feed::new(true, Kind::Html);
+        feed.append(false, |s| s.push_str(&"x".repeat(4 * PIECE)));
+        feed.at = PIECE + 1;
+        feed.append(false, |s| s.push('y'));
+        assert_eq!(feed.gone, 0);
+        feed.at = 3 * PIECE;
+        let from = feed.at;
+        feed.append(true, |s| s.push('z'));
+        assert_eq!(feed.gone, from);
+        assert_eq!(feed.ahead(from + PIECE), (from + PIECE, "yz"));
     }
 
     #[test]
