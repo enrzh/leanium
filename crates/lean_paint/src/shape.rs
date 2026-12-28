@@ -546,7 +546,12 @@ fn shape_item(
         }
     }
     add_spacing(&mut glyphs, text, options);
-    inner.buffer = Some(buffer);
+    // Keep scratch for ordinary runs. A single huge line should not set
+    // the allocation for the rest of the page, even if shaping contracted it.
+    const MAX_REUSED: usize = 8192;
+    if item.range.len() <= MAX_REUSED && buffer.len() <= MAX_REUSED {
+        inner.buffer = Some(buffer);
+    }
     Some(ShapedRun {
         font_id,
         css_size,
@@ -736,6 +741,20 @@ pub fn visual_order(levels: &[u8]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_glyph_buffers_do_not_stay_with_the_page() {
+        let fonts = FontContext::new();
+        let request = FontRequest::default();
+        if fonts.shape("a", &request, 16.0).is_empty() {
+            return;
+        }
+        assert!(fonts.inner.borrow().buffer.is_some());
+        assert!(!fonts.shape(&"a".repeat(16384), &request, 16.0).is_empty());
+        assert!(fonts.inner.borrow().buffer.is_none());
+        assert!(!fonts.shape("a", &request, 16.0).is_empty());
+        assert!(fonts.inner.borrow().buffer.is_some());
+    }
 
     #[test]
     fn ends_of_letters() {

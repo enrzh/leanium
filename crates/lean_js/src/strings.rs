@@ -201,12 +201,10 @@ fn known_slot(address: usize) -> usize {
 impl StringCaches {
     pub fn new() -> Self {
         StringCaches {
-            names: std::iter::repeat_with(|| None).take(NAME_SLOTS).collect(),
+            names: Vec::new(),
             sweeps: 0,
-            known: vec![0; 256],
-            values: std::iter::repeat_with(ValueEntry::default)
-                .take(VALUE_SLOTS)
-                .collect(),
+            known: Vec::new(),
+            values: Vec::new(),
             tags: Default::default(),
             absent: 0,
             same_text: false,
@@ -228,7 +226,7 @@ impl StringCaches {
     /// has no capitals.
     #[inline(always)]
     pub fn known_atom<'q>(&self, q: &Quick<'q>, doc: &Document, name: Word<'q>) -> Option<Atom> {
-        let at = self.known[known_slot(name.address())] as usize;
+        let at = *self.known.get(known_slot(name.address()))? as usize;
         let known = self.names[at % NAME_SLOTS].as_ref()?;
         (known.string.word(q) == name && self.sweeps == doc.name_sweeps()).then_some(known.atom)
     }
@@ -250,8 +248,12 @@ impl StringCaches {
         if text.len() > MAX_CACHED_VALUE {
             return None;
         }
-        let digest = Digest::new(text);
-        let entry = &self.values[digest.slot()];
+        self.known_value_at(Digest::new(text), text)
+    }
+
+    #[inline(always)]
+    fn known_value_at(&self, digest: Digest, text: &str) -> Option<&Slot<v8::String>> {
+        let entry = self.values.get(digest.slot())?;
         if entry.digest != digest {
             return None;
         }
@@ -276,6 +278,10 @@ impl StringCaches {
         lower: bool,
         create: bool,
     ) -> Option<Atom> {
+        if self.names.is_empty() {
+            self.names.resize_with(NAME_SLOTS, || None);
+            self.known.resize(256, 0);
+        }
         let key: v8::Local<v8::Name> = name.into();
         let slot = key.get_identity_hash().get() as u32 as usize % NAME_SLOTS;
         if self.sweeps != doc.name_sweeps() {
@@ -361,11 +367,8 @@ impl StringCaches {
             return js_str(scope, text);
         }
         let digest = Digest::new(text);
-        let entry = &self.values[digest.slot()];
-        if entry.digest == digest {
-            if let Some(value) = entry.get(text) {
-                return value.local(scope);
-            }
+        if let Some(value) = self.known_value_at(digest, text) {
+            return value.local(scope);
         }
         let made = js_str(scope, text);
         self.replace(scope, digest, text, made);
@@ -379,8 +382,10 @@ impl StringCaches {
             return;
         }
         let digest = Digest::new(text);
-        let entry = &self.values[digest.slot()];
-        if !(entry.digest == digest && entry.get(text).is_some_and(|v| v.is(given))) {
+        if !self
+            .known_value_at(digest, text)
+            .is_some_and(|v| v.is(given))
+        {
             self.replace(scope, digest, text, given);
         }
     }
@@ -393,6 +398,9 @@ impl StringCaches {
         text: &str,
         made: v8::Local<v8::String>,
     ) {
+        if self.values.is_empty() {
+            self.values.resize_with(VALUE_SLOTS, ValueEntry::default);
+        }
         let entry = &mut self.values[digest.slot()];
         let again = entry.digest == digest;
         let new = ValueEntry {
@@ -430,6 +438,16 @@ impl StringCaches {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_string_caches_need_no_slot_arrays() {
+        let caches = StringCaches::new();
+        assert!(caches.known_value("unread").is_none());
+        assert_eq!(
+            caches.names.capacity() + caches.values.capacity() + caches.known.capacity(),
+            0
+        );
+    }
 
     #[test]
     fn digests_of_short_strings_are_exact() {

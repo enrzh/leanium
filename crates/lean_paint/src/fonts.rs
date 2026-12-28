@@ -316,7 +316,7 @@ pub(crate) struct Loaded {
 
 /// A resolved request.
 pub(crate) struct Stack {
-    request: FontRequest,
+    request: Arc<FontRequest>,
     pub lang: Option<harfrust::Language>,
     fonts: Vec<FontId>,
     /// Characters that needed a search, with their result.
@@ -344,7 +344,8 @@ pub(crate) struct Inner {
     clock: u64,
     budget: FontBudget,
     stacks: Vec<Stack>,
-    stack_index: HashMap<FontRequest, usize>,
+    stack_index: HashMap<Arc<FontRequest>, usize>,
+    stack_bytes: usize,
     /// Reused between shaping calls.
     pub buffer: Option<Buffer>,
 }
@@ -355,6 +356,21 @@ static NEXT_FACE: AtomicU32 = AtomicU32::new(0);
 const MAX_CACHED_CHARS: usize = 4096;
 /// Resolved requests kept before starting over.
 const MAX_STACKS: usize = 512;
+/// Shared request data and resolved faces. Character maps have their own limit.
+const STACK_BYTES: usize = 512 << 10;
+
+fn stack_bytes(request: &FontRequest, face_capacity: usize) -> usize {
+    let names = request.families.iter().map(|family| match family {
+        FontFamily::Named(s) | FontFamily::Local(s, _) => s.len(),
+        FontFamily::Generic(_) => 0,
+    });
+    size_of::<FontRequest>()
+        + std::mem::size_of_val(request.families.as_slice())
+        + std::mem::size_of_val(request.variations.as_slice())
+        + request.lang.as_deref().map_or(0, str::len)
+        + names.sum::<usize>()
+        + face_capacity * size_of::<FontId>()
+}
 
 /// Fonts with wide symbol coverage, tried when script fallback finds nothing.
 const SYMBOL_FAMILIES: &[&str] = &[
@@ -411,6 +427,7 @@ impl FontContext {
                 budget,
                 stacks: Vec::new(),
                 stack_index: HashMap::new(),
+                stack_bytes: 0,
                 buffer: None,
             }),
             glyphs: RefCell::new(GlyphCache::new(budget.glyph_bytes)),
@@ -600,7 +617,8 @@ impl FontContext {
                 + inner.records.capacity() * size_of::<Record>()
                 + inner.ids.capacity() * size_of::<(RecordKey, FontId)>()
                 + inner.stacks.capacity() * size_of::<Stack>()
-                + inner.stack_index.capacity() * size_of::<(FontRequest, usize)>(),
+                + inner.stack_index.capacity() * size_of::<(Arc<FontRequest>, usize)>()
+                + inner.stack_bytes,
         }
     }
 
@@ -709,15 +727,13 @@ impl Inner {
     fn clear_stacks(&mut self) {
         self.stacks = Vec::new();
         self.stack_index = HashMap::new();
+        self.stack_bytes = 0;
     }
 
     /// Index of the resolved form of a request.
     pub fn stack(&mut self, request: &FontRequest) -> usize {
         if let Some(i) = self.stack_index.get(request) {
             return *i;
-        }
-        if self.stacks.len() >= MAX_STACKS {
-            self.clear_stacks();
         }
         let mut fonts = Vec::new();
         for family in &request.families {
@@ -750,6 +766,13 @@ impl Inner {
                 true
             }
         });
+        // The active stack must fit even for one exceptionally long family list.
+        let bytes = stack_bytes(request, fonts.capacity());
+        if self.stacks.len() >= MAX_STACKS || self.stack_bytes.saturating_add(bytes) > STACK_BYTES {
+            self.clear_stacks();
+        }
+        self.stack_bytes = self.stack_bytes.saturating_add(bytes);
+        let request = Arc::new(request.clone());
         self.stacks.push(Stack {
             lang: request.lang.as_deref().and_then(harfrust::Language::new),
             request: request.clone(),
@@ -758,7 +781,7 @@ impl Inner {
             ascii: None,
         });
         let i = self.stacks.len() - 1;
-        self.stack_index.insert(request.clone(), i);
+        self.stack_index.insert(request, i);
         i
     }
 
@@ -1321,4 +1344,21 @@ fn read_font(data: &Arc<Vec<u8>>) -> Result<Font, FontError> {
 /// [`unpack_font`].
 pub fn is_font(data: &Arc<Vec<u8>>) -> bool {
     read_font(data).is_ok()
+}
+
+#[test]
+fn stack_keys_share_the_request_and_long_names_limit_the_cache() {
+    let context = FontContext::without_system_fonts(FontBudget::default());
+    let inner = &mut *context.inner.borrow_mut();
+    let mut request = FontRequest::new([FontFamily::Named("x".repeat(STACK_BYTES / 2))]);
+    let first = inner.stack(&request);
+    let (key, _) = inner.stack_index.get_key_value(&request).unwrap();
+    assert!(Arc::ptr_eq(key, &inner.stacks[first].request));
+    assert_eq!(inner.stack(&request), first);
+    request.weight += 1;
+    inner.stack(&request);
+    assert_eq!(inner.stacks.len(), 1);
+    assert!(inner.stack_bytes <= STACK_BYTES);
+    inner.clear_stacks();
+    assert_eq!(inner.stack_bytes, 0);
 }

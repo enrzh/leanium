@@ -80,6 +80,8 @@ const MIN_SOURCE: usize = 2048;
 
 /// Scripts to make caches of are kept until then; more are left out.
 const MAX_WAITING: usize = 2000;
+/// Bound the source bytes rooted by pending handles, separately from their count.
+const MAX_WAITING_SOURCE: usize = 8 << 20;
 
 /// Which engine makes the caches: V8's version and flags, and the target.
 fn engine() -> u64 {
@@ -97,7 +99,8 @@ enum Compiled {
 #[derive(Default)]
 pub(crate) struct CodeCaches {
     /// Scripts to make a cache of, once they have run.
-    waiting: Vec<(CodeCacheKey, Compiled)>,
+    waiting: Vec<(CodeCacheKey, Compiled, usize)>,
+    waiting_source: usize,
     pub stats: CodeCacheStats,
 }
 
@@ -195,21 +198,28 @@ fn compile_cached<'s, T>(
                 if compiled.is_none() {
                     return None;
                 }
-                remember(shared, key, compiled.as_ref().map(unbound));
+                remember(shared, key, text.len(), compiled.as_ref().map(unbound));
                 return compiled;
             }
             shared.caches.borrow_mut().stats.rejected += 1;
         }
     }
     let compiled = plain();
-    remember(shared, key, compiled.as_ref().map(unbound));
+    remember(shared, key, text.len(), compiled.as_ref().map(unbound));
     compiled
 }
 
-fn remember(shared: &crate::state::Shared, key: CodeCacheKey, compiled: Option<Compiled>) {
-    let waiting = &mut shared.caches.borrow_mut().waiting;
-    if let Some(compiled) = compiled.filter(|_| waiting.len() < MAX_WAITING) {
-        waiting.push((key, compiled));
+fn remember(
+    shared: &crate::state::Shared,
+    key: CodeCacheKey,
+    bytes: usize,
+    compiled: Option<Compiled>,
+) {
+    let Some(compiled) = compiled else { return };
+    let caches = &mut *shared.caches.borrow_mut();
+    if caches.waiting.len() < MAX_WAITING && bytes <= MAX_WAITING_SOURCE - caches.waiting_source {
+        caches.waiting_source += bytes;
+        caches.waiting.push((key, compiled, bytes));
     }
 }
 
@@ -251,7 +261,7 @@ pub(crate) fn module<'s>(
 pub(crate) fn store(scope: &mut v8::PinScope, go_on: impl Fn() -> bool) -> bool {
     let shared = ffi::shared(scope);
     while go_on() {
-        let Some((key, compiled)) = shared.caches.borrow_mut().waiting.pop() else {
+        let Some((key, compiled)) = shared.caches.borrow_mut().pop() else {
             return false;
         };
         v8::scope!(let scope, scope);
@@ -278,8 +288,18 @@ impl CodeCaches {
         self.waiting.is_empty()
     }
 
+    fn pop(&mut self) -> Option<(CodeCacheKey, Compiled)> {
+        let (key, compiled, bytes) = self.waiting.pop()?;
+        self.waiting_source -= bytes;
+        if self.waiting.is_empty() && self.waiting.capacity() > 64 {
+            self.waiting = Vec::new();
+        }
+        Some((key, compiled))
+    }
+
     /// Forgets the scripts of a document.
     pub fn clear(&mut self) {
+        self.waiting_source = 0;
         self.waiting = Vec::new();
     }
 }

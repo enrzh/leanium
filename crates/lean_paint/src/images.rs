@@ -374,11 +374,14 @@ impl Decodes {
     }
 
     fn trim(&mut self, keep: usize) -> usize {
-        let mut freed = self.cache.trim_to(keep);
-        if keep == 0 {
-            freed += self.oversize.take().map_or(0, |(_, d)| d.bytes());
+        // The newest decode may sit outside the ordinary cache.
+        let large = self.oversize.as_ref().map_or(0, |(_, d)| d.bytes());
+        if large > keep {
+            self.oversize = None;
+            large + self.cache.trim_to(keep)
+        } else {
+            self.cache.trim_to(keep - large)
         }
-        freed
     }
 
     /// Pixel bytes held: what the cache charges, minus its bookkeeping.
@@ -774,16 +777,21 @@ impl ImageStore {
     /// Drops least recently used decoded pixels until at most `keep` bytes
     /// remain (0 for all). Returns the bytes freed.
     pub fn trim_decoded(&self, keep: usize) -> usize {
-        let freed = {
+        let (freed, remaining) = {
             let inner = &mut *self.inner.borrow_mut();
             let mut freed = inner.decodes.trim(keep);
             // Animations are rebuilt by the next call of `animate`.
-            if inner.animation_bytes() > keep.saturating_sub(inner.decodes.bytes()) {
+            let mut animations = inner.animation_bytes();
+            if animations > keep.saturating_sub(inner.decodes.bytes()) {
                 freed += inner.drop_animations();
+                animations = 0;
             }
-            freed
+            let remaining = keep
+                .saturating_sub(inner.decodes.bytes())
+                .saturating_sub(animations);
+            (freed, remaining)
         };
-        freed + self.nested.trim(keep.saturating_sub(self.inner.borrow().decodes.bytes()))
+        freed + self.nested.trim(remaining)
     }
 
     /// Bytes held, by category.
@@ -1082,6 +1090,50 @@ mod tests {
     fn pixels(kb: u32) -> Option<Pixels> {
         let data = vec![9; kb as usize * 1024].as_slice().into();
         Some(Pixels { cut: None, width: 256, height: kb, data })
+    }
+
+    #[test]
+    fn animations_and_nested_images_share_the_trim_target() {
+        let mut data = Vec::new();
+        {
+            let mut encoder =
+                gif::Encoder::new(&mut data, 32, 32, &[0, 0, 0, 255, 255, 255]).unwrap();
+            for color in [0u8, 1] {
+                let frame = gif::Frame {
+                    width: 32,
+                    height: 32,
+                    delay: 10,
+                    buffer: vec![color; 1024].into(),
+                    ..Default::default()
+                };
+                encoder.write_frame(&frame).unwrap();
+            }
+        }
+        let store = ImageStore::default();
+        let id = store.add(data).unwrap();
+        store.animate(id, Duration::ZERO, Some((32.0, 32.0)));
+        let keep = store.inner.borrow().animation_bytes();
+        assert!(keep >= 4096);
+        let form = Form::Reduced(Scale::FULL);
+        store.nested.lock().decodes.finish(1, &form, pixels(1));
+        assert_eq!(store.memory_usage().decoded_bytes, keep + 1024);
+        store.trim_decoded(keep);
+        assert_eq!(store.memory_usage().decoded_bytes, keep);
+        assert_eq!(store.nested.bytes(), 0);
+    }
+
+    #[test]
+    fn partial_trim_counts_the_last_large_decode() {
+        let mut d = Decodes::new(8 << 10);
+        let form = Form::Reduced(Scale::FULL);
+        d.finish(1, &form, pixels(4));
+        d.finish(2, &form, pixels(16));
+        assert_eq!(d.bytes(), 20 << 10);
+        d.trim(17 << 10);
+        assert_eq!(d.bytes(), 16 << 10);
+        assert_eq!(d.trim(4 << 10), 16 << 10);
+        assert_eq!(d.bytes(), 0);
+        assert!(d.finish(2, &form, pixels(2)).is_some());
     }
 
     #[test]

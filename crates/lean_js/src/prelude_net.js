@@ -1248,6 +1248,7 @@
         this.#async = !!async;
         this.#headers = internals.headers(undefined, 'request');
         this.#received = this.#bytes = null;
+        this.#cached = this.#document = undefined;
         this.#status = 0;
         this.#to(1);
       }
@@ -1329,6 +1330,7 @@
         this.#status = 0;
         this.#finalUrl = '';
         this.#bytes = this.#received = null;
+        this.#cached = this.#document = undefined;
         this.#to(4);
         this.#event(type);
         this.#event('loadend');
@@ -1340,6 +1342,7 @@
         this.#state = this.#status = 0;
         this.#finalUrl = '';
         this.#bytes = this.#received = null;
+        this.#cached = this.#document = undefined;
       }
       getResponseHeader(k) {
         need(arguments, 1);
@@ -1347,14 +1350,22 @@
       getAllResponseHeaders() {
         return this.#received ? listMap([...each(this.#received)], ({ 0: k, 1: v }) => `${k}: ${v}\r\n`).join('') : '';
       }
+      #cache(bytes, value) {
+        // Conversion can call script that reopens the request.
+        if (this.#bytes === bytes && value !== undefined) {
+          this.#cached = value;
+          this.#bytes = null;
+        }
+        return value;
+      }
       get responseText() {
         if (this.#type !== '' && this.#type !== 'text') throw new DOMException('the response is not text', 'InvalidStateError');
-        return this.#bytes ? (this.#cached ??= this.#text()) : '';
+        return this.#bytes ? this.#cache(this.#bytes, this.#text()) : (this.#cached ?? '');
       }
       get responseXML() {
         if (this.#type !== '' && this.#type !== 'document') throw new DOMException('the response is not a document', 'InvalidStateError');
         if (this.#type === 'document') return this.response;
-        if (this.#state !== 4 || !this.#bytes) return null;
+        if (this.#state !== 4 || (!this.#bytes && this.#cached === undefined)) return null;
         return this.#document ??= this.#parse(false);
       }
       #text() {
@@ -1364,7 +1375,7 @@
       // HTML only if a document was asked for.
       #parse(html) {
         const mime = `${this.#mime ?? this.#received.get('content-type') ?? 'text/xml'}`.split(';')[0].trim().toLowerCase();
-        const text = () => this.#text();
+        const text = () => this.#cached ?? this.#text();
         if (mime === 'text/html') return html ? inertDocument(text()) : null;
         if (!/^(text|application)\/xml$|\+xml$/.test(mime)) return null;
         const known = ['text/xml', 'application/xml', 'application/xhtml+xml', 'image/svg+xml'];
@@ -1373,22 +1384,18 @@
       }
       get response() {
         if (this.#type === '' || this.#type === 'text') return this.responseText;
-        if (this.#state !== 4 || !this.#bytes) return null;
-        if (this.#cached === undefined) {
-          const text = () => native.decode(this.#bytes, 0, false).replace(/^\ufeff/, '');
-          const mime = this.#mime ?? this.#received.get('content-type') ?? '';
-          if (this.#type === 'arraybuffer') this.#cached = this.#bytes.slice().buffer;
-          else if (this.#type === 'blob') this.#cached = new (the('Blob'))(each([this.#bytes]), { type: mime });
-          else if (this.#type === 'document') this.#cached = this.#parse(true);
-          else {
-            try {
-              this.#cached = JSON.parse(text());
-            } catch {
-              this.#cached = null;
-            }
-          }
+        if (this.#state !== 4) return null;
+        const bytes = this.#bytes;
+        if (!bytes) return this.#cached ?? null;
+        const mime = this.#mime ?? this.#received.get('content-type') ?? '';
+        if (this.#type === 'arraybuffer') return this.#cache(bytes, bytes.slice().buffer);
+        if (this.#type === 'blob') return this.#cache(bytes, new (the('Blob'))(each([bytes]), { type: mime }));
+        if (this.#type === 'document') return this.#cache(bytes, this.#parse(true));
+        try {
+          return this.#cache(bytes, JSON.parse(native.decode(bytes, 0, false).replace(/^\ufeff/, '')));
+        } catch {
+          return this.#cache(bytes, null);
         }
-        return this.#cached;
       }
     }
     defineHandlers([XMLHttpRequest.prototype], ['readystatechange']);

@@ -137,3 +137,34 @@ fn damaged_and_mixed_up_caches_do_no_harm() {
     host.0.borrow_mut().files = files.keys().copied().zip(values).collect();
     assert_eq!(visit(&host).rejected, 3);
 }
+
+#[test]
+fn pending_scripts_share_a_source_budget_and_release_it() {
+    let host = Host::default();
+    let mut js = JsRuntime::new(
+        JsConfig::default(),
+        Box::new(host),
+        lean_dom::Document::new(),
+        "https://a.b/",
+    )
+    .unwrap();
+    let padding = " ".repeat(4 << 20);
+    for name in ["a", "b"] {
+        js.eval(&format!("var {name} = 42; /*{padding}*/"), "big.js")
+            .unwrap();
+    }
+    assert!(!js.store_code_caches(Duration::from_secs(9)));
+    assert_eq!(js.code_cache_stats().stored, 1);
+    js.eval(&format!("var more = 42; /*{padding}*/"), "more.js")
+        .unwrap();
+    assert!(!js.store_code_caches(Duration::from_secs(9)));
+    assert_eq!(js.code_cache_stats().stored, 2);
+    js.eval(&script("c"), "c.js").unwrap();
+    js.low_memory(lean_js::MemoryPressure::Critical);
+    assert!(!js.store_code_caches(Duration::from_secs(9)));
+    assert_eq!(js.code_cache_stats().stored, 2);
+    js.eval(&script("d"), "d.js").unwrap();
+    assert!(!js.store_code_caches(Duration::from_secs(9)));
+    assert_eq!(js.code_cache_stats().stored, 3);
+    assert_eq!(js.eval("a + b + c + d", "").unwrap().to_string(), "168");
+}
