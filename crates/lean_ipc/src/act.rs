@@ -18,6 +18,13 @@ use crate::wire::{Fault, Reader, Writer};
 pub const MAX_URL: usize = 64 << 10;
 /// Longest text that is pasted, copied, typed or evaluated.
 pub const MAX_PASTE: usize = 1 << 20;
+/// Space for a clipboard item, including base64 for asynchronous requests.
+pub const MAX_RICH: usize = crate::frame::MAX_BODY - (128 << 10);
+/// Maximum number of files on a single paste.
+pub const MAX_PASTED_FILES: usize = 16;
+/// A base name and the bytes at the time of paste. Never a path.
+pub type PastedFile = (String, std::sync::Arc<[u8]>);
+
 /// Longest title.
 pub const MAX_TITLE: usize = 4096;
 /// Longest start of a selected text, for the context menu.
@@ -29,10 +36,16 @@ const COPIES: u8 = 3;
 const FILES: u8 = 7;
 const SHARE: u8 = 10;
 /// How many it is for, see `hand.rs` in `lean_window`.
-const ASKS: u8 = 18;
+const ASKS: u8 = 20;
 
 fn longest(what: u8) -> usize {
-    if matches!(what, COPIES | FILES | SHARE) { MAX_PASTE } else { MAX_NOTICE }
+    if what == 19 {
+        MAX_RICH
+    } else if matches!(what, COPIES | FILES | SHARE) {
+        MAX_PASTE
+    } else {
+        MAX_NOTICE
+    }
 }
 
 /// Shift, control, alt and meta, one bit each.
@@ -146,9 +159,15 @@ pub enum Act {
     Respell(String),
     /// A choice in the menu of a video.
     Video(u32, VideoAction),
-    /// The key that pastes went down, and the clipboard has markup as well. Both together are
-    /// at most [`MAX_PASTE`] long.
-    Paste { key: Key, mods: u8, text: String, html: String },
+    /// The paste key with text and markup up to [`MAX_PASTE`], and files up to
+    /// [`MAX_RICH`] including text, markup and names.
+    Paste {
+        key: Key,
+        mods: u8,
+        text: String,
+        html: String,
+        files: Vec<PastedFile>,
+    },
     /// Something is dragged over the page or dropped there. Files come only with the drop.
     Drag { drag: Drag, mods: Mods, files: Vec<Picked> },
     /// How the user sees the page: how much larger, and where in its window that starts.
@@ -227,7 +246,7 @@ pub enum Tell {
     },
     /// The page wants something that needs a word of the user. `what`: 0 the text on the
     /// clipboard, 1 to show notifications, 2 to show this one, 3 to put `body` on the
-    /// clipboard, which is at most [`MAX_PASTE`] long.
+    /// clipboard, which is at most [`MAX_PASTE`] long. 18 and 19 read and write a rich item.
     Permission { number: u32, what: u8, title: String, body: String },
     /// A name and a password were sent somewhere. For which site is not for the page
     /// to say.
@@ -297,7 +316,7 @@ fn read_point(from: &mut Reader<'_>) -> Result<(f32, f32), Fault> {
 
 impl Act {
     /// Longest body.
-    pub const MAX: usize = MAX_PASTE + 4096;
+    pub const MAX: usize = MAX_RICH + MAX_TITLE + 512;
 
     pub(crate) fn write(&self, to: &mut Writer) {
         match self {
@@ -372,7 +391,7 @@ impl Act {
             Act::Permission { number, answer } => {
                 to.u8(15);
                 to.u32(*number);
-                to.option(answer.as_deref(), |to, a| to.text(cut(a, MAX_PASTE)));
+                to.option(answer.as_deref(), |to, a| to.text(cut(a, MAX_RICH)));
             }
             // Those that are too long are not sent; see `lean_window::hand`.
             Act::Fill { field, name, password } => {
@@ -414,7 +433,13 @@ impl Act {
                 to.u8(43);
                 to.text(cut(word, MAX_WORD));
             }
-            Act::Paste { key, mods, text, html } => {
+            Act::Paste {
+                key,
+                mods,
+                text,
+                html,
+                files,
+            } => {
                 to.u8(44);
                 to.u8(key.code);
                 to.u8(key.f);
@@ -423,7 +448,28 @@ impl Act {
                 let text = cut(text, MAX_PASTE);
                 to.text(text);
                 // A part of it would be something else.
-                to.text(if html.len() <= MAX_PASTE - text.len() { html.as_str() } else { "" });
+                let html = if html.len() <= MAX_PASTE - text.len() {
+                    html.as_str()
+                } else {
+                    ""
+                };
+                to.text(html);
+                let mut left = MAX_RICH - text.len() - html.len();
+                let fits = files.len() <= MAX_PASTED_FILES
+                    && files.iter().all(|(name, data)| {
+                        if name.len() > MAX_TITLE || name.len().saturating_add(data.len()) > left {
+                            return false;
+                        }
+                        left -= name.len() + data.len();
+                        true
+                    });
+                to.u8(if fits { files.len() as u8 } else { 0 });
+                if fits {
+                    for (name, data) in files {
+                        to.text(name);
+                        to.bytes(data);
+                    }
+                }
             }
             Act::Drag { drag, mods, files } => {
                 to.u8(50);
@@ -484,7 +530,7 @@ impl Act {
             11 => Act::Leave,
             12 => Act::Travel { url: text(from, MAX_URL)?, state: from.u32()? },
             13 => Act::Fragment(text(from, MAX_URL)?),
-            15 => Act::Permission { number: from.u32()?, answer: from.option(|from| text(from, MAX_PASTE))? },
+            15 => Act::Permission { number: from.u32()?, answer: from.option(|from| text(from, MAX_RICH))? },
             14 => Act::Fill { field: from.u32()?, name: text(from, MAX_NAME)?, password: secret(from)? },
             60 => Act::FillNew { field: from.u32()?, password: secret(from)? },
             40 => Act::Access(from.bool()?),
@@ -506,7 +552,29 @@ impl Act {
                 let key = Key { code: from.u8()?, f: from.u8()?, text: text(from, MAX_TITLE)? };
                 let (mods, words) = (from.u8()?, text(from, MAX_PASTE)?);
                 let html = text(from, MAX_PASTE - words.len())?;
-                Act::Paste { key, mods, text: words, html }
+                let count = usize::from(from.u8()?);
+                if count > MAX_PASTED_FILES {
+                    return Err(Fault::Value("clipboard files"));
+                }
+                let mut files = Vec::with_capacity(count);
+                let mut left = MAX_RICH - words.len() - html.len();
+                for _ in 0..count {
+                    let name = text(from, left.min(MAX_TITLE))?;
+                    if name.is_empty() || name.contains(['/', '\0']) {
+                        return Err(Fault::Value("clipboard name"));
+                    }
+                    left -= name.len();
+                    let bytes = from.bytes(left, "clipboard file")?;
+                    left -= bytes.len();
+                    files.push((name, bytes.into()));
+                }
+                Act::Paste {
+                    key,
+                    mods,
+                    text: words,
+                    html,
+                    files,
+                }
             }
             50 => Act::Drag { drag: Drag::read(from)?, mods: from.u8()?, files: drag::files_in(from)? },
             45 => {
@@ -528,7 +596,7 @@ impl Act {
 
 impl Tell {
     /// Longest body.
-    pub const MAX: usize = MAX_PASTE + MAX_URL + 2 * MAX_TITLE;
+    pub const MAX: usize = MAX_RICH + MAX_URL + 2 * MAX_TITLE;
 
     pub(crate) fn write(&self, to: &mut Writer) {
         match self {

@@ -4387,6 +4387,8 @@ impl Browser {
         if key.is_modifier() && !s.live.listens.keys {
             return;
         }
+        let pastes = mods.primary() && !mods.alt && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("v"));
+        let board = pastes.then(|| self.options.pasteboard.clone());
         let Some(s) = self.shown_mut() else { return };
         // Scrolling does not wait for a page that has no use for keys.
         // Whether it has a use for those of `accesskey` only it knows.
@@ -4394,14 +4396,10 @@ impl Browser {
         if !s.live.listens.keys && s.heard >= s.acting && *key != Key::Tab && !named {
             return self.scroll_key(key, mods, now);
         }
-        let pastes = mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("v"));
-        let paste = pastes.then(clipboard::read);
-        // Only what can be edited makes something of it, and with Shift the user wants text.
-        let rich = pastes && !mods.shift && s.live.listens.editing;
-        // In one message: script may move the keyboard at any time.
-        s.acting = s.page.send(match rich.then(clipboard::read_html).flatten() {
-            Some(html) => Command::Paste { key: key.clone(), mods, text: paste.unwrap_or_default(), html },
-            None => Command::Key { key: key.clone(), mods, down: true, paste },
+        // A single key and snapshot, also for pages with just a paste listener.
+        s.acting = s.page.send(match board {
+            Some(board) => clipboard::paste(board.as_ref(), key.clone(), mods),
+            None => Command::Key { key: key.clone(), mods, down: true, paste: None },
         });
         let press = (s.page.id, key.clone());
         if !self.down.contains(&press) {

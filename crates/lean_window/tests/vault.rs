@@ -79,6 +79,8 @@ impl Bench {
             profile: Some(Profile::open_with_key(&dir, ProfileOptions::default(), [3; 32]).unwrap()),
             authenticator: Some(Authenticator(Arc::new(move |_| he.load(Ordering::Relaxed)))),
             pasteboard: Some(Pasteboard {
+                formats: None,
+                put_formats: None,
                 text: Arc::new(move || from.lock().unwrap().clone()),
                 put_text: Arc::new(|_| false),
                 put_picture: Arc::new(|_| false),

@@ -328,6 +328,8 @@ struct Plan<'d> {
     rounds: usize,
     /// How many of the [`STEPS`] are left.
     left: usize,
+    /// Fallback styles and geometry held until the round can be laid out.
+    alternatives: usize,
 }
 
 impl<'d> Plan<'d> {
@@ -352,6 +354,7 @@ impl<'d> Plan<'d> {
             from: 0,
             rounds: 0,
             left: STEPS,
+            alternatives: 1 << 16,
         };
         for (i, a) in t.abs.iter().enumerate() {
             plan.places[a.id as usize].out = i as u32;
@@ -755,6 +758,11 @@ impl<'d> Plan<'d> {
         let turn = Turn::around(st);
         let options = x.position_try_fallbacks.iter().enumerate();
         for (k, option) in options.take(MAX_TRY_PLACES) {
+            // Charge even simple flips and missing rules to the document budget.
+            if self.alternatives == 0 {
+                break;
+            }
+            self.alternatives -= 1;
             let mut one = match option {
                 TryOption::Area(area) => {
                     let mut st = st.clone();

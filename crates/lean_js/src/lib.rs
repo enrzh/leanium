@@ -187,7 +187,7 @@ pub use media::{
 };
 pub use audio::{AudioClip, AudioHost, AudioOutput, AudioTap};
 pub use calls::{CallEar, CallHost, CallLimit, CallLine, CallWire, CallWord};
-pub use capture::{TrackDevice, TrackEar, TrackHost, TrackNews, TrackWish};
+pub use capture::{RecordCommand, RecordEar, RecordEvent, Recorder, Recording, TrackFeed, TrackDevice, TrackEar, TrackHost, TrackNews, TrackWish};
 pub use locks::{LockAnswer, LockBook, LockEar};
 pub use messages::{BroadcastGroup, BroadcastLine, CastEar, Waker};
 pub use modules::{ModuleRequest, ModuleScript, ModuleSource, ModuleType};

@@ -160,6 +160,8 @@ pub struct Transfer {
     /// Files of the user. With [`TransferAccess::Types`] script learns of each only its
     /// type, whatever else is said here. What script adds is not told.
     pub files: Vec<crate::ChosenFile>,
+    /// Clipboard snapshots, as base name, MIME type and contents.
+    pub pasted: Vec<(String, String, std::sync::Arc<[u8]>)>,
     /// What `setDragImage` was called with, and the place in it that is under the pointer.
     pub image: Option<(NodeId, f64, f64)>,
     /// `effectAllowed`.
@@ -173,6 +175,7 @@ impl Default for Transfer {
         Transfer {
             items: Vec::new(),
             files: Vec::new(),
+            pasted: Vec::new(),
             image: None,
             effect_allowed: "uninitialized".to_owned(),
             drop_effect: "none".to_owned(),
@@ -652,6 +655,7 @@ pub(crate) enum Arg<'a> {
     /// The element of a player.
     Player(MediaId),
     Text(&'a str),
+    Bytes(&'a [u8]),
     Number(f64),
     Flag(bool),
     List(Vec<Arg<'a>>),
@@ -680,6 +684,8 @@ impl Arg<'_> {
                 Some(object) => object.into(),
                 None => v8::null(scope).into(),
             },
+            Arg::Bytes(b) => crate::web::byte_array(scope, b.to_vec())
+                .map_or_else(|| v8::null(scope).into(), |a| a.into()),
             Arg::Text(s) => js_str(scope, s).into(),
             Arg::Number(n) => v8::Number::new(scope, *n).into(),
             Arg::Flag(b) => v8::Boolean::new(scope, *b).into(),
@@ -811,7 +817,7 @@ fn transfer_args<'a>(t: &'a Transfer, access: TransferAccess, out: &mut Vec<Arg<
         Arg::Number(f64::from(access as u8)),
         Arg::Text(&t.effect_allowed),
         Arg::Text(&t.drop_effect),
-        Arg::Number(t.files.len() as f64),
+        Arg::Number((t.files.len() + t.pasted.len()) as f64),
     ];
     let seen = access != TransferAccess::Types;
     for f in &t.files {
@@ -822,6 +828,19 @@ fn transfer_args<'a>(t: &'a Transfer, access: TransferAccess, out: &mut Vec<Arg<
             Arg::Number(if seen { f.size as f64 } else { 0.0 }),
             Arg::Text(&f.mime),
             Arg::Number(if seen { f.modified } else { 0.0 }),
+        ]);
+    }
+    for (name, mime, bytes) in &t.pasted {
+        list.extend([
+            if seen {
+                Arg::Bytes(bytes)
+            } else {
+                Arg::Nothing
+            },
+            Arg::Text(if seen { name } else { "" }),
+            Arg::Number(0.0),
+            Arg::Text(mime),
+            Arg::Number(0.0),
         ]);
     }
     for (kind, text) in &t.items {
@@ -1056,6 +1075,7 @@ impl JsRuntime {
                 outcome.transfer = Some(Transfer {
                     items,
                     files: transfer.map(|t| t.files.clone()).unwrap_or_default(),
+                    pasted: transfer.map(|t| t.pasted.clone()).unwrap_or_default(),
                     image,
                     effect_allowed,
                     drop_effect,
@@ -1788,6 +1808,36 @@ fn permission(scope: Scope, args: Args, mut rv: Ret) {
         }
         13 => PermissionAsk::Pointer(None),
         15 => PermissionAsk::Screen,
+        16 => PermissionAsk::ReadRich,
+        17 => {
+            // Fixed order. A dash distinguishes absence from empty text.
+            let mut item = String::new();
+            for i in 2..5 {
+                if i > 2 {
+                    item.push('\n');
+                }
+                if args.get(i).is_undefined() {
+                    item.push('-');
+                    continue;
+                }
+                let Ok(view) = v8::Local::<v8::Uint8Array>::try_from(args.get(i)) else {
+                    return;
+                };
+                let n = view.byte_length();
+                if n > 3 << 20
+                    || (i != 4 && n > 1 << 20)
+                    || item.len() + n.div_ceil(3) * 4 > 4 << 20
+                {
+                    return;
+                }
+                let mut bytes = vec![0; n];
+                if view.copy_contents(&mut bytes) != n {
+                    return;
+                }
+                item.push_str(&crate::web::base64_of(&bytes));
+            }
+            PermissionAsk::WriteRich(item)
+        }
         14 => PermissionAsk::Capture { sound: args.get(2).is_true(), pictures: args.get(3).is_true() },
         4 => {
             let Some(text) = to_text(scope, args.get(2)) else { return };

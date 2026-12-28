@@ -87,11 +87,15 @@ impl Font {
                 0.0
             }
         };
+        let features: Vec<_> = s.caps_features.iter().map(|&tag| crate::FontFeature { tag, value: 1 }).collect();
         let options = ShapeOptions {
+            features: &features,
             direction: match s.rtl {
                 true => BaseDirection::Rtl,
                 false => BaseDirection::Ltr,
             },
+            kerning: s.kerning,
+            ligatures: s.ligatures,
             letter_spacing: clean(s.letter_spacing),
             word_spacing: clean(s.word_spacing),
             ..ShapeOptions::default()
@@ -100,7 +104,9 @@ impl Font {
         let mut shape = |text: &str, size: f32| {
             runs.extend(fonts.shape_with(text, &self.request, size, &options));
         };
-        if s.small_caps && text.chars().any(char::is_lowercase) {
+        if s.all_small_caps {
+            shape(&text.to_uppercase(), s.size * SMALL);
+        } else if s.small_caps && text.chars().any(char::is_lowercase) {
             let mut rest = text;
             while !rest.is_empty() {
                 let small = rest.starts_with(char::is_lowercase);

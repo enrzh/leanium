@@ -461,6 +461,7 @@ fn images_and_pixels() {
         &mut js,
         &[
             // The picture is from elsewhere, for all this host says.
+            ("bad(() => c.captureStream())", "SecurityError"),
             ("bad(() => x.getImageData(0, 0, 1, 1)) + bad(() => c.toDataURL()) + bad(() => c.toBlob(() => 0))", "SecurityErrorSecurityErrorSecurityError"),
             // And so is what was drawn with this canvas.
             ("var o = new OffscreenCanvas(4, 4), y = o.getContext('2d'); y.fillStyle = y.createPattern(c, ''); y.fillRect(0, 0, 1, 1); bad(() => y.getImageData(0, 0, 1, 1))", "SecurityError"),
@@ -734,4 +735,13 @@ fn hostile_drawing() {
         "{:?}",
         host.0.borrow().errors
     );
+}
+
+#[test]
+fn shaping_changes_refresh_the_canvas_font() {
+    let (mut js, host) = start();
+    let all = host.after(&mut js, "x.fontKerning='none'; x.fontVariantCaps='small-caps'; x.fillText('a',1,2); x.textRendering='optimizeSpeed'; x.fontKerning='normal'; x.fillText('AV',3,4)");
+    let [C::Font(a), C::Text { .. }, C::Font(b), C::Text { .. }] = &all[..] else { panic!("{all:?}") };
+    assert!(a.small_caps && !a.kerning && a.ligatures);
+    assert!(b.small_caps && b.kerning && !b.ligatures);
 }

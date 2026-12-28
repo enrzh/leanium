@@ -711,7 +711,10 @@ impl Peer {
             })
             .collect();
         let wanted: Vec<(String, &Line)> = mids.iter().cloned().zip(lines).filter(|w| !w.0.is_empty()).collect();
-        let (text, _) = sdp::without_candidates(&sdp::as_wanted(&text, &wanted));
+        let Some(text) = sdp::as_wanted(&text, &wanted) else {
+            return News::Failed("no common video codec".into());
+        };
+        let (text, _) = sdp::without_candidates(&text);
         News::Text(text, mids)
     }
 

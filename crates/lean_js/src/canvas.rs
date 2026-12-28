@@ -233,6 +233,14 @@ pub struct CanvasFont {
     pub italic: bool,
     /// Small capitals.
     pub small_caps: bool,
+    /// Reduce uppercase letters too.
+    pub all_small_caps: bool,
+    /// OpenType tags for petite, unicase and titling capitals.
+    pub caps_features: &'static [[u8; 4]],
+    /// Enable pair kerning.
+    pub kerning: bool,
+    /// Enable standard ligatures.
+    pub ligatures: bool,
     /// The value of `font-family`, as in CSS.
     pub families: Box<str>,
     /// Added after each letter, in px.
@@ -257,6 +265,10 @@ impl Default for CanvasFont {
             weight: 400,
             italic: false,
             small_caps: false,
+            all_small_caps: false,
+            caps_features: &[],
+            kerning: true,
+            ligatures: true,
             families: "sans-serif".into(),
             letter_spacing: 0.0,
             word_spacing: 0.0,
@@ -452,7 +464,7 @@ fn arity(code: u8) -> Option<usize> {
         code::COLOR | code::TEXT => 5,
         code::PATTERN => 10,
         code::SHADOW => 7,
-        code::FONT => 11,
+        code::FONT => 13,
         code::FILL_RECT | code::STROKE_RECT | code::CLEAR_RECT => 4,
         code::IMAGE => 10,
         _ => return path::path_arity(code),
@@ -835,7 +847,17 @@ fn font<'s>(
         size: small(n[1]),
         weight: n[2].clamp(1.0, 1000.0) as u16,
         italic: n[3] != 0.0,
-        small_caps: n[4] != 0.0,
+        small_caps: matches!(n[4] as u8, 1 | 2),
+        all_small_caps: n[4] == 2.0,
+        caps_features: match n[4] as u8 {
+            3 => &[*b"pcap"],
+            4 => &[*b"c2pc", *b"pcap"],
+            5 => &[*b"unic"],
+            6 => &[*b"titl"],
+            _ => &[],
+        },
+        kerning: n[11] != 0.0,
+        ligatures: n[12] != 0.0,
         families: families.into(),
         letter_spacing: small(n[5]),
         word_spacing: small(n[6]),
@@ -857,6 +879,7 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "canvasFits", fits);
     add(s, natives, "canvasFresh", fresh);
     add(s, natives, "canvasRead", read);
+    add(s, natives, "canvasFrame", frame);
     add(s, natives, "canvasWrite", write);
     add(s, natives, "canvasEncode", encode);
     add(s, natives, "canvasDecode", decode);
@@ -1075,6 +1098,32 @@ fn pixels(isolate: &v8::Isolate, id: u32, area: [i64; 4]) -> Vec<u8> {
     out
 }
 
+/// Check origin cleanliness even before a track has a consumer. Read the
+/// actual surface size, never dimensions supplied by a page getter.
+fn frame(scope: Scope, args: Args, _: Ret) {
+    use lean_sys::capture::{Caught, Picture};
+    let id = args.get(0).uint32_value(scope).unwrap_or(0);
+    let track = args.get(1).uint32_value(scope).unwrap_or(0);
+    if !may_read(scope, id) || track == 0 {
+        return;
+    }
+    let shared = ffi::shared(scope);
+    let Some(feed) = crate::capture::feed(shared, track).filter(|f| f.wanted()) else {
+        return;
+    };
+    let size = shared.state.borrow_mut().canvases.get(id).map(|s| s.size);
+    let Some([width, height]) = size else { return };
+    if width == 0 || height == 0 || width > 4096 || height > 4096 || width * height > 4096 * 2160 {
+        return;
+    }
+    let pixels = pixels(scope, id, [0, 0, width.into(), height.into()]);
+    feed.send(Caught::Picture(std::sync::Arc::new(Picture {
+        width,
+        height,
+        pixels,
+    })));
+}
+
 /// `canvasRead(id, x, y, width, height)`: a `Uint8Array`, or `undefined` if
 /// that is too much. Throws if the pixels are not for script.
 fn read(scope: Scope, args: Args, mut rv: Ret) {
@@ -1217,7 +1266,7 @@ fn measure<'s>(scope: &mut v8::PinScope<'s, '_>, args: Args<'s>, mut rv: Ret<'s>
         return;
     };
     let n = floats(args.get(1));
-    if n.len() < 11 {
+    if n.len() < 13 {
         return;
     }
     let font = font(scope, Some(args.get(2)), &n);

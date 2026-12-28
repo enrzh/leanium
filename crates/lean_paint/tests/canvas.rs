@@ -1948,3 +1948,18 @@ fn many_paths_at_once_look_the_same() {
     assert!(together.read([0, 0, 180, 170]) == alone.read([0, 0, 180, 170]));
     assert_eq!(together.take_damage(), alone.take_damage());
 }
+
+#[test]
+fn canvas_kerning_changes_metrics_and_ink_together() {
+    let page = Page::new();
+    let mut f = font(40.0);
+    let measure = |f: &CanvasFont| {
+        let m = measure_canvas_text(&page.fonts, f, "AVATAR");
+        let s = page.draw(300, 100, &[C::Font(f.clone()), text("AVATAR", [10.0, 60.0])]);
+        close_to(10.0 + m.ink[1], ink(&s)[2], 1.1);
+        m.width
+    };
+    let kerned = measure(&f);
+    f.kerning = false;
+    assert!(kerned < measure(&f));
+}

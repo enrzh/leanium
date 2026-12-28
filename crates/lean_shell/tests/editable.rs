@@ -91,7 +91,13 @@ impl Page<'_> {
     }
 
     fn paste_rich(&mut self, mods: Mods, text: &str, html: &str) {
-        self.send(Command::Paste { key: Key::Text("v".into()), mods, text: text.into(), html: html.into() });
+        self.send(Command::Paste {
+            key: Key::Text("v".into()),
+            mods,
+            text: text.into(),
+            html: html.into(),
+            files: Vec::new(),
+        });
     }
 
     /// What was copied since the last time: text, and markup if there is any.
@@ -585,5 +591,47 @@ fn an_input_method_leaves_what_script_has_written() {
         assert_eq!(p.eval("i.value"), "n");
         send(p, "\u{4f60}", true);
         assert_eq!(p.eval("i.value"), "\u{4f60}");
+    });
+}
+
+#[test]
+fn clipboard_files_can_be_taken_or_inserted() {
+    let png = lean_paint::encode_png(&lean_paint::Pixmap::new(1, 1).unwrap());
+    let paste = |name: &str, data: &[u8]| Command::Paste {
+        key: Key::Text("v".into()),
+        mods: MAIN,
+        text: String::new(),
+        html: String::new(),
+        files: vec![(name.into(), data.into())],
+    };
+    editor("", |p| {
+        p.eval("window.info = ''; e.onpaste = v => {
+            v.preventDefault();
+            const d = v.clipboardData, f = d.files[0], i = d.items[0];
+            info = [d.types.join(), d.files.length, i.kind, i.type, i.getAsFile() === f, f.name, f.size].join('|');
+            f.bytes().then(b => info += '|' + b[0]);
+        }; 0");
+        p.send(paste("image.png", &png));
+        assert_eq!(
+            p.eval("info"),
+            format!("Files|1|file|image/png|true|image.png|{}|137", png.len())
+        );
+        assert_eq!(p.eval("e.querySelectorAll('img').length"), "0");
+        p.eval("e.onpaste = null; 0");
+        p.send(paste("image.png", &png));
+        assert_eq!(
+            p.eval(
+                "e.querySelector('img').getAttribute('src').startsWith('data:image/png;base64,')"
+            ),
+            "true"
+        );
+        assert_eq!(
+            p.eval("log()"),
+            "beforeinput insertFromPaste,input insertFromPaste"
+        );
+    });
+    with("<script>document.addEventListener('paste', e => { e.clipboardData.files[0].text().then(t => document.title = t) })</script>", |p| {
+        p.send(paste("notes.txt", b"from a file"));
+        assert_eq!(p.eval("document.title"), "from a file");
     });
 }

@@ -1555,13 +1555,25 @@ impl PageSession<'_> {
                 return true;
             }
         }
+        if mods.primary() && !mods.alt && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("v"))
+        {
+            if let Some(target) = self.key_target() {
+                let html = self
+                    .input
+                    .hosted
+                    .take_html()
+                    .filter(|h| !mods.shift && !h.is_empty());
+                self.paste_at(target, paste.unwrap_or_default(), html);
+            }
+            return true;
+        }
         if self.host_now().is_some() {
-            return self.host_key(key, mods, paste);
+            return self.host_key(key, mods);
         }
         if self.input.edit.is_none() && mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("c")) {
             if self.selected_text().is_some() {
                 let node = self.key_target();
-                if node.is_none_or(|n| self.clipboard_event(n, "copy", None)) {
+                if node.is_none_or(|n| self.clipboard_event(n, "copy")) {
                     // Script may have selected something else for it.
                     if self.is_dirty() {
                         self.refresh();
@@ -1585,7 +1597,7 @@ impl PageSession<'_> {
             return true;
         }
         if self.input.edit.is_some() {
-            return self.edit_key(key, mods, paste);
+            return self.edit_key(key, mods);
         }
         let step = match key {
             Key::Up | Key::Left => -1,
@@ -1896,7 +1908,7 @@ impl PageSession<'_> {
         }
     }
 
-    fn edit_key(&mut self, key: &Key, mods: Mods, paste: Option<String>) -> bool {
+    fn edit_key(&mut self, key: &Key, mods: Mods) -> bool {
         let Some(e) = &self.input.edit else { return false };
         let node = e.node;
         let area = e.kind == TextKind::Area;
@@ -1919,25 +1931,18 @@ impl PageSession<'_> {
                     "z" => self.turn_back(mods.shift),
                     "y" if !cfg!(target_os = "macos") => self.turn_back(true),
                     "c" => {
-                        if self.clipboard_event(node, "copy", None) {
+                        if self.clipboard_event(node, "copy") {
                             let copied = self.chosen_in_field();
                             self.updates.push(Update::Clipboard(copied));
                         }
                     }
                     "x" => {
-                        if self.clipboard_event(node, "cut", None) {
+                        if self.clipboard_event(node, "cut") {
                             let copied = self.chosen_in_field();
                             if !copied.is_empty() {
                                 self.updates.push(Update::Clipboard(copied));
                                 self.change_text("deleteByCut", None, |t| t.insert(""));
                             }
-                        }
-                    }
-                    "v" => {
-                        let text = paste.unwrap_or_default();
-                        if self.clipboard_event(node, "paste", Some(&text)) {
-                            let html = self.input.hosted.take_html().filter(|_| !mods.shift);
-                            self.insert_pasted(text, html);
                         }
                     }
                     _ => return false,
@@ -2013,16 +2018,14 @@ impl PageSession<'_> {
 
     /// Asks script about the clipboard. Returns whether the browser is to go on;
     /// if not, what script wants to be copied is in the clipboard already.
-    fn clipboard_event(&mut self, node: NodeId, name: &str, text: Option<&str>) -> bool {
+    fn clipboard_event(&mut self, node: NodeId, name: &str) -> bool {
         if !self.heard(&[name]) {
             return true;
         }
         let plain = "text/plain";
-        let items = text.map(|t| (plain.to_owned(), t.to_owned())).into_iter().collect();
-        let access = if text.is_some() { TransferAccess::Read } else { TransferAccess::Write };
-        let event = TrustedEvent::new(name, EventData::Clipboard(Transfer { items, ..Transfer::default() }, access));
+        let event = TrustedEvent::new(name, EventData::Clipboard(Transfer::default(), TransferAccess::Write));
         let out = self.stir(|js| js.dispatch(node.into(), &event)).unwrap_or_default();
-        if out.default_prevented && text.is_none() {
+        if out.default_prevented {
             let items = out.transfer.map(|t| t.items).unwrap_or_default();
             let of = |kind: &str| items.iter().find(|i| i.0 == kind).map(|i| i.1.clone());
             if let Some(html) = of("text/html") {

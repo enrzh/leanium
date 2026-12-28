@@ -731,3 +731,19 @@ fn encoding_does_not_infer_support_from_playback() {
     "#);
     assert!(log(&mut js).ends_with("false/false/false,TypeError"));
 }
+
+#[test]
+fn webrtc_uses_the_codecs_of_each_direction() {
+    let (mut js, _) = player("<audio></audio>");
+    log(&mut js);
+    run(&mut js, r#"
+        const caps = navigator.mediaCapabilities;
+        const video = (contentType, width=1280) => ({type:'webrtc',video:{contentType,width,height:720,framerate:30}});
+        const audio = {type:'webrtc',audio:{contentType:'audio/opus',channels:'2'}};
+        Promise.all([caps.decodingInfo(video('video/VP8')), caps.encodingInfo(video('video/VP8')),
+          caps.encodingInfo(video('video/H264')), caps.decodingInfo(video('video/VP9')),
+          caps.encodingInfo(audio), caps.decodingInfo(audio), caps.encodingInfo(video('video/H264', 9000))])
+          .then(all => log.push(all.map(i => +i.supported).join('')));
+    "#);
+    assert!(log(&mut js).ends_with("1010110"));
+}

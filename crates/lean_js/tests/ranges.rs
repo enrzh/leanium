@@ -434,3 +434,20 @@ fn markup_read_in_a_document_without_a_window() {
         ],
     );
 }
+
+#[test]
+fn modifying_a_selection_in_a_shadow_editor() {
+    let (mut js, _) = page("<div id=h></div>");
+    let result = js.eval(r#"
+        const root = document.getElementById('h').attachShadow({mode:'closed'});
+        root.innerHTML = '<div contenteditable>😀 hello world</div>';
+        const s = getSelection(), t = root.firstChild.firstChild;
+        s.collapse(t, 0);
+        s.modify('move','forward','character');
+        s.modify('extend','forward','word');
+        const hidden = s.getComposedRanges()[0], visible = s.getComposedRanges({shadowRoots:[root]})[0];
+        [s.anchorOffset,s.focusOffset,hidden.startContainer === document.body,
+         hidden.endOffset-hidden.startOffset,visible.startContainer === t,visible.startOffset].join()
+    "#, "").unwrap();
+    assert_eq!(result.to_string(), "2,8,true,1,true,2");
+}

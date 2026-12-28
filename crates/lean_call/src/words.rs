@@ -79,6 +79,8 @@ pub struct Line {
     pub track: String,
     /// The names of the qualities that are sent at once, if there are several.
     pub layers: Vec<String>,
+    /// Preferred video formats, in order. Empty keeps the transport defaults.
+    pub codecs: Vec<Codec>,
 }
 
 /// One medium as the other side has described it.
@@ -326,7 +328,15 @@ impl Parts {
             }
             names.push(name);
         }
-        Some(Line { mid, kind, sends, receives, stream, track, layers: names })
+        let codecs = match kind {
+            Kind::Audio => Vec::new(),
+            Kind::Video => self.list(2, |p| match p.numbers.next()? {
+                1 => Some(Codec::Vp8),
+                2 => Some(Codec::H264),
+                _ => None,
+            })?,
+        };
+        Some(Line { mid, kind, sends, receives, stream, track, layers: names, codecs })
     }
 
     fn told(&mut self) -> Option<Told> {
@@ -415,6 +425,7 @@ impl Make {
     fn lines(self, lines: Vec<Line>) -> Make {
         self.list(lines, |m, l| {
             let m = m.n(l.kind == Kind::Video).n(l.sends).n(l.receives).n(l.layers.len() as u64).t(l.mid).t(l.stream).t(l.track);
+            let m = if l.kind == Kind::Video { m.list(l.codecs, |m, c| m.n(c as u64)) } else { m };
             l.layers.into_iter().fold(m, Make::t)
         })
     }
@@ -569,7 +580,15 @@ mod tests {
     use super::*;
 
     fn line() -> Line {
-        Line { mid: "0".into(), kind: Kind::Video, sends: true, receives: false, stream: "s".into(), track: "t".into(), layers: vec!["h".into(), "l".into()] }
+        Line { codecs: vec![Codec::Vp8, Codec::H264], mid: "0".into(), kind: Kind::Video, sends: true, receives: false, stream: "s".into(), track: "t".into(), layers: vec!["h".into(), "l".into()] }
+    }
+
+    #[test]
+    fn full_video_offer_fits() {
+        let offer = Order::Offer { restart: false, data: true, lines: vec![line(); MAX_LINES] };
+        let word = offer.clone().word();
+        assert!(word.fits());
+        assert_eq!(Order::of(word), Some(offer));
     }
 
     #[test]

@@ -2815,3 +2815,25 @@ mod tests {
         }
     }
 }
+
+/// Validate a clipboard PNG and re-encode its pixels without private metadata.
+pub fn clean_png(bytes: &[u8], max_pixels: u64) -> Option<Vec<u8>> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let pixels = crate::decode::decode_within(bytes, max_pixels)?;
+    let mut image = Pixmap::new(pixels.width, pixels.height)?;
+    if pixels.data.len() != image.data().len() {
+        return None;
+    }
+    image.data_mut().copy_from_slice(&pixels.data);
+    Some(encode_png(&image))
+}
+
+#[test]
+fn clipboard_png_must_decode_and_fit() {
+    let png = encode_png(&Pixmap::new(2, 2).unwrap());
+    assert!(clean_png(&png, 4).is_some());
+    assert!(clean_png(&png, 3).is_none());
+    assert!(clean_png(&png[..10], 4).is_none());
+}

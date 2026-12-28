@@ -146,6 +146,9 @@
       if (old?.isConnected && (now === null || holds(element, now))) old.focus({ preventScroll: true });
     };
 
+    // Hints share light dismissal and Escape with auto popovers. A new hint
+    // replaces only unrelated hints, leaving the auto stack underneath intact.
+    const isHint = (element) => apply(toLowerCase, ownAttr(element, 'popover') ?? '', []) === 'hint';
     const popoverKind = (element) => {
       const value = ownAttr(element, 'popover');
       if (value === null) return 0;
@@ -197,8 +200,16 @@
       if (!beforeToggle(element, true) || !canToggle(element, true)) return;
       const kind = popoverKind(element);
       if (kind === AUTO) {
-        hideAbove(popoverAround(autoPopovers(), element, opener), false, true);
-        if (popoverKind(element) !== kind || !canToggle(element, true)) return;
+        const list = autoPopovers();
+        const hint = isHint(element);
+        let at = popoverAround(list, element, opener);
+        if (hint) {
+          while (at + 1 < list.length && !isHint(list[at + 1])) at++;
+        } else {
+          while (at >= 0 && isHint(list[at])) at--;
+        }
+        hideAbove(at, false, true);
+        if (popoverKind(element) !== kind || isHint(element) !== hint || !canToggle(element, true)) return;
       }
       const first = autoPopovers().length === 0;
       if (opener) openers.set(element, opener);

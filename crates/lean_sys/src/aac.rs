@@ -392,6 +392,10 @@ mod none {
         pub fn open() -> Option<OpusEncoder> {
             None
         }
+        /// No AAC encoder either.
+        pub fn aac() -> Option<Self> {
+            None
+        }
         /// Bits in a second.
         pub fn set_rate(&mut self, _bits: u32) -> bool {
             match self.0 {}
@@ -721,9 +725,9 @@ mod mac {
         }
     }
 
-    /// Makes packets of Opus of 20 ms: one channel, 48000 samples a second, for speech and what else a
-    /// microphone hears.
+    /// Makes mono 48 kHz packets of Opus, or AAC-LC for MP4 recordings.
     pub struct OpusEncoder {
+        frames: usize,
         api: &'static Api,
         converter: Handle,
         /// Of the last two calls, as for the decoder.
@@ -764,6 +768,15 @@ mod mac {
 
         /// `None` if the system has none.
         pub fn open() -> Option<OpusEncoder> {
+            Self::packet_encoder(code(b"opus"), Self::FRAMES)
+        }
+
+        /// MPEG-4 AAC-LC, 1024 samples per packet.
+        pub fn aac() -> Option<Self> {
+            Self::packet_encoder(code(b"aac "), 1024)
+        }
+
+        fn packet_encoder(id: u32, frames: usize) -> Option<Self> {
             let api = api()?;
             // Native floats, packed.
             let from = Format {
@@ -777,11 +790,23 @@ mod mac {
                 bits: 32,
                 reserved: 0,
             };
-            let to = Format { rate: 48000.0, id: code(b"opus"), frames_per_packet: Self::FRAMES as u32, channels: 1, ..Format::default() };
+            let to = Format {
+                rate: 48000.0,
+                id,
+                frames_per_packet: frames as u32,
+                channels: 1,
+                ..Format::default()
+            };
             let mut converter = null_mut();
             // SAFETY: both formats are alive; the result is ours.
             let status = unsafe { (api.new)(&from, &to, &mut converter) };
-            (status == 0 && !converter.is_null()).then(|| OpusEncoder { api, converter, samples: Default::default(), scratch: vec![0; 1500] })
+            (status == 0 && !converter.is_null()).then(|| OpusEncoder {
+                frames,
+                api,
+                converter,
+                samples: Default::default(),
+                scratch: vec![0; 4096],
+            })
         }
 
         /// Bits in a second from now on. `false` if the system does not take that.
@@ -790,9 +815,9 @@ mod mac {
             unsafe { (self.api.set)(self.converter, code(b"brat"), 4, (&bits as *const u32).cast()) == 0 }
         }
 
-        /// The next packet, of [`OpusEncoder::FRAMES`] samples. `None` if there is none yet, as at the beginning.
+        /// The next packet of 960 (Opus) or 1024 (AAC) samples. `None` if there is none yet, as at the beginning.
         pub fn encode(&mut self, samples: &[f32]) -> Option<Vec<u8>> {
-            if samples.len() != Self::FRAMES {
+            if samples.len() != self.frames {
                 return None;
             }
             self.samples.swap(0, 1);
@@ -842,6 +867,20 @@ mod mac {
             assert_eq!(size_of::<Packet>(), 16);
             assert_eq!(offset_of!(Packet, frames), 8);
             assert_eq!(offset_of!(Packet, size), 12);
+        }
+
+        #[test]
+        fn recorder_aac_packets() {
+            let mut encoder = OpusEncoder::aac().unwrap();
+            assert!(encoder.encode(&[0.0; 960]).is_none());
+            let mut decoder = Decoder::open(&Config::parse(&[0x11, 0x88]).unwrap()).unwrap();
+            let mut out = Vec::new();
+            for _ in 0..16 {
+                if let Some(packet) = encoder.encode(&[0.0; 1024]) {
+                    assert!(decoder.decode(&packet, &mut out));
+                }
+            }
+            assert!(out.len() >= 10 * 1024);
         }
 
         /// A tone goes in, and comes out as loud.

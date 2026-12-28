@@ -1048,6 +1048,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "report", report_error);
     add(s, natives, "fetch", start_fetch);
     add(s, natives, "environment", environment);
+    add(s, natives, "online", online);
     add(s, natives, "hooks", set_hooks);
     add(s, natives, "provide", crate::html::provide);
     add(s, natives, "preludeName", prelude_name);
@@ -3841,6 +3842,10 @@ fn cookie(scope: Scope, args: Args, mut rv: Ret) {
     };
     shared.host.borrow_mut().set_document_cookie(&url, &text);
     rv.set_bool(true);
+}
+
+fn online(scope: Scope, _args: Args, mut rv: Ret) {
+    rv.set_bool(ffi::shared(scope).online.get());
 }
 
 /// `environment()`: values the prelude's `navigator`, `location` and window

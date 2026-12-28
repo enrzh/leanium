@@ -12,7 +12,6 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lean_ipc::act::MAX_PASTE;
 use lean_mem::PageVec;
 use lean_paint::{DisplayList, Rect};
 use lean_shell::security::{PermissionAsk, WantsPermission};
@@ -456,7 +455,7 @@ impl Browser {
         let t = self.tabs.get(index);
         let page = t.and_then(|t| if from_loading { t.loading.as_ref().map(|l| l.page.id) } else { t.shown.as_ref().map(|s| s.page.id) });
         let copied = match &ask {
-            PermissionAsk::WriteClipboard(text) if !from_loading && text.len() <= MAX_PASTE => self.copy_for(index, text, now),
+            PermissionAsk::WriteClipboard(_) | PermissionAsk::WriteRich(_) if !from_loading => self.copy_for(index, &ask, now),
             _ => false,
         };
         let answer = if copied { Some(String::new()) } else { page.and_then(|page| self.clipboard_for(page, ask)) };

@@ -3433,9 +3433,25 @@
         if (!now || index >>> 0 !== 0) throw new DOMException('there is no such range', 'IndexSizeError');
         return now[0];
       }
-      getComposedRanges() {
+      getComposedRanges(options) {
+        const allowed = new Set();
+        for (const root of each(pageSequence(options?.shadowRoots ?? []))) {
+          if (!(root instanceof ShadowRoot)) throw new TypeError('expected a ShadowRoot');
+          for (let r = root; r instanceof ShadowRoot && !allowed.has(r); r = r.host.getRootNode()) allowed.add(r);
+        }
         const now = this.#now;
-        return now ? [new StaticRange(now[0])] : [];
+        if (!now) return [];
+        const outside = (node, offset, end) => {
+          for (;;) {
+            const root = node.getRootNode();
+            if (!(root instanceof ShadowRoot) || allowed.has(root)) return [node, offset];
+            node = root.host.parentNode;
+            offset = listIndexOf(node.childNodes, root.host) + end;
+          }
+        };
+        const r = now[0];
+        const a = outside(r.startContainer, r.startOffset, 0), b = outside(r.endContainer, r.endOffset, 1);
+        return [new StaticRange({ startContainer: a[0], startOffset: a[1], endContainer: b[0], endOffset: b[1] })];
       }
       addRange(range) {
         if (!(range instanceof Range)) throw new TypeError('the parameter is not a Range');
@@ -3477,7 +3493,10 @@
       deleteFromDocument() { this.#now?.[0].deleteContents(); }
       containsNode(node, partly = false) { return rare(7).selectionHas(node, partly); }
       // Moving by characters, words and lines takes layout.
-      modify() {}
+      modify(alter, direction, granularity) {
+        const lower = (v) => apply(toLowerCase, asText(v), []);
+        if (rare(7).edit(14, lower(alter), lower(direction), lower(granularity))) selected();
+      }
       toString() { return `${this.#now?.[0] ?? ''}`; }
     }
     tag(Selection);

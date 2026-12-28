@@ -591,7 +591,7 @@ impl Field for TryPlace {
 }
 
 /// So many of `position-try-fallbacks` are looked at.
-pub const MAX_TRY_PLACES: usize = 16;
+pub const MAX_TRY_PLACES: usize = 64;
 
 /// What may be in a `@position-try` rule.
 const IN_RULES: &[PropertyId] = &[

@@ -434,7 +434,7 @@ impl PageSession<'_> {
         self.pass_turn(node);
         let (key, paste) = (key.clone(), paste.clone());
         let command = match self.input.hosted.take_html() {
-            Some(html) => Command::Paste { key, mods, text: paste.unwrap_or_default(), html },
+            Some(html) => Command::Paste { key, mods, text: paste.unwrap_or_default(), html, files: std::mem::take(&mut self.input.hosted.files) },
             None => Command::Key { key, mods, down, paste },
         };
         self.order(node, Order::Command(command));

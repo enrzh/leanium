@@ -52,6 +52,8 @@ pub(crate) struct Shared {
     pub caches: RefCell<CodeCaches>,
     /// What came from other threads.
     pub mail: Arc<Mailbox>,
+    pub online: Cell<bool>,
+    pub _network: Option<lean_sys::NetworkWatch>,
     pub ports: RefCell<Ports>,
     pub workers: RefCell<Workers>,
     pub sockets: RefCell<Sockets>,

@@ -5,6 +5,8 @@
 //! script wants, and it writes addresses of this machine down. Here lines are changed, one by one;
 //! what is not known stays as it is.
 
+mod codecs;
+
 use crate::words::{Line, Told, MAX_LINES, MAX_NAME};
 
 /// The lines of a description without their ends.
@@ -189,7 +191,7 @@ fn stream(medium: &mut Told, msid: &str) {
 
 /// Puts in what script wants of each medium: whether it sends and receives, as far as the other
 /// side does its part, and what it sends. `wanted` are pairs of the name in the text and the line.
-pub fn as_wanted(text: &str, wanted: &[(String, &Line)]) -> String {
+pub fn as_wanted(text: &str, wanted: &[(String, &Line)]) -> Option<String> {
     // Which medium a line belongs to is said somewhere in the middle of it.
     let mut parts: Vec<Vec<&str>> = vec![Vec::new()];
     for line in lines(text) {
@@ -207,6 +209,11 @@ pub fn as_wanted(text: &str, wanted: &[(String, &Line)]) -> String {
             out.extend(part.into_iter().map(Into::into));
             continue;
         };
+        let mut part = part;
+        if !want.codecs.is_empty() && part.first().is_some_and(|s| s.starts_with("m=video ")) {
+            let header = codecs::arrange(&mut part, &want.codecs)?;
+            out.push(header.into());
+        }
         for line in part {
             if line.starts_with("a=msid:") || line.starts_with("a=ssrc:") && line.contains(" msid:") {
                 continue;
@@ -231,7 +238,7 @@ pub fn as_wanted(text: &str, wanted: &[(String, &Line)]) -> String {
             }
         }
     }
-    joined(out.into_iter())
+    Some(joined(out.into_iter()))
 }
 
 /// A way to this side as script may see it: with this name in the place of the address, and without
@@ -292,12 +299,12 @@ mod tests {
 
     #[test]
     fn an_answer_says_what_script_wants() {
-        let line = |sends, receives| Line { mid: "0".into(), kind: Kind::Audio, sends, receives, stream: "s".into(), track: "t".into(), layers: vec![] };
+        let line = |sends, receives| Line { codecs: vec![], mid: "0".into(), kind: Kind::Audio, sends, receives, stream: "s".into(), track: "t".into(), layers: vec![] };
         let text = "v=0\r\nm=audio 9 X 1\r\na=mid:0\r\na=sendrecv\r\na=msid:other one\r\na=ssrc:5 cname:c\r\n";
-        let made = |l: &Line| as_wanted(text, &[("0".into(), l)]);
+        let made = |l: &Line| as_wanted(text, &[("0".into(), l)]).unwrap();
         assert_eq!(made(&line(true, false)), "v=0\r\nm=audio 9 X 1\r\na=mid:0\r\na=sendonly\r\na=msid:s t\r\na=ssrc:5 cname:c\r\n");
         assert_eq!(made(&line(false, true)), "v=0\r\nm=audio 9 X 1\r\na=mid:0\r\na=recvonly\r\na=ssrc:5 cname:c\r\n");
         // The other side does not want to receive.
-        assert!(as_wanted(&text.replace("sendrecv", "recvonly"), &[("0".into(), &line(true, true))]).contains("a=recvonly"));
+        assert!(as_wanted(&text.replace("sendrecv", "recvonly"), &[("0".into(), &line(true, true))]).unwrap().contains("a=recvonly"));
     }
 }

@@ -105,10 +105,10 @@ pub fn act(command: &Command) -> Option<Act> {
         Command::Touch(node, touch) => Act::Touch(*node, *touch),
         Command::Enter(node, text) if text.len() <= MAX_PASTE => Act::Enter { node: *node, text: text.clone() },
         Command::Spell(on) => Act::Spell(*on),
-        Command::Paste { key, mods, text, html } => {
+        Command::Paste { key, mods, text, html, files } => {
             let (key, mods, text) = (key_out(key), bits(*mods), text.clone());
             if text.len().saturating_add(html.len()) <= MAX_PASTE {
-                Act::Paste { key, mods, text, html: html.clone() }
+                Act::Paste { key, mods, text, html: html.clone(), files: files.clone() }
             } else {
                 Act::Key { key, mods, down: true, paste: Some(text) }
             }
@@ -172,7 +172,7 @@ pub fn command(act: Act) -> Command {
         Act::Stage(what) => Command::Stage(what),
         Act::Look { scale, left, top } => Command::Look { scale, left, top },
         Act::Block(x, y) => Command::Block((x, y)),
-        Act::Paste { key, mods: m, text, html } => Command::Paste { key: key_in(key), mods: mods(m), text, html },
+        Act::Paste { key, mods: m, text, html, files } => Command::Paste { key: key_in(key), mods: mods(m), text, html, files },
         Act::Drag { drag, mods: m, files } => {
             let files = files.into_iter().map(|f| PickedFile::handed(f.number, f.name, f.size, f.modified)).collect();
             Command::Drag { drag: Box::new(drag), mods: mods(m), files }
@@ -196,6 +196,8 @@ pub(crate) fn asked(what: u8, title: String, body: String) -> PermissionAsk {
         11 => PermissionAsk::Pointer(Some(NodeId::DOCUMENT)),
         12 => PermissionAsk::Pointer(None),
         17 => PermissionAsk::Screen,
+        18 => PermissionAsk::ReadRich,
+        19 => PermissionAsk::WriteRich(body),
         13..=16 => PermissionAsk::Capture { sound: (what - 13) & 1 != 0, pictures: what >= 15 },
         _ => PermissionAsk::Notify { title, body },
     }
@@ -259,6 +261,8 @@ pub fn tell(update: Update) -> Option<Tell> {
         Update::Leave(yes) => Tell::Leave(yes),
         Update::Permission(wish) => {
             let (what, title, body) = match wish.ask {
+                PermissionAsk::ReadRich => (18, String::new(), String::new()),
+                PermissionAsk::WriteRich(body) => (19, String::new(), body),
                 PermissionAsk::ReadClipboard => (0, String::new(), String::new()),
                 PermissionAsk::Notifications => (1, String::new(), String::new()),
                 PermissionAsk::Notify { title, body } => (2, title, body),

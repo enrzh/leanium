@@ -3,7 +3,9 @@
 //! tracks by numbers; what they carry goes from the host to players, to Web Audio and to connections
 //! without coming here.
 
-use std::collections::BTreeSet;
+mod record;
+pub use record::{RecordCommand, RecordEar, RecordEvent, Recorder, Recording};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::audio::AudioTap;
@@ -66,8 +68,30 @@ pub enum TrackNews {
 /// What a track calls, from any thread.
 pub type TrackEar = Box<dyn Fn(TrackNews) + Send + Sync>;
 
+/// Page-produced samples for a track and its clones.
+pub trait TrackFeed: Send + Sync {
+    /// Whether a consumer needs samples.
+    fn wanted(&self) -> bool;
+    /// Wake an idle Web Audio graph when a consumer attaches.
+    fn wakes(&self, _wake: Box<dyn Fn() + Send + Sync>) {}
+    /// Deliver only to tracks that still exist.
+    fn send(&self, piece: lean_sys::capture::Caught);
+}
+
 /// Who has the devices, see [`JsHost::track_host`](crate::JsHost::track_host). No call may wait.
 pub trait TrackHost: Send + Sync {
+    /// Available recording codecs, in order Opus, AAC, H.264 (bits 0 through 2).
+    fn recording_codecs(&self) -> u32 {
+        0
+    }
+    /// Begin recording existing tracks.
+    fn record(&self, _options: Recording, _ear: RecordEar) -> Option<Recorder> {
+        None
+    }
+    /// Make a local track without opening a device.
+    fn generated(&self, _id: u32, _sound: bool, _ear: TrackEar) -> Option<Arc<dyn TrackFeed>> {
+        None
+    }
     /// Finds out which devices there are, without names if the page may not know them.
     fn devices(&self, done: Box<dyn FnOnce(Vec<TrackDevice>) + Send>);
     /// Turns a device on, for a track with this number. `false` if there can be no more. Whether the user
@@ -89,6 +113,7 @@ pub trait TrackHost: Send + Sync {
 
 /// Something for script.
 pub(crate) enum TrackMail {
+    Recording(u32, RecordEvent, Arc<std::sync::atomic::AtomicUsize>, usize),
     News(u32, TrackNews),
     Devices(u32, Vec<TrackDevice>),
 }
@@ -99,6 +124,8 @@ pub(crate) struct Tracks {
     /// Asked for with the first use.
     host: Option<Option<Arc<dyn TrackHost>>>,
     open: BTreeSet<u32>,
+    recorders: BTreeMap<u32, Recorder>,
+    feeds: BTreeMap<u32, Arc<dyn TrackFeed>>,
     lists: usize,
     last: u32,
 }
@@ -106,7 +133,7 @@ pub(crate) struct Tracks {
 impl Tracks {
     /// How many there are, and lists that are waited for.
     pub fn len(&self) -> usize {
-        self.open.len() + self.lists
+        self.open.len() + self.lists + self.recorders.len()
     }
 
     /// A number for a new one.
@@ -193,10 +220,54 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_uint32(make(ffi::shared(scope), |host, id, ear| host.open(id, wish, ear)));
 }
 
+fn codecs(scope: Scope, _: Args, mut rv: Ret) {
+    rv.set_uint32(host(ffi::shared(scope)).map_or(0, |h| h.recording_codecs()));
+}
+
+pub(crate) fn feed(shared: &Shared, id: u32) -> Option<Arc<dyn TrackFeed>> {
+    shared
+        .players
+        .borrow()
+        .tracks
+        .as_ref()?
+        .feeds
+        .get(&id)
+        .cloned()
+}
+
+fn generated(scope: Scope, args: Args, mut rv: Ret) {
+    let shared = ffi::shared(scope);
+    let sound = args.get(0).is_true();
+    rv.set_uint32(make(shared, |host, id, ear| {
+        let Some(feed) = host.generated(id, sound, ear) else {
+            return false;
+        };
+        shared
+            .players
+            .borrow_mut()
+            .tracks
+            .get_or_insert_default()
+            .feeds
+            .insert(id, feed);
+        true
+    }));
+}
+
 /// `trackCopy(track)`: the number of the new one, or 0.
 fn copy(scope: Scope, args: Args, mut rv: Ret) {
     let from = number(scope, &args, 0);
-    rv.set_uint32(make(ffi::shared(scope), |host, id, ear| host.copy(from, id, ear)));
+    let shared = ffi::shared(scope);
+    let id = make(shared, |host, id, ear| host.copy(from, id, ear));
+    if let Some(feed) = feed(shared, from).filter(|_| id != 0) {
+        shared
+            .players
+            .borrow_mut()
+            .tracks
+            .get_or_insert_default()
+            .feeds
+            .insert(id, feed);
+    }
+    rv.set_uint32(id);
 }
 
 /// `trackEnable(track, on)`.
@@ -219,7 +290,15 @@ fn shape(scope: Scope, args: Args, _: Ret) {
 fn stop(scope: Scope, args: Args, _: Ret) {
     let id = number(scope, &args, 0);
     let shared = ffi::shared(scope);
-    let was = shared.players.borrow_mut().tracks.as_mut().is_some_and(|t| t.open.remove(&id));
+    let was = shared
+        .players
+        .borrow_mut()
+        .tracks
+        .as_mut()
+        .is_some_and(|t| {
+            t.feeds.remove(&id);
+            t.open.remove(&id)
+        });
     if let Some(host) = host(shared).filter(|_| was) {
         host.stop(id);
     }
@@ -248,6 +327,10 @@ pub(crate) fn tap(shared: &Shared, id: u32) -> Option<Arc<dyn AudioTap>> {
 /// Hands news to script.
 pub(crate) fn deliver(scope: &mut v8::PinScope, mail: TrackMail) {
     let (id, what, numbers, texts) = match mail {
+        TrackMail::Recording(id, event, pending, size) => {
+            pending.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
+            return record::deliver(scope, id, event);
+        }
         TrackMail::Devices(id, list) => {
             if let Some(tracks) = &mut ffi::shared(scope).players.borrow_mut().tracks {
                 tracks.lists = tracks.lists.saturating_sub(1);
@@ -277,6 +360,10 @@ pub(crate) fn deliver(scope: &mut v8::PinScope, mail: TrackMail) {
 }
 
 pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
+    add_native(s, natives, "recordCodecs", codecs);
+    add_native(s, natives, "recordStart", record::start);
+    add_native(s, natives, "recordControl", record::control);
+    add_native(s, natives, "trackGenerated", generated);
     add_native(s, natives, "trackDevices", devices);
     add_native(s, natives, "trackOpen", open);
     add_native(s, natives, "trackCopy", copy);

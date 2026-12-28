@@ -491,7 +491,7 @@ pub enum Command {
     Video(u32, lean_ipc::act::VideoAction),
     /// What he wants of what plays: [`Update::Playing`].
     Stage(lean_ipc::stage::Do),
-    /// The key that pastes went down, as [`Command::Key`], and the clipboard has markup too.
+    /// The paste key, as [`Command::Key`], with markup or files.
     Paste {
         /// The key.
         key: Key,
@@ -501,6 +501,8 @@ pub enum Command {
         text: String,
         /// And as markup.
         html: String,
+        /// Files copied by the user.
+        files: Vec<lean_ipc::act::PastedFile>,
     },
     /// Something is dragged over the page, or was dropped there: [`Update::DragTold`]. Or
     /// what the page has said with [`Update::Drag`] goes on.
@@ -2540,11 +2542,13 @@ impl<'a> PageSession<'a> {
             Command::Mouse { kind, point, mods } => self.mouse(kind, point, mods, now),
             Command::Wheel { point, delta, mods, notched } => self.wheel(point, delta, mods, notched, now),
             Command::Key { key, mods, down, paste } => self.key(key, mods, down, paste),
-            Command::Paste { key, mods, text, html } => {
+            Command::Paste { key, mods, text, html, files } => {
+                self.input.hosted.files = files;
                 self.input.hosted.hold_html(Some(html));
                 self.key(key, mods, true, Some(text));
                 // It was for this one only.
                 self.input.hosted.hold_html(None);
+                self.input.hosted.files.clear();
             }
             Command::Drag { drag, mods, files } => self.drag(drag, mods, files),
             Command::Compose { text, caret, done, acts } => {
@@ -2948,7 +2952,7 @@ impl<'a> PageSession<'a> {
         let blocks = |t| matches!(&self.engine, Engine::Live(l) if l.js().listening(t) == Listening::Active);
         let (no_swipe, no_bounce) = self.beyond();
         Listens {
-            keys: self.heard(&["keydown", "keypress", "keyup"])
+            keys: self.heard(&["keydown", "keypress", "keyup", "paste"])
                 || self.input.focus.is_some()
                 || self.host_now().is_some()
                 || self.input.selection.is_some()

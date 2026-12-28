@@ -603,7 +603,7 @@ fn fire_load(scope: &mut v8::PinScope, element: NodeId) {
 }
 
 /// Dispatches a trusted event, by default at the document.
-fn fire(
+pub(crate) fn fire(
     scope: &mut v8::PinScope,
     target: Option<v8::Local<v8::Value>>,
     name: &str,

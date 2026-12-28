@@ -129,7 +129,7 @@ pub use mac_app::{
 pub use motion::reduces_motion;
 pub use network::{has_network, NetworkWatch};
 pub use opener::{open_outside, outside_scheme, program_for, MAX_OUTSIDE};
-pub use pasteboard::{copy_html, copy_png, copy_secret, pasted_html};
+pub use pasteboard::{copy_formats, pasted_formats, PasteFormats, copy_html, copy_png, copy_secret, pasted_html};
 pub use pages::{page_size, PageString, PageVec, HEAP_LIMIT};
 pub use pressure::{OsPressure, OsPressureConfig, PressureLevel};
 pub use sheet::{Sheet, SheetPen, MAX_SHEET};
@@ -171,6 +171,32 @@ pub struct ProcessMemory {
     /// resident pages plus what is in swap, which is nearly the same. `None`
     /// where the OS has no such number.
     pub footprint_bytes: Option<u64>,
+}
+
+/// Installed memory on macOS, if known. This is a machine size, not free RAM.
+pub fn installed_memory() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        static SIZE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        *SIZE.get_or_init(|| {
+            let mut size = 0u64;
+            let mut len = std::mem::size_of_val(&size);
+            // SAFETY: hw.memsize writes a uint64_t, with the supplied capacity.
+            // No new value is supplied.
+            let error = unsafe {
+                libc::sysctlbyname(
+                    c"hw.memsize".as_ptr(),
+                    std::ptr::from_mut(&mut size).cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            (error == 0 && len == 8).then_some(size)
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
 }
 
 /// How many threads to use for parallel work: the available parallelism, at

@@ -586,7 +586,7 @@ impl Driver {
             // Costs no measurable time on real pages, but keeps the heap from
             // growing to more than twice its live size (bbc.com: 160 to 100 MB).
             semi_space: Some(2 << 20),
-            max_array_buffers: opts.scripts.max_heap,
+            max_array_buffers: opts.scripts.buffer_limit(),
             limits: JsLimits { worker_heap: WORKER_HEAP.min(opts.scripts.max_heap / 2), ..JsLimits::default() },
             viewport: (vp.width as u32, vp.height as u32),
             device_pixel_ratio: f64::from(vp.device_pixel_ratio),

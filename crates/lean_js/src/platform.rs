@@ -71,9 +71,13 @@ pub(crate) fn ensure_initialized(mode: JsMode, stack_size: Option<usize>) -> Res
         if !crate::snapshot::is_made() {
             v8::V8::set_flags_from_string("--no-enable-lazy-source-positions");
         }
-        // 512 MB for one memory of WebAssembly. What all of a page have together
+        // 1 GiB for one memory of WebAssembly on Unix. What all of a page have together
         // is limited by `stores`.
-        v8::V8::set_flags_from_string("--wasm-max-mem-pages=8192");
+        v8::V8::set_flags_from_string(if cfg!(unix) {
+            "--wasm-max-mem-pages=16384"
+        } else {
+            "--wasm-max-mem-pages=8192"
+        });
         // What a closed page leaves behind goes back to the system at once. V8
         // would keep it for other isolates, and only ever clean up when one of
         // them is told of memory pressure.

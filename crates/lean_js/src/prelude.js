@@ -1758,7 +1758,7 @@
       get vendor() { checkNavigator(this); return ''; }
       get language() { checkNavigator(this); return languagesNow()[0]; }
       get languages() { checkNavigator(this); return languagesNow(); }
-      get onLine() { checkNavigator(this); return true; }
+      get onLine() { checkNavigator(this); return native.online(); }
       get cookieEnabled() { checkNavigator(this); return true; }
       get hardwareConcurrency() { checkNavigator(this); return 1; }
       get maxTouchPoints() { checkNavigator(this); return 0; }

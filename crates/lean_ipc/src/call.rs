@@ -11,9 +11,9 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them and with `lean_call::words`.
-pub const BUILD: u64 = 0x6361_6c6c_0002;
-/// Most numbers of a word.
-pub const MAX_NUMBERS: usize = 512;
+pub const BUILD: u64 = 0x6361_6c6c_0003;
+/// Offer header and 100 video lines with two codec preferences each.
+pub const MAX_NUMBERS: usize = 3 + 100 * 7;
 /// Most texts of a word.
 pub const MAX_TEXTS: usize = 1024;
 /// Longest text: a session description of a large conference.

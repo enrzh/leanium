@@ -418,6 +418,10 @@ fn random_documents_with_anchors() {
 #[test]
 fn other_places_to_try() {
     for (own, want) in [
+        (
+            "position-area:top;height:150px;position-try-fallbacks:top,top,top,top,top,top,top,top,top,top,top,top,top,top,top,top,bottom",
+            [115.0, 120.0, 10.0, 150.0],
+        ),
         // There is room, there is none, and there is nowhere any.
         (
             "position-area:top;height:50px;position-try-fallbacks:flip-block",
@@ -483,6 +487,17 @@ fn ruled(around: &str, rule: &str, flips: &str) -> [f32; 4] {
     ));
     let r = p.rect("b");
     [r.x, r.y, r.width, r.height]
+}
+
+#[test]
+fn seventeenth_named_fallback() {
+    let absent = "--missing,".repeat(16);
+    let p = page(&format!(
+        "<style>@position-try --fits {{ left:10px }}</style>\
+         <div id=b style='position:absolute;left:99999px;top:0;width:30px;height:40px;\
+         position-try-fallbacks:{absent}--fits'></div>"
+    ));
+    assert_eq!(p.rect("b").x, 10.0);
 }
 
 #[test]

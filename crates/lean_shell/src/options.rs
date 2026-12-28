@@ -122,7 +122,7 @@ pub struct ScriptOptions {
     pub console: bool,
     /// Size limit of one script.
     pub max_script_bytes: usize,
-    /// Limit of the script heap; array buffers have a limit of the same size.
+    /// Limit of the script heap. Smaller limits also restrict buffers.
     pub max_heap: usize,
     /// When the page is far enough to be shown.
     pub until: Until,
@@ -140,6 +140,33 @@ pub enum Until {
     /// Until the console has shown something with this text, or the time for
     /// scripts is up. For tests that say when they are done.
     Console(String),
+}
+
+impl ScriptOptions {
+    /// Keep frame and custom limits. Only enlarge the default external budget,
+    /// never the V8 heap. Workers retain their individual lower caps.
+    pub(crate) fn buffer_limit(&self) -> usize {
+        buffer_limit(self.max_heap, lean_sys::installed_memory().unwrap_or(0))
+    }
+}
+
+fn buffer_limit(heap: usize, installed: u64) -> usize {
+    if heap != 512 << 20 {
+        return heap;
+    }
+    match installed >> 30 {
+        16.. => 1024 << 20,
+        12.. => 768 << 20,
+        _ => heap,
+    }
+}
+
+#[test]
+fn external_budget_scales_only_for_default_pages() {
+    assert_eq!(buffer_limit(512 << 20, 8 << 30), 512 << 20);
+    assert_eq!(buffer_limit(512 << 20, 12 << 30), 768 << 20);
+    assert_eq!(buffer_limit(512 << 20, 64 << 30), 1024 << 20);
+    assert_eq!(buffer_limit(96 << 20, 64 << 30), 96 << 20);
 }
 
 impl Default for ScriptOptions {

@@ -708,11 +708,60 @@ impl Seen {
     }
 }
 
+/// A media destination has no speaker output. Carry fractional sample
+/// positions across render quanta when the graph does not run at 48 kHz.
+pub(crate) struct Stream {
+    feed: Arc<dyn crate::TrackFeed>,
+    phase: f64,
+    previous: f32,
+}
+
+impl Stream {
+    pub fn new(feed: Arc<dyn crate::TrackFeed>) -> Self {
+        Self {
+            feed,
+            phase: 0.,
+            previous: 0.,
+        }
+    }
+
+    pub fn wanted(&self) -> bool {
+        self.feed.wanted()
+    }
+
+    fn send(&mut self, input: &Bus, rate: f64) {
+        if !self.wanted() {
+            return;
+        }
+        let mut mono = Bus::default();
+        mono.add(input, false);
+        let mut samples = Vec::new();
+        for &v in &mono.channels[0] {
+            let v = if v.is_finite() { v.clamp(-1., 1.) } else { 0. };
+            self.phase += 48000.;
+            while self.phase >= rate {
+                self.phase -= rate;
+                samples.push(v + (self.previous - v) * (self.phase / 48000.) as f32);
+            }
+            self.previous = v;
+        }
+        self.feed
+            .send(lean_sys::capture::Caught::Sound(samples.into()));
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.feed.send(lean_sys::capture::Caught::Ended);
+    }
+}
+
 // ----- all kinds -----
 
 pub(crate) enum Kind {
     /// The destination and everything that hands on what comes.
     Through,
+    Stream(Stream),
     Listener,
     Gain,
     Player(Box<Player>),
@@ -779,6 +828,7 @@ impl Kind {
         let Some(out) = outs.first_mut() else { return false };
         match self {
             Kind::Through => out.clone_from(input),
+            Kind::Stream(stream) => stream.send(input, rate),
             Kind::Listener | Kind::Splitter => {}
             Kind::Gain => {
                 let gain = &params[0];

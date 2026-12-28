@@ -1878,6 +1878,10 @@ pub enum FieldEdit {
 pub enum PermissionAsk {
     /// The text on the clipboard. It is the answer.
     ReadClipboard,
+    /// Read the supported clipboard representations with the same grant as text.
+    ReadRich,
+    /// One item, encoded as three base64 fields for text, markup and PNG.
+    WriteRich(String),
     /// To put this text on it. No question for the user, but he must just have done something
     /// in the page. Any answer says that it is there.
     WriteClipboard(String),
@@ -1934,7 +1938,7 @@ pub const POINTER_HELD: &str = "\u{1}held";
 impl PermissionAsk {
     /// Whether it leaves the last click for something else, such as filling the screen too.
     pub fn spares_click(&self) -> bool {
-        matches!(self, PermissionAsk::WriteClipboard(_) | PermissionAsk::Pointer(_))
+        matches!(self, PermissionAsk::WriteClipboard(_) | PermissionAsk::WriteRich(_) | PermissionAsk::Pointer(_))
     }
 
     /// Whether it may be asked for although the user has not just done something.

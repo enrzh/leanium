@@ -387,6 +387,13 @@ fn run_timer(scope: &mut v8::PinScope, now: f64) -> bool {
 fn run_mail(scope: &mut v8::PinScope, mail: Mail) {
     v8::scope!(let scope, scope);
     match mail {
+        Mail::Network(online) => {
+            if ffi::shared(scope).online.replace(online) != online {
+                let global = scope.get_current_context().global(scope);
+                let name = if online { "online" } else { "offline" };
+                crate::writing::fire(scope, Some(global.into()), name, false);
+            }
+        }
         Mail::Port(id) => messages::deliver(scope, id),
         Mail::Broadcast(id, data) => messages::deliver_broadcast(scope, id, &data),
         Mail::Audio(mail) => crate::audio::deliver(scope, mail),
@@ -927,4 +934,17 @@ pub(crate) fn on_promise_rejected(scope: &mut v8::PinScope, message: &v8::Promis
         }
         _ => {}
     }
+}
+
+#[test]
+fn network_changes_update_the_getter_before_dispatch() {
+    let doc = lean_dom::parse_html(b"<p>", None);
+    let mut js = crate::JsRuntime::new(Default::default(), Box::new(crate::ConsoleHost), doc, "about:blank").unwrap();
+    js.shared().online.set(true);
+    js.eval("var seen = []; onoffline = ononline = e => seen.push(e.type + navigator.onLine)", "").unwrap();
+    for state in [true, false, false, true] {
+        js.shared().mail.push(Mail::Network(state));
+    }
+    js.run_until_idle(std::time::Duration::from_secs(1));
+    assert_eq!(js.eval("seen.join()", "").unwrap().to_string(), "offlinefalse,onlinetrue");
 }

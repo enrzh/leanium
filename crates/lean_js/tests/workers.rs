@@ -1090,3 +1090,11 @@ fn webassembly_that_is_compiled_wakes_who_waits() {
         assert!(page.run("seen.length") == "2" || page.js.wait_for_messages(Duration::from_secs(10)));
     }
 }
+
+#[test]
+fn worker_and_page_see_the_system_network_state() {
+    let mut page = Page::new(&[("w.js", "postMessage([navigator.onLine, 'ononline' in self, 'onoffline' in self])")]);
+    page.worker("{}");
+    page.until("seen.length === 1");
+    assert_eq!(page.run("seen[0][0] === navigator.onLine && seen[0][1] && seen[0][2]"), "true");
+}
