@@ -2752,20 +2752,9 @@ pub(crate) fn contain(input: &mut Parser, _: &Cx) -> Res<Contain> {
 }
 
 pub(crate) fn break_between(input: &mut Parser, _: &Cx) -> Res<BreakBetween> {
-    const PAGES: [&str; 9] = [
-        "avoid-page",
-        "avoid-region",
-        "page",
-        "left",
-        "right",
-        "recto",
-        "verso",
-        "region",
-        "always",
-    ];
     ident(input, |s| {
-        let page = PAGES.iter().any(|p| s.eq_ignore_ascii_case(p));
-        BreakBetween::from_keyword(s).or(page.then_some(BreakBetween::Auto))
+        let region = s.eq_ignore_ascii_case("region") || s.eq_ignore_ascii_case("avoid-region");
+        BreakBetween::from_keyword(s).or(region.then_some(BreakBetween::Auto))
     })
 }
 

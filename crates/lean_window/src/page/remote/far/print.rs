@@ -14,7 +14,7 @@
 use lean_ipc::far_frame::MAX_PIXELS;
 use lean_ipc::paper::{Sheets, STRIP};
 use lean_paint::{encode_png, Pixmap};
-use lean_shell::session::MOST_SHEET_BYTES;
+use lean_shell::PicturePdf;
 
 use super::nest::Whole;
 use super::*;
@@ -40,10 +40,9 @@ pub(super) struct Job {
     at: (u32, u32),
     asked: bool,
     coming: Option<Vec<u8>>,
-    /// The sheet as far as it is there, those that are done, and the bytes of these.
+    /// One raster and the PDF written so far.
     sheet: Vec<u8>,
-    done: Vec<Vec<u8>>,
-    bytes: usize,
+    done: PicturePdf,
 }
 
 /// Pictures for paper that a frame was asked for. It may still make one for an older job when
@@ -120,11 +119,17 @@ impl Far {
 
     /// The page is laid out for paper. `may`: the user prints it, or it may save files.
     pub(in crate::page::remote) fn print(&mut self, paper: Sheets, may: bool) {
-        if self.job.is_some() {
-            // It has one at a time, too.
+        if let Some(job) = &mut self.job {
+            // The first strip of each subsequent sheet begins with its dimensions.
+            if job.asked && job.at == (paper.number, 0) && job.paper.number.checked_add(1) == Some(paper.number)
+                && paper.geometry == job.paper.geometry && paper.scale == job.paper.scale {
+                job.paper.number = paper.number;
+                job.paper.slice = paper.slice;
+                job.paper.last = paper.last;
+            }
             return;
         }
-        if !may || paper.all.is_empty() {
+        if !may || paper.number != 0 {
             return self.say_page(Word::Sheet(None));
         }
         self.jobs = self.jobs.saturating_add(1);
@@ -152,6 +157,7 @@ impl Far {
             self.say_to(*number, Word::Paper(self.jobs, paper.scale));
         }
         self.job = Some(Job {
+            done: PicturePdf::new(paper.geometry),
             paper,
             began: Instant::now(),
             waiting,
@@ -161,8 +167,6 @@ impl Far {
             asked: false,
             coming: None,
             sheet: Vec::new(),
-            done: Vec::new(),
-            bytes: 0,
         });
     }
 
@@ -208,7 +212,7 @@ impl Far {
     fn strip_is_there(&mut self) {
         let Some(mut job) = self.job.take() else { return };
         let Some((mut strip, size)) = job.coming.take().zip(job.paper.strip(job.at.0, job.at.1)) else { return };
-        let Some(&(top, _, height)) = job.paper.all.get(job.at.0 as usize) else { return };
+        let (top, _, height) = job.paper.slice;
         let (scale, from) = (job.paper.scale, i64::from(job.at.1) * i64::from(STRIP));
         let part = [0, ((top * scale).round() as i64).saturating_add(from), size.0.into(), size.1.into()];
         let below = self.below(part, scale, |number, frame| {
@@ -223,15 +227,13 @@ impl Far {
         (job.asked, job.at.1) = (false, job.at.1 + 1);
         if job.paper.strip(job.at.0, job.at.1).is_none() {
             let file = png(&std::mem::take(&mut job.sheet), size.0, height);
-            job.at = (job.at.0 + 1, 0);
-            job.bytes = job.bytes.saturating_add(file.as_ref().map_or(0, Vec::len));
-            let (more, is_whole) = (job.at.0 < job.paper.all.len() as u32 && job.bytes < MOST_SHEET_BYTES, file.is_some());
-            job.done.extend(file);
-            if !is_whole || !more {
-                let file = Some(&job.done).filter(|_| is_whole).and_then(|all| lean_shell::pdf_of_pictures(all));
+            let ok = file.and_then(|png| job.done.push(&png)).is_some();
+            if !ok || job.paper.last {
+                let done = std::mem::replace(&mut job.done, PicturePdf::new(job.paper.geometry));
                 self.job = Some(job);
-                return self.end_print(file);
+                return self.end_print(if ok { done.finish() } else { None });
             }
+            job.at = (job.at.0.saturating_add(1), 0);
         }
         self.job = Some(job);
     }

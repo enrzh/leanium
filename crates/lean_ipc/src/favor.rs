@@ -392,6 +392,10 @@ pub enum Deed {
     Print {
         /// The user saves it, and does not only print it.
         keep: bool,
+        /// Paint CSS backgrounds.
+        backgrounds: bool,
+        /// Print scale as a percentage.
+        percent: u16,
     },
 }
 
@@ -745,9 +749,11 @@ impl Deed {
                 to.u8(3);
                 to.bool(*back);
             }
-            Deed::Print { keep } => {
+            Deed::Print { keep, backgrounds, percent } => {
                 to.u8(4);
                 to.bool(*keep);
+                to.bool(*backgrounds);
+                to.u16(*percent);
             }
         }
     }
@@ -764,7 +770,7 @@ impl Deed {
             },
             2 => Deed::Find(text(from, MAX_WORDS)?),
             3 => Deed::FindNext { back: from.bool()? },
-            4 => Deed::Print { keep: from.bool()? },
+            4 => Deed::Print { keep: from.bool()?, backgrounds: from.bool()?, percent: from.u16()? },
             _ => return Err(Fault::Value("deed")),
         })
     }

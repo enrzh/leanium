@@ -513,6 +513,20 @@ impl SheetSet {
         self.active(cx, |s| &s.keyframes)
     }
 
+    /// Applies unqualified @page rules to paper size and TRBL margins in CSS pixels.
+    pub fn page_geometry(&self, cx: &StyleContext, paper: &mut (f32, f32), margins: &mut [f32; 4]) {
+        let mut page = crate::page::Rule::default();
+        for sheet in self.sheets().filter(|s| !s.pages.is_empty()) {
+            let active = sheet.active_conditions(cx);
+            for (condition, rule) in &sheet.pages {
+                if active.get(*condition as usize) == Some(&true) {
+                    page.merge(rule);
+                }
+            }
+        }
+        page.apply(paper, margins);
+    }
+
     fn active<T: Clone>(
         &self,
         cx: &StyleContext,

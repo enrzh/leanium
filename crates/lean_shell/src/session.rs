@@ -446,6 +446,15 @@ pub enum Command {
         /// keeps nothing.
         keep: bool,
     },
+    /// Print with the window's paper options.
+    PrintWith {
+        /// Save as PDF.
+        keep: bool,
+        /// Include CSS backgrounds.
+        backgrounds: bool,
+        /// Percentage of normal size.
+        percent: u16,
+    },
     /// The tab is about to leave the page: `beforeunload`. The answer is
     /// [`Update::Leave`].
     Leave,
@@ -2612,7 +2621,8 @@ impl<'a> PageSession<'a> {
                 self.hold_pointer(number, answer.as_deref());
                 self.stir(|js| js.permission_answered(number, answer.as_deref()));
             }
-            Command::Print { keep } => self.print(Some(now), keep),
+            Command::Print { keep } => self.print(Some(now), keep, false, 100),
+            Command::PrintWith { keep, backgrounds, percent } => self.print(Some(now), keep, backgrounds, percent),
             Command::Fill { field, name, password } => self.fill_login(field, &name, &password),
             Command::FillNew { field, password } => self.fill_new(field, &password),
             Command::Access(on) => self.read_aloud(on),
@@ -2830,7 +2840,7 @@ impl<'a> PageSession<'a> {
                 let boxed = || self.sandboxed("allow-modals") || self.sandboxed("allow-downloads");
                 if touched.is_some() && touched != self.printed && !boxed() {
                     self.printed = touched;
-                    self.print(touched, true);
+                    self.print(touched, true, false, 100);
                 }
             }
             "world" => self.hear_world(arg(0)),

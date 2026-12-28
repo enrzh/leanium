@@ -284,7 +284,12 @@ impl View {
         self.images.drawings.borrow_mut().begin();
         let near = near(self.scroll, size);
         let relevant: Vec<NodeId> = self.kept.iter().chain(&self.measured).copied().filter(|n| doc.is_alive(*n)).collect();
-        let mut new = layout_near(doc, styles, fonts, &Resolver(&self.images, styles, fonts), size, near, &relevant);
+        let resolver = Resolver(&self.images, styles, fonts);
+        let mut new = if self.cx.media == lean_style::MediaType::Print {
+            lean_layout::layout_document(doc, styles, fonts, &resolver, size)
+        } else {
+            layout_near(doc, styles, fonts, &resolver, size, near, &relevant)
+        };
         settle(&mut new, styles, fonts, (doc, sheets), &self.cx, &self.states, &self.images);
         self.images.drawings.borrow_mut().end(&self.images.store);
         self.index.clear();
@@ -324,7 +329,7 @@ impl View {
             self.snap_again();
         }
         let (Some(styles), Some(layout)) = (&mut self.styles, &mut self.layout) else { return };
-        if !self.leaves_out || layout.pending_viewport().is_some() {
+        if self.cx.media == lean_style::MediaType::Print || !self.leaves_out || layout.pending_viewport().is_some() {
             return;
         }
         let fonts = self.fonts.get_or_insert_with(FontContext::new);

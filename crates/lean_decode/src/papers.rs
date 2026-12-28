@@ -197,7 +197,8 @@ impl Paper {
     /// Draws a part of a page: premultiplied RGBA, clear where there is no page.
     /// Waits for that, and for others that draw. `None` if it cannot be drawn.
     pub fn draw(&self, page: u32, cut: &Cut) -> Option<PageVec<u8>> {
-        if !cut.is_sound(MAX_SHEET_AREA) || page as usize >= self.sizes.len() {
+        // The printer can request a sheet beyond the initial batch of dimensions.
+        if !cut.is_sound(MAX_SHEET_AREA) || page >= self.all {
             return None;
         }
         let bytes = usize::try_from(u64::from(cut.size.0) * u64::from(cut.size.1) * 4).ok()?;

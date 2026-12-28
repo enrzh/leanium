@@ -289,8 +289,8 @@ fn favors_and_deeds_arrive_as_sent() {
     assert!(hostile(&Up::Favor(Favor::Found { count: 3, more: true, at: Some(3) }), |_| {}).is_err());
     there_and_back(Down::Deed(Deed::Find("words".into())));
     there_and_back(Down::Deed(Deed::FindNext { back: true }));
-    there_and_back(Down::Deed(Deed::Print { keep: false }));
-    there_and_back(Down::Deed(Deed::Print { keep: true }));
+    there_and_back(Down::Deed(Deed::Print { keep: false, backgrounds: true, percent: 75 }));
+    there_and_back(Down::Deed(Deed::Print { keep: true, backgrounds: false, percent: 100 }));
     for language in [None, Some("zh-TW".to_owned())] {
         there_and_back(Up::Favor(Favor::Family { script: *b"Hani", language }));
     }
@@ -444,7 +444,7 @@ fn words_about_far_frames() {
     };
     let letter = Letter { from: 2, to: 0, by: 1, origin: String::new(), target: "*".into(), port: Some("0>2.1".into()), text: "\"hi\"".into() };
     let state = State { document: 1, loads: 1, busy: true, scroll: (0.0, 5.0), most: (0.0, 9.0), ..State::default() };
-    let sheets = Sheets { name: "a.pdf".into(), scale: 1.5, all: vec![(0.0, 600, 1025)], places: vec![Place::new(1, [1.0, 2.0, 3.0, 4.0])] };
+    let sheets = Sheets { name: "a.pdf".into(), scale: 1.5, number: 0, last: false, geometry: [612.,792.,36.,36.,540.], slice: (0.0, 600, 1025), places: vec![Place::new(1, [1.0, 2.0, 3.0, 4.0])] };
     for word in [
         Word::Size(window),
         Word::Shown(true),
@@ -467,6 +467,7 @@ fn words_about_far_frames() {
         Word::Sheet(Some((1, 2))),
         Word::Printed(2, 300, 150),
         Word::Sheets(Box::new(sheets.clone())),
+        Word::Sheets(Box::new(Sheets { number: 64, last: true, ..sheets.clone() })),
         Word::Open(Box::new(opened)),
         Word::Choose(Some(1)),
         Word::Taken,
@@ -496,7 +497,7 @@ fn words_about_far_frames() {
     assert!(matches!(hostile(&Up::Far(many), |_| {}), Ok(Up::Far(Word::Places(all))) if all.len() == MAX_FRAMES));
     // Strips of a sheet, and none that it does not have.
     assert_eq!([sheets.strip(0, 0), sheets.strip(0, 1), sheets.strip(0, 2), sheets.strip(1, 0), sheets.strip(0, u32::MAX)], [Some((600, 1024)), Some((600, 1)), None, None, None]);
-    for wrong in [Sheets { scale: 0.0, ..sheets.clone() }, Sheets { all: vec![(0.0, 1 << 16, 1 << 16)], ..sheets.clone() }] {
+    for wrong in [Sheets { scale: 0.0, ..sheets.clone() }, Sheets { slice: (0.0, 1 << 16, 1 << 16), ..sheets.clone() }] {
         assert!(is_refused(&Up::Far(Word::Sheets(Box::new(wrong)))));
     }
     // In a frame at 10,20 that is as large as what is seen of it.

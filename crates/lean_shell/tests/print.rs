@@ -70,3 +70,52 @@ fn print_in_a_sandbox_needs_allow_downloads() {
     assert!(saves("sandbox allow-scripts allow-modals allow-downloads"));
     assert!(!saves("sandbox allow-scripts allow-modals"));
 }
+
+#[test]
+fn print_65_sheets_at_two_window_widths() {
+    // At 96px printable width the print rule gives each block one full sheet.
+    // The last one is shorter and has a border to distinguish it from a blank.
+    let html = format!(
+        "<!doctype html><style>@page {{ size:128px 160px; margin:16px }}
+         body {{ margin:0 }} @media print and (width:96px) {{
+         div {{ height:128px }} div:last-child {{ height:63px; border-top:1px solid }}
+         }}</style>{}",
+        "<div></div>".repeat(65)
+    );
+    let data: String = html.bytes().map(|b| format!("%{b:02x}")).collect();
+    let client = Arc::new(Client::new(Default::default()));
+    let print = |width| {
+        let mut options = SessionOptions::default();
+        options.load.viewport = Viewport {
+            width,
+            height: 400.,
+            device_pixel_ratio: 1.,
+        };
+        let to = Navigation::to(format!("data:text/html;charset=utf-8,{data}"));
+        let mut arrived = Arrived::fetch(&client, &to, options).unwrap();
+        let mut page =
+            PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+        page.refresh();
+        page.command(Command::Print { keep: true }, Instant::now());
+        assert_eq!(page.paint(|l, _, _| l.viewport().width), Some(width));
+        let bytes = page
+            .take_updates()
+            .into_iter()
+            .find_map(|u| match u {
+                Update::Save(lean_shell::download::Save::Take(offer)) => {
+                    Some(offer.take()?.into_bytes(1 << 20)?.2)
+                }
+                _ => None,
+            })
+            .unwrap();
+        page.close();
+        bytes
+    };
+    let pdf = print(320.);
+    assert!(pdf == print(1400.));
+    let text = String::from_utf8_lossy(&pdf);
+    assert!(text.contains("/Count 65 "));
+    assert_eq!(text.matches("/MediaBox [0 0 96 120]").count(), 65);
+    assert_eq!(text.matches("/Width 144 /Height 192 ").count(), 64);
+    assert_eq!(text.matches("/Width 144 /Height 96 ").count(), 1);
+}

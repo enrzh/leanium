@@ -29,6 +29,8 @@ type Opened = Arc<Mutex<Option<Result<Print, String>>>>;
 
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) backgrounds: bool,
+    pub(super) percent: Option<u16>,
     /// The page whose file goes to the printer, and since when it is asked for that.
     asked: Option<(PageId, Instant)>,
     /// The file that is being opened.
@@ -64,13 +66,24 @@ impl Browser {
 
     fn make_paper(&mut self, keep: bool) {
         if let Some(s) = self.shown() {
-            s.page.send(Command::Print { keep });
+            s.page.send(Command::PrintWith {
+                keep,
+                backgrounds: self.print.backgrounds,
+                percent: self.print.percent.unwrap_or(100),
+            });
         }
     }
 
     /// A page has something to be saved. Returns it if it is not what the printer waits for.
     pub(super) fn keep_from_printer(&mut self, page: Option<PageId>, what: Save, now: Instant) -> Option<Save> {
         let waits = self.print.asked.is_some_and(|(p, at)| Some(p) == page && now.saturating_duration_since(at) < PATIENCE);
+        if let Save::Failed { why, .. } = &what {
+            if waits {
+                self.print.asked = None;
+                self.tell(why.clone());
+                return None;
+            }
+        }
         let Save::Take(offer) = &what else { return Some(what) };
         if !waits {
             return Some(what);

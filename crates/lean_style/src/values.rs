@@ -528,10 +528,10 @@ keywords! {
     ContainerType { Normal = "normal", InlineSize = "inline-size", Size = "size", }
     /// `column-fill`.
     ColumnFill { Balance = "balance" | "balance-all", Auto = "auto", }
-    /// `break-before` and `break-after`, as far as they concern columns.
-    BreakBetween { Auto = "auto", Avoid = "avoid" | "avoid-column", Column = "column" | "all", }
-    /// `break-inside`, as far as it concerns columns.
-    BreakInside { Auto = "auto" | "avoid-page" | "avoid-region", Avoid = "avoid" | "avoid-column", }
+    /// `break-before` and `break-after` for columns and pages.
+    BreakBetween { Auto = "auto", Avoid = "avoid", Column = "column", All = "all", Page = "page" | "always" | "left" | "right" | "recto" | "verso", AvoidPage = "avoid-page", AvoidColumn = "avoid-column", }
+    /// `break-inside` for columns and pages.
+    BreakInside { Auto = "auto" | "avoid-region", AvoidPage = "avoid-page", AvoidColumn = "avoid-column", Avoid = "avoid", }
     /// `writing-mode`.
     WritingMode {
         HorizontalTb = "horizontal-tb" | "lr" | "lr-tb" | "rl" | "rl-tb",

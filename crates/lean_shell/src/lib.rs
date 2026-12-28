@@ -125,7 +125,7 @@ pub use page::{
     LoadCounts, LoadedImage, LoadedImages, LoadedPage, PageError, ResourceError, ResourceKind,
     Timings,
 };
-pub use pdf::of_pictures as pdf_of_pictures;
+pub use pdf::{of_pictures as pdf_of_pictures, PicturePdf};
 pub use pipeline::{capture, Capture, CaptureError, CaptureOptions, CaptureTimings, MemoryUsage};
 pub use relief::{relieve, relieve_with, Relief, Reliever};
 pub use render::{default_renderer, placeholder_renderer, RenderOutput, Renderer};

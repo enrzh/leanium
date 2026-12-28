@@ -117,6 +117,7 @@ pub struct Painter<'a> {
     pub blank: Vec<Option<bool>>,
     /// The last style found to have square corners.
     pub square: u32,
+    pub backgrounds: bool,
 }
 
 /// The parts of the string at the end of a line, from left to right, and
@@ -219,6 +220,7 @@ pub fn painter<'a>(
         last_border: None,
         blank: vec![None; r.styles.len()],
         square: NONE,
+        backgrounds: true,
     }
 }
 
@@ -294,7 +296,7 @@ impl<'a> Painter<'a> {
     }
 
     fn draw_over(&mut self, embedder_dark: Option<bool>) {
-        if self.probe.is_none() {
+        if self.backgrounds && self.probe.is_none() {
             self.canvas(self.visible, embedder_dark);
         }
         self.atomic(0, -self.origin.x, -self.origin.y);
@@ -1689,6 +1691,7 @@ impl<'a> Painter<'a> {
 
     /// The background of `::first-line`.
     fn lead_background(&mut self, id: u32, r: Rect) {
+        if !self.backgrounds { return; }
         let Some(l) = self.t.leads.get(&id).filter(|_| self.probe.is_none()) else {
             return;
         };

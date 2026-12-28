@@ -276,7 +276,7 @@ fn the_menu_is_about_what_is_there() {
         // A click elsewhere closes it and does nothing else.
         t.click(550.0, 380.0, Mods::default());
         assert_eq!(t.b.menu(), None);
-        assert_eq!(t.menu(5.0, 180.0), ["(Back)", "(Forward)", "Reload", "Save as PDF"]);
+        assert_eq!(t.menu(5.0, 180.0), ["(Back)", "(Forward)", "Reload", "Save as PDF", "Enable print backgrounds", "Set print scale to 75%"]);
     });
 }
 

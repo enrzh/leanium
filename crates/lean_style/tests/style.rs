@@ -2394,8 +2394,8 @@ fn single_transforms_and_breaks() {
     );
     let c = p.style("c");
     assert!(!c.is_transformed());
-    assert_eq!(c.rare.break_inside, BreakInside::Avoid);
-    assert_eq!(c.rare.break_before, BreakBetween::Auto);
+    assert_eq!(c.rare.break_inside, BreakInside::AvoidColumn);
+    assert_eq!(c.rare.break_before, BreakBetween::Page);
     assert_eq!(c.rare.column_fill, ColumnFill::Auto);
     let d = p.style("d");
     assert_eq!(d.rare.break_after, BreakBetween::Avoid);

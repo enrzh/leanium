@@ -518,7 +518,11 @@ impl Remote<'_> {
             Command::FindNext { back } => Deed::FindNext { back: *back },
             Command::Print { keep } => {
                 self.process.desk.printing = Some(Instant::now());
-                Deed::Print { keep: *keep }
+                Deed::Print { keep: *keep, backgrounds: false, percent: 100 }
+            }
+            Command::PrintWith { keep, backgrounds, percent } => {
+                self.process.desk.printing = Some(Instant::now());
+                Deed::Print { keep: *keep, backgrounds: *backgrounds, percent: *percent }
             }
             _ => return None,
         })

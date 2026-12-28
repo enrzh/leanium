@@ -804,7 +804,7 @@ impl Page<'_, '_> {
         }
         // One at a time.
         if let Some(sheets) = self.session.take_sheets().filter(|_| self.sheets.is_none()) {
-            send(self.port, 0, Up::Far(Word::Sheets(Box::new(sheets::told(&sheets)))))?;
+            send(self.port, 0, Up::Far(Word::Sheets(Box::new(sheets.current.clone()))))?;
             self.sheets = Some(sheets);
         }
         let now = Instant::now();
@@ -849,7 +849,7 @@ impl Page<'_, '_> {
             self.sheets = None;
             return Ok(());
         };
-        let Some(words) = self.sheets.as_ref().and_then(|s| sheets::strip(self.brush.take(), s, at)) else { return Ok(()) };
+        let Some(words) = self.sheets.as_mut().and_then(|s| sheets::strip(self.brush.take(), &self.session, s, at)) else { return Ok(()) };
         words.into_iter().try_for_each(|word| send(self.port, 0, Up::Far(word)))
     }
 

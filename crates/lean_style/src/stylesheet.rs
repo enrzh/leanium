@@ -40,6 +40,7 @@ pub struct SheetOptions {
 #[derive(Default)]
 pub struct Stylesheet {
     pub(crate) rules: Vec<StyleRule>,
+    pub(crate) pages: Vec<(u32, crate::page::Rule)>,
     /// `@media` conditions; `parent` links nested ones. Index 0 is "always".
     pub(crate) conditions: Vec<MediaCondition>,
     /// Full layer names in order of appearance. Index 0 is "no layer".
@@ -217,6 +218,7 @@ impl Stylesheet {
         size_of::<Stylesheet>()
             + self.rules.capacity() * size_of::<StyleRule>()
             + self.rules.iter().map(rule).sum::<usize>()
+            + self.pages.capacity() * size_of::<(u32, crate::page::Rule)>()
             + self.conditions.capacity() * size_of::<MediaCondition>()
             + self.layers.capacity() * size_of::<LayerPath>()
             + self.scopes.capacity() * size_of::<ScopeCondition>()
@@ -302,6 +304,7 @@ struct Open {
 }
 
 enum AtRule {
+    Page,
     Scope(ScopeCondition),
     Media(MediaQueryList),
     Starting,
@@ -555,6 +558,13 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
                 let id = self.layer(&path);
                 self.rules(input, self.condition, id);
             }
+            AtRule::Page => {
+                let mut rule = crate::page::Rule::default();
+                for _ in RuleBodyParser::new(input, &mut rule) {}
+                if self.sheet.pages.len() < 1024 {
+                    self.sheet.pages.push((self.condition, rule));
+                }
+            }
             AtRule::FontFace => {
                 let mut face = FontFace {
                     weight: (400, 400),
@@ -697,6 +707,10 @@ impl SheetParser<'_> {
         ];
         if self.depth > 0 && !in_style.iter().any(|s| is(s)) {
             return err();
+        }
+        if is("page") && self.style.is_none() {
+            input.expect_exhausted()?;
+            return Ok(AtRule::Page);
         }
         if is("container") {
             if input.is_exhausted() {
