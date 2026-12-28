@@ -430,6 +430,8 @@ pub struct Engine<'a> {
     asked: u32,
     /// What is rare in each style, see [`rare`](Self::rare).
     rare: Vec<Cell<u8>>,
+    /// Width by original style and first-line font style.
+    pub hyphen_widths: HashMap<(u32, u32), f32>,
     // Boxed, as they are taken out for every block of text.
     #[allow(clippy::vec_box)]
     pub scratch: Vec<Box<crate::inline::Scratch>>,
@@ -514,6 +516,7 @@ impl<'a> Engine<'a> {
             repeat_basis: None,
             asked: 0,
             rare: vec![Cell::new(0); styles.len()],
+            hyphen_widths: HashMap::new(),
             scratch: Vec::new(),
             grids: HashMap::new(),
             areas: HashMap::new(),

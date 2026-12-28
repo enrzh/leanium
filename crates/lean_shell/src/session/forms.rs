@@ -211,12 +211,26 @@ pub(super) fn option_value(doc: &Document, option: NodeId) -> String {
     }
 }
 
-/// The option a drop-down list shows: the last one selected, or the first, unless script
-/// wants none.
+/// Only single-row drop-downs default to their first enabled option.
 pub(crate) fn chosen(doc: &Document, select: NodeId) -> Option<NodeId> {
     let all = options(doc, select);
+    if doc.attr(select, a::MULTIPLE).is_some() {
+        return all
+            .into_iter()
+            .find(|&o| doc.attr(o, a::SELECTED).is_some());
+    }
     let selected = all.iter().rev().find(|&&o| doc.attr(o, a::SELECTED).is_some());
-    let first = || all.iter().find(|&&o| !is_disabled(doc, o) && !doc.shows_no_option(select));
+    let first = || {
+        if doc.shows_no_option(select)
+            || doc
+                .attr(select, a::SIZE)
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .is_some_and(|n| n > 1)
+        {
+            return None;
+        }
+        all.iter().find(|&&o| !is_disabled(doc, o))
+    };
     selected.or_else(first).copied()
 }
 
@@ -596,7 +610,7 @@ mod tests {
             "<form id=f action='/find?old=1#x'><input name=q value='a b&ü'><input name=off disabled value=1>\
              <input type=checkbox name=c checked><input type=checkbox name=d>\
              <input type=radio name=r value=1><input type=radio name=r value=2 checked>\
-             <select name=s><option>One<option value=two selected>Two</select>\
+             <select name=empty size=3><option>Skip</select><select name=s><option>One<option value=two selected>Two</select>\
              <textarea name=t>x\ny</textarea><input value=nameless>\
              <button name=b value=go id=b>Go</button><input type=submit name=other></form>\
              <input name=outside form=f value=yes>",

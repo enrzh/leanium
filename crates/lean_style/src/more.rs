@@ -400,7 +400,9 @@ pub(crate) fn auto_string(input: &mut Parser, _: &Cx) -> Res<Option<Rc<str>>> {
     if try_word(input, "auto") {
         return Ok(None);
     }
-    Ok(Some((&**input.expect_string()?).into()))
+    // This string can be shaped at every possible word break.
+    let text = input.expect_string()?;
+    Ok((text.len() <= 128).then(|| (&**text).into()))
 }
 
 /// `hyphenate-limit-chars`: letters of the word, before and after the hyphen;

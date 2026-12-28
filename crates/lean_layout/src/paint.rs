@@ -711,14 +711,7 @@ impl<'a> Painter<'a> {
             }
             id = b.parent;
         }
-        let minor = |a: usize, b: usize, c: usize| {
-            m[a] * (m[b + 1] * m[c + 3] - m[b + 3] * m[c + 1])
-                - m[b] * (m[a + 1] * m[c + 3] - m[a + 3] * m[c + 1])
-                + m[c] * (m[a + 1] * m[b + 3] - m[a + 3] * m[b + 1])
-        };
-        let z = minor(0, 4, 12);
-        let det =
-            m[2] * minor(4, 8, 12) - m[6] * minor(0, 8, 12) + m[10] * z - m[14] * minor(0, 4, 8);
+        let (det, z) = crate::projection::determinant(&m);
         z.is_finite() && det.is_finite() && z * det < 0.0
     }
 

@@ -3,13 +3,9 @@
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_paint::Color;
 
-pub(crate) fn swatch(value: Option<&str>) -> Color {
-    let rgb = value
-        .and_then(|s| s.strip_prefix('#'))
-        .filter(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .and_then(|s| u32::from_str_radix(s, 16).ok())
-        .unwrap_or(0);
-    Color::rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+pub(crate) fn swatch(value: Option<&str>, alpha: bool) -> Color {
+    let [r, g, b, a] = lean_dom::canvas_color::input_srgb(value.unwrap_or(""), alpha);
+    Color::rgba(r, g, b, a)
 }
 
 pub(crate) fn gauge(doc: &Document, node: NodeId) -> (f32, Option<Color>) {
@@ -89,6 +85,7 @@ pub(crate) fn contrast(c: Color) -> Color {
 /// of option text shaped even for script-generated lists with huge labels.
 pub(crate) struct Options {
     pub rows: Option<usize>,
+    pub selected_row: Option<usize>,
     pub shown: String,
     pub samples: String,
 }
@@ -104,6 +101,7 @@ pub(crate) fn options(doc: &Document, node: NodeId, custom: bool) -> Options {
     let rows = (multiple || size > 1).then_some(size);
     let mut list = Options {
         rows,
+        selected_row: None,
         shown: String::new(),
         samples: String::new(),
     };
@@ -121,7 +119,7 @@ pub(crate) fn options(doc: &Document, node: NodeId, custom: bool) -> Options {
             });
         let selected = doc.attr(o, a::SELECTED).is_some();
         let show = match rows {
-            Some(n) => i < n,
+            Some(_) => true,
             None => selected || (!chosen && !disabled && !doc.shows_no_option(node)),
         };
         let own = doc.attr(o, a::LABEL).filter(|s| !custom && !s.is_empty());
@@ -146,7 +144,13 @@ pub(crate) fn options(doc: &Document, node: NodeId, custom: bool) -> Options {
                 &text
             }
         };
-        let label = &label[..crate::build::cut(label, 4096)];
+        // Bound total text while keeping a label for every row of long lists.
+        let limit = if list.shown.len() >= 3 * 1024 * 1024 {
+            128
+        } else {
+            4096
+        };
+        let label = &label[..crate::build::cut(label, limit)];
         let label = label.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
         if sample {
             list.samples.push_str(&label);
@@ -161,6 +165,9 @@ pub(crate) fn options(doc: &Document, node: NodeId, custom: bool) -> Options {
                     list.shown.push('\n');
                 }
                 if selected {
+                    if !multiple || list.selected_row.is_none() {
+                        list.selected_row = Some(i);
+                    }
                     list.shown.push_str("✓ ");
                 }
                 list.shown.push_str(&label);
@@ -226,15 +233,7 @@ pub(crate) fn range(doc: &Document, node: NodeId) -> f32 {
         let base = min
             .or_else(|| doc.attr(node, a::VALUE).and_then(parse))
             .unwrap_or(0.0);
-        let closest = ((value - base) / step + 0.5).floor();
-        let mut rounded = base + closest * step;
-        let tolerance = 8.0 * f64::EPSILON * low.abs().max(high.abs());
-        if rounded > high + tolerance {
-            rounded -= step;
-        }
-        if rounded.is_finite() && rounded >= low - tolerance && rounded <= high + tolerance {
-            value = rounded.clamp(low, high);
-        }
+        value = lean_dom::fit_step(value, low, high, base, step);
     }
     ((value - low) / (high - low)) as f32
 }

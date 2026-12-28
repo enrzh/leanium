@@ -32,6 +32,18 @@ impl Face {
     }
 }
 
+/// Determinant and the cofactor used to test backface visibility.
+pub(crate) fn determinant(m: &[f64; 16]) -> (f64, f64) {
+    let minor = |a: usize, b: usize, c: usize| {
+        m[a] * (m[b + 1] * m[c + 3] - m[b + 3] * m[c + 1])
+            - m[b] * (m[a + 1] * m[c + 3] - m[a + 3] * m[c + 1])
+            + m[c] * (m[a + 1] * m[b + 3] - m[a + 3] * m[b + 1])
+    };
+    let z = minor(0, 4, 12);
+    let det = m[2] * minor(4, 8, 12) - m[6] * minor(0, 8, 12) + m[10] * z - m[14] * minor(0, 4, 8);
+    (det, z)
+}
+
 pub(crate) fn project(
     tree: &Tree,
     styles: &[Rc<ComputedStyle>],
@@ -78,6 +90,14 @@ pub(crate) fn project(
         return None;
     }
     let m = st.matrix(b.w, b.h).map(f64::from);
+    // None would fall back to affine painting and hit testing.
+    let (det, _) = determinant(&m);
+    if !det.is_finite() || det == 0.0 {
+        return Some(Face {
+            points: Vec::new(),
+            bounds: Reach::NONE,
+        });
+    }
     let eye = (b.parent != NONE).then(|| tree.b(b.parent)).and_then(|p| {
         let s = &styles[p.style as usize];
         let d = s.extra().perspective?;

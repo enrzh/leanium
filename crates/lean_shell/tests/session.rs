@@ -2923,3 +2923,19 @@ fn multiple_selection_toggles_only_one_option() {
         },
     );
 }
+
+#[test]
+fn multiple_arrows_move_focus_and_space_toggles_only_that_option() {
+    with("<select id=s multiple size=2><option selected>A<option selected>B<option>C<option>D</select><script>0</script>", |p| {
+        p.eval("s.focus()");
+        p.key(Key::Down);
+        p.key(Key::Down);
+        assert_eq!(p.eval("s.scrollTop > 0"), "true");
+        let selected = "[...s.selectedOptions].map(o=>o.textContent).join()";
+        assert_eq!(p.eval(selected), "A,B");
+        p.key(Key::Text(" ".into()));
+        assert_eq!(p.eval(selected), "A,B,C");
+        p.key(Key::Text(" ".into()));
+        assert_eq!(p.eval(selected), "A,B");
+    });
+}

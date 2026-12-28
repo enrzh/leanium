@@ -89,8 +89,10 @@ impl PageSession<'_> {
         let Some(layout) = &v.layout else { return Vec::new() };
         let all = layout.scroll_boxes();
         self.engine.doc(|doc| {
-            // Nothing is in a text area but its text.
-            let area = (doc.tag(node) == Some(a::TEXTAREA)).then(|| layout.area_box(node, &mut v.index.borrow_mut())).flatten();
+            // Text areas and lists have their own scrollable content.
+            let area = matches!(doc.tag(node), Some(a::TEXTAREA | a::SELECT))
+                .then(|| layout.area_box(node, &mut v.index.borrow_mut()))
+                .flatten();
             if all.is_empty() {
                 return area.into_iter().collect();
             }
@@ -243,11 +245,11 @@ impl PageSession<'_> {
     pub(super) fn scrolled_now(&self, node: Option<NodeId>) -> Option<Scrolled> {
         let v = self.view.borrow();
         let (layout, styles) = (v.layout.as_ref()?, v.styles.as_ref()?);
-        let style = |id: Option<NodeId>| {
+        let style = |id: Option<NodeId>, body| {
             layout
                 .scrolled_style(node)
                 .zip(id)
-                .map(|(s, n)| crate::bars::bar_style(s, styles, n))
+                .map(|(s, n)| crate::bars::bar_style(s, styles, n, body))
                 .unwrap_or_default()
         };
         let bright = |n: NodeId| {
@@ -267,13 +269,7 @@ impl PageSession<'_> {
                 content: (content.width, content.height),
                 offset: v.scroll,
                 ways: (true, true),
-                style: style(
-                    body.filter(|&n| {
-                        styles.scrollbar(n).is_some()
-                            || styles.scrollbar_parts(n).iter().any(Option::is_some)
-                    })
-                    .or(root),
-                ),
+                style: style(root, body),
                 dark: root.and_then(bright).unwrap_or(false),
             });
         };
@@ -288,7 +284,7 @@ impl PageSession<'_> {
             // to negative values; bars count from the top left end.
             offset: (b.offset.x - b.start.x, b.offset.y - b.start.y),
             ways: (b.scroll_x, b.scroll_y),
-            style: style(Some(node)),
+            style: style(Some(node), None),
             dark: bright(node).unwrap_or(false),
         })
     }
@@ -390,7 +386,7 @@ impl PageSession<'_> {
     pub(super) fn scroll_inside(&mut self, node: NodeId, to: Point) {
         let moved = {
             let v = &mut *self.view.borrow_mut();
-            let old = v.scrolls.get(&node).copied().unwrap_or_default();
+            let old = v.box_offset(node);
             let moved = v.scroll_box(node, to) != old;
             if moved {
                 v.glides.moved(Some(node), old, Instant::now() + REST);

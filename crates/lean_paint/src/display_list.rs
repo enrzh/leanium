@@ -536,6 +536,7 @@ pub struct BoxShadow {
 #[derive(Clone, Debug, Default)]
 pub struct DisplayList {
     stream: Stream,
+    pub(crate) palette_layers: usize,
     /// Something was put into a group.
     groups: bool,
     text_styles: PageVec<TextStyle>,

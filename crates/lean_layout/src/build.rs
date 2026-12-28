@@ -1651,7 +1651,10 @@ impl<'a> Builder<'a> {
             }
             "color" => {
                 c.kind = ControlKind::Color;
-                c.tint = Some(crate::controls::swatch(value));
+                c.tint = Some(crate::controls::swatch(
+                    value,
+                    doc.attr_by_name(node, "alpha").is_some(),
+                ));
                 self.control(node, style, class, c, "", false);
             }
             "date" | "month" | "week" | "time" | "datetime-local" => {
@@ -1707,7 +1710,7 @@ impl<'a> Builder<'a> {
             cols: 0.0,
             rows: options.rows.unwrap_or(1) as f32,
             measure: self.keep_text(&options.samples),
-            value: 0.0,
+            value: options.selected_row.map_or(0.0, |row| (row + 1) as f32),
             tint: None,
             hint: NONE,
             parts: [NONE; 2],

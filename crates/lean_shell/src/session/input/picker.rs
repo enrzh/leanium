@@ -64,8 +64,29 @@ fn today() -> (u32, u32, u32) {
 }
 
 fn allowed(doc: &Document, node: NodeId, day: (u32, u32, u32)) -> bool {
-    let limit = |name| doc.attr(node, name).and_then(date);
-    limit(a::MIN).is_none_or(|m| day >= m) && limit(a::MAX).is_none_or(|m| day <= m)
+    let limit = |name| doc.attr(node, name).and_then(|s| date(s.trim()));
+    let min = limit(a::MIN);
+    if min.is_some_and(|m| day < m) || limit(a::MAX).is_some_and(|m| day > m) {
+        return false;
+    }
+    let Some(step) = doc
+        .attr_by_name(node, "step")
+        .map(str::trim)
+        .filter(|s| !s.starts_with('+') && !s.split(['e', 'E']).next().unwrap_or("").ends_with('.'))
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s > 0.0)
+    else {
+        return true; // any or the default of one day
+    };
+    let ordinal = |(y, m, d): (u32, u32, u32)| {
+        let n = y - 1;
+        365 * n + n / 4 - n / 100 + n / 400 + (1..m).map(|month| days(y, month)).sum::<u32>() + d
+    };
+    let base = min
+        .or_else(|| doc.attr(node, a::VALUE).and_then(date))
+        .unwrap_or((1970, 1, 1));
+    let count = f64::from(ordinal(day).abs_diff(ordinal(base))) / step;
+    (count - count.round()).abs() < 1e-7
 }
 
 pub(super) fn available(doc: &Document, node: NodeId) -> bool {
@@ -91,10 +112,10 @@ impl Choices {
             COLORS.iter().map(|(_, v)| v.to_string()).collect()
         } else {
             let mut day = doc.current_value(node).and_then(date).unwrap_or_else(today);
-            if let Some(min) = doc.attr(node, a::MIN).and_then(date) {
+            if let Some(min) = doc.attr(node, a::MIN).and_then(|s| date(s.trim())) {
                 day = day.max(min)
             }
-            if let Some(max) = doc.attr(node, a::MAX).and_then(date) {
+            if let Some(max) = doc.attr(node, a::MAX).and_then(|s| date(s.trim())) {
                 day = day.min(max)
             }
             let (y, m, _) = day;
@@ -193,6 +214,22 @@ impl PageSession<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn picker_filters_and_rechecks_date_steps() {
+        let mut d = lean_dom::parse_html(
+            b"<input type=date min=2024-02-01 max=2024-02-04 step=2 value=2024-02-01>",
+            None,
+        );
+        let id = d
+            .descendants(d.root())
+            .find(|&n| d.tag(n) == Some(a::INPUT))
+            .unwrap();
+        let c = Choices::for_field(&d, id).unwrap();
+        assert_eq!(c.values, ["2024-02-01", "2024-02-03"]);
+        d.set_attr(id, "step", "3").unwrap();
+        assert!(!allowed(&d, id, date(&c.values[1]).unwrap()));
+    }
+
     #[test]
     fn month_choices_obey_limits_and_leap_years() {
         let d = lean_dom::parse_html(b"<input type=date min=2024-02-27 value=2024-02-28>", None);

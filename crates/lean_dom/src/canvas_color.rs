@@ -1,4 +1,4 @@
-//! CSS colours for canvas styles.
+//! CSS colours for canvas styles and colour inputs.
 
 /// The named colours and their values, sorted by name.
 const NAMES: &str = "aliceblue f0f8ff antiquewhite faebd7 aqua 00ffff aquamarine 7fffd4 azure f0ffff \
@@ -28,11 +28,11 @@ thistle d8bfd8 tomato ff6347 turquoise 40e0d0 violet ee82ee wheat f5deb3 white f
 yellow ffff00 yellowgreen 9acd32";
 
 /// sRGB, each part from 0 to 1, not premultiplied.
-pub(crate) type Rgba = [f32; 4];
+pub type Rgba = [f32; 4];
 
 /// Parses a colour. `None` if it is none, or a keyword that depends on where
 /// it is used.
-pub(crate) fn parse(text: &str) -> Option<Rgba> {
+pub fn parse(text: &str) -> Option<Rgba> {
     let text = text.trim_matches(|c: char| c.is_ascii_whitespace());
     if let Some(hex) = text.strip_prefix('#') {
         return parse_hex(hex);
@@ -331,13 +331,25 @@ fn input_p3(text: &str) -> Option<Rgba> {
     function("color", inner, true)
 }
 
-/// Serialize a color control, with optional transparency and Display P3.
-pub(crate) fn input_color(text: &str, alpha: bool, p3: bool) -> String {
-    let direct = if p3 { input_p3(text) } else { None };
-    let [r, g, b, a] = direct.or_else(|| parse(text)).unwrap_or([0.0, 0.0, 0.0, 1.0]);
-    if !alpha && !p3 {
-        return show([r, g, b, 1.0]);
+/// The sRGB swatch of a colour control, with opaque black for invalid values.
+pub fn input_srgb(text: &str, alpha: bool) -> [u8; 4] {
+    let mut rgba = parse(text).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+    if !alpha {
+        rgba[3] = 1.0;
     }
+    rgba.map(|v| (v * 255.0).round() as u8)
+}
+
+/// Serialize a color control, with optional transparency and Display P3.
+pub fn input_color(text: &str, alpha: bool, p3: bool) -> String {
+    if !alpha && !p3 {
+        let [r, g, b, _] = input_srgb(text, false);
+        return format!("#{r:02x}{g:02x}{b:02x}");
+    }
+    let direct = if p3 { input_p3(text) } else { None };
+    let [r, g, b, a] = direct
+        .or_else(|| parse(text))
+        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
     let rgb = [r, g, b].map(f64::from);
     let channels = if p3 && direct.is_none() {
         times(
@@ -366,7 +378,7 @@ pub(crate) fn input_color(text: &str, alpha: bool, p3: bool) -> String {
 }
 
 /// As the getters of canvas styles return it.
-pub(crate) fn show([r, g, b, a]: Rgba) -> String {
+pub fn show([r, g, b, a]: Rgba) -> String {
     let [r, g, b] = [r, g, b].map(|v| (v * 255.0).round() as u8);
     if a >= 1.0 {
         return format!("#{r:02x}{g:02x}{b:02x}");

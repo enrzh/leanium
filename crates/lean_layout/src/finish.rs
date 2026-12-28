@@ -502,7 +502,13 @@ impl Walk {
                     moves = movers.binary_search(&at).is_ok();
                     at = t.b(at).parent;
                 }
-                if st.layout.position == Position::Fixed || moves {
+                // Parent scrolling changes the perspective origin relative to the face.
+                // Keep the finite projection above for computing scroll extents.
+                let moving_eye = projected.is_some() && b.parent != NONE && {
+                    let p = &styles[t.b(b.parent).style as usize];
+                    scrolls(p) && p.extra().perspective.is_some()
+                };
+                if st.layout.position == Position::Fixed || moves || moving_eye {
                     all = Reach::ALL;
                 }
                 let (_, y) = t.offset_to(done.id, owner);

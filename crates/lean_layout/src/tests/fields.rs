@@ -6,7 +6,10 @@ fn values_choose_native_colours() {
     let p = page("<input type=color value='#12AB34' style='color:red'><input type=checkbox checked style='accent-color:yellow'>");
     assert!(p.fills().contains(&(18, 171, 52)));
     assert!(p.fills().contains(&(0, 0, 0)));
-    assert_eq!(crate::controls::swatch(Some("#+aaaaa")), Color::BLACK);
+    assert_eq!(
+        crate::controls::swatch(Some("#+aaaaa"), false),
+        Color::BLACK
+    );
     let p = page("<meter min=-10 max=0 low=-8 high=-2 optimum=-9 value=-1></meter><meter></meter><progress value=bad></progress>");
     let bars = &p.out.tree.controls;
     assert!((bars[0].value - 0.9).abs() < 0.001);
@@ -138,4 +141,91 @@ fn long_runs_of_manual_hyphens_do_not_lose_text() {
     ));
     assert!(p.lines().len() > 2);
     assert_eq!(p.lines().concat(), text);
+}
+
+#[test]
+fn range_decimal_half_steps_go_up() {
+    let p = page("<input type=range min=0 max=1 step=0.2 value=0.3>");
+    assert_eq!(p.out.tree.controls[0].value, 0.4);
+}
+
+#[test]
+fn color_inputs_use_css_colours() {
+    assert_eq!(
+        crate::controls::swatch(Some("#1234"), true),
+        Color::rgba(17, 34, 51, 68)
+    );
+    let p = page("<input type=color value=red><input type=color value='#0f0'>");
+    assert!(p.fills().contains(&(255, 0, 0)));
+    assert!(p.fills().contains(&(0, 255, 0)));
+}
+
+#[test]
+fn singular_spatial_faces_are_neither_painted_nor_hit() {
+    let p = page("<section style='perspective:100px'><div id=f style='width:80px;height:80px;background:red;transform:scaleZ(0)'></div></section>");
+    assert!(!p.fills().contains(&RED));
+    let hit = p.out.hit_test(
+        &p.doc,
+        &fonts(),
+        Rect::new(0.0, 0.0, 800.0, 600.0),
+        Point::new(20.0, 20.0),
+    );
+    assert_ne!(hit.map(|h| h.node), Some(p.node("f")));
+}
+
+#[test]
+fn perspective_culling_follows_parent_scroll() {
+    let mut p = page("<section id=s style='width:120px;height:100px;overflow:auto;perspective:100px;perspective-origin:0 0'><div style='height:1000px'></div><div id=f style='width:40px;height:40px;background:red;transform:translateZ(50px)'></div><div style='height:150px'></div></section>");
+    let node = p.node("s");
+    assert_eq!(p.out.scroll_to(node, Point::new(0.0, 1000.0)).y, 1000.0);
+    assert!(p.fills().contains(&RED));
+    let hit = p.out.hit_test(
+        &p.doc,
+        &fonts(),
+        Rect::new(0.0, 0.0, 800.0, 600.0),
+        Point::new(20.0, 20.0),
+    );
+    assert_eq!(hit.map(|h| h.node), Some(p.node("f")));
+}
+
+#[test]
+fn oversized_hyphen_uses_the_default_width() {
+    let lines = |mark: &str| {
+        let p = page(&format!("<div style='width:4ch;font:16px monospace;hyphenate-character:&quot;{mark}&quot;'>ab&shy;cd&shy;ef</div>"));
+        p.out
+            .tree
+            .frags
+            .iter()
+            .filter(|f| f.hyphen)
+            .map(|f| f.w.to_bits())
+            .collect::<Vec<_>>()
+    };
+    let normal = lines("-");
+    assert!(!normal.is_empty());
+    assert_eq!(lines(&"X".repeat(8192)), normal);
+}
+
+#[test]
+fn lists_reveal_the_selection_and_scroll_back_to_the_start() {
+    let mut p = page("<select size=2 id=s><option>A<option>B<option>C<option selected>D</select>");
+    let id = p.node("s");
+    let mut index = BoxIndex::default();
+    let area = p.out.area_box(id, &mut index).unwrap();
+    assert!(area.scroll_y && area.offset.y > 0.0);
+    assert!(p.out.list_row(id, 3, &mut index).unwrap().bottom() <= p.rect("s").height);
+    p.out.scroll_to(id, Point::new(0.0, 0.0));
+    assert_eq!(p.out.area_box(id, &mut index).unwrap().offset.y, 0.0);
+}
+
+#[test]
+fn emphasis_counts_letters_in_ligatures_and_combining_sequences() {
+    let p = page("<div style='font:24px serif;text-emphasis:filled dot red'>ffi a\u{301}</div>");
+    assert_eq!(
+        p.paint()
+            .text_runs()
+            .iter()
+            .filter(|r| r.color == Color::rgb(255, 0, 0))
+            .count(),
+        4
+    );
 }

@@ -95,6 +95,7 @@ pub(crate) fn bar_style(
     st: &lean_style::ComputedStyle,
     map: &lean_style::StyleMap,
     id: lean_dom::NodeId,
+    body: Option<lean_dom::NodeId>,
 ) -> BarStyle {
     use lean_style::{Display, ScrollbarWidth};
     let width = st.scroll().scrollbar_width;
@@ -112,7 +113,9 @@ pub(crate) fn bar_style(
     if width != ScrollbarWidth::Auto || colors.is_some() {
         return bar;
     }
-    let base = map.scrollbar(id);
+    let base = body
+        .and_then(|n| map.scrollbar(n))
+        .or_else(|| map.scrollbar(id));
     if let Some(p) = base {
         let sizes = [&p.layout.width, &p.layout.height].map(|s| s.resolve(100.0));
         bar.hide_vertical = p.layout.display == Display::None || sizes[0] == Some(0.0);
@@ -120,6 +123,8 @@ pub(crate) fn bar_style(
         bar.sizes = sizes.map(|s| s.map_or(0, |v| v.round().clamp(1.0, 255.0) as u8));
     }
     let [thumb, track] = map.scrollbar_parts(id);
+    let [own_thumb, own_track] = body.map(|n| map.scrollbar_parts(n)).unwrap_or_default();
+    let (thumb, track) = (own_thumb.or(thumb), own_track.or(track));
     let background = |p: &std::rc::Rc<lean_style::ComputedStyle>| rgba(p.background_color());
     let back = track.or(base).map(background).unwrap_or(0);
     if thumb.is_some() || track.is_some() || back != 0 {
@@ -336,7 +341,7 @@ mod tests {
             let map =
                 lean_style::compute_styles(&doc, &lean_style::StyleContext::new(800.0, 600.0));
             let mut s = long(0.0);
-            s.style = bar_style(map.get(id).unwrap(), &map, id);
+            s.style = bar_style(map.get(id).unwrap(), &map, id, None);
             s.content.0 = 400.0;
             s.ways.0 = true;
             assert_eq!(s.shape(true).is_none(), vertical, "{css}");
@@ -346,6 +351,20 @@ mod tests {
                 assert_eq!(s.style.colors, Some([0xff0000ff, 0x0000ffff]));
             }
         }
+    }
+
+    #[test]
+    fn viewport_resolves_each_scrollbar_part() {
+        let doc = lean_dom::parse_html(b"<!doctype html><style>html::-webkit-scrollbar{display:none}html::-webkit-scrollbar-track{background:blue}body::-webkit-scrollbar-thumb{background:red}</style><body>", None);
+        let root = doc.document_element().unwrap();
+        let body = doc
+            .children(root)
+            .find(|&n| doc.tag_name(n) == Some("body"))
+            .unwrap();
+        let map = lean_style::compute_styles(&doc, &lean_style::StyleContext::new(800.0, 600.0));
+        let bar = bar_style(map.get(root).unwrap(), &map, root, Some(body));
+        assert!(bar.hide_vertical && bar.hide_horizontal);
+        assert_eq!(bar.colors, Some([0xff0000ff, 0x0000ffff]));
     }
 
     #[test]
@@ -360,7 +379,7 @@ mod tests {
         let id = doc.document_element().unwrap();
         let map = lean_style::compute_styles(&doc, &lean_style::StyleContext::new(800.0, 600.0));
         let mut s = long(0.0);
-        s.style = bar_style(map.get(id).unwrap(), &map, id);
+        s.style = bar_style(map.get(id).unwrap(), &map, id, None);
         assert_eq!(s.style.colors, Some([0xff0000ff, 0x0000ffff]));
         assert_eq!(s.shape(true).unwrap().thumb().unwrap().width, 13.0);
         s.content.0 = 400.0;

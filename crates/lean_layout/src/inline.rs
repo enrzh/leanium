@@ -514,10 +514,18 @@ impl Engine<'_> {
         }
         let style = self.style_on(id, s.lead);
         let info = self.texts.index(style, self.styles, self.fonts);
+        let key = (self.t.b(id).style, info);
+        if let Some(&width) = self.hyphen_widths.get(&key) {
+            return width;
+        }
         let hyphen = st.fine().hyphenate_character.clone();
         let hyphen = hyphen.as_deref().unwrap_or("-");
         let runs = self.texts.shape(info, false, hyphen, self.fonts);
-        runs.iter().map(|r| r.advance).sum()
+        let width = runs.iter().map(|r| r.advance).sum();
+        if self.hyphen_widths.len() < 4096 {
+            self.hyphen_widths.insert(key, width);
+        }
+        width
     }
 
     /// Collects the content of a block container and measures it. Without

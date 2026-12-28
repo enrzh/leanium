@@ -12,6 +12,11 @@ use std::ops::Range;
 use std::sync::Arc;
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
+/// Extended grapheme clusters in logical order, with their byte offsets.
+pub fn graphemes(text: &str) -> impl DoubleEndedIterator<Item = (usize, &str)> + '_ {
+    text.grapheme_indices(true)
+}
+
 /// Whether what a reader takes for one letter (a grapheme cluster) ends, or the
 /// text begins, at this offset.
 pub fn is_letter_end(text: &str, at: usize) -> bool {

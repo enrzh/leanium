@@ -165,6 +165,9 @@
 #![warn(missing_docs)]
 
 mod atom;
+pub mod canvas_color;
+mod range;
+pub use range::fit_step;
 mod document;
 mod encoding;
 mod guard;

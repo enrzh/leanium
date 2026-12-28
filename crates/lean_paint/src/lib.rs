@@ -149,7 +149,7 @@ pub use opened::find_fonts;
 pub use raster::{encode_png, encode_rgb, render, render_region, RenderError};
 pub use reclaim::{FontReclaim, ImageReclaim};
 pub use scrollbar::Scrollbar;
-pub use shape::{is_letter_end, visual_order, BaseDirection, Glyph, Orientation, ShapeOptions, ShapedRun};
+pub use shape::{graphemes, is_letter_end, visual_order, BaseDirection, Glyph, Orientation, ShapeOptions, ShapedRun};
 pub use shared::{RasterAssets, Rasterizer};
 pub use tilestore::{content_hash, SharedTile, TileStore, TileStoreStats};
 pub use svg::{InlineSvg, IntrinsicSize};

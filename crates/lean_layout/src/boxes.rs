@@ -255,7 +255,7 @@ pub struct Control {
     pub measure: (u32, u32),
     /// Native colour well or meter region.
     pub tint: Option<lean_paint::Color>,
-    /// Checked state, or a fraction for bars and sliders; negative is "unknown".
+    /// Checked state, one-based selected list row, or a fraction for bars and sliders; negative is "unknown".
     pub value: f32,
     /// The style of the `::placeholder` that it has now, or `NONE`.
     pub hint: u32,

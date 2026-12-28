@@ -173,6 +173,8 @@ pub(super) struct Input {
     pressed_in: Vec<NodeId>,
     popup: Option<NodeId>,
     picker: Option<picker::Choices>,
+    /// Keyboard focus in a multiple select, independent of selectedness.
+    option_focus: Option<(NodeId, usize)>,
     /// The control that waits for files, and the number of the question.
     choosing: Option<(u64, NodeId)>,
     /// The same for a frame.
@@ -1272,6 +1274,24 @@ impl PageSession<'_> {
         }
     }
 
+    fn option_row(&self, select: NodeId, index: usize) -> Option<Rect> {
+        let v = self.view.borrow();
+        let layout = v.layout.as_ref()?;
+        let row = layout.list_row(select, index, &mut v.index.borrow_mut());
+        row
+    }
+
+    fn reveal_option(&mut self, select: NodeId, index: usize) {
+        let Some(row) = self.option_row(select, index) else { return };
+        let Some(area) = self.scroll_box_of(select) else { return };
+        let Some((rect, _)) = self.rect_of(select) else { return };
+        let top = (rect.height - area.rect.height) * 0.5;
+        let delta = (row.y - top).min(0.0) + (row.bottom() - top - area.rect.height).max(0.0);
+        if delta != 0.0 {
+            self.scroll_inside(select, Point::new(area.offset.x, area.offset.y + delta));
+        }
+    }
+
     fn choose_option(&mut self, select: NodeId, index: usize) {
         if !self.engine.doc(|d| connected(d, select)) {
             return;
@@ -1288,12 +1308,14 @@ impl PageSession<'_> {
         }) {
             return;
         }
+        self.input.option_focus = multiple.then_some((option, index));
         for &o in all.iter().filter(|&&o| !multiple || o == option) {
             self.remember(o);
             let on =
                 o == option && (!multiple || self.engine.doc(|d| d.attr(o, a::SELECTED).is_none()));
             self.set_attr(o, "selected", on.then_some(""));
         }
+        self.reveal_option(select, index);
         self.fire_plain(select, "input", true);
         self.fire_plain(select, "change", true);
         self.judge(&[select]);
@@ -1359,6 +1381,7 @@ impl PageSession<'_> {
         // Who it was is said afterwards, see `led_to`.
         self.input.led = false;
         if old != to {
+            self.input.option_focus = None;
             self.input.composing = None;
             self.input.hosted.leave();
             self.focus_left(old);
@@ -1632,7 +1655,24 @@ impl PageSession<'_> {
             }
             Key::Text(t) if t == " " => {
                 if self.engine.doc(|d| d.tag(focus) == Some(a::SELECT)) {
-                    self.open_popup(focus);
+                    if self.engine.doc(|d| d.attr(focus, a::MULTIPLE).is_some()) {
+                        let index = self.engine.doc(|d| {
+                            let all = forms::options(d, focus);
+                            let active = self
+                                .input
+                                .option_focus
+                                .map(|v| v.0)
+                                .or_else(|| forms::chosen(d, focus));
+                            all.iter()
+                                .position(|&o| Some(o) == active)
+                                .or_else(|| all.iter().position(|&o| !forms::is_disabled(d, o)))
+                        });
+                        if let Some(i) = index {
+                            self.choose_option(focus, i);
+                        }
+                    } else {
+                        self.open_popup(focus);
+                    }
                     return true;
                 }
                 return self.presses(focus, true);
@@ -1644,16 +1684,24 @@ impl PageSession<'_> {
             _ => return false,
         };
         if self.engine.doc(|d| d.tag(focus) == Some(a::SELECT)) {
-            let (all, at) = self.engine.doc(|d| {
+            let (all, at, multiple) = self.engine.doc(|d| {
                 let all = forms::options(d, focus);
-                let at = forms::chosen(d, focus).and_then(|c| all.iter().position(|&o| o == c));
-                let usable: Vec<bool> = all.iter().map(|&o| !forms::is_disabled(d, o)).collect();
-                (usable, at)
+                let multiple = d.attr(focus, a::MULTIPLE).is_some();
+                let active = self.input.option_focus.filter(|_| multiple).map(|v| v.0);
+                let at = all.iter().position(|&o| Some(o) == active)
+                    .or_else(|| forms::chosen(d, focus).and_then(|c| all.iter().position(|&o| o == c)));
+                let usable: Vec<_> = all.into_iter().map(|o| (o, !forms::is_disabled(d, o))).collect();
+                (usable, at, multiple)
             });
             let mut i = at.map_or(0, |i| i as isize + step);
-            while let Some(usable) = usize::try_from(i).ok().and_then(|i| all.get(i)) {
-                if *usable {
-                    self.choose_option(focus, i as usize);
+            while let Some(&(option, usable)) = usize::try_from(i).ok().and_then(|i| all.get(i)) {
+                if usable {
+                    if multiple {
+                        self.input.option_focus = Some((option, i as usize));
+                        self.reveal_option(focus, i as usize);
+                    } else {
+                        self.choose_option(focus, i as usize);
+                    }
                     break;
                 }
                 i += step;
@@ -2153,6 +2201,20 @@ impl PageSession<'_> {
         };
         if !own && (self.input.ring || (self.input.edit.is_some() && native)) {
             out.ring = Some(rect);
+        }
+        if let Some((_, index)) = self.input.option_focus {
+            if let Some(row) = self.option_row(focus, index) {
+                let top = row.y.max(0.0);
+                let bottom = row.bottom().min(rect.height);
+                if bottom > top {
+                    out.ring = Some(Rect::new(
+                        rect.x + row.x,
+                        rect.y + top,
+                        row.width,
+                        bottom - top,
+                    ));
+                }
+            }
         }
         if let Some(host) = host {
             (out.caret, out.composed) = self.host_marks(host);

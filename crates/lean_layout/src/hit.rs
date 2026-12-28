@@ -932,6 +932,13 @@ impl LayoutResult {
         let node = self.tree.b(id).node;
         let none = Point::new(0.0, 0.0);
         let Some(want) = self.scrolled.get(&node).filter(|_| node != 0) else {
+            if let Some(line) = self.selected_line(id) {
+                let b = self.tree.b(id);
+                let visible = b.h
+                    - self.tree.b(b.first).y
+                    - self.styles[b.style as usize].visual.border_bottom_width;
+                return self.field_offset(id, Point::new(0.0, line.y + line.h - visible));
+            }
             return none;
         };
         let Some(s) = self.scroller(id) else {
@@ -1047,7 +1054,7 @@ impl LayoutResult {
         };
         self.scrolled.insert(index, offset);
         let now = self.turn_around(id).matrix().apply(self.scroll_of(id));
-        if now == Point::new(0.0, 0.0) {
+        if now == Point::new(0.0, 0.0) && self.selected_line(id).is_none() {
             self.scrolled.remove(&index);
         } else {
             self.scrolled.insert(index, now);
