@@ -1341,7 +1341,7 @@ impl JsHost for LiveHost {
         let rules = v.styles.as_ref().map_or(&[][..], |s| s.font_faces());
         services.script_fonts.observed = true;
         if let Some(face) = load.and_then(|i| rules.get(i)).filter(|_| services.loads_fonts()) {
-            services.canvas_fonts.is_new |= services.script_fonts.request(face);
+            services.canvas_fonts.is_new |= services.script_fonts.request(face, rules);
         }
         services.sheet_list(rules, v.fonts.as_ref())
     }
