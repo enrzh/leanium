@@ -14,7 +14,7 @@ use lean_paint::webgl::{Answer, Call, Data};
 use crate::context::Context;
 use crate::office::{Begun, Office, Times, MOST_DEATHS};
 use crate::own::Own;
-use crate::record::{asks, fits, wants, Record};
+use crate::record::{asks, fits, shape, wants, Record, Shape};
 use crate::relay::Relay;
 use crate::{INVALID_OPERATION, INVALID_VALUE, OUT_OF_MEMORY};
 
@@ -94,6 +94,9 @@ fn calls_are_collected_and_answers_waited_for() {
     let tell = std::sync::Mutex::new(tell);
     let (office, started) = office(times(), move |port, about, order| {
         tell.lock().unwrap().send(order.clone()).unwrap();
+        if matches!(order, Order::Show) {
+            return say(port, about, News::Shown { size: [4, 4], premultiplied: true });
+        }
         good(port, about, order)
     });
     let mut c = open(&office, "a").unwrap();
@@ -106,8 +109,8 @@ fn calls_are_collected_and_answers_waited_for() {
     c.call(Call::bufferData, &[1.0, 2.0], Data::Bytes(vec![7; 3 << 20]));
     assert_eq!(c.call(Call::resize, &[4.0, 4.0], Data::None), Answer::Numbers(vec![4.0, 4.0]));
     assert_eq!((c.size(), c.bytes()), ((4, 4), 5));
-    let shown = c.show().map(|f| (f.width, f.height, f.premultiplied, f.row(1, &mut [0; 8]), f.row(2, &mut [0; 8]), f.row(0, &mut [0; 9])));
-    assert_eq!(shown, Some((2, 2, true, true, false, false)));
+    let shown = c.show().map(|f| (f.width, f.height, f.premultiplied, f.row(3, &mut [0; 16]), f.row(4, &mut [0; 16]), f.row(0, &mut [0; 17])));
+    assert_eq!(shown, Some((4, 4, true, true, false, false)));
     c.painted();
     c.painted();
     drop(c);
@@ -149,10 +152,9 @@ fn what_cannot_be_ends_the_process_and_nothing_else() {
         a.call(Call::fail, &[1282.0], Data::None);
         assert_eq!(error(&mut a), 1282.0);
         assert!(a.show().is_none() && a.call(Call::is, &[0.0, 1.0], Data::None) == Answer::None);
-        until(name, || {
-            b.call(Call::sync, &[], Data::None);
-            b.is_lost()
-        });
+        until(name, || b.poll_loss());
+        assert_eq!(error(&mut b), f64::from(crate::CONTEXT_LOST));
+        assert_eq!(error(&mut b), 0.0);
         // It was at work for one site only.
         assert!(a.had_trouble() && !b.had_trouble(), "{name}");
         assert!(open(&office, "a").is_none(), "{name}");
@@ -162,13 +164,13 @@ fn what_cannot_be_ends_the_process_and_nothing_else() {
 
 #[test]
 fn pictures_must_fit_their_memory() {
-    for (size, fits) in [([64, 64], true), ([8192, 8192], false)] {
+    for (size, fits) in [([2, 2], true), ([64, 64], false), ([8192, 8192], false)] {
         let (office, _) = office(times(), move |port, about, order| match order {
             Order::Show => say(port, about, News::Shown { size, premultiplied: false }),
             order => good(port, about, order),
         });
         let mut c = open(&office, "a").unwrap();
-        // The memory is a little larger than 2 by 2.
+        // Even an image that fits the padding must match the drawing buffer.
         assert_eq!((c.show().is_some(), c.is_lost()), (fits, !fits));
     }
 }
@@ -228,11 +230,15 @@ fn after_some_deaths_there_is_no_other_process() {
 #[test]
 fn it_ends_when_nobody_needs_it() {
     let (office, started) = office(Times { idle: SOON, ..times() }, good);
+    let (mut relay, news) = page(&office);
     assert!(!office.runs());
+    assert_eq!(started.load(Ordering::SeqCst), 0);
     let c = open(&office, "a").unwrap();
+    opened(&mut relay, &news, 1);
+    drop(c);
     std::thread::sleep(SOON * 2);
     assert!(office.runs());
-    drop(c);
+    relay.hear(about(1, 2), Order::Close);
     until("it ends", || !office.runs());
     // That is not a death.
     for _ in 0..MOST_DEATHS + 1 {
@@ -303,12 +309,12 @@ fn a_context_has_only_its_own_objects() {
 
 #[test]
 fn answers_have_the_type_of_their_question() {
-    assert!(fits(Call::getError, &Reply::Number(0.0), None, 0) && !fits(Call::getError, &Reply::Bool(true), None, 0));
-    assert!(fits(Call::readPixels, &Reply::Sent, Some(4), 4) && !fits(Call::readPixels, &Reply::Sent, Some(4), 3));
-    assert!(fits(Call::readPixels, &Reply::None, Some(4), 0) && !fits(Call::readPixels, &Reply::None, Some(4), 4));
-    assert!(!fits(Call::getUniform, &Reply::Sent, None, 0));
-    let size = |w: f64, h: f64| fits(Call::resize, &Reply::Numbers(vec![w, h]), None, 0);
-    assert!(size(1.0, 8192.0) && !size(0.0, 1.0) && !size(1.0, 8193.0) && !size(f64::NAN, 1.0));
+    assert!(fits(Shape::Error, &Reply::Number(0.0), 0) && !fits(Shape::Error, &Reply::Bool(true), 0));
+    assert!(fits(Shape::Bytes(4), &Reply::Sent, 4) && !fits(Shape::Bytes(4), &Reply::Sent, 3));
+    assert!(fits(Shape::Bytes(4), &Reply::None, 0) && !fits(Shape::Bytes(4), &Reply::None, 4));
+    assert!(!fits(Shape::Uniform, &Reply::Sent, 0));
+    let size = |w: f64, h: f64| fits(Shape::Size([1, 8192]), &Reply::Numbers(vec![w, h]), 0);
+    assert!(size(1.0, 8192.0) && !size(0.0, 1.0) && !size(1.0, 8193.0) && !size(f64::NAN, 1.0) && !size(1.5, 8192.0));
     // Each call of a page is of one kind.
     assert!(asks(Call::getAttachedShaders, &[]) && !asks(Call::drawArrays, &[]) && !asks(Call::fail, &[]));
     let calls = (0..).map_while(Call::new);
@@ -337,6 +343,26 @@ fn about(id: u32, number: u64) -> u64 {
 fn opened(relay: &mut Relay, news: &Receiver<(u32, u64, News, bool)>, id: u32) {
     relay.hear(about(id, 1), Order::Open { size: [2, 2], look: Look::default(), site: 99 });
     assert_eq!(news.recv_timeout(LATE).unwrap(), (id, 1, News::Opened([2, 2]), false));
+}
+
+#[test]
+fn missing_helper_refuses_local_and_relayed_contexts() {
+    let office = Office::new(Box::new(|| Err("missing helper".into())), times());
+    assert!(open(&office, "a").is_none());
+    let (mut relay, news) = page(&office);
+    relay.hear(
+        about(3, 1),
+        Order::Open {
+            size: [2, 2],
+            look: Look::default(),
+            site: 0,
+        },
+    );
+    assert_eq!(
+        news.recv_timeout(LATE).unwrap(),
+        (3, 1, News::Refused, false)
+    );
+    assert!(!office.runs());
 }
 
 #[test]
@@ -376,6 +402,7 @@ fn a_page_process_that_breaks_the_rules_loses_the_context() {
         ("nothing sent", vec![Order::Steps(vec![long.clone()])]),
         ("not all sent", vec![Order::Long(5), Order::Data(vec![1; 4]), Order::Steps(vec![long.clone()])]),
         ("more than announced", vec![Order::Long(5), Order::Data(vec![1; 6])]),
+        ("restart", vec![Order::Long(2), Order::Data(vec![1]), Order::Long(1)]),
         ("too long", vec![Order::Long(u32::MAX)]),
         ("twice", vec![Order::Long(1), Order::Data(vec![1]), Order::Steps(vec![long.clone(), long])]),
     ];
@@ -416,12 +443,282 @@ fn a_context_has_so_much_under_way_and_no_more() {
     });
     let (mut relay, news) = page(&office);
     opened(&mut relay, &news, 1);
-    for number in 2..40 {
-        relay.hear(about(1, number), if number % 2 == 0 { Order::Long(1 << 20) } else { Order::Data(vec![0; 1 << 20]) });
+    relay.hear(about(1, 2), Order::Long(64 << 20));
+    for number in 3..23 {
+        relay.hear(about(1, number), Order::Data(vec![0; 1 << 20]));
     }
     assert!(news.recv_timeout(SOON).is_err());
-    for number in 40..200 {
-        relay.hear(about(1, number), if number % 2 == 0 { Order::Long(1 << 20) } else { Order::Data(vec![0; 1 << 20]) });
+    for number in 23..44 {
+        relay.hear(about(1, number), Order::Data(vec![0; 1 << 20]));
     }
     assert_eq!(news.recv_timeout(LATE).unwrap().2, News::Closed(false));
+}
+
+#[test]
+fn query_arguments_determine_the_reply() {
+    use lean_paint::webgl::names::*;
+    use Call::*;
+    let accepts = |call, args: &[f64], reply| fits(shape(call, args, &Extra::None, 0).unwrap(), &reply, 0);
+    for call in [
+        checkFramebufferStatus,
+        getAttribLocation,
+        getBufferParameter,
+        getFramebufferAttachmentParameter,
+        getRenderbufferParameter,
+        getVertexAttribOffset,
+        getSamplerParameter,
+        getQuery,
+        clientWaitSync,
+        getSyncParameter,
+        getIndexedParameter,
+        getUniformBlockIndex,
+        getFragDataLocation,
+    ] {
+        assert!(accepts(call, &[], Reply::Number(0.0)), "{call:?}");
+        assert!(!accepts(call, &[], Reply::Bool(false)), "{call:?}");
+    }
+    for call in [finish, fail] {
+        assert!(accepts(call, &[], Reply::None));
+        assert!(!accepts(call, &[], Reply::Number(0.0)));
+    }
+    for call in [is, isEnabled, isContextLost] {
+        assert!(accepts(call, &[], Reply::Bool(true)));
+        assert!(!accepts(call, &[], Reply::Number(0.0)));
+    }
+    for call in [getActiveAttrib, getActiveUniform, getTransformFeedbackVarying] {
+        assert!(accepts(call, &[], Reply::Info("x".into(), 1, FLOAT)));
+        assert!(!accepts(call, &[], Reply::Text("x".into())));
+    }
+    for call in [getProgramInfoLog, getShaderInfoLog, getShaderSource, getActiveUniformBlockName] {
+        assert!(accepts(call, &[], Reply::Text(String::new())));
+        assert!(!accepts(call, &[], Reply::Number(1.0)));
+        assert!(!accepts(call, &[], Reply::Text("x".repeat(lean_ipc::gl::MAX_TEXT + 1))));
+    }
+    for (call, name) in [
+        (getShaderParameter, COMPILE_STATUS),
+        (getProgramParameter, LINK_STATUS),
+        (getTexParameter, TEXTURE_IMMUTABLE_FORMAT),
+        (getVertexAttrib, VERTEX_ATTRIB_ARRAY_INTEGER),
+        (getQueryParameter, QUERY_RESULT_AVAILABLE),
+    ] {
+        let args = [1.0, name.into()];
+        assert!(accepts(call, &args, Reply::Bool(true)));
+        assert!(!accepts(call, &args, Reply::Number(1.0)));
+    }
+    assert!(accepts(getParameter, &[BLEND.into()], Reply::Bool(false)));
+    assert!(accepts(getParameter, &[MAX_TEXTURE_SIZE.into()], Reply::Number(1.0)));
+    assert!(!accepts(getParameter, &[VIEWPORT.into()], Reply::Number(1.0)));
+    let list = |n| Reply::Numbers(vec![0.0; n]);
+    for (call, args, n) in [
+        (getUniformLocation, vec![], 2),
+        (contextInfo, vec![], 3),
+        (getParameter, vec![VIEWPORT.into()], 4),
+        (getParameter, vec![DEPTH_RANGE.into()], 2),
+        (getVertexAttrib, vec![0.0, CURRENT_VERTEX_ATTRIB.into()], 5),
+        (getAttachedShaders, vec![], 2),
+        (getInternalformatParameter, vec![], 2),
+        (getParameter, vec![COMPRESSED_TEXTURE_FORMATS.into()], 54),
+        (getActiveUniformBlockParameter, vec![1.0, 0.0, UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES.into()], lean_ipc::gl::MAX_ANSWER),
+    ] {
+        assert!(accepts(call, &args, list(n)), "{call:?}");
+        assert!(!accepts(call, &args, list(n + 1)), "{call:?}");
+    }
+    for (call, extra, len) in [(getUniformIndices, Extra::Text("a\nb".into()), 3), (getActiveUniforms, Extra::Sent, 8)] {
+        let expected = shape(call, &[], &extra, len).unwrap();
+        assert!(fits(expected, &list(2), 0) && !fits(expected, &list(1), 0));
+    }
+    for (tag, count) in [(FLOAT, 1usize), (BOOL_VEC2, 2), (FLOAT_MAT2X3, 6), (FLOAT_MAT2 + 2, 16), (SAMPLER_3D, 1)] {
+        let mut v = vec![0.0; count + 1];
+        v[0] = tag.into();
+        assert!(accepts(getUniform, &[], Reply::Numbers(v.clone())));
+        v.pop();
+        assert!(!accepts(getUniform, &[], Reply::Numbers(v)));
+    }
+    let mut record = Record::default();
+    let large = step(getBufferSubData, &[0.0, 0.0, (lean_ipc::gl::MAX_DATA + 1) as f64]);
+    assert_eq!(record.check(getBufferSubData, &large), Err(OUT_OF_MEMORY));
+}
+
+#[test]
+fn wrong_order_length_and_partial_answers_end_the_helper() {
+    use lean_ipc::gl::MAX_PIECE;
+    for bad in [
+        vec![News::Answer(Reply::Sent)],
+        vec![News::Piece(vec![])],
+        vec![News::Piece(vec![0; MAX_PIECE]), News::Answer(Reply::Sent)],
+        vec![News::Piece(vec![0; MAX_PIECE]), News::Answer(Reply::None)],
+        vec![News::Piece(vec![0; MAX_PIECE]), News::Piece(vec![1, 2])],
+    ] {
+        let (office, _) = office(times(), move |p, about, order| match order {
+            Order::Ask(_) => bad.iter().all(|n| say(p, about, n.clone())),
+            _ => good(p, about, order),
+        });
+        let mut c = open(&office, "a").unwrap();
+        assert_eq!(c.call(Call::getBufferSubData, &[0.0, 0.0, (MAX_PIECE + 1) as f64], Data::None), Answer::None);
+        assert!(c.is_lost() && !office.runs());
+    }
+    for (offset, news) in [
+        (1u64, News::Lost(false)),
+        (1, News::Answer(Reply::Numbers(vec![0.0; 4]))),
+        (0, News::Answer(Reply::Numbers(vec![0.0; 3]))),
+        (0, News::Answer(Reply::Bool(false))),
+    ] {
+        let (office, _) = office(times(), move |p, about, order| match order {
+            Order::Ask(_) => say(p, about + offset, news.clone()),
+            _ => good(p, about, order),
+        });
+        let mut c = open(&office, "a").unwrap();
+        c.call(Call::getParameter, &[lean_paint::webgl::names::VIEWPORT.into()], Data::None);
+        assert!(c.is_lost() && !office.runs());
+    }
+}
+
+#[test]
+fn refused_picture_releases_its_reservation_and_can_be_retried() {
+    let count = AtomicUsize::new(0);
+    let (office, _) = office(times(), move |p, about, order| match order {
+        Order::Memory(_) if count.fetch_add(1, Ordering::SeqCst) == 1 => say(p, about, News::Nothing),
+        Order::Show => say(p, about, News::Nothing),
+        _ => good(p, about, order),
+    });
+    let mut c = open(&office, "a").unwrap();
+    c.show();
+    assert_eq!(office.pictures(), 16 << 10);
+    c.call(Call::resize, &[65.0, 65.0], Data::None);
+    c.show();
+    assert_eq!(office.pictures(), 16 << 10);
+    c.show();
+    assert_eq!(office.pictures(), 32 << 10);
+    assert!(!c.is_lost());
+    drop(c);
+    until("closed", || office.pictures() == 0);
+}
+
+#[test]
+fn thirty_two_contexts_resize_under_one_picture_budget() {
+    use crate::office::MOST_ALL;
+    const LIMIT: usize = 40 * (16 << 10);
+    let (office, _) = office(times(), |p, about, order| match order {
+        Order::Show => say(p, about, News::Nothing),
+        _ => good(p, about, order),
+    });
+    office.limits(LIMIT, 1 << 20);
+    let mut contexts: Vec<_> = (0..MOST_ALL).map(|_| open(&office, "same").unwrap()).collect();
+    for c in &mut contexts {
+        c.show();
+    }
+    assert_eq!(office.pictures(), MOST_ALL * (16 << 10));
+    let start = std::sync::Barrier::new(MOST_ALL);
+    std::thread::scope(|scope| {
+        for c in &mut contexts {
+            let (start, office) = (&start, &office);
+            scope.spawn(move || {
+                start.wait();
+                for side in [65.0, 2.0, 129.0, 3.0, 65.0, 128.0].into_iter().cycle().take(48) {
+                    c.call(Call::resize, &[side, side], Data::None);
+                    c.show();
+                    assert!(!c.is_lost() && office.pictures() <= LIMIT);
+                }
+            });
+        }
+    });
+    assert!(office.pictures() > MOST_ALL * (16 << 10));
+    drop(contexts);
+    until("all pictures returned", || office.pictures() == 0);
+}
+
+#[test]
+fn full_office_rejects_work_but_allows_close_and_returns_picture_space() {
+    let (resume, wait) = mpsc::channel();
+    let wait = std::sync::Mutex::new(wait);
+    let (closed, seen) = mpsc::channel();
+    let (office, _) = office(times(), move |p, about, order| {
+        if matches!(order, Order::Painted) {
+            wait.lock().unwrap().recv_timeout(LATE).unwrap();
+        }
+        if matches!(order, Order::Close) {
+            let _ = closed.send(asked(about).0);
+        }
+        good(p, about, order)
+    });
+    let mut first = Own::open(office.clone(), [1, 1], Look::default(), "a", 1, Box::new(|_, _, _| {})).unwrap();
+    let mut other = open(&office, "b").unwrap();
+    office.limits(1 << 20, crate::cost(&Order::Painted));
+    first.send(2, Order::Painted).unwrap();
+    assert!(other.show().is_none() && other.is_lost());
+    assert_eq!(office.pictures(), 0);
+    drop(other);
+    resume.send(()).unwrap();
+    assert_eq!(seen.recv_timeout(LATE), Ok(2));
+    assert!(office.runs());
+}
+
+#[test]
+fn a_complete_byte_reply_is_delivered_after_its_last_piece() {
+    use lean_ipc::gl::MAX_PIECE;
+    let (office, _) = office(times(), |p, about, order| match order {
+        Order::Ask(_) => say(p, about, News::Piece(vec![7; MAX_PIECE])) && say(p, about, News::Piece(vec![8])) && say(p, about, News::Answer(Reply::Sent)),
+        _ => good(p, about, order),
+    });
+    let mut c = open(&office, "a").unwrap();
+    let answer = c.call(Call::getBufferSubData, &[0.0, 0.0, (MAX_PIECE + 1) as f64], Data::None);
+    assert!(matches!(answer, Answer::Bytes(v) if v.len() == MAX_PIECE + 1 && v.last() == Some(&8)));
+}
+
+#[test]
+fn helper_failure_during_growth_releases_both_pictures() {
+    let count = AtomicUsize::new(0);
+    let (office, _) = office(times(), move |p, about, order| match order {
+        Order::Memory(_) if count.fetch_add(1, Ordering::SeqCst) != 0 => false,
+        _ => good(p, about, order),
+    });
+    let mut c = open(&office, "a").unwrap();
+    assert!(c.show().is_some());
+    assert!(c.bytes() >= 16 << 10);
+    c.call(Call::resize, &[128.0, 128.0], Data::None);
+    assert!(c.show().is_none() && c.is_lost());
+    assert_eq!((office.pictures(), c.bytes()), (0, 0));
+}
+
+#[test]
+fn random_upload_fragments_are_consumed_once_even_on_gl_error() {
+    // The peer also checks that the gate and the helper agree on where each upload ends.
+    let pending = AtomicUsize::new(0);
+    let (office, _) = office(times(), move |port, about, order| {
+        match &order {
+            Order::Long(n) => assert_eq!(pending.swap(*n as usize + 1, Ordering::SeqCst), 0),
+            Order::Data(bytes) => assert!(pending.fetch_sub(bytes.len(), Ordering::SeqCst) > bytes.len()),
+            Order::Steps(steps) => {
+                assert_eq!(pending.swap(0, Ordering::SeqCst), 1);
+                assert!(matches!(steps.as_slice(), [Step { extra: Extra::Sent, .. }]));
+            }
+            _ => {}
+        }
+        good(port, about, order)
+    });
+    let (mut relay, news) = page(&office);
+    opened(&mut relay, &news, 1);
+    let mut seed = 0x7ab5_2019u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed
+    };
+    let mut number = 1;
+    let mut send = |order| {
+        number += 1;
+        relay.hear(about(1, number), order);
+        assert_eq!(news.recv_timeout(LATE).unwrap(), (1, number, News::Done(5), false));
+    };
+    for _ in 0..64 {
+        let mut left = 1 + next() % 4096;
+        send(Order::Long(left));
+        while left > 0 {
+            let count = 1 + next() % left;
+            send(Order::Data(vec![next() as u8; count as usize]));
+            left -= count;
+        }
+        // No shader exists, so shaderSource becomes fail.
+        let call = if next() & 1 == 0 { Call::bufferData } else { Call::shaderSource };
+        send(Order::Steps(vec![Step { extra: Extra::Sent, ..step(call, &[1.0]) }]));
+    }
 }

@@ -1359,6 +1359,12 @@ impl Gpu {
         unsafe { msg_send![&*self.device, supports32BitFloatFiltering] }
     }
 
+    /// Whether this device accepts BC compressed textures (including S3TC).
+    pub fn supports_bc(&self) -> bool {
+        // SAFETY: a device property since macOS 11, the first on Apple silicon.
+        unsafe { msg_send![&*self.device, supportsBCTextureCompression] }
+    }
+
     /// Makes the smaller levels from the largest.
     pub fn shrink(&mut self, texture: &Texture) -> Result<(), Refused> {
         let pixels = texture.plan.pixels;
@@ -2271,6 +2277,16 @@ mod tests {
             eprintln!("there is no graphics processor: nothing was tested");
         }
         made
+    }
+
+    #[test]
+    fn advertised_bc_formats_can_be_allocated() {
+        let Some(mut gpu) = gpu(&Trouble::default()) else { return };
+        if gpu.supports_bc() {
+            for pixels in [Pixels::Bc1, Pixels::Bc1Srgb, Pixels::Bc4, Pixels::Bc7] {
+                assert!(gpu.make(&Plan::flat(pixels, 4, 4)).is_ok());
+            }
+        }
     }
 
     #[test]

@@ -58,15 +58,39 @@ const DRAWN: &str = "read 255,0,0,255 seen 255,0,0,255 and 0,0,0,0 error 0 end";
 
 #[test]
 fn a_page_process_draws_through_the_browser() {
-    shows("apart", &["--page-processes", "--webgl"], DRAWN);
+    shows("apart", &["--page-processes"], DRAWN);
 }
 
 #[test]
 fn a_page_of_the_browser_draws() {
-    shows("one", &["--one-process", "--webgl"], DRAWN);
+    shows("one", &["--one-process"], DRAWN);
 }
 
 #[test]
-fn without_the_setting_there_is_none() {
-    shows("off", &["--page-processes"], "no context");
+fn webgl_switches_override_the_profile_for_one_run_in_both_modes() {
+    let dir = std::env::temp_dir().join(format!("lean_window-webgl-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let save = |line: &str| {
+        let profile = lean_net::Profile::open(&dir).unwrap();
+        profile
+            .write_own(
+                "settings",
+                format!("leanium-settings 1\n{line}\n").as_bytes(),
+            )
+            .unwrap();
+    };
+    let path = dir.to_str().unwrap();
+    for mode in ["--page-processes", "--one-process"] {
+        save("webgl off");
+        shows("override", &[mode, "--profile", path, "--webgl"], DRAWN);
+        shows("saved", &[mode, "--profile", path], "no context");
+        save("webgl on");
+        shows(
+            "off",
+            &[mode, "--profile", path, "--no-webgl"],
+            "no context",
+        );
+        shows("on", &[mode, "--profile", path], DRAWN);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

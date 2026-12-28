@@ -51,14 +51,17 @@ const CONTEXT_LOST: u32 = 0x9242;
 
 static ALLOWED: AtomicBool = AtomicBool::new(false);
 
-/// Lets pages of this process have contexts, as the user has to want it. Starts nothing.
+/// Whether this build has a WebGL backend. Opening the device is left to the helper.
+pub const SUPPORTED: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+
+/// Lets pages of this process request contexts. Starts nothing.
 pub fn allow() {
     ALLOWED.store(true, Ordering::Relaxed);
 }
 
 /// Whether pages can have contexts: not before [`allow`], and only on macOS on Apple silicon.
 pub fn available() -> bool {
-    cfg!(all(target_os = "macos", target_arch = "aarch64")) && ALLOWED.load(Ordering::Relaxed)
+    SUPPORTED && ALLOWED.load(Ordering::Relaxed)
 }
 
 /// The number of the process that draws, if there is one now.

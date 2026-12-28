@@ -8,14 +8,13 @@ use std::time::{Duration, Instant};
 
 use lean_ipc::control::{greet, Role, Sent, Welcome, PROTOCOL};
 use lean_ipc::devices::{asked, question};
-use lean_ipc::gl::{Look, News, Order, Reply, BUILD, MAX_SIDE};
+use lean_ipc::gl::{Look, News, Order, Reply, BUILD, MAX_PIECE, MAX_SIDE};
 use lean_ipc::helper::Helper;
 use lean_ipc::{FromHelper, Port, Receiver};
-use lean_paint::webgl::Call;
 use lean_sys::Sheet;
 
 use crate::own::Wrong;
-use crate::record::{fits, size_of};
+use crate::record::{fits, size_of, Shape};
 use crate::{cost, lock, push};
 
 /// The program, next to this one.
@@ -36,11 +35,13 @@ const DEATHS_WITHIN: Duration = Duration::from_secs(600);
 /// So long it stays after its last context.
 const IDLE: Duration = Duration::from_secs(5);
 /// Contexts in all.
-const MOST_ALL: usize = 32;
+pub(crate) const MOST_ALL: usize = 32;
 /// Sites that are remembered.
 const MOST_SITES: usize = 4096;
 /// What one context may have under way, see [`cost`]. Who waits as it should stays below.
 const MOST_WAITING: usize = 32 << 20;
+/// All outstanding work together. One final Close per seat can always follow.
+const TOTAL_WAITING: usize = 256 << 20;
 /// Memory for the pictures of all contexts.
 const MOST_SHEETS: usize = 512 << 20;
 
@@ -50,11 +51,14 @@ pub(crate) type Tell = Box<dyn Fn(u64, News, Option<OwnedFd>) + Send>;
 /// What an order leads to.
 #[derive(Debug)]
 pub(crate) enum Want {
-    Open,
+    Open([u32; 2]),
     Done,
     /// Done, too, but only of interest here.
-    Memory,
-    Answer { call: Call, bytes: Option<usize>, got: usize },
+    Memory(OwnedFd),
+    Answer {
+        shape: Shape,
+        got: usize,
+    },
     Show,
     Close,
 }
@@ -117,11 +121,15 @@ struct Seat {
     size: [u32; 2],
     /// Bytes of the memory for pictures.
     sheet: usize,
+    /// Count both mappings until the helper accepts or refuses the replacement.
+    pending: usize,
 }
 
 struct State {
     live: Option<Live>,
     seats: HashMap<u32, Seat>,
+    sheet_limit: usize,
+    queue_limit: usize,
     sites: HashMap<String, Site>,
     /// Numbers that were given: to processes, contexts and sites.
     instances: u64,
@@ -169,6 +177,8 @@ impl Office {
         let state = State {
             live: None,
             seats: HashMap::new(),
+            sheet_limit: MOST_SHEETS,
+            queue_limit: TOTAL_WAITING,
             sites: HashMap::new(),
             instances: 0,
             contexts: 0,
@@ -207,12 +217,18 @@ impl Office {
             let id = state.contexts;
             let now = Instant::now();
             let order = Order::Open { size, look, site };
-            let mut seat = Seat { site, tell, wants: VecDeque::new(), waiting: 0, begun: now, heard: now, lost: false, size: [1, 1], sheet: 0 };
-            seat.want(number, Want::Open, cost(&order));
+            if state.waiting() + cost(&order) > state.queue_limit {
+                return None;
+            }
+            let mut seat = Seat { site, tell, wants: VecDeque::new(), waiting: 0, begun: now, heard: now, lost: false, size: [1, 1], sheet: 0, pending: 0 };
+            seat.want(number, Want::Open(size.map(|v| v.clamp(1, MAX_SIDE))), cost(&order));
             state.seats.insert(id, seat);
             (id, port, order)
         };
-        push(&port, question(id, number)?, &order, None);
+        if !push(&port, question(id, number)?, &order, None) {
+            lock(&self.0.state).seats.remove(&id);
+            return None;
+        }
         Some(id)
     }
 
@@ -274,43 +290,60 @@ impl Office {
         let about = question(id, number).ok_or(Wrong)?;
         let port = {
             let mut state = lock(&self.0.state);
+            let room = state.queue_limit.saturating_sub(state.waiting());
             let State { live: Some(live), seats, .. } = &mut *state else { return Ok(()) };
             let Some(seat) = seats.get_mut(&id) else { return Ok(()) };
             let cost = cost(order);
-            if seat.waiting + cost > MOST_WAITING && !matches!(want, Want::Close) {
+            if (seat.waiting + cost > MOST_WAITING || cost > room) && !matches!(want, Want::Close) {
                 return Err(Wrong);
             }
             seat.want(number, want, cost);
             live.port.clone()
         };
-        push(&port, about, order, file);
+        if !push(&port, about, order, file) {
+            if matches!(order, Order::Close) {
+                port.close();
+                return Err(Wrong);
+            }
+            // Own serializes sends for this seat. No answer will come for the unsent order.
+            let mut state = lock(&self.0.state);
+            if let Some(seat) = state.seats.get_mut(&id) {
+                if seat.wants.back().is_some_and(|w| w.0 == number) {
+                    if let Some((_, _, cost)) = seat.wants.pop_back() {
+                        seat.waiting = seat.waiting.saturating_sub(cost);
+                    }
+                }
+            }
+            return Err(Wrong);
+        }
         Ok(())
     }
 
     /// Sees to it that the picture of a context has a place.
     pub fn make_room(&self, id: u32, number: u64) {
-        let need = {
-            let state = lock(&self.0.state);
-            let Some(seat) = state.seats.get(&id) else { return };
-            let [w, h] = seat.size.map(|v| v.clamp(1, MAX_SIDE) as usize);
-            let need = w * h * 4;
-            let others = state.seats.values().map(|s| s.sheet).sum::<usize>() - seat.sheet;
-            if need <= seat.sheet || others + need > MOST_SHEETS {
+        let Some(length) = lock(&self.0.state).reserve(id) else { return };
+        // Do not hold the office lock during allocation or socket backpressure.
+        if let Ok((sheet, writes, reads)) = Sheet::new(length) {
+            let order = Order::Memory(length as u32);
+            if sheet.len() == length && self.order(id, number, Want::Memory(reads), &order, Some(&writes)).is_ok() {
                 return;
             }
-            need
-        };
-        // Without a place there is no picture, and nothing else happens.
-        let Ok((sheet, writes, reads)) = Sheet::new(need) else { return };
-        let length = sheet.len();
-        {
-            let mut state = lock(&self.0.state);
-            let Some(seat) = state.seats.get_mut(&id) else { return };
-            seat.sheet = length;
-            (seat.tell)(number, News::Memory(length as u32), Some(reads));
         }
-        // It can only be too much if the next one is, too.
-        let _ = self.order(id, number, Want::Memory, &Order::Memory(length as u32), Some(&writes));
+        if let Some(seat) = lock(&self.0.state).seats.get_mut(&id) {
+            seat.pending = 0;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn limits(&self, pictures: usize, queue: usize) {
+        let mut state = lock(&self.0.state);
+        state.sheet_limit = pictures;
+        state.queue_limit = queue;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pictures(&self) -> usize {
+        lock(&self.0.state).pictures()
     }
 
     /// Closes a context. Its seat is free once it is gone.
@@ -340,6 +373,10 @@ impl Office {
         let Some(seat) = state.seats.get_mut(&id) else { return false };
         let site = seat.site;
         let now = Instant::now();
+        let Some((expected, want, _)) = seat.wants.front_mut() else { return false };
+        if *expected != number {
+            return false;
+        }
         if let News::Lost(trouble) = news {
             // Once, whenever it is found out.
             if std::mem::replace(&mut seat.lost, true) {
@@ -352,32 +389,34 @@ impl Office {
             }
             return true;
         }
-        let Some((expected, want, _)) = seat.wants.front_mut() else { return false };
-        if *expected != number {
-            return false;
-        }
         match (&mut *want, &news) {
             (_, News::Busy) => {
                 seat.heard = now;
                 return true;
             }
-            (Want::Answer { bytes: Some(bytes), got, .. }, News::Piece(piece)) => {
-                *got = got.saturating_add(piece.len());
-                if piece.is_empty() || *got > *bytes {
+            (Want::Answer { shape: Shape::Bytes(bytes), got }, News::Piece(piece)) => {
+                // serve::reply sends full pieces followed by at most one short tail.
+                if piece.is_empty() || piece.len() != bytes.saturating_sub(*got).min(MAX_PIECE) {
                     return false;
                 }
+                *got += piece.len();
                 seat.heard = now;
                 (seat.tell)(number, news, None);
                 return true;
             }
-            (Want::Answer { call, bytes, got }, News::Answer(reply)) if fits(*call, reply, *bytes, *got) => {
-                if let (Call::resize, Reply::Numbers(numbers)) = (*call, reply) {
+            (Want::Answer { shape, got }, News::Answer(reply)) if fits(*shape, reply, *got) => {
+                if let (Shape::Size(_), Reply::Numbers(numbers)) = (*shape, reply) {
                     seat.size = size_of(numbers).unwrap_or(seat.size);
                 }
             }
-            (Want::Open, News::Opened(size)) => seat.size = *size,
-            (Want::Show, News::Shown { size: [w, h], .. }) if (*w as usize).saturating_mul(*h as usize).saturating_mul(4) <= seat.sheet => {}
-            (Want::Open, News::Refused) | (Want::Done | Want::Memory, News::Done(_)) | (Want::Show, News::Nothing) | (Want::Close, News::Closed(_)) => {}
+            (Want::Open(expected), News::Opened(size)) if *expected == *size => seat.size = *size,
+            (Want::Show, News::Shown { size: [w, h], .. })
+                if [*w, *h] == seat.size && (*w as usize).saturating_mul(*h as usize).saturating_mul(4) <= seat.sheet => {}
+            (Want::Memory(_), News::Done(_) | News::Nothing)
+            | (Want::Open(_), News::Refused)
+            | (Want::Done, News::Done(_))
+            | (Want::Show, News::Nothing)
+            | (Want::Close, News::Closed(_)) => {}
             _ => return false,
         }
         let Some((_, want, cost)) = seat.wants.pop_front() else { return false };
@@ -385,7 +424,13 @@ impl Office {
         (seat.begun, seat.heard) = (now, now);
         let trouble = matches!(news, News::Closed(true));
         let gone = matches!(news, News::Refused | News::Closed(_));
-        if !matches!(want, Want::Memory) {
+        if let Want::Memory(reads) = want {
+            let length = std::mem::take(&mut seat.pending);
+            if matches!(news, News::Done(_)) {
+                seat.sheet = length;
+                (seat.tell)(number, News::Memory(length as u32), Some(reads));
+            }
+        } else {
             (seat.tell)(number, news, None);
         }
         if gone {
@@ -468,6 +513,27 @@ impl Seat {
 }
 
 impl State {
+    fn waiting(&self) -> usize {
+        self.seats.values().map(|s| s.waiting).sum()
+    }
+
+    fn pictures(&self) -> usize {
+        self.seats.values().map(|s| s.sheet + s.pending).sum()
+    }
+
+    fn reserve(&mut self, id: u32) -> Option<usize> {
+        let used = self.pictures();
+        let seat = self.seats.get_mut(&id)?;
+        let [w, h] = seat.size.map(|v| v as usize);
+        // Sheet::new rounds to 16 KiB. Check the actual length before handing it on.
+        let need = (w * h * 4).next_multiple_of(16 << 10);
+        if seat.pending != 0 || need <= seat.sheet || used + need > self.sheet_limit {
+            return None;
+        }
+        seat.pending = need;
+        Some(need)
+    }
+
     /// The number of a site. All documents with an opaque origin are one, "". `None` if it gets no context, or there is no room for more sites.
     fn site(&mut self, name: &str) -> Option<u64> {
         if let Some(site) = self.sites.get(name) {

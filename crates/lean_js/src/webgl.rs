@@ -58,6 +58,8 @@ pub struct GlAttributes {
     pub smooth: bool,
     /// It is one of WebGL 2.
     pub is_two: bool,
+    /// Refuse creation if only a slow fallback is available.
+    pub fail_if_major_performance_caveat: bool,
 }
 
 /// Numbers of one call; `copyTexSubImage2D` and `uniform4f` have the most.
@@ -81,13 +83,13 @@ fn pending(scope: Scope, _args: Args, _rv: Ret) {
     ffi::shared(scope).state.borrow_mut().canvases.gl_pending = true;
 }
 
-/// `glOpen(id, width, height, alpha, depth, stencil, premultiplied, preserve, smooth, isTwo)`: the size of its drawing buffer, or
+/// `glOpen(id, width, height, alpha, depth, stencil, premultiplied, preserve, smooth, isTwo, failIfSlow)`: the size of its drawing buffer, or
 /// `undefined` if there is no context to be had.
 fn open(scope: Scope, args: Args, mut rv: Ret) {
     let id = CanvasId(args.get(0).uint32_value(scope).unwrap_or(0));
     let [width, height] = [1, 2].map(|i| args.get(i).uint32_value(scope).unwrap_or(0));
     let [alpha, depth, stencil, premultiplied, preserve, smooth, is_two] = [3, 4, 5, 6, 7, 8, 9].map(|i| args.get(i).is_true());
-    let attributes = GlAttributes { alpha, depth, stencil, premultiplied, preserve, smooth, is_two };
+    let attributes = GlAttributes { alpha, depth, stencil, premultiplied, preserve, smooth, is_two, fail_if_major_performance_caveat: args.get(10).is_true() };
     let mut opened = ffi::shared(scope).host.borrow_mut().webgl_open(id, width, height, attributes);
     if opened.is_none() {
         // Those that script has dropped may be all that is in the way.

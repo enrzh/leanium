@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use lean_net::Profile;
 use lean_shell::session::Navigation;
+use lean_shell::settings::{self, HEAD};
 
 use crate::bookmarks::{self, Bookmarks};
 use crate::ext::store::Extensions;
@@ -23,8 +24,6 @@ use crate::zoom::Zooms;
 /// and what has to be measured before, is in "Processes" in `ARCHITECTURE.md`.
 pub const PAGE_PROCESSES: bool = false;
 
-const HEAD: &str = "leanium-settings 1";
-const MAX_FILE: usize = 64 << 10;
 /// Bytes of the list of tabs, more than [`Saved::to_bytes`] ever makes.
 const MAX_SESSION: usize = 4 << 20;
 
@@ -46,7 +45,7 @@ pub(crate) struct Settings {
     /// the next start.
     pub page_processes: Option<bool>,
     /// Pages can draw with WebGL. Counts from the next start.
-    pub webgl: bool,
+    pub webgl: Option<bool>,
     /// There is a bookmark bar.
     pub bookmark_bar: bool,
 }
@@ -75,8 +74,8 @@ impl Settings {
         if let Some(on) = self.page_processes {
             out.push_str(if on { "page-processes on\n" } else { "page-processes off\n" });
         }
-        if self.webgl {
-            out.push_str("webgl on\n");
+        if let Some(on) = self.webgl {
+            out.push_str(if on { "webgl on\n" } else { "webgl off\n" });
         }
         if self.bookmark_bar {
             out.push_str("bookmark-bar on\n");
@@ -87,7 +86,10 @@ impl Settings {
     fn parse(bytes: &[u8]) -> Settings {
         let text = String::from_utf8_lossy(bytes);
         let mut lines = text.lines();
-        let mut s = Settings::default();
+        let mut s = Settings {
+            webgl: settings::webgl(&text),
+            ..Settings::default()
+        };
         if lines.next() != Some(HEAD) {
             return s;
         }
@@ -101,7 +103,6 @@ impl Settings {
                 "default-zoom" => s.default_zoom = crate::zoom::percent(value),
                 "restore-tabs" => s.restore_tabs = value == "on",
                 "page-processes" => s.page_processes = as_switch(value),
-                "webgl" => s.webgl = value == "on",
                 "bookmark-bar" => s.bookmark_bar = value == "on",
                 _ => {}
             }
@@ -166,7 +167,7 @@ pub(crate) fn dated(row: &str) -> (u64, &str) {
 
 impl Store {
     pub fn load(profile: &Profile) -> Store {
-        let settings = profile.read_own("settings", MAX_FILE).map(|b| Settings::parse(&b));
+        let settings = settings::read(profile).map(|b| Settings::parse(&b));
         let marks = profile.read_own("bookmarks", bookmarks::MAX_FILE).map(|b| Bookmarks::parse(&b));
         Store {
             settings: settings.unwrap_or_default(),
@@ -275,7 +276,7 @@ impl Store {
         zoom.push_str("</select></label></p>");
         let on = if s.restore_tabs { " checked" } else { "" };
         let apart = if s.page_processes.unwrap_or(PAGE_PROCESSES) { " checked" } else { "" };
-        let webgl = if s.webgl { " checked" } else { "" };
+        let webgl = if s.webgl.unwrap_or(lean_shell::WEBGL_SUPPORTED) { " checked" } else { "" };
         let suggest = if s.suggestions == Some(true) {
             " checked"
         } else {
@@ -298,7 +299,7 @@ impl Store {
              <p><input type=hidden name=page-processes value=off>\
              <label><input type=checkbox name=page-processes value=on{apart}> Each page in a process of its own, from the next start (experiment)</label></p>\
              <p><input type=hidden name=webgl value=off>\
-             <label><input type=checkbox name=webgl value=on{webgl}> WebGL (experimental), from the next start</label></p>\
+             <label><input type=checkbox name=webgl value=on{webgl}> WebGL on Apple silicon, from the next start</label></p>\
              <p><button>Save</button></p></form>{}{}</main>",
             field("Search engine", "search", s.search.as_deref(), "default; else https://host/?q=%s"),
             field("Start page", "start-page", s.start_page.as_deref(), "new tab"),
@@ -379,7 +380,7 @@ mod tests {
             restore_tabs: true,
             default_zoom: Some(125),
             page_processes: None,
-            webgl: true,
+            webgl: Some(true),
             bookmark_bar: true,
         };
         assert_eq!(Settings::parse(&s.to_bytes()), s);
@@ -387,8 +388,21 @@ mod tests {
             let s = Settings { page_processes: Some(on), ..Settings::default() };
             assert_eq!(Settings::parse(&s.to_bytes()), s);
         }
-        assert!(!Settings::default().webgl && !Settings::parse(format!("{HEAD}\nwebgl off\n").as_bytes()).webgl);
         assert_eq!(Settings::parse(b"garbage\nrestore-tabs on"), Settings::default());
+    }
+
+    #[test]
+    fn webgl_keeps_both_choices_and_leaves_old_defaults_unset() {
+        for (line, choice) in [
+            ("", None),
+            ("webgl on", Some(true)),
+            ("webgl off", Some(false)),
+        ] {
+            let s = Settings::parse(format!("{HEAD}\nrestore-tabs on\n{line}\n").as_bytes());
+            assert!(s.restore_tabs);
+            assert_eq!(s.webgl, choice);
+            assert_eq!(Settings::parse(&s.to_bytes()), s);
+        }
     }
 
     #[test]
@@ -401,8 +415,10 @@ mod tests {
             let box_ = page.split("webgl").last().unwrap();
             box_.split("WebGL").next().unwrap().contains("checked")
         };
+        assert_eq!(is_on(&store), lean_shell::WEBGL_SUPPORTED);
+        store.settings.webgl = Some(false);
         assert!(!is_on(&store));
-        store.settings.webgl = true;
+        store.settings.webgl = Some(true);
         assert!(is_on(&store));
     }
 

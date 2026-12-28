@@ -233,11 +233,14 @@ pub struct Fill {
 impl Context {
     /// Has the screen begin empty if it was seen.
     pub(super) fn refresh(&mut self) -> Outcome<()> {
-        if !std::mem::take(&mut self.seen) {
+        if !self.seen {
             return Ok(());
         }
+        // A failed clear must still be retried before the next read or draw.
+        self.screen.empty(&mut self.gpu).map_err(refused)?;
+        self.seen = false;
         self.screen.is_stale = false;
-        self.screen.empty(&mut self.gpu).map_err(refused)
+        Ok(())
     }
 
     /// Makes ready what is drawn on.

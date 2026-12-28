@@ -42,6 +42,59 @@ fn errors(o: &Output) -> String {
 }
 
 #[test]
+fn webgl_without_the_helper_leaves_the_canvas_free_for_2d() {
+    let dir = std::env::temp_dir().join(format!("lean_shell-no-gpu-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    // The helper is looked up beside the executable. Leave the build directory alone.
+    let exe = dir.join("leanium");
+    std::fs::copy(env!("CARGO_BIN_EXE_leanium"), &exe).unwrap();
+    let run_copy = |port: u16, args: &[&str]| {
+        let out = Command::new(&exe)
+            .args(["--headless", "--local-only", "--js-console"])
+            .args(args)
+            .arg(format!("http://127.0.0.1:{port}/"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", errors(&out));
+        errors(&out)
+    };
+    let flat = serve("<canvas id=c></canvas><script>console.log('flat ' + !!c.getContext('2d') + typeof WebGLRenderingContext)</script>", None);
+    let log = run_copy(flat, &[]);
+    assert!(
+        log.contains("flat true") && !log.contains("leanium-gpu"),
+        "{log}"
+    );
+
+    let port = serve(
+        "<canvas id=c></canvas><script>
+        console.log('probe ' + [typeof WebGLRenderingContext, c.getContext('webgl') === null,
+            c.getContext('webgl2') === null, c.getContext('2d') !== null].join());
+        </script>",
+        None,
+    );
+    let check = |args: &[&str], enabled: bool| {
+        let log = run_copy(port, args);
+        let interface = if enabled { "function" } else { "undefined" };
+        assert!(
+            log.contains(&format!("probe {interface},true,true,true")),
+            "{log}"
+        );
+        assert_eq!(log.contains("leanium-gpu"), enabled, "{log}");
+    };
+    check(&[], lean_shell::WEBGL_SUPPORTED);
+    check(&["--no-webgl"], false);
+    let profile = dir.join("profile");
+    lean_net::Profile::open(&profile)
+        .unwrap()
+        .write_own("settings", b"leanium-settings 1\nwebgl off\n")
+        .unwrap();
+    let path = profile.to_str().unwrap();
+    check(&["--profile", path], false);
+    check(&["--profile", path, "--webgl"], lean_shell::WEBGL_SUPPORTED);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn hosts_are_mapped() {
     let port = serve("<script>console.log('at ' + location.hostname)</script>", None);
     let url = format!("http://www.some.test:{port}/");

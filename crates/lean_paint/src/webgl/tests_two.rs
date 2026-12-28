@@ -306,6 +306,33 @@ fn depths_are_read_and_compared_with_samplers() {
 }
 
 #[test]
+fn context_info_tracks_the_screen_even_with_another_framebuffer_bound() {
+    let Some(mut c) = context_of(Attributes { smooth: true, depth: false, stencil: false, ..TWO }) else { return };
+    say(&mut c, Call::create, &[3, 1]);
+    say(&mut c, Call::bindFramebuffer, &[FRAMEBUFFER, 1]);
+    for (side, expected) in [(8, 1.0), (1620, 0.0), (16, 1.0)] {
+        say(&mut c, Call::resize, &[side, side]);
+        let Answer::Numbers(info) = say(&mut c, Call::contextInfo, &[]) else { panic!() };
+        assert_eq!(info.len(), 3);
+        assert_eq!(info[0], expected);
+        fine(&mut c);
+    }
+}
+
+#[test]
+fn client_wait_is_a_poll_even_for_an_already_signaled_fence() {
+    let Some(mut c) = context() else { return };
+    assert_eq!(say(&mut c, Call::getParameter, &[MAX_CLIENT_WAIT_TIMEOUT_WEBGL]), Answer::Number(0.0));
+    say(&mut c, Call::create, &[9, 1]);
+    say(&mut c, Call::finish, &[]);
+    assert_eq!(say(&mut c, Call::clientWaitSync, &[1, 0, 0]), Answer::Number(ALREADY_SIGNALED.into()));
+    assert_eq!(say(&mut c, Call::clientWaitSync, &[1, 0, 1]), Answer::None);
+    assert_eq!(error(&mut c), INVALID_OPERATION);
+    say(&mut c, Call::clientWaitSync, &[1, 2, 0]);
+    assert_eq!(error(&mut c), INVALID_VALUE);
+}
+
+#[test]
 fn many_samples_are_brought_together() {
     let Some(mut c) = context_of(Attributes { smooth: true, ..TWO }) else { return };
     assert_eq!(say(&mut c, Call::getParameter, &[SAMPLES]), Answer::Number(4.0));

@@ -112,7 +112,10 @@ impl Desk {
             match order {
                 // The browser does not send a second one.
                 Order::Open { .. } => return None,
-                Order::Memory(length) => to = file.and_then(|file| context.share(&file, length as usize)),
+                Order::Memory(length) => match file.and_then(|file| context.share(&file, length as usize)) {
+                    Some(shared) => to = Some(shared),
+                    None => news = News::Nothing,
+                },
                 Order::Long(length) => {
                     let length = (length as usize).min(MAX_DATA);
                     long = Long { bytes: Vec::with_capacity(length), length };

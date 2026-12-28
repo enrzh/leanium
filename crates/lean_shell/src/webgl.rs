@@ -32,7 +32,9 @@ impl Contexts {
         if !lean_gpu::available() || self.trouble || self.list.len() >= MOST {
             return None;
         }
-        let js::GlAttributes { alpha, depth, stencil, premultiplied, preserve, smooth, is_two } = a;
+        // Even when failIfMajorPerformanceCaveat is set, the only path here is
+        // native Metal on Apple silicon. Context::open has no software fallback.
+        let js::GlAttributes { alpha, depth, stencil, premultiplied, preserve, smooth, is_two, .. } = a;
         let look = Look { alpha, depth, stencil, premultiplied, preserve, smooth, is_two };
         let context = Context::open(width, height, look, &site_of(origin))?;
         let (width, height) = context.size();
@@ -51,6 +53,9 @@ impl Contexts {
 
     pub fn call(&mut self, id: js::CanvasId, call: u32, numbers: &[f64], data: js::GlData) -> js::GlAnswer {
         let (Some(context), Some(call)) = (self.list.get_mut(&id.0), Call::new(call)) else { return js::GlAnswer::None };
+        if call == Call::isContextLost {
+            return js::GlAnswer::Bool(context.poll_loss());
+        }
         let data = match data {
             js::GlData::None => Data::None,
             js::GlData::Bytes(b) => Data::Bytes(b),
