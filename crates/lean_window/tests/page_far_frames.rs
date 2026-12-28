@@ -68,6 +68,10 @@ impl Bench {
     }
 
     fn with(pages: Pages, options: Options) -> Bench {
+        Self::mode(pages, options, true)
+    }
+
+    fn mode(pages: Pages, options: Options, page_processes: bool) -> Bench {
         let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
         let sent = Sent::default();
         let at = serve(pages, sent.clone());
@@ -75,7 +79,7 @@ impl Bench {
         let waker = Arc::new(move || {
             let _ = tx.send(());
         });
-        let options = Options { page_processes: true, page_program: Some(env!("CARGO_BIN_EXE_leanium-page").into()), ..options };
+        let options = Options { page_processes, page_processes_given: true, page_program: Some(env!("CARGO_BIN_EXE_leanium-page").into()), ..options };
         let mut t = Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, sent, _alone: alone };
         t.b.navigate(&format!("{at}{}", pages[0].0), Instant::now());
         t.step();
@@ -783,6 +787,18 @@ fn the_window_draws_scrollbars_and_players_in_frames() {
     t.until("the scrollbar", seen);
 }
 
+#[test]
+fn controls_turn_with_the_frame_even_at_unit_scale() {
+    let mut t = Bench::open(MARKED);
+    t.colored((2, 90), BAR);
+    t.eval("document.querySelector('iframe').style.transform = 'rotate(180deg)'; 0");
+    t.colored((297, 49), BAR);
+    t.colored((2, 90), 0xff_ffff);
+    t.eval("document.querySelector('iframe').style.transform = 'none'; 0");
+    t.colored((2, 90), BAR);
+    t.colored((297, 49), 0xff_ffff);
+}
+
 const HISTORY: Pages = &[
     ("/", "", "<title>-</title><iframe src='/start' width=300 height=200></iframe><script>onmessage = (e) => document.title = e.data</script>"),
     ("/start", "", "<script>parent.postMessage('start', '*'); onclick = () => location = 'FAR/one'</script>"),
@@ -808,14 +824,57 @@ fn a_frame_goes_back_over_changes_of_site() {
     t.titled("one");
 }
 
+#[test]
+fn replacing_a_frame_across_sites_skips_the_replaced_document() {
+    for pages in [REPLACE_AWAY, REPLACE_HOME] {
+        for separate in [false, true] {
+            let mut t = Bench::mode(pages, Options::default(), separate);
+            t.titled("start");
+            t.click(50.0, 50.0);
+            t.titled("one");
+            t.click(50.0, 50.0);
+            t.titled("two");
+            t.eval("frames[0].postMessage('back', '*'); 0");
+            t.titled("start");
+        }
+    }
+}
+
+const REPLACE_AWAY: Pages = &[
+    HISTORY[0], HISTORY[1],
+    ("/one", "", "<script>parent.postMessage('one', '*'); onclick = () => location.replace('THIRD/two')</script>"),
+    HISTORY[3],
+];
+
+const REPLACE_HOME: Pages = &[
+    HISTORY[0], HISTORY[1],
+    ("/one", "", "<script>parent.postMessage('one', '*'); onclick = () => location.replace('NEAR/two')</script>"),
+    HISTORY[3],
+];
+
 const CLEAR: Pages = &[
-    ("/", "", "<title>-</title><body style='background:#00f'><iframe src='FAR/clear' width=300 height=200></iframe>"),
+    ("/", "", "<title>-</title><body style='background:#fff'><div style='background:#00f'><iframe src='FAR/clear' width=300 height=200></iframe></div>"),
     ("/clear", "", "<div style='width:100px;height:100px;background:#f00'></div><div style='width:100px;height:50px;background:rgba(255,0,0,0.5)'>"),
 ];
 
 #[test]
 fn the_page_is_seen_through_a_far_frame() {
-    let mut t = Bench::open(CLEAR);
+    let sample = |separate| {
+        let mut t = Bench::mode(CLEAR, Options::default(), separate);
+        check_transparency(&mut t);
+        // Compare the entire interior, leaving out antialiased edges.
+        let mut pixels = Vec::new();
+        for y in 1..199 {
+            let start = (y + HEIGHT as usize) * SIZE.0 as usize + 1;
+            pixels.extend(t.pixels[start..start + 298].iter().map(|p| *p & 0xff_ffff));
+        }
+        pixels
+    };
+    let (here, there) = (sample(false), sample(true));
+    assert!(here.iter().zip(there).all(|(&a, b)| [0, 8, 16].into_iter().all(|n| ((a >> n) & 255u32).abs_diff((b >> n) & 255u32) <= 1)));
+}
+
+fn check_transparency(t: &mut Bench) {
     t.colored((50, 50), 0xff_0000);
     t.colored((200, 50), 0x00_00ff);
     t.until("half of each", |t| {
@@ -1132,9 +1191,15 @@ fn sheets(pdf: &[u8]) -> Vec<lean_paint::Pixmap> {
 
 #[test]
 fn far_frames_are_printed_with_the_page() {
-    let dir = std::env::temp_dir().join(format!("lean_window-far-print-{}", std::process::id()));
+    for separate in [false, true] {
+        check_print(separate);
+    }
+}
+
+fn check_print(separate: bool) {
+    let dir = std::env::temp_dir().join(format!("lean_window-far-print-{separate}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut t = Bench::with(PRINTED, Options { downloads: Some(dir.clone()), ..Options::default() });
+    let mut t = Bench::mode(PRINTED, Options { downloads: Some(dir.clone()), ..Options::default() }, separate);
     t.colored((30, 60), 0xff_0000);
     t.key("cmd+p");
     let path = dir.join("sheets.pdf");

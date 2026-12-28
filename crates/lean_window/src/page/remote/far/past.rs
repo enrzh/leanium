@@ -63,6 +63,11 @@ impl Far {
         }
     }
 
+    /// A replacement keeps both neighbours of the current entry.
+    pub(super) fn replacement(&self, number: u32) -> Option<usize> {
+        self.frames.get(&number).map(|frame| frame.past.at)
+    }
+
     /// The address of the document that is in a frame.
     fn address(&self, number: u32) -> Option<String> {
         let frame = self.frames.get(&number).filter(|f| f.open)?;
@@ -112,7 +117,7 @@ impl Far {
             let landed = around.again(&url);
             let origin = landed.as_ref().map(|l| l.judge.origin()).ok().filter(|o| o != "null").unwrap_or_default();
             drop(turn);
-            dock.leave(To::Back(number, at), Away { from: None, around, room: None, landed, origin });
+            dock.leave(To::Back(number, at), Away { from: None, replace: false, around, room: None, landed, origin });
         };
         let spawned = std::thread::Builder::new().name("frame history".into()).spawn(run);
         if spawned.is_err() {

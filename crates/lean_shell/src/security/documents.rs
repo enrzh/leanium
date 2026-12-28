@@ -111,6 +111,8 @@ pub struct Away {
     /// The far frame that goes on to it, by the number in its process. `None` for a
     /// frame that was in the process of the page around it.
     pub from: Option<u32>,
+    /// Replaces the current entry if the frame goes on.
+    pub replace: bool,
     /// What is around the frame.
     pub around: Embedder,
     /// The far frame in which the document is that has asked, by the number in its
@@ -481,7 +483,7 @@ impl Documents {
                 let own = arrived.judge();
                 let origin = Some(own.security.origin()).filter(|o| !o.is_opaque()).map(Origin::to_string).unwrap_or_default();
                 let landed = landed_of(*arrived, around.sandbox.clone(), posted);
-                return self.send_away(Away { from, around, room, landed, origin }, asked);
+                return self.send_away(Away { from, replace: frame.replace, around, room, landed, origin }, asked);
             }
             // Nothing changes, there as here.
             Ok(Reply::Nothing | Reply::File(_)) if from.is_some() => return Ok((Got { status: 204, ..Got::default() }, Vec::new())),
@@ -491,7 +493,7 @@ impl Documents {
                     Ok(_) => "it is no page".into(),
                 };
                 let origin = Origin::of(&asked).to_string();
-                return self.send_away(Away { from, around, room, landed: Err(why), origin }, asked);
+                return self.send_away(Away { from, replace: frame.replace, around, room, landed: Err(why), origin }, asked);
             }
             Ok(Reply::Nothing) => return Ok((Got { status: 204, ..Got::default() }, Vec::new())),
             // Dropped, which ends the request.

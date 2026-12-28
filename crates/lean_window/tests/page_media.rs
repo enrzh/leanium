@@ -85,50 +85,51 @@ fn serve(page: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
     (url, asked)
 }
 
-fn shows(name: &str, url: &str, text: &str) {
-    does(name, url, &format!("wait-for {text}"));
+fn shows(name: &str, page: &'static str, text: &str) {
+    does(name, page, &format!("wait-for {text}"));
 }
 
 /// Opens the page and does what the lines say.
-fn does(name: &str, url: &str, lines: &str) {
+fn does(name: &str, page: &'static str, lines: &str) {
     let file = std::env::temp_dir().join(format!("lean_window-page-media-{name}-{}.txt", std::process::id()));
-    std::fs::write(&file, format!("open {url}\nwait-loaded\n{lines}\nquit\n")).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
-        .args(["--offscreen", "--page-processes", "--local-only", "--size", "640x480", "--script"])
-        .arg(&file)
-        .output()
-        .unwrap();
-    let errors = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{:?}: {errors}", out.status);
-    assert!(!errors.contains("leanium-page:") && !errors.contains("is given up") && !errors.contains("not heard"), "{errors}");
+    for mode in ["--page-processes", "--one-process"] {
+        let (url, asked) = serve(page);
+        std::fs::write(&file, format!("open {url}\nwait-loaded\n{lines}\nquit\n")).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+            .args(["--offscreen", mode, "--local-only", "--size", "640x480", "--script"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{mode} {:?}: {errors}", out.status);
+        assert!(!errors.contains("leanium-page:") && !errors.contains("is given up") && !errors.contains("not heard"), "{mode} {errors}");
+        if page == FILM {
+            let ranges = asked.lock().unwrap();
+            assert!(ranges.iter().any(|r| r.starts_with("0-")), "{mode} {ranges:?}");
+        }
+    }
     let _ = std::fs::remove_file(&file);
 }
 
 #[test]
 fn a_film_plays_in_a_page_process() {
-    let (url, asked) = serve(FILM);
-    shows("film", &url, "ended 64x32");
-    // The part that the player wants gets through to the server.
-    assert!(asked.lock().unwrap().iter().any(|r| r.starts_with("0-")), "{:?}", asked.lock().unwrap());
+    shows("film", FILM, "ended 64x32");
 }
 
 #[test]
 fn the_controls_of_a_film_work_in_a_page_process() {
-    let (url, _) = serve(CONTROLS);
     // Points are those of the window: the page begins 74 px below its top.
     let steps = [(18, "did play"), (18, "did pause"), (114, "did seek true"), (264, "volume 0.5")];
     let lines: Vec<String> = steps.iter().map(|(x, text)| format!("click {x} 206\nwait-for {text}\nwait 200")).collect();
-    does("controls", &url, &lines.join("\n"));
+    does("controls", CONTROLS, &lines.join("\n"));
 }
 
 #[test]
 fn a_source_is_fed_in_a_page_process() {
-    let (url, _) = serve(FED);
-    shows("fed", &url, "ended 64x32");
+    shows("fed", FED, "ended 64x32");
 }
 
 #[test]
 fn many_pictures_are_decoded_for_a_page_process() {
-    let (url, _) = serve(PICTURES);
-    shows("pictures", &url, "seen 24");
+    shows("pictures", PICTURES, "seen 24");
 }

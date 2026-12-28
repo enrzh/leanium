@@ -53,13 +53,17 @@ struct Bench {
 impl Bench {
     /// Opens the first page.
     fn open(pages: Pages, options: Options) -> Bench {
+        Self::mode(pages, options, true)
+    }
+
+    fn mode(pages: Pages, options: Options, page_processes: bool) -> Bench {
         let sent = Sent::default();
         let at = serve(pages, sent.clone());
         let (tx, wake) = channel();
         let waker = Arc::new(move || {
             let _ = tx.send(());
         });
-        let options = Options { page_processes: true, page_program: Some(env!("CARGO_BIN_EXE_leanium-page").into()), ..options };
+        let options = Options { page_processes, page_processes_given: true, page_program: Some(env!("CARGO_BIN_EXE_leanium-page").into()), ..options };
         let mut t = Bench { b: Browser::new(options, (400, 300), 1.0, waker), wake, at, sent };
         t.go(pages[0].0);
         t
@@ -252,7 +256,13 @@ const FRAMED: Pages = &[
 
 #[test]
 fn a_far_frame_has_storage_of_its_own() {
-    let mut t = Bench::open(FRAMED, Options::default());
+    for separate in [false, true] {
+        check_frame_storage(separate);
+    }
+}
+
+fn check_frame_storage(separate: bool) {
+    let mut t = Bench::mode(FRAMED, Options::default(), separate);
     t.titled(",");
     t.eval("frames[0].postMessage('', '*'); 0");
     t.titled(",,frame,frame");

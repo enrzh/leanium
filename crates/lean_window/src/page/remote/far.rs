@@ -274,6 +274,7 @@ struct Frame {
     embedder_dark: bool,
     /// How many pixels its pictures have for one of the screen.
     detail: f32,
+    transformed: bool,
     /// Where it is on the page, or in the far frame around it.
     place: Option<Place>,
     /// Width, height and pixels; and those that are on their way. No two pictures of the
@@ -626,6 +627,7 @@ impl Far {
             dark: None,
             embedder_dark: false,
             detail: 1.0,
+            transformed: false,
             place: None,
             serial: 0,
             picture: None,
@@ -662,7 +664,8 @@ impl Far {
     fn go_on(&mut self, site: u32, room: u32, away: Away, carried: Option<Taken>) {
         let Some(number) = self.find(site, room) else { return };
         if let Ok(landed) = &away.landed {
-            self.remember(number, None, landed);
+            let at = if away.replace { self.replacement(number) } else { None };
+            self.remember(number, at, landed);
         }
         self.show_next(number, away, carried);
     }
@@ -675,7 +678,7 @@ impl Far {
         let around = self.holder_of(number).map(|h| h.0);
         let home = |landed: &Landed| around.as_ref().is_some_and(|a| a.is_of_home(&landed.judge));
         match away.landed {
-            Ok(landed) if home(&landed) => self.send_home(number, landed, carried),
+            Ok(landed) if home(&landed) => self.send_home(number, landed, away.replace, carried),
             landed => {
                 self.quit(number);
                 if let Some(frame) = self.frames.get_mut(&number) {
@@ -700,7 +703,7 @@ impl Far {
 
     /// The document of a frame is of the site of the page, or of the far frame, around
     /// it: the process of that gets it, and the frame is one of its own from now on.
-    fn send_home(&mut self, number: u32, landed: Landed, carried: Option<Taken>) {
+    fn send_home(&mut self, number: u32, landed: Landed, replace: bool, carried: Option<Taken>) {
         let Some((around, port)) = self.holder_of(number) else { return };
         let room = self.frames.get(&number).and_then(|f| f.parent).and_then(|p| self.frames.get(&p)).map(|p| p.room);
         let Some(document) = around.add(room, landed.judge.clone()) else { return self.fail(number, "too many documents") };
@@ -717,7 +720,7 @@ impl Far {
         }
         let way = Arc::new(coming::Way::default());
         // A page that is gone hears nothing of it.
-        if let Ok(coming) = self.stream(Some(Word::Home(Box::new(got))), body, port, number, way.clone(), carried) {
+        if let Ok(coming) = self.stream(Some(Word::Home(Box::new(got), replace)), body, port, number, way.clone(), carried) {
             self.homes.push(Home { holder, number, way, _coming: coming });
         }
     }
@@ -861,7 +864,7 @@ impl Far {
             images: self.images,
             hides,
         };
-        let first = [Word::Open(Box::new(opened)), Word::EmbedderDark(frame.embedder_dark), Word::Shown(frame.shown), Word::Visible(frame.visible), Word::Covered(frame.covered), Word::Detail(frame.detail)];
+        let first = [Word::Open(Box::new(opened)), Word::EmbedderDark(frame.embedder_dark), Word::Shown(frame.shown), Word::Visible(frame.visible), Word::Covered(frame.covered), Word::Detail(frame.detail, frame.transformed)];
         for word in first {
             self.say_to(number, word);
         }
@@ -1382,17 +1385,31 @@ impl Remote<'_> {
 
     /// Makes a row of what the page has painted and the far frames below that.
     pub(super) fn compose(&mut self, scene: &Scene, row: u32) -> Result<(), String> {
-        let Some(mut rgba) = self.rows.0.get(&row).and_then(|p| p.raw.as_ref()).map(packed::Packed::open) else { return Ok(()) };
+        let Some(painted) = self.rows.0.get(&row) else { return Ok(()) };
+        let Some(mut rgba) = painted.raw.as_ref().map(packed::Packed::open) else { return Ok(()) };
+        let length = if painted.layered { rgba.len() / 2 } else { rgba.len() };
+        let (front, behind) = rgba.split_at_mut(length);
         let g = scene.geometry();
         let width = g.content.0;
-        let height = rgba.len() as i64 / (i64::from(width) * 4).max(1);
+        let height = length as i64 / (i64::from(width) * 4).max(1);
         let mut below = Vec::new();
         for (what, under) in self.far.under([0, i64::from(row) * i64::from(TILE), width.into(), height], g.scale, false) {
-            under.lay(&mut rgba, width);
+            under.lay(front, width);
             below.push(what);
         }
-        // What else is behind a frame that is seen through is not known here.
-        ground(&mut rgba, self.far.ground);
+        if behind.is_empty() {
+            ground(front, self.far.ground);
+        } else {
+            for (to, back) in front.chunks_exact_mut(4).zip(behind.chunks_exact(4)) {
+                if to[3] < 255 {
+                    ground(to, [back[0], back[1], back[2]]);
+                }
+            }
+        }
+        if length < rgba.len() {
+            rgba.truncate(length);
+            rgba.shrink_to_fit();
+        }
         let looks = scene::looks(&rgba, width);
         self.put(scene, row, rgba, looks)?;
         // Only now: one that could not be put in is made again.

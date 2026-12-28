@@ -2442,6 +2442,12 @@ impl<'a> PageSession<'a> {
         self.services.borrow().canvases.borrow().nest_frames(list, false);
     }
 
+    /// Nests local frames, leaving direct far frames transparent. Returns whether
+    /// any of those are in this part of the page.
+    pub fn frame_backdrop(&self, list: &mut lean_paint::DisplayList) -> bool {
+        self.services.borrow().canvases.borrow().backdrop(list)
+    }
+
     /// The same with white boxes instead of black ones for the frames whose
     /// documents are in other processes, see [`far_frames`](Self::far_frames).
     pub fn nest_frames_on_white(&self, list: &mut lean_paint::DisplayList) {

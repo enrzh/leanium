@@ -8,8 +8,8 @@
 //! the frame. The browser puts the picture there ([`Under::lay`]). A far frame that has
 //! some itself does the same.
 //!
-//! What is not painted in a document stays see-through. The browser puts there what is
-//! behind, as far as it knows that: the color of the page ([`ground`]).
+//! What is not painted in a document stays see-through. Ordinary rows can supply a
+//! [`backdrop`] for direct frames. Otherwise the browser uses the page color ([`ground`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -31,6 +31,8 @@ use crate::brush::Brush;
 use crate::favors::{self, File, Outgoing};
 use crate::hand;
 
+mod controls;
+
 /// Turns the picture `black` of a part of a page, with black where far frames are,
 /// into one without them: what is over them stays. `white` is the same part with white
 /// there. Both are RGBA, premultiplied.
@@ -39,6 +41,28 @@ pub fn cover(black: &mut [u8], white: &[u8]) {
         let through = (0..3).map(|i| w[i].saturating_sub(b[i])).max().unwrap_or(0);
         b[3] = b[3].saturating_sub(through);
     }
+}
+
+/// Recover the opaque backdrop from the page painted without its frames.
+/// The black pass already contains the foreground, so only the difference
+/// comes from behind. Ignore pixels outside holes to keep runs cheap to pack.
+/// Returns false when the ordinary page color is enough.
+pub fn backdrop(over: &[u8], behind: &mut [u8], page: [u8; 3]) -> bool {
+    let mut needed = false;
+    for (front, back) in over.chunks_exact(4).zip(behind.chunks_exact_mut(4)) {
+        let through = 255 - u32::from(front[3]);
+        if through == 0 {
+            back.fill(0);
+            continue;
+        }
+        for i in 0..3 {
+            let part = u32::from(back[i].saturating_sub(front[i]));
+            needed |= part != (u32::from(page[i]) * through + 127) / 255;
+            back[i] = ((part * 255 + through / 2) / through).min(255) as u8;
+        }
+        back[3] = 255;
+    }
+    needed
 }
 
 /// How a pixel of the page leads to one of the picture below it.
@@ -218,6 +242,8 @@ struct Room {
     last: Option<FarPicture>,
     is_new: bool,
     detail: f32,
+    transformed: bool,
+    fade: Option<Instant>,
     /// It is close to what the user sees. Else the browser wants no pictures.
     shown: bool,
     /// It has said what it shows.
@@ -255,7 +281,7 @@ impl Rooms {
 
     /// When to call [`rest`](Self::rest), if nothing comes until then.
     pub fn due(&self) -> Option<Instant> {
-        self.brush.due()
+        self.brush.due().into_iter().chain(self.all.values().filter_map(|room| room.fade)).min()
     }
 
     /// Lets go of what only painting needs, if there was none for a while.
@@ -317,9 +343,10 @@ impl Rooms {
                 match other {
                     Word::Taken => room.awaiting = false,
                     Word::Paper(job, scale) => room.paper = Some((job, scale, room.window)),
-                    Word::Detail(times) => {
+                    Word::Detail(times, transformed) => {
                         let times = if times.is_finite() { times.clamp(0.25, 4.0) } else { 1.0 };
-                        room.is_new |= std::mem::replace(&mut room.detail, times) != times;
+                        room.is_new |= room.last.is_some() && (room.detail, room.transformed) != (times, transformed);
+                        (room.detail, room.transformed) = (times, transformed);
                     }
                     word => {
                         match &word {
@@ -349,7 +376,7 @@ impl Rooms {
     fn begin(&mut self, number: u32, mut opened: Opened) -> Room {
         let window = opened.window;
         let state = State { busy: true, ..State::default() };
-        let mut room = Room { supply: None, page: None, window, awaiting: false, last: None, is_new: false, detail: 1.0, shown: false, painted: false, paper: None, state, told: None, bars: Vec::new(), players: Vec::new(), found: Default::default() };
+        let mut room = Room { supply: None, page: None, window, awaiting: false, last: None, is_new: false, detail: 1.0, transformed: false, fade: None, shown: false, painted: false, paper: None, state, told: None, bars: Vec::new(), players: Vec::new(), found: Default::default() };
         let (supply, body) = supply(MAX_DOCUMENT);
         opened.around.clone_from(&self.around);
         let mut options = SessionOptions::default();
@@ -388,19 +415,32 @@ impl Rooms {
                     }
                 }
                 let (bars, players, found) = (page.bars(), page.players(), page.found());
-                if bars != room.bars || players != room.players || found != room.found {
+                let changed = bars != room.bars || players != room.players;
+                room.is_new |= room.transformed && changed && room.last.is_some();
+                if changed || found != room.found {
                     let [all, now] = found.clone();
                     let marks = favors::marks(&Overlay { players: players.clone(), found: all, found_now: now, ..Overlay::default() });
                     let marks = Marks { bars: favors::bars(&bars, Instant::now()), ..marks };
                     (self.send)(u64::from(number), Up::Favor(Favor::Marks(marks)))?;
                     (room.bars, room.players, room.found) = (bars, players, found);
                 }
+                let now = Instant::now();
+                if room.fade.is_some_and(|at| at <= now) {
+                    room.fade = None;
+                    room.is_new |= room.last.is_some();
+                }
                 if !room.awaiting {
                     if let Some(picture) = page.picture() {
                         (room.last, room.is_new, room.painted) = (picture, true, true);
                     }
                     if room.shown && std::mem::take(&mut room.is_new) {
-                        let picture = room.last.as_ref().and_then(|last| render(self.brush.take(), last, room.window, room.detail));
+                        let mut picture = room.last.as_ref().and_then(|last| render(self.brush.take(), last, room.window, room.detail));
+                        room.fade = None;
+                        if let Some(image) = picture.as_mut().filter(|_| room.transformed) {
+                            let scale = room.window.scale * room.detail;
+                            controls::paint(image, scale, &room.players, &room.bars, now);
+                            room.fade = room.bars.iter().filter_map(|bar| bar.changes_at(now)).min();
+                        }
                         send_picture(&say, picture, Word::Picture)?;
                         room.awaiting = true;
                     }
@@ -488,6 +528,15 @@ mod tests {
     /// `color` with `alpha` over what is below, as a page paints it.
     fn over(below: u8, color: u8, alpha: u32) -> u8 {
         ((u32::from(color) * alpha + u32::from(below) * (255 - alpha) + 127) / 255) as u8
+    }
+
+    #[test]
+    fn a_backdrop_does_not_repeat_the_foreground() {
+        let over = [128, 0, 0, 128, 0, 0, 0, 255];
+        let mut behind = [128, 127, 0, 255, 0, 0, 0, 255];
+        assert!(!backdrop(&over, &mut behind.clone(), [0, 255, 0]));
+        assert!(backdrop(&over, &mut behind, [255; 3]));
+        assert_eq!(behind, [0, 255, 0, 255, 0, 0, 0, 0]);
     }
 
     #[test]

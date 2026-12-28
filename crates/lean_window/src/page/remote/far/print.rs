@@ -26,6 +26,15 @@ const FRAMES: Duration = Duration::from_secs(5);
 /// and all of it. The browser waits no longer for a page that the user prints.
 const ALL: Duration = Duration::from_secs(120);
 
+/// Only spend picture memory on frames that can reach a printed sheet.
+/// Clips are in page coordinates, sheet sizes in device pixels.
+fn visible_on_paper(paper: &Sheets, [x, y, w, h]: [f32; 4]) -> bool {
+    let scale = paper.scale;
+    w > 0.0 && h > 0.0 && x + w > 0.0 && paper.all.iter().any(|&(top, width, height)| {
+        x * scale < width as f32 && y + h > top && (y - top) * scale < height as f32
+    })
+}
+
 /// What is printed.
 pub(super) struct Job {
     paper: Sheets,
@@ -130,7 +139,11 @@ impl Far {
         self.jobs = self.jobs.saturating_add(1);
         let (mut bytes, mut waiting, mut woken) = (0usize, BTreeSet::new(), Vec::new());
         let px = |css: f32| ((css * paper.scale).round() as u32).max(1);
-        for (&number, frame) in &mut self.frames {
+        let visible: Vec<_> = self.frames.keys().copied().filter(|&number| {
+            self.on_paper(&paper.places, number).is_some_and(|place| visible_on_paper(&paper, place.clip))
+        }).collect();
+        for number in visible {
+            let Some(frame) = self.frames.get_mut(&number) else { continue };
             let Some(size) = frame.size.filter(|_| frame.open) else { continue };
             let (width, height) = (px(size.width), px(size.height));
             let pixels = u64::from(width) * u64::from(height);
@@ -298,6 +311,15 @@ fn png(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_frames_on_a_sheet_need_pictures() {
+        let paper = Sheets { scale: 2.0, all: vec![(0.0, 400, 200), (150.0, 400, 200)], ..Sheets::default() };
+        let visible = |x, y, h| visible_on_paper(&paper, [x, y, 10.0, h]);
+        assert!(visible(-5.0, -5.0, 10.0) && visible(199.0, 145.0, 10.0));
+        assert!(!visible(200.0, 0.0, 5.0) && !visible(0.0, 100.0, 50.0));
+        assert!(!visible(0.0, 250.0, 10.0) && !visible(0.0, 10.0, 0.0));
+    }
 
     #[test]
     fn a_picture_for_an_older_job_is_dropped() {

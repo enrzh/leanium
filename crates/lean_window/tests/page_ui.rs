@@ -81,6 +81,10 @@ impl Bench {
     /// A browser with pages in processes, and a folder of its own that somebody
     /// chooses the files from which are there.
     fn new(name: &str) -> Bench {
+        Self::mode(name, true)
+    }
+
+    fn mode(name: &str, page_processes: bool) -> Bench {
         let dir = std::env::temp_dir().join(format!("lean_window-page-ui-{name}-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("chosen")).unwrap();
         std::fs::create_dir_all(dir.join("saved")).unwrap();
@@ -95,7 +99,8 @@ impl Bench {
             all
         };
         let options = Options {
-            page_processes: true,
+            page_processes,
+            page_processes_given: true,
             page_program: Some(env!("CARGO_BIN_EXE_leanium-page").into()),
             downloads: Some(dir.join("saved")),
             chooser: Some(Chooser(Arc::new(choose))),
@@ -226,8 +231,14 @@ const INTO: &str = "<title>-</title><form method=post action=/sent enctype=multi
 
 #[test]
 fn files_go_into_a_frame() {
+    for separate in [false, true] {
+        check_frame_post(separate);
+    }
+}
+
+fn check_frame_post(separate: bool) {
     let (at, posted) = serve(&[("/into", INTO), ("/sent", "<title>sent</title>")]);
-    let mut t = Bench::new("into");
+    let mut t = Bench::mode("into", separate);
     let big: Vec<u8> = (0..3_000_000).map(|i| (i / 7 % 251) as u8 + 1).collect();
     t.write("a.txt", b"hello");
     t.write("b.bin", &big);
@@ -268,8 +279,14 @@ setTimeout(() => {
 
 #[test]
 fn a_script_waits_for_each_answer() {
+    for separate in [false, true] {
+        check_answers(separate);
+    }
+}
+
+fn check_answers(separate: bool) {
     let (at, _) = serve(&[("/asks", ASKS)]);
-    let mut t = Bench::new("asks");
+    let mut t = Bench::mode("asks", separate);
     t.b.navigate(&format!("{at}/asks"), Instant::now());
     let asks = |t: &mut Bench, message: &str| t.until(message, |b| b.dialog().is_some_and(|d| d.1 == message));
     asks(&mut t, "one");

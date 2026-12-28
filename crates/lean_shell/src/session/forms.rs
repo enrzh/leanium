@@ -62,19 +62,32 @@ impl FormBody {
 
     /// All of it at once, for a process that cannot send files itself. At most `most` bytes.
     pub(crate) fn whole(&self, most: usize) -> Result<Vec<u8>, String> {
-        let mut all = Vec::new();
+        // Count all fields and files before reading anything through the broker.
+        // In particular a closing boundary must not double a near-limit buffer.
+        let failed = |e| format!("cannot read a file: {e}");
+        let mut total = self.bytes.len();
+        if total > most {
+            return Err("the form is too large to be sent from here".into());
+        }
+        for (_, file) in &self.files {
+            let size = usize::try_from(file.size().map_err(failed)?).unwrap_or(usize::MAX);
+            total = total.checked_add(size).filter(|n| *n <= most).ok_or("the files are too large to be sent from here")?;
+        }
+        let mut all = Vec::with_capacity(total);
         let mut from = 0;
         let mut put = |all: &mut Vec<u8>, to: usize| -> Result<(), &'static str> {
             let bytes = self.bytes.get(std::mem::replace(&mut from, to)..to).ok_or("a file that is nowhere in the form")?;
+            if bytes.len() > total.saturating_sub(all.len()) {
+                return Err("the form changed size");
+            }
             all.extend_from_slice(bytes);
-            if all.len() <= most { Ok(()) } else { Err("the form is too large to be sent from here") }
+            Ok(())
         };
         for (at, file) in &self.files {
             put(&mut all, *at)?;
-            let failed = |e| format!("cannot read a file: {e}");
             let size = usize::try_from(file.size().map_err(failed)?).unwrap_or(usize::MAX);
             let begin = all.len();
-            let end = begin.checked_add(size).filter(|end| *end <= most).ok_or("the files are too large to be sent from here")?;
+            let end = begin.checked_add(size).filter(|end| *end <= total).ok_or("the files are too large to be sent from here")?;
             all.resize(end, 0);
             let mut start = 0;
             for part in all[begin..].chunks_mut(READ) {
@@ -588,6 +601,17 @@ mod tests {
 
     fn parse(html: &str) -> Document {
         lean_dom::parse_html(html.as_bytes(), None)
+    }
+
+    #[test]
+    fn frame_body_budget_includes_the_closing_boundary() {
+        let path = std::env::temp_dir().join(format!("leanium-frame-body-{}", std::process::id()));
+        std::fs::write(&path, b"abc").unwrap();
+        let file = PickedFile::new(path.clone());
+        let body = FormBody { kind: String::new(), bytes: b"<>".to_vec(), files: vec![(1, file)] };
+        assert_eq!(body.whole(5).unwrap(), b"<abc>");
+        assert!(body.whole(4).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

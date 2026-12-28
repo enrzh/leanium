@@ -258,8 +258,10 @@ impl Far {
             let turn = self.whole_at(number, (0.0, 0.0)).and_then(|w| w.turn);
             let Some(frame) = self.frames.get_mut(&number) else { continue };
             let detail = frame.size.map_or(1.0, |size| detail(turn, size));
-            if std::mem::replace(&mut frame.detail, detail) != detail {
-                self.say_to(number, Word::Detail(detail));
+            let transformed = turn.is_some();
+            if (frame.detail, frame.transformed) != (detail, transformed) {
+                (frame.detail, frame.transformed) = (detail, transformed);
+                self.say_to(number, Word::Detail(detail, transformed));
             }
         }
     }

@@ -66,6 +66,8 @@ pub struct Framed {
     pub led_by: u32,
     /// By a form.
     pub form: bool,
+    /// The new document replaces the current entry in this frame.
+    pub replace: bool,
     /// What the frame lets whom do.
     pub lent: Lent,
 }
@@ -115,6 +117,7 @@ impl Framed {
         to.list(&self.sandbox, |to, words| to.text(words));
         to.u32(self.led_by);
         to.bool(self.form);
+        to.bool(self.replace);
         self.lent.write(to);
     }
 
@@ -123,6 +126,7 @@ impl Framed {
             sandbox: from.list(MAX_SANDBOXES, "sandboxes", |from| from.text(MAX_SANDBOX, "sandbox").map(str::to_owned))?,
             led_by: from.u32()?,
             form: from.bool()?,
+            replace: from.bool()?,
             lent: Lent::read(from)?,
         })
     }

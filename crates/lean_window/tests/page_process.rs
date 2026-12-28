@@ -42,19 +42,24 @@ fn a_page_is_shown_from_its_own_process() {
     let file = std::env::temp_dir().join(format!("lean_window-page-{}.txt", std::process::id()));
     let shot = file.with_extension("png");
     // Points are those of the window: the page begins 74 px below its top.
-    let script = format!("open {url}\nwait-loaded\nexpect-title loaded script ran\nclick 100 124\nwait-idle\nexpect-title clicked\nclick-link next\nwait-loaded\nwait-idle\nexpect-url {url}next\nback\nwait-loaded\nscreenshot {}\nquit\n", shot.display());
+    let script = format!("open {url}\nwait-loaded\nexpect-title loaded script ran\nclick 100 124\nwait-idle\nexpect-title clicked\nclick-link next\nwait-loaded\nwait-idle\nexpect-url {url}next\nback\nwait-loaded\nwait-idle\nexpect-title loaded script ran\nscreenshot {}\nquit\n", shot.display());
     std::fs::write(&file, script).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
-        .args(["--offscreen", "--page-processes", "--local-only", "--size", "640x480", "--script"])
-        .arg(&file)
-        .output()
-        .unwrap();
-    let errors = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{:?}: {errors}", out.status);
-    // The process of the page was not given up.
-    assert!(!errors.contains("leanium-page:") && !errors.contains("is given up"), "{errors}");
-    assert!(std::fs::read(&shot).unwrap().starts_with(b"\x89PNG"));
-    let _ = (std::fs::remove_file(&file), std::fs::remove_file(&shot));
+    let shown = |mode: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+            .args(["--offscreen", mode, "--local-only", "--size", "640x480", "--script"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{mode} {:?}: {errors}", out.status);
+        assert!(!errors.contains("leanium-page:") && !errors.contains("is given up"), "{mode} {errors}");
+        let pixels = std::fs::read(&shot).unwrap();
+        std::fs::remove_file(&shot).unwrap();
+        assert!(pixels.starts_with(b"\x89PNG"));
+        pixels
+    };
+    assert!(shown("--one-process") == shown("--page-processes"), "the pictures after Back differ");
+    let _ = std::fs::remove_file(&file);
 }
 
 /// One of more than 8 MB, all of which arrives.

@@ -100,7 +100,7 @@ fn messages_arrive_as_sent() {
     there_and_back(Up::Meta(7, Meta::Referrer("no-referrer".into())));
     there_and_back(Down::Got(Got { status: 200, headers, charset: Some("utf-8".into()), length: 1, ..Got::default() }));
     // The document of a frame.
-    let frame = Framed { sandbox: vec!["allow-scripts".into(), String::new()], led_by: UNKNOWN, form: true, lent: Lent { wakes: Lets { all: false, origins: vec!["http://b.test".into()] }, places: Lets { all: true, origins: Vec::new() }, ..Lent::default() } };
+    let frame = Framed { sandbox: vec!["allow-scripts".into(), String::new()], led_by: UNKNOWN, form: true, replace: true, lent: Lent { wakes: Lets { all: false, origins: vec!["http://b.test".into()] }, places: Lets { all: true, origins: Vec::new() }, ..Lent::default() } };
     there_and_back(Up::Want(Want { document: 2, frame: Some(frame), ..Want::default() }));
     there_and_back(Down::Got(Got { timed: Some(Timed { sent: 1, answered: u32::MAX, protocol: 2, sizes: [3, u64::MAX, 5], detailed: true }), ..Got::default() }));
     there_and_back(Down::Got(Got { shown: Some(Shown { document: 3, kind: 2, referrer: "http://a.test/".into(), hides: true }), ..Got::default() }));
@@ -488,7 +488,8 @@ fn words_about_far_frames() {
         Word::Close,
         Word::Claim(2),
         Word::Places(vec![Place { frame: 1, area: [1.0, 2.0, 3.0, 4.0], clip: [1.0, 2.0, 2.0, 0.0], turn: Turn::new([0.0, 1.0, -1.0, 0.0]), fixed: true }]),
-        Word::Detail(2.0),
+        Word::Detail(2.0, false),
+        Word::Detail(1.0, true),
         Word::Paper(2, 1.5),
         Word::Relieve(true),
         Word::Sheet(None),
@@ -509,7 +510,7 @@ fn words_about_far_frames() {
         Word::Screen(Screen::Left),
         Word::Picture(300, 150),
         Word::Origin(None),
-        Word::Home(Box::default()),
+        Word::Home(Box::default(), true),
         Word::Bytes(vec![1, 2, 3]),
         Word::All(None),
         Word::All(Some("broken off".into())),

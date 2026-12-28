@@ -5054,7 +5054,7 @@ fn ring_on(s: &Shown) -> u32 {
 /// The rectangles of a scrollbar in premultiplied colours: rows at the round
 /// ends, whose first and last pixel cover less, and one between them. The
 /// places of `bar` are relative to `origin`.
-fn bar_rects(bar: &Bar, now: Instant, origin: (i32, i32), scale: f32, mut rect: impl FnMut(PxRect, u32)) {
+pub(crate) fn bar_rects(bar: &Bar, now: Instant, origin: (i32, i32), scale: f32, mut rect: impl FnMut(PxRect, u32)) {
     let Some(thumb) = bar.shape.thumb() else { return };
     let px = |v: f32| (v * scale).clamp(-1e8, 1e8).round() as i32;
     let (left, top) = (px(bar.clip.x), px(bar.clip.y));
@@ -5077,7 +5077,7 @@ fn bar_rects(bar: &Bar, now: Instant, origin: (i32, i32), scale: f32, mut rect: 
         let radius = (x1 - x0).min(y1 - y0) / 2;
         for i in 0..radius {
             let up = radius as f32 - i as f32 - 0.5;
-            let inset = radius as f32 - ((radius * radius) as f32 - up * up).max(0.0).sqrt();
+            let inset = radius as f32 - ((radius as f32).powi(2) - up * up).max(0.0).sqrt();
             let whole = inset.ceil() as i32;
             for y in [y0 + i, y1 - 1 - i] {
                 let part = whole as f32 - inset;

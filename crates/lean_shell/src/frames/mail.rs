@@ -201,6 +201,8 @@ pub(crate) struct Picture {
     /// If another process has the document, `list` is only a black box. This is a
     /// white one: painted with both, the page shows what covers the frame.
     pub white: Option<Arc<DisplayList>>,
+    /// The whole picture stands for a far frame, as opposed to containing one.
+    pub placeholder: bool,
 }
 
 #[derive(Default)]

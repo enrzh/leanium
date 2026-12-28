@@ -24,8 +24,8 @@
 //! What a frame asks of the user goes by the record of its own document: dialogs,
 //! what it saves, forms with files. A document in the page with an origin like no
 //! other (`srcdoc` in a sandbox, `data:`) has none, so it gets no dialogs, saves
-//! nothing and loads nothing. In a frame, a form with files cannot be sent to
-//! that frame, and an answer that is a file is not saved.
+//! nothing and loads nothing. Forms sent into a frame include files up to
+//! MAX_FORM for the whole body. An answer that is a file is not saved.
 //!
 //! Frames of the site of the page live in its process. One of another site gets a
 //! process of its own, one for each site and page: neither its bytes nor its
@@ -34,12 +34,9 @@
 //! process than the page, so script of the two cannot reach into each other's
 //! document. What a far frame does not do yet:
 //!
-//! * have scrollbars and controls of players while the page turns or scales it: the window
-//!   draws these, and only upright;
-//! * show what the page has painted behind it: where its document paints nothing, there
-//!   is the color of the page. The page would have to paint and send a third picture of
-//!   each row, without the frame;
-//! * be printed with its own style sheets for paper: it looks as on the screen, see
+//! * show arbitrary backgrounds through nested frames, fixed layers or on paper.
+//!   Ordinary rows send a backdrop for direct far frames;
+//! * use its own print styles: as in one process, it looks as on the screen, see
 //!   `remote/far/print.rs`;
 //! * lead other frames of the page than itself elsewhere;
 //! * find all of its history again: of each stay in another process there is the last
@@ -655,6 +652,7 @@ impl Process {
                 let is_current = self.order.answered()?;
                 return match picture.pixels {
                     Pixels::Plain => Ok(is_current.then_some(Answer::Pixels(picture.bytes))),
+                    Pixels::Layered if row.is_some() => Ok(is_current.then_some(Answer::Layered(picture.bytes))),
                     _ => Err("pixels that were not agreed on".into()),
                 };
             }
@@ -681,6 +679,7 @@ fn send_with(port: &Port, about: u64, message: Down, file: Option<OwnedFd>) -> R
 /// What a page process says to the question for a picture.
 enum Answer {
     Pixels(Vec<u8>),
+    Layered(Vec<u8>),
     /// It looks as it did.
     Same,
 }
@@ -693,6 +692,8 @@ struct Painted {
     look: u64,
     /// Frames of other sites are seen through it.
     holes: bool,
+    /// The packed pixels include a second plane for the backdrop.
+    layered: bool,
     /// Its pixels, if it has such holes. Not all are kept.
     raw: Option<packed::Packed>,
     /// What was put below it last, and the color below that.
@@ -806,8 +807,9 @@ impl Remote<'_> {
         }
         let known = self.rows.0.get(&row).filter(|p| scene.knows(row) && (!p.holes || p.raw.is_some()));
         let (known, holes) = (known.map(|p| p.look), known.is_some_and(|p| p.holes));
-        let rgba = match self.process.row(row, width, height, known)? {
-            Some(Answer::Pixels(rgba)) => rgba,
+        let (rgba, layered) = match self.process.row(row, width, height, known)? {
+            Some(Answer::Pixels(rgba)) => (rgba, false),
+            Some(Answer::Layered(rgba)) => (rgba, true),
             // What is below may be another picture.
             Some(Answer::Same) if holes => {
                 if !self.is_below(scene, row) || !scene.keep(row, None) {
@@ -819,8 +821,8 @@ impl Remote<'_> {
             None => return Ok(false),
         };
         let looks = scene::looks(&rgba, width);
-        let painted = Painted { look: scene::look(&looks), holes: false, raw: None, below: None };
-        if rgba.chunks_exact(4).all(|p| p[3] == 255) {
+        let painted = Painted { look: scene::look(&looks), holes: false, layered, raw: None, below: None };
+        if !layered && rgba.chunks_exact(4).all(|p| p[3] == 255) {
             self.rows.0.insert(row, painted);
             self.put(scene, row, rgba, looks)?;
         } else {
