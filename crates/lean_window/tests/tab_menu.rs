@@ -105,7 +105,20 @@ impl Bench {
 fn the_menu_of_a_tab_is_about_that_tab() {
     let (site, asked) = serve();
     let mut t = Bench::new(&site, &["/a", "/b", "/c"]);
-    assert_eq!(t.menu(0), ["Reload", "Duplicate", "Pin Tab", "Mute Tab", "Close Tab", "Close Other Tabs", "Close Tabs to the Right", "(Reopen Closed Tab)"]);
+    assert_eq!(
+        t.menu(0),
+        [
+            "Reload",
+            "Duplicate",
+            "Pin Tab",
+            "Mute Tab",
+            "Close Tab",
+            "Close Other Tabs",
+            "Close Tabs to the Right",
+            "(Reopen Closed Tab)",
+            "Add Tab to New Group"
+        ]
+    );
     assert_eq!(t.b.title(), "/c", "the one in front stays there");
     t.b.key(&Key::Escape, Mods::default(), Instant::now());
     assert!(t.b.menu().is_none());
@@ -156,7 +169,15 @@ fn tabs_are_doubled_closed_and_opened_again() {
 
     t.choose(2, "Close Other Tabs");
     assert_eq!((t.tabs(), t.b.title()), (vec!["/b".to_owned()], "/b"));
-    assert_eq!(t.menu(0)[5..], ["(Close Other Tabs)", "(Close Tabs to the Right)", "Reopen Closed Tab"]);
+    assert_eq!(
+        t.menu(0)[5..],
+        [
+            "(Close Other Tabs)",
+            "(Close Tabs to the Right)",
+            "Reopen Closed Tab",
+            "Add Tab to New Group"
+        ]
+    );
     assert!(!t.b.wants_quit());
     assert!(t.b.choose_menu("Close Tab", Instant::now()));
     assert!(t.b.wants_quit(), "the window goes with the last one");

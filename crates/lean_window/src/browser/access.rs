@@ -73,7 +73,7 @@ const EXTENSION: u64 = 0x2000;
 const CARDS: u64 = 0x3000;
 const ROWS: u64 = 0x1_0000;
 const ACTS: u64 = 0x2_0000;
-// Two for each tab, by its own number: its place may be that of another one by the time that
+// Four for each tab, by its own number: its place may be that of another one by the time that
 // somebody presses it.
 const TABS: u64 = 0x3_0000;
 const PAGE: u64 = 1 << 32;
@@ -92,7 +92,7 @@ fn in_pane(id: u64) -> Option<(panes::Which, u64)> {
 }
 
 /// A number for each tab that there ever was.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct TabNumber(u64);
 
 impl Default for TabNumber {
@@ -108,10 +108,10 @@ impl TabNumber {
         self.0
     }
 
-    /// The number of its button; those of its cross and its sign of sound are the next ones.
+    /// The number of its button, followed by its cross, sound and optional group heading.
     /// Below [`PAGE`].
     fn part(&self) -> u64 {
-        TABS + 3 * (self.0 % 0x5000_0000)
+        TABS + 4 * (self.0 % 0x3800_0000)
     }
 }
 
@@ -394,7 +394,27 @@ impl Browser {
         let shorter = right - if downloads { ui::BUTTON } else { 0.0 };
         let place = |zone| ui::place_of(zone, if matches!(zone, Zone::UrlBar | Zone::Star) { w - shorter } else { w }, self.ends, row, downloads);
         let strip = p.add(0, STRIP, Role::TabList, "Tabs", Rect::new(0.0, 0.0, w, ui::HEIGHT - 40.0));
-        for (i, t) in self.tabs.iter().enumerate().take(MOST) {
+        p.set(true, state::MULTIPLE);
+        for (slot, (i, header)) in self.slots().enumerate().take(MOST) {
+            let t = &self.tabs[i];
+            if header {
+                if let Some(g) = &t.group {
+                    let action = match (self.store().german, g.folded) {
+                        (true, true) => "Gruppe ausklappen",
+                        (true, false) => "Gruppe einklappen",
+                        (false, true) => "Expand group",
+                        (false, false) => "Collapse group",
+                    };
+                    p.button(
+                        strip,
+                        t.number.part() + 3,
+                        &format!("{action} {}", g.name),
+                        place(Zone::Group(slot)),
+                        true,
+                    );
+                }
+                continue;
+            }
             let (title, id) = (t.title(), t.number.part());
             let title = if title.is_empty() { "New Tab" } else { title.as_str() };
             let says = format!("{title}{}{}", if t.pinned { ", pinned" } else { "" }, match t.sound {
@@ -406,14 +426,23 @@ impl Browser {
                 ui::Sound::Both => ", uses the camera and the microphone",
                 ui::Sound::Screen => ", sees the screen",
             });
-            p.add(strip, id, Role::Tab, &says, place(Zone::Tab(i)));
+            p.add(strip, id, Role::Tab, &says, place(Zone::Tab(slot)));
             p.set(true, state::PRESSABLE | state::SELECTABLE);
-            p.set(i == self.active, state::SELECTED);
-            p.button(strip, id + 1, &format!("Close {title}"), place(Zone::CloseTab(i)), true);
+            p.set(
+                i == self.active || self.row.selected.contains(&t.number),
+                state::SELECTED,
+            );
+            p.button(
+                strip,
+                id + 1,
+                &format!("Close {title}"),
+                place(Zone::CloseTab(slot)),
+                true,
+            );
             if t.sound != ui::Sound::None {
                 let is_on = super::capture::is_capture(t.sound);
                 let what = if is_on { "Turn off camera, microphone and sharing of" } else if t.muted { "Unmute" } else { "Mute" };
-                p.button(strip, id + 2, &format!("{what} {title}"), place(Zone::Sound(i)), true);
+                p.button(strip, id + 2, &format!("{what} {title}"), place(Zone::Sound(slot)), true);
             }
         }
         p.button(
@@ -664,13 +693,17 @@ impl Browser {
             return true;
         }
         if (TABS..PAGE).contains(&id) {
-            let part = (id - TABS) % 3;
+            let part = (id - TABS) % 4;
             let Some(tab) = self.tabs.iter().position(|t| t.number.part() == id - part) else { return true };
             self.close_menu();
             if std::mem::take(&mut self.focused) {
                 self.sync_address();
             }
             match part {
+                3 => {
+                    self.fold_group(tab, now);
+                    return true;
+                }
                 1 => return self.close_tab(tab, now),
                 2 => {
                     self.mute_tab(tab, now);

@@ -80,7 +80,7 @@ impl Browser {
         if self.tabs.get(i).is_none_or(|t| t.sound == Sound::None) {
             return zone;
         }
-        let sign = ui::place_of(Zone::Sound(i), self.size.0 as f32 / self.scale, self.ends, self.tab_row(), false);
+        let sign = ui::place_of(Zone::Sound(self.slot(i)), self.size.0 as f32 / self.scale, self.ends, self.tab_row(), false);
         if (sign.x..sign.right()).contains(&x) { Zone::Sound(i) } else { zone }
     }
 

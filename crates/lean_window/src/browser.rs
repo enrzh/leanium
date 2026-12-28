@@ -477,6 +477,7 @@ struct Tab {
     outside: outside::State,
     /// It stands in front of the others, and is small.
     pinned: bool,
+    group: Option<Arc<crate::recover::TabGroup>>,
     /// The user has silenced it, and whether it is heard.
     muted: bool,
     sound: ui::Sound,
@@ -549,14 +550,28 @@ impl Tab {
         // Nobody sends a form twice without having been asked, or gets
         // something else in its place without a word.
         let wake = if posted { Wake::Asked } else { self.wake };
-        SavedTab { url, title, scroll, pages: self.pages(), wake, led, pinned: self.pinned }
+        SavedTab {
+            url,
+            title,
+            scroll,
+            pages: self.pages(),
+            wake,
+            led,
+            pinned: self.pinned,
+            group: self.group.clone(),
+        }
     }
 
     /// A tab that has not loaded its page yet.
     fn asleep(from: SavedTab) -> Tab {
         let space = from.led.map(|l| SPACES.get(usize::from(l)).copied().unwrap_or(AddressSpace::Public));
         let initiator = again(from.url.clone(), space, None, CacheMode::Default).initiator;
-        let mut t = Tab { wake: from.wake, pinned: from.pinned, ..Tab::default() };
+        let mut t = Tab {
+            wake: from.wake,
+            pinned: from.pinned,
+            group: from.group,
+            ..Tab::default()
+        };
         let (url, title) = (from.url.clone(), from.title.clone());
         if !url.is_empty() {
             t.history.push(Entry { url, title, scroll: from.scroll, document: 0, state: 0, initiator });
@@ -1090,6 +1105,7 @@ impl Drop for Browser {
     }
 }
 
+mod groups;
 mod house;
 mod tabs;
 mod updates;
@@ -1691,7 +1707,9 @@ impl Browser {
         let at = if background {
             self.tabs.len()
         } else {
-            (self.active + 1).max(self.tab_row().pinned).min(self.tabs.len())
+            self.after_group(self.active)
+                .max(self.tab_row().pinned)
+                .min(self.tabs.len())
         };
         self.tabs.insert(at, Tab::default());
         if !background || self.tabs.len() == 1 {
@@ -1762,6 +1780,7 @@ impl Browser {
     }
 
     fn enter_tab(&mut self, now: Instant) {
+        self.enter_row();
         self.in_front_since = now;
         let viewport = self.viewport();
         if let Some(t) = self.tabs.get_mut(self.active) {
@@ -1823,6 +1842,7 @@ impl Browser {
             self.focused = false;
         }
         let gone = self.tabs.remove(index);
+        self.row.selected.remove(&gone.number);
         self.keep_closed(index, gone);
         self.sweeps = SWEEPS;
         self.tend_at = now + SWEEP;
@@ -2343,6 +2363,7 @@ impl Browser {
         let button = if y < ui::TABS { 0.0 } else { self.right_room() };
         let on_star = |zone: &Zone| *zone == Zone::UrlBar && x >= width - button - 8.0 - self.star_room();
         ui::zone_at(width - button, self.ends, self.tab_row(), x, y)
+            .and_then(|zone| self.row_zone(zone))
             .map(|zone| if on_star(&zone) { Zone::Star } else { self.on_sound(zone, x) })
             .or_else(|| (!self.downloads.is_empty() && ui::on_downloads(width, x, y)).then_some(Zone::Downloads))
             .or_else(|| self.button_at(x, y))
@@ -3589,6 +3610,9 @@ impl Browser {
 
     /// The secondary button went down, or up.
     pub fn secondary(&mut self, down: bool, mods: Mods, now: Instant) {
+        if down {
+            self.finish_name(true);
+        }
         if !down && self.release_in_pane(|b| b.secondary(false, mods, now)) {
             return;
         }
@@ -3597,8 +3621,10 @@ impl Browser {
             if self.press_pane_with(|b| b.secondary(true, mods, now)) {
                 return;
             }
-            if let Some(Zone::Tab(i) | Zone::Sound(i) | Zone::CloseTab(i)) = self.zone_at(self.pointer.0, self.pointer.1) {
-                return self.open_tab_menu(i);
+            match self.zone_at(self.pointer.0, self.pointer.1) {
+                Some(Zone::Group(i)) => return self.group_menu(i),
+                Some(Zone::Tab(i) | Zone::Sound(i) | Zone::CloseTab(i)) => return self.open_tab_menu(i),
+                _ => {}
             }
             if self.in_marks(self.pointer.1) {
                 return match self.hovered_mark() {
@@ -3677,6 +3703,7 @@ impl Browser {
     /// The primary button went down. Returns false if the last tab was closed.
     pub fn pointer_pressed(&mut self, mods: Mods, now: Instant) -> bool {
         self.input_at.get_or_insert(now);
+        self.finish_name(true);
         if self.press_menu(now) || self.press_panes(mods, now) {
             return true;
         }
@@ -3725,10 +3752,9 @@ impl Browser {
             Some(Zone::MoreMarks) => self.open_rest_menu(),
             // As on every Mac.
             Some(Zone::Tab(i) | Zone::Sound(i) | Zone::CloseTab(i)) if mods.ctrl && cfg!(target_os = "macos") => self.open_tab_menu(i),
-            Some(Zone::Tab(i)) => {
-                self.select_tab(i, now);
-                self.hold_tab();
-            }
+            Some(Zone::Group(i)) if mods.ctrl && cfg!(target_os = "macos") => self.group_menu(i),
+            Some(Zone::Group(i)) => self.hold_group(i),
+            Some(Zone::Tab(i)) => self.press_tab(i, mods, now),
             Some(Zone::Sound(i)) if self.tabs.get(i).is_some_and(|t| capture::is_capture(t.sound)) => self.end_capture(i, now),
             Some(Zone::Sound(i)) => self.mute_tab(i, now),
             Some(Zone::CloseTab(i)) => return self.close_tab(i, now),
@@ -3777,7 +3803,7 @@ impl Browser {
             return;
         }
         self.selecting = false;
-        self.let_go_of_tab();
+        self.let_go_of_tab(now);
         if self.let_go_of_mark(now) {
             return;
         }
@@ -4024,7 +4050,13 @@ impl Browser {
             // The release may have gone elsewhere.
             self.down.retain(|d| d.1 != *key);
         }
-        if self.tab_key(key) || self.mark_key(key) || self.drag_key(key, mods, now) || self.menu_key(key, mods, now) || self.offer_key(key, mods, again, now) {
+        if self.group_name_key(key, mods)
+            || self.tab_key(key)
+            || self.mark_key(key)
+            || self.drag_key(key, mods, now)
+            || self.menu_key(key, mods, now)
+            || self.offer_key(key, mods, again, now)
+        {
             return true;
         }
         if let Some(open) = self.pane_key(key, mods, again, now) {
@@ -4129,7 +4161,11 @@ impl Browser {
         if let Some(takes) = self.pane_takes_text() {
             return takes;
         }
-        self.in_field() || self.vault_takes_text() || self.asked().is_some_and(|a| a.takes_text()) || self.shown().is_some_and(|s| s.live.listens.editing)
+        self.row.naming.is_some()
+            || self.in_field()
+            || self.vault_takes_text()
+            || self.asked().is_some_and(|a| a.takes_text())
+            || self.shown().is_some_and(|s| s.live.listens.editing)
     }
 
     /// Where the caret is in the window (CSS px), for the list of an input
@@ -4173,6 +4209,12 @@ impl Browser {
     }
 
     fn send_text(&mut self, text: &str, caret: Option<usize>, done: bool, now: Instant) {
+        if self.row.naming.is_some() {
+            if done {
+                self.group_name_key(&Key::Text(text.into()), Mods::default());
+            }
+            return;
+        }
         if !self.focused && !self.finds() && self.asked().is_some() {
             if done {
                 self.dialog_text(text);
@@ -4243,13 +4285,10 @@ impl Browser {
             Key::F(5) => self.reload(mods.shift || mods.ctrl, now),
             Key::F(12) => self.switch_panel(mods.shift, now),
             Key::Backspace if mods.primary() && mods.shift => self.open_clear(now),
-            Key::Tab if mods.ctrl => {
-                let step = if mods.shift { count - 1 } else { 1 };
-                self.select_tab((self.active + step) % count, now);
-            }
+            Key::Tab if mods.ctrl => self.cycle_visible(mods.shift, now),
             // As in Chrome. In a text field they move the caret.
-            Key::Left if mods.primary() && mods.alt => self.select_tab((self.active + count - 1) % count, now),
-            Key::Right if mods.primary() && mods.alt => self.select_tab((self.active + 1) % count, now),
+            Key::Left if mods.primary() && mods.alt => self.cycle_visible(true, now),
+            Key::Right if mods.primary() && mods.alt => self.cycle_visible(false, now),
             Key::Left if cfg!(target_os = "macos") && mods.primary() && !mods.shift && !editing => self.traverse(-1, now),
             Key::Right if cfg!(target_os = "macos") && mods.primary() && !mods.shift && !editing => self.traverse(1, now),
             Key::Left if mods.alt && !editing => self.traverse(-1, now),
@@ -4277,8 +4316,8 @@ impl Browser {
                 "o" if !editing => self.open_file(),
                 "." if self.loading() => self.stop(),
                 // Shift writes the other sign on some keyboards.
-                "[" | "{" if mods.shift => self.select_tab((self.active + count - 1) % count, now),
-                "]" | "}" if mods.shift => self.select_tab((self.active + 1) % count, now),
+                "[" | "{" if mods.shift => self.cycle_visible(true, now),
+                "]" | "}" if mods.shift => self.cycle_visible(false, now),
                 "w" if mods.shift && self.options.windows => return Some(!self.may_close(now)),
                 "w" => return Some(self.close_tab(self.active, now)),
                 "r" => self.reload(mods.shift, now),
@@ -4580,13 +4619,7 @@ impl Browser {
         self.draw_panes(now);
         if std::mem::take(&mut self.toolbar_dirty) && !self.is_pane() {
             // A tab behind that waits for an answer says so.
-            let active = self.active;
-            let titles: Vec<String> = self.tabs.iter().enumerate().map(|(i, t)| {
-                let title = t.title();
-                if i != active && t.waits_for_answer() { format!("\u{25cf} {title}") } else { title }
-            }).collect();
-            let sounds: Vec<ui::Sound> = self.tabs.iter().map(|t| t.sound).collect();
-            let icons: Vec<Option<ui::Icon>> = self.tabs.iter().map(Tab::icon).collect();
+            let strip = self.visible_strip();
             let history = self.tab().map(|t| (t.history.position(), &t.history));
             let can = |d| history.is_some_and(|(at, h)| h.offset(at, d).is_some());
             let (back, forward) = (can(-1), can(1));
@@ -4595,18 +4628,19 @@ impl Browser {
             let extensions = self.buttons_state();
             let state = ui::State {
                 ends: self.ends,
-                tabs: &titles,
+                tabs: &strip.titles,
+                decorations: &strip.decorations,
                 pinned: self.tab_row().pinned,
-                sounds: &sounds,
-                icons: &icons,
-                active: self.active,
+                sounds: &strip.sounds,
+                icons: &strip.icons,
+                active: strip.active,
                 back,
                 forward,
                 loading: self.loading(),
                 edit: &self.edit,
                 focused: self.focused,
                 find: self.find.as_ref().map(|f| ui::FindState { edit: &f.edit, focused: f.focused, found: f.found }),
-                hover: self.hover,
+                hover: self.strip_hover(),
                 downloads: !self.downloads.is_empty(),
                 extensions: &extensions,
                 full: full.as_ref(),

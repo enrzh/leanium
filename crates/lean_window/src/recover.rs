@@ -11,6 +11,7 @@
 
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lean_sys::{Crash, KEY};
@@ -51,6 +52,21 @@ pub enum Wake {
     Guilty,
 }
 
+/// Members of one contiguous group share this allocation, even for identical names.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TabGroup {
+    /// User-entered label.
+    pub name: String,
+    /// Palette index.
+    pub color: u8,
+    /// Only the heading is visible.
+    pub folded: bool,
+}
+
+pub(crate) const GROUP_NAME: usize = 96;
+const GROUPED: u8 = 0x40;
+const CONTINUED: u8 = 0x20;
+
 /// A tab, as far as it comes back.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SavedTab {
@@ -70,6 +86,8 @@ pub struct SavedTab {
     pub led: Option<u8>,
     /// It stands in front of the others, and is small.
     pub pinned: bool,
+    /// Group identity within the row.
+    pub group: Option<Arc<TabGroup>>,
 }
 
 /// One of several windows.
@@ -95,7 +113,7 @@ pub struct Share {
 }
 
 /// All of a window, or of all windows.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Saved {
     /// Its tabs from left to right, or those of one window after the other.
     pub tabs: Vec<SavedTab>,
@@ -105,6 +123,18 @@ pub struct Saved {
     pub active: usize,
     /// When it has crashed, in seconds since 1970: within the last minute.
     pub crashes: Vec<u64>,
+}
+
+// The watcher compares successive lists. Two adjacent groups with identical
+// names and colours still differ from a single group spanning the same tabs.
+impl PartialEq for Saved {
+    fn eq(&self, other: &Self) -> bool {
+        self.active == other.active
+            && self.windows == other.windows
+            && self.crashes == other.crashes
+            && self.tabs == other.tabs
+            && self.group_flags().eq(other.group_flags())
+    }
 }
 
 fn cut(text: &str, most: usize) -> &str {
@@ -183,20 +213,42 @@ impl Saved {
         Saved::join(windows)
     }
 
+    fn group_flags(&self) -> impl Iterator<Item = u8> + '_ {
+        self.tabs.iter().enumerate().map(move |(i, tab)| match &tab.group {
+            Some(g) if i > 0 && self.tabs[i - 1].group.as_ref().is_some_and(|p| Arc::ptr_eq(p, g)) => CONTINUED,
+            Some(_) => GROUPED,
+            None if tab.pinned => PINNED,
+            None => 0,
+        })
+    }
+
     /// The bytes for the pipe, with their length in front.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = vec![0; 4];
-        out.extend(MAGIC);
+        out.extend(if self.tabs.iter().any(|t| t.group.is_some()) {
+            b"LTL4"
+        } else {
+            MAGIC
+        });
         let number = |out: &mut Vec<u8>, n: usize| out.extend((n as u32).to_le_bytes());
         number(&mut out, self.crashes.len());
         self.crashes.iter().for_each(|c| out.extend(c.to_le_bytes()));
         number(&mut out, self.active);
         number(&mut out, self.tabs.len());
-        for t in &self.tabs {
+        for (t, flag) in self.tabs.iter().zip(self.group_flags()) {
             t.pages.iter().for_each(|p| out.extend(p.to_le_bytes()));
-            out.extend([t.wake as u8 | if t.pinned { PINNED } else { 0 }, t.led.map_or(0, |l| l + 1)]);
+            out.extend([t.wake as u8 | flag, t.led.map_or(0, |l| l + 1)]);
             [t.scroll.0, t.scroll.1].iter().for_each(|v| out.extend(v.to_le_bytes()));
-            for text in [t.url.as_str(), cut(&t.title, MAX_TITLE)] {
+            // Charge the heading against this tab's title budget, keeping MAX_LIST unchanged.
+            let mut room = MAX_TITLE;
+            if let Some(g) = t.group.as_ref().filter(|_| flag == GROUPED) {
+                let name = cut(&g.name, GROUP_NAME);
+                out.extend([g.color, u8::from(g.folded)]);
+                number(&mut out, name.len());
+                out.extend(name.as_bytes());
+                room -= name.len() + 6;
+            }
+            for text in [t.url.as_str(), cut(&t.title, room)] {
                 number(&mut out, text.len());
                 out.extend(text.as_bytes());
             }
@@ -217,23 +269,52 @@ impl Saved {
     fn parse(bytes: &[u8]) -> Option<Saved> {
         let mut r = Reader(bytes);
         let magic = r.take(4)?;
-        if magic != MAGIC && !BEFORE.iter().any(|b| magic == *b) {
+        if magic != b"LTL4" && magic != MAGIC && !BEFORE.iter().any(|b| magic == *b) {
             return None;
         }
         let crashes = r.length(ENOUGH)?;
         let crashes = (0..crashes).map(|_| r.u64()).collect::<Option<Vec<_>>>()?;
         let active = r.u32()? as usize;
-        let mut tabs = Vec::new();
+        let mut tabs: Vec<SavedTab> = Vec::new();
         for _ in 0..r.length(MAX_TABS)? {
             let pages = [r.u64()?, r.u64()?];
             let &[wake, led] = r.take(2)? else { return None };
+            let flag = if magic == b"LTL4" { wake & (GROUPED | CONTINUED) } else { 0 };
+            let wake = wake & !flag;
             let (pinned, wake) = (wake & PINNED != 0, wake & !PINNED);
             let wake = *[Wake::Shown, Wake::Asked, Wake::Guilty].get(usize::from(wake))?;
             let mut offset = || r.f32().filter(|v| v.is_finite() && *v >= 0.0);
             let scroll = (offset()?, offset()?);
+            let group = match flag {
+                0 => None,
+                CONTINUED if !pinned => Some(tabs.last()?.group.clone()?),
+                GROUPED if !pinned => {
+                    let &[color, folded] = r.take(2)? else {
+                        return None;
+                    };
+                    if folded > 1 {
+                        return None;
+                    }
+                    Some(Arc::new(TabGroup {
+                        name: r.text(GROUP_NAME)?,
+                        color,
+                        folded: folded == 1,
+                    }))
+                }
+                _ => return None,
+            };
             let url = r.text(MAX_URL)?;
             let title = r.text(MAX_TITLE)?;
-            tabs.push(SavedTab { url, title, scroll, pages, wake, led: led.checked_sub(1), pinned });
+            tabs.push(SavedTab {
+                url,
+                title,
+                scroll,
+                pages,
+                wake,
+                led: led.checked_sub(1),
+                pinned,
+                group,
+            });
         }
         let mut windows = Vec::new();
         if magic != BEFORE[0] {
@@ -434,7 +515,16 @@ mod tests {
     use super::*;
 
     fn tab(url: &str, page: u64) -> SavedTab {
-        SavedTab { url: url.into(), title: format!("Ä {url}"), scroll: (0.0, 12.5), pages: [page, 0], wake: Wake::Shown, led: Some(1), pinned: page % 2 == 0 }
+        SavedTab {
+            url: url.into(),
+            title: format!("Ä {url}"),
+            scroll: (0.0, 12.5),
+            pages: [page, 0],
+            wake: Wake::Shown,
+            led: Some(1),
+            pinned: page % 2 == 0,
+            group: None,
+        }
     }
 
     fn saved() -> Saved {

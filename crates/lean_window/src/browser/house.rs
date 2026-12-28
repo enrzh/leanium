@@ -194,7 +194,7 @@ impl Kept {
         }
         let Some(last) = store
             .session(profile)
-            .filter(|s| s.tabs.iter().any(|t| t.pinned || t.url != "about:newtab"))
+            .filter(|s| s.tabs.iter().any(|t| t.pinned || t.group.is_some() || t.url != "about:newtab"))
         else {
             return Vec::new();
         };

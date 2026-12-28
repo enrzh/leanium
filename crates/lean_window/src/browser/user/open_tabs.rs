@@ -20,9 +20,10 @@ impl Browser {
         }
         let row = self.tab_row();
         let width = self.size.0 as f32 / self.scale;
-        let strip = (self.active, row, width, self.ends.left, self.ends.right);
+        let active = self.slot(self.active);
+        let strip = (active, row, width, self.ends.left, self.ends.right);
         if self.user.strip != Some(strip) {
-            self.ends.shift(width, row, 0.0, Some(self.active));
+            self.ends.shift(width, row, 0.0, Some(active));
             self.user.strip = Some(strip);
             self.toolbar_dirty = true;
         }

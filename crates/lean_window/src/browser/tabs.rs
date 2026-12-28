@@ -11,11 +11,12 @@
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use super::groups::Selection;
 use super::house::{What, Wish};
 use super::leave::Quit;
 use super::access::TabNumber;
 use super::{Above, Browser, Tab};
-use crate::input::Key;
+use crate::input::{Key, Mods};
 use crate::page::Inbox;
 use crate::placement::Placement;
 use crate::recover::SavedWindow;
@@ -30,6 +31,9 @@ const PULLED: f32 = 40.0;
 
 /// The tab that the user has hold of.
 struct Held {
+    ids: Selection,
+    header: bool,
+    single_on_release: bool,
     tab: TabNumber,
     /// Where he took it.
     from: f32,
@@ -42,6 +46,7 @@ struct Held {
 /// A tab that goes to another window: whoever has the windows finds out which one is there, and
 /// calls [`Browser::hand_tab`] or [`Browser::part_with`].
 pub struct Thrown {
+    ids: Selection,
     tab: TabNumber,
     /// Where, in CSS px of this window; it may be outside of it. `None`: to the next window.
     pub at: Option<(f32, f32)>,
@@ -61,6 +66,9 @@ pub(super) struct Closed {
 
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) selected: Selection,
+    pub(super) anchor: Option<TabNumber>,
+    pub(super) naming: Option<(TabNumber, crate::urlbar::LineEdit)>,
     held: Option<Held>,
     thrown: Option<Thrown>,
     /// When the tabs were looked at, and when that is due again.
@@ -169,7 +177,14 @@ impl Browser {
         if blank && !self.loading() {
             self.tabs.clear();
         }
-        let at = last.at.min(self.tabs.len());
+        let mut at = last.at.min(self.tabs.len());
+        // A group may have moved while its member was closed.
+        let original = last.tabs.first().and_then(|t| t.group.as_ref());
+        if let Some(first) = original.and_then(|g| self.tabs.iter().position(|t| t.belongs(g))) {
+            at = at.clamp(first, self.after_group(first));
+        } else {
+            at = self.before_group(at);
+        }
         self.active = at + last.active.min(last.tabs.len().saturating_sub(1));
         drop(self.tabs.splice(at..at, last.tabs));
         self.settle_row();
@@ -256,18 +271,52 @@ impl Browser {
 
     // ----- the pointer -----
 
-    /// The button went down on the tab in front.
-    pub(super) fn hold_tab(&mut self) {
+    pub(super) fn press_tab(&mut self, i: usize, mods: Mods, now: Instant) {
+        if !self.select_more(i, mods, now) { return; }
         let Some(tab) = self.tab().map(|t| t.number) else { return };
-        self.row.held = Some(Held { tab, from: self.pointer.0, loose: false, out: false });
+        self.row.held = Some(Held {
+            tab,
+            ids: self.picked(tab),
+            header: false,
+            single_on_release: !mods.primary() && !mods.shift,
+            from: self.pointer.0,
+            loose: false,
+            out: false,
+        });
     }
 
-    /// The button went up.
-    pub(super) fn let_go_of_tab(&mut self) {
+    pub(super) fn hold_group(&mut self, i: usize) {
+        let Some(t) = self.tabs.get(i) else { return };
+        self.row.held = Some(Held {
+            tab: t.number,
+            ids: self.members(i),
+            header: true,
+            single_on_release: false,
+            from: self.pointer.0,
+            loose: false,
+            out: false,
+        });
+    }
+
+    pub(super) fn let_go_of_tab(&mut self, now: Instant) {
         let Some(held) = self.row.held.take() else { return };
         if held.out {
-            self.row.thrown = Some(Thrown { tab: held.tab, at: Some(self.pointer) });
+            self.row.thrown = Some(Thrown {
+                tab: held.tab,
+                ids: held.ids,
+                at: Some(self.pointer),
+            });
             self.dirty = true;
+        } else if !held.loose {
+            if held.header {
+                if let Some(i) = self.tabs.iter().position(|t| t.number == held.tab) {
+                    self.fold_group(i, now);
+                }
+            } else if held.single_on_release {
+                self.row.selected.clear();
+                self.row.anchor = None;
+                self.row_changed();
+            }
         }
     }
 
@@ -283,8 +332,16 @@ impl Browser {
 
     /// The name of the tab that has left the row, at the pointer.
     pub(super) fn tab_picture(&self) -> Option<Above> {
+        if self.row.naming.is_some() {
+            return self.name_picture();
+        }
         let held = self.row.held.as_ref().filter(|h| h.out)?;
         let title = super::menu::brief(&self.tabs.iter().find(|t| t.number == held.tab)?.title());
+        let title = if held.ids.len() > 1 {
+            format!("{} Tabs · {title}", held.ids.len())
+        } else {
+            title
+        };
         let (pixels, size) = self.toolbar.panel(&[title], self.scale);
         let px = |v: f32| (v * self.scale).round() as i32;
         Some(Above::new((px(self.pointer.0 + 12.0), px(self.pointer.1 + 12.0)), pixels, size.0))
@@ -297,7 +354,12 @@ impl Browser {
         // Where there is only one window, tabs stay in their row.
         let leaves = self.options.windows && !(-PULLED..ui::TABS + PULLED).contains(&y);
         // Another tab may have come to the front meanwhile.
-        if self.row.held.as_ref().is_some_and(|h| Some(h.tab) != front) {
+        if self
+            .row
+            .held
+            .as_ref()
+            .is_some_and(|h| !h.header && Some(h.tab) != front)
+        {
             self.row.held = None;
             self.dirty = true;
         }
@@ -311,42 +373,93 @@ impl Browser {
         if leaves {
             return true;
         }
-        let to = ui::tab_at(self.size.0 as f32 / self.scale, self.ends, self.tab_row(), x);
-        self.move_tab(to);
+        let slot = ui::tab_at(
+            self.size.0 as f32 / self.scale,
+            self.ends,
+            self.tab_row(),
+            x,
+        );
+        let Some((to, _)) = self.slots().nth(slot) else {
+            return true;
+        };
+        let Some(held) = self.row.held.take() else {
+            return true;
+        };
+        self.move_block(held.tab, &held.ids, to);
+        self.row.held = Some(held);
         true
     }
 
-    /// Puts the tab in front at another place in the row. Pinned ones stay among themselves.
+    /// Moves the active selection in strip order, keeping pinned tabs first.
     pub fn move_tab(&mut self, to: usize) {
-        let pinned = self.tab_row().pinned;
-        let to = if self.tab().is_some_and(|t| t.pinned) { to.min(pinned.saturating_sub(1)) } else { to.max(pinned) };
-        if to == self.active || to >= self.tabs.len() || self.active >= self.tabs.len() {
+        if let Some(id) = self.tab().map(|t| t.number) {
+            self.move_block(id, &self.picked(id), to);
+        }
+    }
+
+    fn move_block(&mut self, id: TabNumber, ids: &Selection, to: usize) {
+        let Some(target) = self.tabs.get(to) else {
+            return;
+        };
+        if ids.contains(&target.number) {
             return;
         }
-        let tab = self.tabs.remove(self.active);
-        self.tabs.insert(to, tab);
-        self.active = to;
-        (self.dirty, self.toolbar_dirty) = (true, true);
+        let Some(from) = self.tabs.iter().position(|t| t.number == id) else {
+            return;
+        };
+        let front = self.tab().map(|t| t.number);
+        let same = target
+            .group
+            .as_ref()
+            .filter(|g| {
+                self.tabs
+                    .iter()
+                    .filter(|t| ids.contains(&t.number))
+                    .all(|t| t.belongs(g))
+            })
+            .cloned();
+        let gap = if same.is_some() {
+            to + usize::from(from < to)
+        } else if from < to {
+            self.after_group(to)
+        } else {
+            self.before_group(to)
+        };
+        let gap = self.tabs[..gap]
+            .iter()
+            .filter(|t| !ids.contains(&t.number))
+            .count();
+        let mut block = self.extract(ids);
+        if let Some(g) = same {
+            for t in &mut block {
+                t.group = Some(g.clone());
+            }
+        }
+        self.put_block(gap, block, front);
     }
 
     // ----- pinned tabs -----
 
     /// How many tabs there are, and how many of them are pinned.
     pub(super) fn tab_row(&self) -> ui::TabRow {
-        ui::TabRow { tabs: self.tabs.len(), pinned: self.tabs.iter().take_while(|t| t.pinned).count() }
+        ui::TabRow {
+            tabs: self.slots().count(),
+            pinned: self.tabs.iter().take_while(|t| t.pinned).count(),
+        }
     }
 
     /// Pins a tab, or no more. It goes to the others of its kind.
     pub(super) fn pin_tab(&mut self, index: usize) {
         if let Some(t) = self.tabs.get_mut(index) {
             t.pinned = !t.pinned;
+            t.group = None;
             self.settle_row();
             self.toolbar_dirty = true;
         }
     }
 
     /// Puts pinned tabs in front of the others. The one in front stays that.
-    fn settle_row(&mut self) {
+    pub(super) fn settle_row(&mut self) {
         let front = self.tab().map(|t| t.number);
         // Those of a kind stay in their order.
         self.tabs.sort_by_key(|t| !t.pinned);
@@ -361,7 +474,11 @@ impl Browser {
     }
 
     pub(super) fn throw_tab(&mut self, tab: TabNumber) {
-        self.row.thrown = Some(Thrown { tab, at: None });
+        self.row.thrown = Some(Thrown {
+            tab,
+            ids: self.picked(tab),
+            at: None,
+        });
     }
 
     /// Whether another window may get tabs of this one: a private one never gives any to an
@@ -370,28 +487,47 @@ impl Browser {
         self.window != other.window && Rc::ptr_eq(&self.house, &other.house)
     }
 
-    /// Takes a tab out of the window with all that it has. Its pages go on.
-    fn give_away(&mut self, tab: TabNumber, now: Instant) -> Option<Tab> {
-        let index = self.tabs.iter().position(|t| t.number == tab)?;
+    /// Hand off each page once without waking intermediate tabs.
+    fn give_block(&mut self, thrown: &Thrown, now: Instant) -> Option<(Vec<Tab>, usize)> {
+        let ids = &thrown.ids;
+        if !self.tabs.iter().any(|t| t.number == thrown.tab) {
+            return None;
+        }
         self.close_menu();
-        self.pack(index);
-        let was_front = index == self.active;
-        if was_front {
+        let front = self.tab().map(|t| t.number);
+        let leaves = front.is_some_and(|id| ids.contains(&id));
+        let next = self
+            .tabs
+            .iter()
+            .take(self.active)
+            .filter(|t| !ids.contains(&t.number))
+            .count();
+        for i in 0..self.tabs.len() {
+            if ids.contains(&self.tabs[i].number) {
+                self.pack(i);
+            }
+        }
+        if leaves {
             self.leave_tab(now);
         }
-        let mut tab = self.tabs.remove(index);
-        (tab.leaving, tab.agreed) = (None, false);
-        // Nothing is lost on the way.
-        tab.tell(&Inbox::default());
-        if index < self.active {
-            self.active -= 1;
-        }
-        self.active = self.active.min(self.tabs.len().saturating_sub(1));
-        if was_front && !self.tabs.is_empty() {
+        let mut block = self.extract(ids);
+        self.active = next.min(self.tabs.len().saturating_sub(1));
+        self.row.selected.clear();
+        self.row.anchor = None;
+        if leaves && !self.tabs.is_empty() {
             self.enter_tab(now);
         }
-        (self.dirty, self.toolbar_dirty) = (true, true);
-        Some(tab)
+        for t in &mut block {
+            (t.leaving, t.agreed) = (None, false);
+            t.tell(&Inbox::default());
+        }
+        self.row_changed();
+        let active = block
+            .iter()
+            .position(|t| Some(t.number) == front)
+            .or_else(|| block.iter().position(|t| t.number == thrown.tab))
+            .unwrap_or_default();
+        Some((block, active))
     }
 
     /// Puts a tab into the row of another window, at `x` (CSS px there) or at the end. With its
@@ -401,28 +537,54 @@ impl Browser {
             self.tell("Tabs stay in windows of their own kind, private or not".into());
             return false;
         }
-        let Some(mut tab) = self.give_away(thrown.tab, now) else { return false };
+        let Some((mut block, active)) = self.give_block(thrown, now) else {
+            return false;
+        };
         if self.tabs.is_empty() {
             self.quit = Quit::Now;
         }
         let row = to.tab_row();
-        let at = x.map_or(row.tabs, |x| ui::gap_at(to.size.0 as f32 / to.scale, to.ends, row, x));
+        let slot = x.map_or(row.tabs, |x| {
+            ui::gap_at(to.size.0 as f32 / to.scale, to.ends, row, x)
+        });
+        let at = to
+            .slots()
+            .nth(slot)
+            .map_or(to.tabs.len(), |(i, _)| to.before_group(i));
         to.close_menu();
-        to.leave_tab(now);
-        tab.tell(&to.inbox);
-        to.unpack(&mut tab);
-        to.active = at.min(to.tabs.len());
-        to.tabs.insert(to.active, tab);
-        to.settle_row();
-        to.enter_tab(now);
-        (to.dirty, to.toolbar_dirty) = (true, true);
+        let folded = block.get(active).is_some_and(Tab::folded) && !to.tabs.is_empty();
+        let front = if folded {
+            to.tab().map(|t| t.number)
+        } else {
+            to.leave_tab(now);
+            block.get(active).map(|t| t.number)
+        };
+        for t in &mut block {
+            t.tell(&to.inbox);
+            to.unpack(t);
+        }
+        to.put_block(at, block, front);
+        if !folded {
+            to.enter_tab(now);
+            if thrown.ids.len() > 1 {
+                to.row.selected = thrown.ids.clone();
+            }
+        }
         true
     }
 
     /// Takes a tab that a part of this window has opened, see `panes`.
     pub(super) fn take_tab_of(&mut self, from: &mut Browser, tab: TabNumber, now: Instant) {
         let was_front = from.tab().is_some_and(|t| t.number == tab);
-        let Some(mut tab) = from.give_away(tab, now) else { return };
+        let thrown = Thrown {
+            tab,
+            ids: Selection::from([tab]),
+            at: None,
+        };
+        let Some((mut block, _)) = from.give_block(&thrown, now) else {
+            return;
+        };
+        let Some(mut tab) = block.pop() else { return };
         self.close_menu();
         tab.tell(&self.inbox);
         self.unpack(&mut tab);
@@ -441,15 +603,15 @@ impl Browser {
     /// A window for a tab that was let go of where there is none. `None` if it is the only one
     /// here, which has a window already.
     pub fn part_with(&mut self, thrown: &Thrown, place: Option<Placement>, now: Instant) -> Option<Wish> {
-        if self.tabs.len() < 2 || !self.options.windows {
+        if self.tabs.iter().all(|t| thrown.ids.contains(&t.number)) || !self.options.windows {
             return None;
         }
         if !self.house.has_room() {
             self.tell("There are too many windows".into());
             return None;
         }
-        let tab = self.give_away(thrown.tab, now)?;
-        let wish = Wish::of(self.is_private(), What::Tabs(vec![tab], 0));
+        let (tabs, active) = self.give_block(thrown, now)?;
+        let wish = Wish::of(self.is_private(), What::Tabs(tabs, active));
         Some(match place {
             Some(place) => wish.at(place),
             None => wish,
@@ -486,7 +648,15 @@ impl Browser {
 
     /// The same from the menu.
     pub(super) fn tab_to_window(&mut self, tab: TabNumber, now: Instant) {
-        if let Some(wish) = self.part_with(&Thrown { tab, at: None }, None, now) {
+        if let Some(wish) = self.part_with(
+            &Thrown {
+                tab,
+                ids: self.picked(tab),
+                at: None,
+            },
+            None,
+            now,
+        ) {
             self.row.wish = Some(wish);
         }
     }

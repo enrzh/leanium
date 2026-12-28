@@ -23,6 +23,12 @@ pub(super) enum TabDeed {
     CloseOthers,
     CloseRight,
     Reopen,
+    NewGroup,
+    AddTo(TabNumber),
+    Remove,
+    Rename,
+    Color(u8),
+    Ungroup,
 }
 
 /// What the menu goes by.
@@ -68,7 +74,13 @@ impl Browser {
 
     /// The same for the keyboard: that of the tab in front, below it.
     pub(in crate::browser) fn open_front_menu(&mut self) {
-        let place = ui::place_of(Zone::Tab(self.active), self.size.0 as f32 / self.scale, self.ends, self.tab_row(), false);
+        let place = ui::place_of(
+            Zone::Tab(self.slot(self.active)),
+            self.size.0 as f32 / self.scale,
+            self.ends,
+            self.tab_row(),
+            false,
+        );
         self.show_tab_menu(self.active, (place.x, self.top()));
     }
 
@@ -87,8 +99,106 @@ impl Browser {
             muted: tab.muted,
             windows: if self.options.windows { self.house.count() } else { 0 },
         };
+        let de = self.store().german;
+        let mut items = entries(facts);
+        let several = self.row.selected.len() > 1 && self.row.selected.contains(&number);
+        if several {
+            for item in &mut items {
+                match item.deed {
+                    Deed::Tab(TabDeed::ToNewWindow) => {
+                        item.usable = self.row.selected.len() < self.tabs.len();
+                        item.label = if de {
+                            "Tabs in neues Fenster verschieben"
+                        } else {
+                            "Move Tabs to New Window"
+                        }
+                        .into();
+                    }
+                    Deed::Tab(TabDeed::ToOtherWindow) => {
+                        item.label = if de {
+                            "Tabs in anderes Fenster verschieben"
+                        } else {
+                            "Move Tabs to Other Window"
+                        }
+                        .into();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut add = |label: &str, deed| {
+            items.push(Entry {
+                label: label.into(),
+                usable: true,
+                deed: Deed::Tab(deed),
+            })
+        };
+        let new = match (de, several) {
+            (false, false) => "Add Tab to New Group",
+            (false, true) => "Add Tabs to New Group",
+            (true, false) => "Tab zu neuer Gruppe hinzufügen",
+            (true, true) => "Tabs zu neuer Gruppe hinzufügen",
+        };
+        add(new, TabDeed::NewGroup);
+        if tab.group.is_some() {
+            add(
+                if de {
+                    "Aus Gruppe entfernen"
+                } else {
+                    "Remove from Group"
+                },
+                TabDeed::Remove,
+            );
+        }
+        let prefix = if de { "Hinzufügen zu" } else { "Add to" };
+        for (i, _) in self.slots().filter(|(_, header)| *header).take(12) {
+            let other = &self.tabs[i];
+            if let Some(g) = &other.group {
+                if !tab.belongs(g) {
+                    add(
+                        &format!("{prefix} {}", g.name),
+                        TabDeed::AddTo(other.number),
+                    );
+                }
+            }
+        }
         self.take_keyboard();
-        self.show_menu(About::Tab(number), at, entries(facts));
+        self.show_menu(About::Tab(number), at, items);
+    }
+
+    pub(in crate::browser) fn group_menu(&mut self, i: usize) {
+        let Some(tab) = self.tabs.get(i) else { return };
+        let number = tab.number;
+        let de = self.store().german;
+        let mut items = Vec::new();
+        let mut add = |label: &str, deed| {
+            items.push(Entry {
+                label: label.into(),
+                usable: true,
+                deed: Deed::Tab(deed),
+            })
+        };
+        add(
+            if de {
+                "Gruppe umbenennen"
+            } else {
+                "Rename Group"
+            },
+            TabDeed::Rename,
+        );
+        for (index, &(en, german, _)) in ui::GROUP_COLORS.iter().enumerate() {
+            add(if de { german } else { en }, TabDeed::Color(index as u8));
+        }
+        add(
+            if de {
+                "Gruppierung aufheben"
+            } else {
+                "Ungroup"
+            },
+            TabDeed::Ungroup,
+        );
+        self.take_keyboard();
+        self.show_menu(About::Tab(number), self.pointer, items);
     }
 
     /// Where a tab is now.
@@ -113,6 +223,41 @@ impl Browser {
             TabDeed::CloseOthers => self.close_all_but(number, |_| true, now),
             TabDeed::CloseRight => self.close_all_but(number, |i| i > at, now),
             TabDeed::Reopen => self.reopen_tab(now),
+            TabDeed::NewGroup => {
+                let name = if self.store().german {
+                    "Neue Gruppe"
+                } else {
+                    "New Group"
+                };
+                let group = crate::recover::TabGroup {
+                    name: name.into(),
+                    ..Default::default()
+                };
+                self.regroup(at, Some(std::sync::Arc::new(group)));
+                if let Some(i) = self.place_of_tab(number) {
+                    self.name_group(i);
+                }
+            }
+            TabDeed::AddTo(id) => {
+                if let Some(g) = self
+                    .place_of_tab(id)
+                    .and_then(|i| self.tabs[i].group.clone())
+                {
+                    self.regroup(at, Some(g));
+                }
+            }
+            TabDeed::Remove => self.regroup(at, None),
+            TabDeed::Rename => self.name_group(at),
+            TabDeed::Color(color) => self.change_group(at, |g| g.color = color),
+            TabDeed::Ungroup => {
+                let members = self.members(at);
+                for t in &mut self.tabs {
+                    if members.contains(&t.number) {
+                        t.group = None;
+                    }
+                }
+                self.row_changed();
+            }
         }
     }
 
