@@ -25,6 +25,7 @@ pub struct ByteStream {
     waiting: Vec<u8>,
     /// Bytes that were given before the end of the handshake.
     early: usize,
+    closed: bool,
     _permit: ConnPermit,
 }
 
@@ -50,7 +51,7 @@ impl Client {
         } else {
             None
         };
-        let mut stream = ByteStream { tcp: dialed.stream, tls, waiting: Vec::new(), early: 0, _permit: dialed.permit };
+        let mut stream = ByteStream { tcp: dialed.stream, tls, waiting: Vec::new(), early: 0, closed: false, _permit: dialed.permit };
         stream.flush().map_err(|e| failed(e.to_string()))?;
         Ok(stream)
     }
@@ -59,6 +60,7 @@ impl Client {
 impl ByteStream {
     /// What has come, empty if that is nothing. An error if it is over. Nothing that was read stays behind.
     pub fn read(&mut self) -> io::Result<Vec<u8>> {
+        if self.closed { return Err(io::ErrorKind::UnexpectedEof.into()); }
         let mut buffer = [0; 16 << 10];
         let mut bytes = match self.tcp.read(&mut buffer) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
@@ -69,12 +71,18 @@ impl ByteStream {
         let Some(tls) = &mut self.tls else { return Ok(bytes.to_vec()) };
         let mut all = Vec::new();
         while !bytes.is_empty() {
-            tls.read_tls(&mut bytes)?;
+            let consumed = tls.read_tls(&mut bytes)?;
             let state = tls.process_new_packets().map_err(io::Error::other)?;
             let start = all.len();
             all.resize(start + state.plaintext_bytes_to_read(), 0);
             if let Some(place) = all.get_mut(start..) {
                 tls.reader().read_exact(place)?;
+            }
+            if consumed == 0 || state.peer_has_closed() {
+                self.closed = true;
+                // Wake the poller even if this was the last read in its batch.
+                let _ = self.tcp.shutdown(std::net::Shutdown::Read);
+                return if all.is_empty() { Err(io::ErrorKind::UnexpectedEof.into()) } else { Ok(all) };
             }
         }
         self.flush()?;
@@ -84,6 +92,7 @@ impl ByteStream {
 
     /// Sends this and what waits, as far as the network takes it. What is too much is left out as a whole.
     pub fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.closed { return Err(io::ErrorKind::BrokenPipe.into()); }
         if self.tls.as_ref().is_some_and(|tls| tls.is_handshaking()) {
             self.early = self.early.saturating_add(bytes.len());
         } else {

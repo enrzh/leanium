@@ -101,8 +101,8 @@ pub enum StudioAct {
     Stop(u32),
     /// Whether what it carries is wanted here.
     Want(u32, bool),
-    /// A place for pictures of this track is free again.
-    Taken(u32, u8),
+    /// The track, place and publication number of a picture just read.
+    Taken(u32, u8, u64),
     /// Open a connection.
     Call {
         /// Its number.
@@ -167,8 +167,8 @@ pub enum StudioNews {
     Sound(u32, Vec<f32>),
     /// Memory for its pictures, with an open file. So many bytes are for each place.
     Sheet(u32, u32),
-    /// A picture is there: the track, the place, width and height.
-    Picture(u32, u8, u32, u32),
+    /// A picture is there: the track, the place, width, height and publication number.
+    Picture(u32, u8, u32, u32, u64),
     /// A connection says something.
     Said(u32, Word),
 }
@@ -253,10 +253,11 @@ impl StudioAct {
                 to.u32(*track);
                 to.bool(*on);
             }
-            StudioAct::Taken(track, slot) => {
+            StudioAct::Taken(track, slot, serial) => {
                 to.u8(9);
                 to.u32(*track);
                 to.u8(*slot);
+                to.u64(*serial);
             }
             StudioAct::Call { call, relayed } => {
                 to.u8(10);
@@ -315,7 +316,7 @@ impl StudioAct {
             6 => StudioAct::Shape(from.u32()?, shape_in(from)?),
             7 => StudioAct::Stop(from.u32()?),
             8 => StudioAct::Want(from.u32()?, from.bool()?),
-            9 => StudioAct::Taken(from.u32()?, from.u8()?),
+            9 => StudioAct::Taken(from.u32()?, from.u8()?, from.u64()?),
             10 => StudioAct::Call { call: from.u32()?, relayed: from.bool()? },
             11 => StudioAct::Say(from.u32()?, Word::read_from(from)?),
             12 => {
@@ -388,12 +389,13 @@ impl StudioNews {
                 to.u32(*track);
                 to.u32(*each);
             }
-            StudioNews::Picture(track, slot, width, height) => {
+            StudioNews::Picture(track, slot, width, height, serial) => {
                 to.u8(7);
                 to.u32(*track);
                 to.u8(*slot);
                 to.u32(*width);
                 to.u32(*height);
+                to.u64(*serial);
             }
             StudioNews::Said(call, word) => {
                 to.u8(8);
@@ -417,7 +419,7 @@ impl StudioNews {
                 if usize::from(slot) >= SLOTS || !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
                     return Err(Fault::Value("picture of a track"));
                 }
-                StudioNews::Picture(track, slot, width, height)
+                StudioNews::Picture(track, slot, width, height, from.u64()?)
             }
             8 => StudioNews::Said(from.u32()?, Word::read_from(from)?),
             _ => return Err(Fault::Value("news of a studio")),
@@ -447,7 +449,7 @@ mod tests {
             StudioAct::Shape(1, (1, 2, 3.0)),
             StudioAct::Stop(1),
             StudioAct::Want(1, true),
-            StudioAct::Taken(1, 1),
+            StudioAct::Taken(1, 1, u64::MAX),
             StudioAct::Call { call: 1, relayed: true },
             StudioAct::Say(1, word.clone()),
             StudioAct::Receive { call: 1, line: 2, sound: true, track: 3 },
@@ -473,7 +475,7 @@ mod tests {
             StudioNews::Muted(1, true),
             StudioNews::Size(1, 2, 3),
             StudioNews::Sound(1, vec![0.5]),
-            StudioNews::Picture(1, 1, 640, 480),
+            StudioNews::Picture(1, 1, 640, 480, u64::MAX),
             StudioNews::Said(1, word),
         ];
         for news in news {

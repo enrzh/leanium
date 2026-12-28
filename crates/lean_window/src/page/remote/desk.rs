@@ -284,6 +284,11 @@ impl Desk {
             told.push(picked(number, &file));
             self.files.insert(number, file);
         }
+        if !Deed::files_fit(&told) {
+            for file in told.drain(..) {
+                self.files.remove(&file.number);
+            }
+        }
         told
     }
 

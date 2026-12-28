@@ -583,6 +583,7 @@ impl State {
     /// Another task begins.
     #[inline]
     pub fn new_task(&mut self) {
+        self.canvases.gl_task = self.canvases.gl_task.wrapping_add(1);
         self.created = 0;
         self.timeline = None;
     }

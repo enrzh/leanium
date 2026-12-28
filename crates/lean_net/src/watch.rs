@@ -2,7 +2,7 @@
 //! somebody watches.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::client::{CacheOutcome, Client, Fetched, NetProtocol, Request};
@@ -40,8 +40,15 @@ pub struct Watched {
 
 #[derive(Default)]
 pub(crate) struct Watching {
-    on: AtomicBool,
-    list: Mutex<VecDeque<Arc<Watched>>>,
+    // Odd while recording. A new session never accepts an old note.
+    generation: AtomicU64,
+    session: Mutex<Session>,
+}
+
+#[derive(Default)]
+struct Session {
+    panels: usize,
+    list: VecDeque<Arc<Watched>>,
 }
 
 fn short(headers: &[(String, String)]) -> Vec<(String, String)> {
@@ -51,7 +58,8 @@ fn short(headers: &[(String, String)]) -> Vec<(String, String)> {
 
 impl Watching {
     pub(crate) fn note(&self, req: &Request, result: &Result<Fetched, NetError>) {
-        if !self.on.load(Ordering::Acquire) {
+        let generation = self.generation.load(Ordering::Acquire);
+        if generation % 2 == 0 {
             return;
         }
         let fetched = result.as_ref().ok();
@@ -67,7 +75,15 @@ impl Watching {
             cached: fetched.is_some_and(|f| f.cache == CacheOutcome::Hit),
             protocol: fetched.map_or(NetProtocol::None, |f| f.protocol),
         };
-        let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+        self.record(generation, watched);
+    }
+
+    fn record(&self, generation: u64, watched: Watched) {
+        let mut session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.generation.load(Ordering::Acquire) != generation {
+            return;
+        }
+        let list = &mut session.list;
         if list.len() >= MOST {
             list.pop_front();
         }
@@ -76,16 +92,34 @@ impl Watching {
 }
 
 impl Client {
-    /// Keeps what is fetched from now on, for [`watched`](Self::watched), or forgets all of it.
+    /// Opens or closes one panel. The last close forgets all recorded fetches.
     pub fn watch(&self, on: bool) {
-        self.watching.on.store(on, Ordering::Release);
-        if !on {
-            *self.watching.list.lock().unwrap_or_else(PoisonError::into_inner) = VecDeque::new();
+        let mut session = self.watching.session.lock().unwrap_or_else(PoisonError::into_inner);
+        let was = session.panels;
+        session.panels = if on { was.saturating_add(1) } else { was.saturating_sub(1) };
+        if (was == 0) != (session.panels == 0) {
+            self.watching.generation.fetch_add(1, Ordering::Release);
+            session.list.clear();
         }
     }
 
     /// The last fetches that have ended while somebody watched, the newest one last.
     pub fn watched(&self) -> Vec<Arc<Watched>> {
-        self.watching.list.lock().unwrap_or_else(PoisonError::into_inner).iter().cloned().collect()
+        self.watching.session.lock().unwrap_or_else(PoisonError::into_inner).list.iter().cloned().collect()
     }
+}
+
+#[test]
+fn panels_share_a_session_but_late_notes_do_not() {
+    let client = Client::new(Default::default());
+    client.watch(true);
+    let first = client.watching.generation.load(Ordering::Acquire);
+    client.watch(true);
+    client.watch(false);
+    client.fetch(&Request::get("data:,hello")).unwrap();
+    let note = client.watched().pop().unwrap();
+    client.watch(false);
+    client.watch(true);
+    client.watching.record(first, (*note).clone());
+    assert!(client.watched().is_empty());
 }

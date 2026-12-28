@@ -50,6 +50,7 @@ pub(crate) enum Shape {
     Uniform,
     Attribute,
     Shaders,
+    Retained,
     Formats,
     Samples,
     Indices,
@@ -67,6 +68,7 @@ pub(crate) fn shape(call: Call, numbers: &[f64], extra: &Extra, length: usize) -
         resize => Size([arg(0), arg(1)].map(|v| v.clamp(1, MAX_SIDE))),
         is | isEnabled | isContextLost => Bool,
         contextInfo => List(3),
+        retained => Retained,
         getActiveAttrib | getActiveUniform | getTransformFeedbackVarying => Info,
         getShaderInfoLog | getProgramInfoLog | getShaderSource | getActiveUniformBlockName => Text,
         checkFramebufferStatus
@@ -209,6 +211,7 @@ pub(crate) fn fits(shape: Shape, reply: &Reply, got: usize) -> bool {
         (List(n), Reply::Numbers(v)) => v.len() == n,
         (Attribute, Reply::Numbers(v)) => v.len() == 5 && matches!(v.first().copied(), Some(0.0 | 1.0 | 2.0)),
         (Uniform, Reply::Numbers(v)) => v.split_first().is_some_and(|(&tag, values)| uniform_length(tag) == Some(values.len())),
+        (Retained, Reply::Numbers(v)) => v.len() <= MOST_SHADERS + 1,
         (Shaders, Reply::Numbers(v)) => v.len() <= 2,
         // formats::PACKED has four groups of four, ETC (10) and ASTC (28).
         (Formats, Reply::Numbers(v)) => [0usize, 10, 28, 38].into_iter().any(|base| (base..=base + 16).step_by(4).any(|n| n == v.len())),

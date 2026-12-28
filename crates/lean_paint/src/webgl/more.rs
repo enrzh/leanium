@@ -240,6 +240,10 @@ impl Context {
         self.objects.arrays.insert(self.s.array, Box::new(now));
         let next = self.objects.arrays.get_mut(&id).ok_or(INVALID_OPERATION)?;
         next.bound = true;
+        // Constant attributes belong to the context even when an array is enabled.
+        for (next, current) in next.attribs.iter_mut().zip(&self.s.attribs) {
+            (next.value, next.value_base) = (current.value, current.value_base);
+        }
         (self.s.attribs, self.s.buffers[1], self.s.array) = (next.attribs, next.elements, id);
         Ok(())
     }
@@ -428,7 +432,7 @@ impl Context {
             }
             Call::getQueryParameter => return self.query_value(a.u(0), a.u(1)),
             Call::clientWaitSync => {
-                check(a.u(1) & !1 == 0, INVALID_VALUE)?;
+                check(a.u(1) & !1 == 0, INVALID_OPERATION)?;
                 // MAX_CLIENT_WAIT_TIMEOUT_WEBGL is zero. Keep the full
                 // timeout here so a large value cannot turn into a poll.
                 check(a.f(2) == 0.0, INVALID_OPERATION)?;

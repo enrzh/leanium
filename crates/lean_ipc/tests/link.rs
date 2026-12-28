@@ -80,6 +80,15 @@ fn greetings() {
 }
 
 #[test]
+fn old_gpu_helper_is_refused_before_setup() {
+    let ((browser, mut from_page), (page, mut from_window)) = pair();
+    let welcome = Welcome { role: lean_ipc::Role::Gpu, build: lean_ipc::gl::BUILD, ..WELCOME };
+    let helper = thread::spawn(move || begin(&page, &mut from_window, 2, |_| panic!("incompatible GPU")));
+    assert!(matches!(greet(&browser, &mut from_page, &welcome, PATIENCE), Err(LinkError::Refused(_))));
+    assert!(matches!(helper.join().unwrap(), Err(LinkError::Refused(_))));
+}
+
+#[test]
 fn a_helper_that_says_nothing_or_dribbles() {
     let short = Duration::from_millis(200);
     let ((browser, mut from_page), _page) = pair();

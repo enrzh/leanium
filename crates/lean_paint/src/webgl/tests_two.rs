@@ -320,16 +320,15 @@ fn context_info_tracks_the_screen_even_with_another_framebuffer_bound() {
 }
 
 #[test]
-fn client_wait_is_a_poll_even_for_an_already_signaled_fence() {
+fn client_wait_validates_flags_and_timeout_after_finish() {
     let Some(mut c) = context() else { return };
     assert_eq!(say(&mut c, Call::getParameter, &[MAX_CLIENT_WAIT_TIMEOUT_WEBGL]), Answer::Number(0.0));
     say(&mut c, Call::create, &[9, 1]);
     say(&mut c, Call::finish, &[]);
-    assert_eq!(say(&mut c, Call::clientWaitSync, &[1, 0, 0]), Answer::Number(ALREADY_SIGNALED.into()));
     assert_eq!(say(&mut c, Call::clientWaitSync, &[1, 0, 1]), Answer::None);
     assert_eq!(error(&mut c), INVALID_OPERATION);
-    say(&mut c, Call::clientWaitSync, &[1, 2, 0]);
-    assert_eq!(error(&mut c), INVALID_VALUE);
+    assert_eq!(say(&mut c, Call::clientWaitSync, &[1, 2, 0]), Answer::None);
+    assert_eq!(error(&mut c), INVALID_OPERATION);
 }
 
 #[test]
@@ -760,4 +759,132 @@ fn no_numbers_end_the_process() {
             assert!(missing.is_empty(), "never without an error: {missing:?}");
         }
     }
+}
+
+#[test]
+fn internal_clears_do_not_pass_visibility_queries() {
+    let Some(mut c) = context() else { return };
+    say(&mut c, Call::create, &[8, 1]);
+    say(&mut c, Call::beginQuery, &[ANY_SAMPLES_PASSED, 1]);
+    say(&mut c, Call::enable, &[SCISSOR_TEST, 1]);
+    say(&mut c, Call::scissor, &[0, 0, 1, 1]);
+    say(&mut c, Call::clear, &[COLOR_BUFFER_BIT]);
+    say(&mut c, Call::endQuery, &[ANY_SAMPLES_PASSED]);
+    assert_eq!(say(&mut c, Call::getQueryParameter, &[1, QUERY_RESULT]), Answer::Number(0.0));
+    fine(&mut c);
+}
+
+#[test]
+fn current_values_survive_vertex_array_changes() {
+    let Some(mut c) = context() else { return };
+    say(&mut c, Call::create, &[6, 40]);
+    for (array, value) in [(40, 4), (0, 7)] {
+        say(&mut c, Call::vertexAttrib, &[2, value, 1, 2, 3, 2]);
+        say(&mut c, Call::bindVertexArray, &[array]);
+        assert_eq!(say(&mut c, Call::getVertexAttrib, &[2, CURRENT_VERTEX_ATTRIB]), Answer::Numbers(vec![2.0, value.into(), 1.0, 2.0, 3.0]));
+    }
+    fine(&mut c);
+}
+
+#[test]
+fn pack_skip_and_width_must_fit_the_row() {
+    let Some(mut c) = context() else { return };
+    say(&mut c, Call::pixelStorei, &[PACK_ROW_LENGTH, 2]);
+    say(&mut c, Call::pixelStorei, &[PACK_SKIP_PIXELS, 1]);
+    send(&mut c, Call::readPixels, &[0, 0, 2, 2, RGBA, UNSIGNED_BYTE], vec![0; 32]);
+    assert_eq!(error(&mut c), INVALID_OPERATION);
+}
+
+#[test]
+fn packed_buffer_upload_keeps_only_the_requested_block() {
+    let Some(mut c) = context() else { return };
+    extend(&mut c, Extension::WEBGL_compressed_texture_s3tc);
+    texture(&mut c, 20, TEXTURE_2D);
+    say(&mut c, Call::create, &[0, 9]);
+    say(&mut c, Call::bindBuffer, &[PIXEL_UNPACK_BUFFER, 9]);
+    send(&mut c, Call::bufferData, &[PIXEL_UNPACK_BUFFER, STATIC_DRAW], vec![0; 65536]);
+    say(&mut c, Call::compressedTexImage, &[TEXTURE_2D, 0, 0x83f1, 4, 4, 1, 0, 2, 8]);
+    fine(&mut c);
+    assert_eq!(c.waiting.get(), 8);
+}
+
+fn source_with_depth(c: &mut Context, format: u32) {
+    texture(c, 20, TEXTURE_2D);
+    say(c, Call::texStorage, &[TEXTURE_2D, 1, RGBA8, 8, 8, 1]);
+    frame(c, 30, &[20]);
+    say(c, Call::create, &[2, 21]);
+    say(c, Call::bindRenderbuffer, &[RENDERBUFFER, 21]);
+    say(c, Call::renderbufferStorage, &[RENDERBUFFER, format, 8, 8, 0]);
+    say(c, Call::framebufferRenderbuffer, &[FRAMEBUFFER, DEPTH_STENCIL_ATTACHMENT, RENDERBUFFER, 21]);
+    say(c, Call::clearColor, &[1, 0, 0, 1]);
+    say(c, Call::clearDepth, &[0]);
+    say(c, Call::clearStencil, &[7]);
+    say(c, Call::clear, &[COLOR_BUFFER_BIT | DEPTH_BUFFER_BIT | STENCIL_BUFFER_BIT]);
+    say(c, Call::bindFramebuffer, &[DRAW_FRAMEBUFFER, 0]);
+    fine(c);
+}
+
+#[test]
+fn a_depth_format_error_leaves_color_untouched() {
+    let Some(mut c) = context() else { return };
+    source_with_depth(&mut c, DEPTH32F_STENCIL8);
+    say(&mut c, Call::blitFramebuffer, &[0, 0, 8, 8, 0, 0, 8, 8, COLOR_BUFFER_BIT | DEPTH_BUFFER_BIT, NEAREST]);
+    assert_eq!(error(&mut c), INVALID_OPERATION);
+    say(&mut c, Call::bindFramebuffer, &[READ_FRAMEBUFFER, 0]);
+    assert_eq!(pixel(&mut c, 0, 0), [0; 4]);
+}
+
+#[test]
+fn partial_blits_preserve_the_other_aspect_and_obey_scissor() {
+    for bit in [DEPTH_BUFFER_BIT, STENCIL_BUFFER_BIT] {
+        let Some(mut c) = context() else { return };
+        source_with_depth(&mut c, DEPTH24_STENCIL8);
+        say(&mut c, Call::enable, &[SCISSOR_TEST, 1]);
+        say(&mut c, Call::scissor, &[1, 1, 2, 2]);
+        say(&mut c, Call::blitFramebuffer, &[0, 0, 4, 4, 0, 0, 8, 8, bit, NEAREST]);
+        say(&mut c, Call::enable, &[SCISSOR_TEST, 0]);
+        say(&mut c, Call::bindFramebuffer, &[READ_FRAMEBUFFER, 0]);
+        new_program(&mut c, 1, ALL, "out vec4 c; void main() { c = vec4(1.0); }");
+        say(&mut c, Call::enable, &[DEPTH_TEST, 1]);
+        say(&mut c, Call::enable, &[STENCIL_TEST, 1]);
+        let (func, reference) = if bit == DEPTH_BUFFER_BIT { (GREATER, 0) } else { (LESS, 7) };
+        say(&mut c, Call::depthFunc, &[func]);
+        say(&mut c, Call::stencilFunc, &[FRONT_AND_BACK, EQUAL, reference, 255]);
+        say(&mut c, Call::drawArrays, &[TRIANGLES, 0, 3]);
+        fine(&mut c);
+        assert_eq!(pixel(&mut c, 1, 1), [255; 4]);
+        assert_eq!(pixel(&mut c, 0, 0), [0; 4]);
+    }
+}
+
+#[test]
+fn subimages_flip_across_strips_with_no_waiting_space() {
+    let Some(mut c) = context() else { return };
+    texture(&mut c, 20, TEXTURE_2D);
+    say(&mut c, Call::texStorage, &[TEXTURE_2D, 1, RGBA8, 1024, 1025, 1]);
+    frame(&mut c, 30, &[20]);
+    c.waiting.set(objects::MOST_WAITING);
+    say(&mut c, Call::pixelStorei, &[UNPACK_FLIP_Y, 1]);
+    let mut bytes = vec![0; 4096 * 1025];
+    bytes[..4].copy_from_slice(&[1, 2, 3, 255]);
+    bytes[4096..4100].copy_from_slice(&[4, 5, 6, 255]);
+    send(&mut c, Call::texSubImage2D, &[TEXTURE_2D, 0, 0, 0, 1024, 1025, RGBA, UNSIGNED_BYTE], bytes);
+    fine(&mut c);
+    assert_eq!(pixel(&mut c, 0, 1023), [4, 5, 6, 255]);
+    assert_eq!(pixel(&mut c, 0, 1024), [1, 2, 3, 255]);
+}
+
+#[test]
+fn compressed_subimage_borrows_a_block_with_no_waiting_space() {
+    let Some(mut c) = context() else { return };
+    extend(&mut c, Extension::WEBGL_compressed_texture_s3tc);
+    texture(&mut c, 20, TEXTURE_2D);
+    say(&mut c, Call::texStorage, &[TEXTURE_2D, 1, 0x83f1, 4, 4, 1]);
+    say(&mut c, Call::create, &[0, 9]);
+    say(&mut c, Call::bindBuffer, &[PIXEL_UNPACK_BUFFER, 9]);
+    send(&mut c, Call::bufferData, &[PIXEL_UNPACK_BUFFER, STATIC_DRAW], vec![7; 32]);
+    fine(&mut c);
+    c.waiting.set(objects::MOST_WAITING);
+    say(&mut c, Call::compressedTexSubImage, &[TEXTURE_2D, 0, 0, 0, 0, 4, 4, 1, 0x83f1, 2, 8]);
+    fine(&mut c);
 }

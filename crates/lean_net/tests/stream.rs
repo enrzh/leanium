@@ -68,9 +68,19 @@ fn bytes_go_both_ways_by_tls_only_to_who_is_trusted() {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
     thread::spawn(move || {
-        for stream in server.incoming().take(2) {
+        for (i, stream) in server.incoming().take(3).enumerate() {
             let connection = rustls::ServerConnection::new(config.clone()).unwrap();
-            thread::spawn(move || echo(rustls::StreamOwned::new(connection, stream.unwrap())));
+            thread::spawn(move || {
+                let mut tls = rustls::StreamOwned::new(connection, stream.unwrap());
+                if i != 1 { return echo(tls); }
+                tls.read_exact(&mut [0]).unwrap();
+                tls.conn.writer().write_all(b"last").unwrap();
+                tls.conn.send_close_notify();
+                let mut wire = Vec::new();
+                while tls.conn.wants_write() { tls.conn.write_tls(&mut wire).unwrap(); }
+                wire.extend_from_slice(b"trailing bytes");
+                tls.sock.write_all(&wire).unwrap();
+            });
         }
     });
     let client = Client::new(ClientConfig { test_root_certs: vec![root], ..ClientConfig::default() });
@@ -80,6 +90,11 @@ fn bytes_go_both_ways_by_tls_only_to_who_is_trusted() {
     assert_eq!(read(&mut stream, 5).unwrap(), b"hello");
     stream.send(&long()).unwrap();
     assert!(read(&mut stream, 100_000).unwrap() == long());
+    let mut closing = client.stream("localhost", port, true, AddressPolicy::Any).unwrap();
+    closing.send(b"x").unwrap();
+    assert_eq!(read(&mut closing, 4).unwrap(), b"last");
+    assert_eq!(read(&mut closing, 1), None);
+    assert!(closing.send(b"again").is_err());
     let mut stream = Client::new(ClientConfig::default()).stream("localhost", port, true, AddressPolicy::Any).unwrap();
     let _ = stream.send(b"hello");
     assert_eq!(read(&mut stream, 5), None);

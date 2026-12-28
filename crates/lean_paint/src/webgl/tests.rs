@@ -89,6 +89,19 @@ const RED: &str = "void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }";
 const HALF: [f32; 6] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0];
 
 #[test]
+fn deleted_names_survive_only_while_attached_or_current() {
+    let Some(mut c) = context() else { return };
+    program(&mut c, 1, PLAIN, RED);
+    say(&mut c, Call::remove, &[4, 2]);
+    say(&mut c, Call::remove, &[5, 1]);
+    assert_eq!(say(&mut c, Call::retained, &[]), Answer::Numbers(vec![1.0, 2.0]));
+    say(&mut c, Call::detachShader, &[1, 2]);
+    assert_eq!(say(&mut c, Call::retained, &[]), Answer::Numbers(vec![1.0]));
+    say(&mut c, Call::useProgram, &[0]);
+    assert_eq!(say(&mut c, Call::retained, &[]), Answer::Numbers(vec![]));
+}
+
+#[test]
 fn a_triangle_is_where_gl_has_it() {
     let Some(mut c) = context() else { return };
     program(&mut c, 1, PLAIN, RED);

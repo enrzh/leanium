@@ -84,7 +84,25 @@ struct Film {
     /// Bytes of each place.
     each: usize,
     /// The page has not looked at these yet.
-    busy: [bool; SLOTS],
+    busy: [Option<u64>; SLOTS],
+}
+
+impl Film {
+    fn taken(&mut self, slot: u8, serial: u64) {
+        if let Some(busy) = self.busy.get_mut(usize::from(slot)) {
+            if *busy == Some(serial) { *busy = None; }
+        }
+    }
+}
+
+#[test]
+fn late_receipt_cannot_free_a_new_picture() {
+    let mut film = Film::default();
+    film.busy[0] = Some(2);
+    film.taken(0, 1);
+    assert_eq!(film.busy[0], Some(2));
+    film.taken(0, 2);
+    assert_eq!(film.busy[0], None);
 }
 
 /// Takes what a track carries to its page.
@@ -113,18 +131,14 @@ impl ToPage {
             *film = Film { pen: Some(pen), each: len, busy: film.busy };
         }
         // Else it is left out: the page is slower than the pictures.
-        let slot = film.busy.iter().position(|b| !b)?;
+        let slot = film.busy.iter().position(Option::is_none)?;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let serial = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
         if !film.pen.as_ref()?.write(slot * film.each, &picture.pixels) {
             return None;
         }
-        film.busy[slot] = self.post.put(self.about, StudioNews::Picture(self.track, slot as u8, picture.width, picture.height), None);
+        film.busy[slot] = self.post.put(self.about, StudioNews::Picture(self.track, slot as u8, picture.width, picture.height, serial), None).then_some(serial);
         Some(())
-    }
-
-    fn taken(&self, slot: u8) {
-        if let Some(busy) = lock(&self.film).busy.get_mut(usize::from(slot)) {
-            *busy = false;
-        }
     }
 }
 
@@ -336,9 +350,9 @@ impl Studio {
                     self.wanted.insert(id, (key, sink));
                 }
             }
-            StudioAct::Taken(track, slot) => {
+            StudioAct::Taken(track, slot, serial) => {
                 if let Some((_, sink)) = self.wanted.get(&track) {
-                    sink.taken(slot);
+                    lock(&sink.film).taken(slot, serial);
                 }
             }
             StudioAct::Call { call, relayed } => {
@@ -438,7 +452,7 @@ mod tests {
             match said.recv_timeout(Duration::from_secs(5)).unwrap() {
                 (1, StudioNews::Open(1, device), None) => opened = !device.label.is_empty(),
                 (1, StudioNews::Sheet(1, each), Some(file)) => sheet = Some(Sheet::open(&file, each as usize * SLOTS).unwrap()),
-                (1, StudioNews::Picture(1, slot, width, height), None) => {
+                (1, StudioNews::Picture(1, slot, width, height, _), None) => {
                     let mut pixel = [0; 4];
                     let at = usize::from(slot) * (width * height * 4) as usize;
                     assert!(sheet.as_ref().unwrap().read(at, &mut pixel) && pixel[3] == 255);
@@ -468,7 +482,7 @@ mod tests {
         all.act(1, StudioAct::Begin { document: 99 }).unwrap();
         assert!(all.act(1, StudioAct::Begin { document: 99 }).is_err());
         let wire = StudioAct::Wire { call: 5, line: 1, mid: "0".into(), track: 1, receives: true, limits: Vec::new() };
-        for act in [StudioAct::Copy { from: 1, to: 1 }, StudioAct::Taken(1, 200), StudioAct::Want(8, true), StudioAct::Shape(8, (1, 1, 1.0)), StudioAct::Say(5, Word::default()), wire] {
+        for act in [StudioAct::Copy { from: 1, to: 1 }, StudioAct::Taken(1, 200, 1), StudioAct::Want(8, true), StudioAct::Shape(8, (1, 1, 1.0)), StudioAct::Say(5, Word::default()), wire] {
             assert_eq!(all.act(1, act), Ok(()));
         }
         assert_eq!(next(&said), StudioNews::Ended(1));

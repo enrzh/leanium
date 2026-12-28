@@ -1352,7 +1352,8 @@ impl Client {
         };
         if let Some(answer) = own {
             let status = if answer.is_some() { 200 } else { 404 };
-            let (kind, body, policy) = answer.unwrap_or_else(|| ("text/plain".into(), Vec::new(), None));
+            let (kind, mut body, policy) = answer.unwrap_or_else(|| ("text/plain".into(), Vec::new(), None));
+            if req.method == "HEAD" { body.clear(); }
             if body.len() > limit {
                 return Err(NetError::TooLarge { limit });
             }
@@ -2358,4 +2359,17 @@ mod gate_tests {
         assert_eq!(*order.lock().unwrap(), [2, 1, 3, 0]);
         assert!(gate.state.lock().unwrap().is_empty());
     }
+}
+
+#[test]
+fn local_head_keeps_headers_without_charging_the_body() {
+    let own = OwnHosts(Arc::new(|_| Some(Some(("text/plain".into(), vec![1; 16], None)))));
+    let client = Client::new(ClientConfig { own_hosts: Some(own), ..Default::default() });
+    let mut request = Request::get("https://extension.invalid/test");
+    let get = client.fetch(&request).unwrap();
+    request.method = "HEAD".into();
+    request.max_response_bytes = Some(0);
+    let head = client.fetch(&request).unwrap();
+    assert_eq!(head.headers, get.headers);
+    assert!(head.body.is_empty());
 }

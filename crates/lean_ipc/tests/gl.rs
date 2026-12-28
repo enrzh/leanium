@@ -59,6 +59,7 @@ fn news() -> Vec<News> {
         News::Piece(vec![1, 2]),
         News::Shown { size: [5, 6], premultiplied: true },
         News::Nothing,
+        News::Retry,
         News::Lost(true),
         News::Closed(false),
     ];

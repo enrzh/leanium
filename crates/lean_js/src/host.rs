@@ -1569,8 +1569,8 @@ pub trait JsHost {
         GlAnswer::None
     }
 
-    /// Puts what a context has drawn on its canvas. Returns false if the
-    /// context is lost.
+    /// Puts what a context has drawn on its canvas. Returns false on loss
+    /// or if a picture still needs to be copied.
     fn webgl_show(&mut self, id: CanvasId) -> bool {
         let _ = id;
         true

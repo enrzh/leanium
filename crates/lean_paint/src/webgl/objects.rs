@@ -29,7 +29,7 @@ pub struct Waiting {
 
 impl Waiting {
     pub fn new(bytes: Vec<u8>, count: &Rc<Cell<usize>>) -> Option<Waiting> {
-        let all = count.get().saturating_add(bytes.len());
+        let all = count.get().saturating_add(bytes.capacity());
         if all > MOST_WAITING {
             return None;
         }
@@ -40,8 +40,18 @@ impl Waiting {
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        self.count.set(self.count.get().saturating_sub(self.bytes.len()));
+        self.count.set(self.count.get().saturating_sub(self.bytes.capacity()));
     }
+}
+
+#[test]
+fn waiting_counts_spare_capacity_until_drop() {
+    let count = Rc::new(Cell::new(0));
+    let bytes = Vec::with_capacity(4096);
+    let held = Waiting::new(bytes, &count).unwrap();
+    assert_eq!(count.get(), held.bytes.capacity());
+    drop(held);
+    assert_eq!(count.get(), 0);
 }
 
 /// Where the pixels of an image are.

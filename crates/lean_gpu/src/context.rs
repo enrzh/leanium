@@ -27,6 +27,7 @@ enum Way {
     Own(Own),
     /// In the process of a page.
     Far(far::Line),
+    Closed,
 }
 
 /// A WebGL context.
@@ -46,6 +47,7 @@ pub struct Context {
     sheet: Option<Sheet>,
     /// Shown and not yet painted.
     shown: bool,
+    pending_picture: bool,
     /// The context is of no use any more. It still answers unless it is gone.
     lost: bool,
     gone: bool,
@@ -108,6 +110,7 @@ impl Context {
             bytes: 0,
             sheet: None,
             shown: false,
+            pending_picture: false,
             lost: false,
             gone: false,
             trouble: false,
@@ -158,6 +161,12 @@ impl Context {
         if self.gone {
             return self.after(call, numbers);
         }
+        if call == Call::lose {
+            // Close even the drawing buffer. Keep only the local loss/error
+            // state for script until restoration opens a new context.
+            self.end();
+            return Answer::None;
+        }
         let size = match &data {
             Data::None => 0,
             Data::Bytes(b) => b.len(),
@@ -189,7 +198,7 @@ impl Context {
         self.held += step.size();
         self.steps.push(step);
         // `flush` of script, or enough of them.
-        if matches!(call, Call::sync | Call::lose) || self.held >= FULL || self.steps.len() >= MAX_STEPS {
+        if call == Call::sync || self.held >= FULL || self.steps.len() >= MAX_STEPS {
             self.flush();
         }
         Answer::None
@@ -199,10 +208,17 @@ impl Context {
     pub fn show(&mut self) -> Option<Frame<'_>> {
         self.flush();
         self.order(Order::Show);
-        let Some(News::Shown { size: [width, height], premultiplied }) = self.wait(self.number) else { return None };
+        let reply = self.wait(self.number);
+        self.pending_picture = matches!(reply, Some(News::Retry));
+        let Some(News::Shown { size: [width, height], premultiplied }) = reply else { return None };
         let sheet = self.sheet.as_ref()?;
         self.shown = true;
         Some(Frame { width, height, premultiplied, sheet })
+    }
+
+    /// Whether the last presentation failed with a picture still to be copied.
+    pub fn pending_picture(&self) -> bool {
+        self.pending_picture && !self.is_lost()
     }
 
     /// The page was painted with what [`show`](Self::show) returned.
@@ -238,6 +254,7 @@ impl Context {
         let sent = match &mut self.way {
             Way::Own(own) => own.send(self.number, order).is_ok(),
             Way::Far(line) => line.send(self.number, order),
+            Way::Closed => false,
         };
         if !sent {
             self.end();
@@ -310,7 +327,7 @@ impl Context {
             }
             News::Memory(length) => self.sheet = file.and_then(|file| Sheet::open(&file, *length as usize).ok()),
             News::Busy | News::Piece(_) => {}
-            News::Done(_) | News::Opened(_) | News::Refused | News::Answer(_) | News::Shown { .. } | News::Nothing => {
+            News::Done(_) | News::Opened(_) | News::Refused | News::Answer(_) | News::Shown { .. } | News::Nothing | News::Retry => {
                 if let News::Done(bytes) = news {
                     self.bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
                 }
@@ -323,6 +340,9 @@ impl Context {
     /// The context is gone with its process.
     fn end(&mut self) {
         if !std::mem::replace(&mut self.gone, true) {
+            // Release the page's slot even if script keeps the lost object.
+            self.way = Way::Closed;
+            self.news = mpsc::channel().1;
             self.errors = vec![CONTEXT_LOST];
             self.steps = Vec::new();
             self.sheet = None;

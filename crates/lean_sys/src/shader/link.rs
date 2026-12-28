@@ -371,6 +371,9 @@ pub fn link(vertex: &Shader, fragment: &Shader, wanted: &dyn Fn(&str) -> Option<
         if from.is_some_and(|f| f.ty != to.ty) {
             return Err(format!("the varying '{}' has two types", to.name));
         }
+        if from.is_some_and(|f| (f.flat, f.centroid) != (to.flat, to.centroid)) {
+            return Err(format!("the varying '{}' has different interpolation qualifiers", to.name));
+        }
         if !to.used {
             continue;
         }

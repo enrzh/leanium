@@ -18,7 +18,7 @@ use objc2::{msg_send, sel};
 
 use super::{camera, lock, Caught, Fault, Tell, Wish};
 
-/// The picker is there for so long at most.
+/// How long a page waits before retiring the dialog.
 const PATIENCE: Duration = Duration::from_secs(300);
 /// How often it is looked whether the page still wants it.
 const LOOK: Duration = Duration::from_millis(200);
@@ -58,6 +58,8 @@ extern "C" {
     // Of libSystem, which every program has.
     fn dispatch_queue_create(label: *const c_char, attributes: *const c_void) -> *mut AnyObject;
     fn dispatch_async_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+    fn dispatch_time(when: u64, delta: i64) -> u64;
+    fn dispatch_after_f(when: u64, queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
     static _dispatch_main_q: c_void;
 }
 
@@ -82,57 +84,66 @@ pub(super) struct Filter(Retained<AnyObject>);
 // SAFETY: a filter does not change, and may be used on any thread.
 unsafe impl Send for Filter {}
 
-/// Who waits for the picker. One at a time.
-static WAITS: Mutex<Option<Sender<Option<Filter>>>> = Mutex::new(None);
-/// Streams that run, and choices under way: as long as there is one the picker is active.
+/// The slot stays reserved until the main queue has removed this observer.
+struct Choice {
+    observer: usize,
+    tell: Option<Sender<Option<Filter>>>,
+    _active: Use,
+}
+
+static WAITS: Mutex<Option<Choice>> = Mutex::new(None);
+struct Dialog {
+    picker: Retained<AnyObject>,
+    observer: Retained<AnyObject>,
+}
+
+thread_local! {
+    static DIALOG: std::cell::RefCell<Option<Dialog>> = const { std::cell::RefCell::new(None) };
+}
+/// Streams that run, and choices under way.
 static USED: AtomicUsize = AtomicUsize::new(0);
 
-fn answer(filter: Option<Filter>) {
-    if let Some(waits) = lock(&WAITS).take() {
-        let _ = waits.send(filter);
-    }
+fn answer(observer: usize, filter: Option<Filter>) {
+    let tell = lock(&WAITS).as_mut().filter(|c| c.observer == observer).and_then(|c| c.tell.take());
+    if let Some(tell) = tell { let _ = tell.send(filter); }
 }
 
 /// `contentSharingPicker:didUpdateWithFilter:forStream:`
-extern "C-unwind" fn chosen(_: *mut AnyObject, _: Sel, _: *mut AnyObject, filter: *mut AnyObject, _: *mut AnyObject) {
+extern "C-unwind" fn chosen(this: *mut AnyObject, _: Sel, _: *mut AnyObject, filter: *mut AnyObject, stream: *mut AnyObject) {
+    if !stream.is_null() { return; }
     // SAFETY: the filter lives during the call; this keeps it.
-    answer(unsafe { Retained::retain(filter) }.map(Filter));
+    answer(this as usize, unsafe { Retained::retain(filter) }.map(Filter));
 }
 
 /// `contentSharingPicker:didCancelForStream:`
-extern "C-unwind" fn cancelled(_: *mut AnyObject, _: Sel, _: *mut AnyObject, _: *mut AnyObject) {
-    answer(None);
+extern "C-unwind" fn cancelled(this: *mut AnyObject, _: Sel, _: *mut AnyObject, stream: *mut AnyObject) {
+    if stream.is_null() { answer(this as usize, None); }
 }
 
 /// `contentSharingPickerStartDidFailWithError:`
-extern "C-unwind" fn failed(_: *mut AnyObject, _: Sel, _: *mut AnyObject) {
-    answer(None);
+extern "C-unwind" fn failed(this: *mut AnyObject, _: Sel, _: *mut AnyObject) {
+    answer(this as usize, None);
 }
 
-/// The one that hears of the picker. Made once, and only used on the main thread.
-fn observer() -> Option<*const AnyObject> {
-    static MADE: OnceLock<usize> = OnceLock::new();
-    let at = *MADE.get_or_init(|| {
-        let make = || {
-            let mut builder = ClassBuilder::new(c"LeaniumPickerObserver", AnyClass::get(c"NSObject")?)?;
-            // SAFETY: the types are those of the methods of `SCContentSharingPickerObserver`, which take
-            // objects only.
-            unsafe {
-                let method: extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut AnyObject) = chosen;
-                builder.add_method(sel!(contentSharingPicker:didUpdateWithFilter:forStream:), method);
-                let method: extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject) = cancelled;
-                builder.add_method(sel!(contentSharingPicker:didCancelForStream:), method);
-                let method: extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) = failed;
-                builder.add_method(sel!(contentSharingPickerStartDidFailWithError:), method);
-            }
-            // SAFETY: a new object of this class.
-            let made: Option<Retained<AnyObject>> = unsafe { msg_send![builder.register(), new] };
-            made
-        };
-        // It stays for good.
-        make().map_or(0, |made| Retained::into_raw(made) as usize)
-    });
-    (at != 0).then_some(at as *const AnyObject)
+/// Each presentation gets its own observer so queued callbacks retain their identity.
+fn observer() -> Option<Retained<AnyObject>> {
+    static CLASS: OnceLock<Option<&'static AnyClass>> = OnceLock::new();
+    let class = (*CLASS.get_or_init(|| {
+        let mut builder = ClassBuilder::new(c"LeaniumPickerObserver", AnyClass::get(c"NSObject")?)?;
+        // SAFETY: the types are those of the methods of `SCContentSharingPickerObserver`, which take
+        // objects only.
+        unsafe {
+            let method: extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut AnyObject) = chosen;
+            builder.add_method(sel!(contentSharingPicker:didUpdateWithFilter:forStream:), method);
+            let method: extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject) = cancelled;
+            builder.add_method(sel!(contentSharingPicker:didCancelForStream:), method);
+            let method: extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) = failed;
+            builder.add_method(sel!(contentSharingPickerStartDidFailWithError:), method);
+        }
+        Some(builder.register())
+    }))?;
+    // SAFETY: a new object of the registered class.
+    unsafe { msg_send![class, new] }
 }
 
 fn picker() -> Option<Retained<AnyObject>> {
@@ -145,9 +156,15 @@ fn picker() -> Option<Retained<AnyObject>> {
 extern "C" fn present(_: *mut c_void) {
     autoreleasepool(|_| {
         let found = picker().zip(observer()).zip(class(c"SCContentSharingPickerConfiguration"));
-        let Some(((picker, observer), configuration)) = found else { return answer(None) };
-        // SAFETY: methods of the picker and of its settings, with what they take. The observer is there for good, and one
-        // that was there before is taken off first. The modes are a window, a program and a screen.
+        let Some(((picker, observer), configuration)) = found else { return answer(0, None) };
+        if let Some(choice) = lock(&WAITS).as_mut() {
+            choice.observer = Retained::as_ptr(&observer) as usize;
+        } else {
+            return;
+        }
+        DIALOG.with_borrow_mut(|slot| *slot = Some(Dialog { picker: picker.clone(), observer: observer.clone() }));
+        // SAFETY: DIALOG keeps the object alive until removal on this queue.
+        // The modes are a window, a program and a screen.
         unsafe {
             let made: Option<Retained<AnyObject>> = msg_send![configuration, new];
             if let Some(made) = made {
@@ -155,12 +172,65 @@ extern "C" fn present(_: *mut c_void) {
                 let () = msg_send![&*made, setAllowsChangingSelectedContent: false];
                 let () = msg_send![&*picker, setDefaultConfiguration: &*made];
             }
-            let () = msg_send![&*picker, removeObserver: observer];
-            let () = msg_send![&*picker, addObserver: observer];
+            let () = msg_send![&*picker, addObserver: &*observer];
             let () = msg_send![&*picker, setActive: true];
             let () = msg_send![&*picker, present];
         }
     });
+}
+
+/// Called exactly once by the worker, even if the system never replies.
+extern "C" fn close(_: *mut c_void) {
+    autoreleasepool(|_| {
+        if let Some(Dialog { picker, observer }) = DIALOG.with_borrow_mut(Option::take) {
+            // SAFETY: this is the observer registered on this main queue.
+            let () = unsafe { msg_send![&*picker, removeObserver: &*observer] };
+            if !release_choice(false) {
+                // No terminal callback. Disable system interaction before reuse.
+                // SAFETY: the shared picker's active property, on the main queue.
+                let () = unsafe { msg_send![&*picker, setActive: false] };
+                DIALOG.with_borrow_mut(|slot| *slot = Some(Dialog { picker, observer }));
+                on_main(confirm_closed);
+            }
+        } else {
+            // Presentation failed before registering an observer.
+            release_choice(true);
+        }
+    });
+}
+
+extern "C" fn confirm_closed(_: *mut c_void) {
+    autoreleasepool(|_| {
+        let Some(dialog) = DIALOG.with_borrow_mut(Option::take) else { return };
+        let picker = &*dialog.picker;
+        // SAFETY: the active property of the same singleton, one main queue turn later.
+        let active: bool = unsafe { msg_send![picker, isActive] };
+        if active {
+            // SAFETY: retry without spinning the main queue.
+            unsafe {
+                let () = msg_send![picker, setActive: false];
+                DIALOG.with_borrow_mut(|slot| *slot = Some(dialog));
+                dispatch_after_f(dispatch_time(0, 200_000_000), &raw const _dispatch_main_q, ptr::null_mut(), confirm_closed);
+            }
+            return;
+        }
+        if USED.load(Ordering::Acquire) > 1 {
+            // SAFETY: restore system controls for existing streams.
+            let () = unsafe { msg_send![picker, setActive: true] };
+        }
+        release_choice(true);
+    });
+}
+
+// A terminal callback takes the sender. Without one we require confirmation
+// that the picker was disabled before another observer can be installed.
+fn release_choice(deactivated: bool) -> bool {
+    let mut waits = lock(&WAITS);
+    if !deactivated && waits.as_ref().is_some_and(|c| c.tell.is_some()) {
+        return false;
+    }
+    waits.take();
+    true
 }
 
 /// On the main thread: the picker goes if nobody needs it.
@@ -196,26 +266,31 @@ impl Drop for Use {
 pub(super) fn choose(stop: &AtomicBool) -> Result<Filter, Fault> {
     class(c"SCContentSharingPicker").ok_or(Fault::Missing)?;
     let (tell, told) = channel();
-    {
-        let mut waits = lock(&WAITS);
-        if waits.is_some() {
-            return Err(Fault::Busy);
-        }
-        *waits = Some(tell);
-    }
-    let _use = Use::begin();
+    reserve(tell)?;
     on_main(present);
+    let mut result = Err(Fault::Denied);
     let end = Instant::now() + PATIENCE;
-    loop {
+    while !stop.load(Ordering::Acquire) && Instant::now() < end {
         match told.recv_timeout(LOOK) {
-            Ok(filter) => return filter.ok_or(Fault::Denied),
-            Err(RecvTimeoutError::Timeout) if !stop.load(Ordering::Acquire) && Instant::now() < end => {}
-            Err(_) => {
-                lock(&WAITS).take();
-                return Err(Fault::Denied);
+            Ok(filter) if !stop.load(Ordering::Acquire) && Instant::now() < end => {
+                result = filter.ok_or(Fault::Denied);
+                break;
             }
+            Err(RecvTimeoutError::Timeout) => continue,
+            _ => break,
         }
     }
+    on_main(close);
+    result
+}
+
+fn reserve(tell: Sender<Option<Filter>>) -> Result<(), Fault> {
+    let mut waits = lock(&WAITS);
+    if waits.is_some() {
+        return Err(Fault::Busy);
+    }
+    *waits = Some(Choice { observer: 0, tell: Some(tell), _active: Use::begin() });
+    Ok(())
 }
 
 /// Who gets the pictures of a delegate, by its address. It is there as long as its stream.
@@ -232,7 +307,8 @@ extern "C-unwind" fn caught(this: *mut AnyObject, _: Sel, _: *mut AnyObject, sam
 
 /// `stream:didStopWithError:`, also if the user ends it by the system.
 extern "C-unwind" fn stopped(this: *mut AnyObject, _: Sel, _: *mut AnyObject, _: *mut AnyObject) {
-    if let Some(tell) = lock(&TELLS).get(&(this as usize)).cloned() {
+    let tell = lock(&TELLS).get(&(this as usize)).cloned();
+    if let Some(tell) = tell {
         tell.end();
     }
 }
@@ -259,7 +335,8 @@ fn delegate() -> Option<Retained<AnyObject>> {
 fn fitted(has: (f64, f64), wants: (u32, u32)) -> (usize, usize) {
     let wants = (if wants.0 == 0 { USUAL.0 } else { wants.0 }, if wants.1 == 0 { USUAL.1 } else { wants.1 });
     let has = if has.0 >= 1.0 && has.1 >= 1.0 { has } else { (f64::from(USUAL.0), f64::from(USUAL.1)) };
-    let scale = (f64::from(wants.0) / has.0).min(f64::from(wants.1) / has.1).min(1.0);
+    let area = (crate::video::MAX_AREA as f64 / (has.0 * has.1)).sqrt();
+    let scale = (f64::from(wants.0.min(4096)) / has.0).min(f64::from(wants.1.min(4096)) / has.1).min(area).min(1.0);
     let side = |s: f64| ((s * scale).clamp(32.0, 4096.0) as usize) & !1;
     (side(has.0), side(has.1))
 }
@@ -341,7 +418,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn abandoned_dialog_releases_after_deactivation_and_ignores_old_answers() {
+        let (first, gone) = channel();
+        reserve(first).unwrap();
+        lock(&WAITS).as_mut().unwrap().observer = 1;
+        drop(gone);
+        let (next, receive) = channel();
+        assert!(matches!(reserve(next.clone()), Err(Fault::Busy)));
+        assert!(!release_choice(false));
+        assert!(matches!(reserve(next.clone()), Err(Fault::Busy)));
+        assert!(release_choice(true));
+        reserve(next).unwrap();
+        lock(&WAITS).as_mut().unwrap().observer = 2;
+        answer(1, None);
+        assert!(receive.try_recv().is_err());
+        answer(2, None);
+        assert!(receive.recv().unwrap().is_none());
+        assert!(release_choice(false));
+    }
+
+    #[test]
     fn a_screen_fits_into_what_is_wanted() {
+        assert_eq!(fitted((5120.0, 5120.0), (4096, 4096)), (3072, 3072));
         assert_eq!(fitted((3840.0, 2160.0), (0, 0)), (1920, 1080));
         assert_eq!(fitted((801.0, 601.0), (0, 0)), (800, 600));
         assert_eq!(fitted((2000.0, 1000.0), (1000, 1000)), (1000, 500));
@@ -354,6 +452,7 @@ mod tests {
         let Some(picker) = class(c"SCContentSharingPicker") else { return };
         assert!(picker.instance_method(sel!(present)).is_some() && picker.instance_method(sel!(setActive:)).is_some());
         assert!(picker.instance_method(sel!(addObserver:)).is_some() && picker.instance_method(sel!(setDefaultConfiguration:)).is_some());
+        assert!(picker.instance_method(sel!(removeObserver:)).is_some() && picker.instance_method(sel!(isActive)).is_some());
         let stream = class(c"SCStream").unwrap();
         for name in [
             sel!(initWithFilter:configuration:delegate:), sel!(addStreamOutput:type:sampleHandlerQueue:error:),
