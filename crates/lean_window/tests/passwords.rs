@@ -63,6 +63,10 @@ fn serve() -> String {
                 "/address" => "<!doctype html><title>checkout</title><style>*{margin:0;border:0;padding:0}input,button{display:block;width:300px;height:40px}</style>
                     <form action=/in method=post><input name=name id=u><input name=street id=v><input name=city id=w><button>go</button></form>
                     <script>for(const k of ['input','focusin']) addEventListener(k,()=>document.title='focusin|'+[u.value,v.value,w.value].join('|'),true)</script>".into(),
+                "/frame" => "<!doctype html><style>*{margin:0;border:0}</style><iframe src=/child></iframe>
+                    <script>onmessage = e => document.title = e.data</script>".into(),
+                "/foreign" => format!("{LOGIN}<script>for(const k of ['focusin','input']) addEventListener(k,()=>parent.postMessage('foreign|'+p.value,'*'),true)</script>"),
+                "/child" => format!("{LOGIN}<script>addEventListener('input',()=>parent.document.title=u.value+'|'+p.value,true)</script>"),
                 "/in" => "<title>in</title>in".to_owned(),
                 "/new" => SIGN_UP.to_owned(),
                 "/script" => format!("{LOGIN}{LEADS}"),
@@ -225,6 +229,45 @@ fn a_password_is_saved_and_comes_back_after_a_click() {
         t.login(at, "me", "made-up-2");
         assert_eq!(t.b.password_question(), Some((at, "me", true)));
         assert!(!String::from_utf8_lossy(&t.b.saved().to_bytes()).contains("made-up"));
+    });
+}
+
+#[test]
+fn a_frame_gets_a_login_only_by_choice() {
+    both("frame", |t, at| {
+        t.login(at, "me", SECRET);
+        assert!(t.b.answer_password(Answer::Save));
+        t.open(&format!("{at}/frame"));
+        t.click(20.0, HEIGHT + 60.0);
+        t.until("the embedded login", |t| t.names().is_some());
+        assert_eq!(t.names(), Some(vec!["me".to_owned()]));
+        assert!(!t.b.title().contains(SECRET));
+        let place = t.b.password_offer().unwrap().1;
+        t.click(place.x + 10.0, place.y + ROW * 1.5);
+        t.until("the chosen login", |t| t.b.title() == format!("me|{SECRET}"));
+    });
+}
+
+#[test]
+fn a_frame_loses_the_offer_on_navigation_to_another_origin() {
+    both("frame-away", |t, at| {
+        let other = serve();
+        t.login(at, "me", SECRET);
+        assert!(t.b.answer_password(Answer::Save));
+        t.open(&format!("{at}/frame"));
+        t.click(20.0, HEIGHT + 60.0);
+        t.until("the offer", |t| t.names().is_some());
+        let place = t.b.password_offer().unwrap().1;
+        t.b.eval(&format!("document.querySelector('iframe').src='{other}/foreign'"));
+        t.until("the old offer to disappear", |t| t.names().is_none());
+        t.quiet();
+        t.click(20.0, HEIGHT + 60.0);
+        t.until("focus in the new frame", |t| t.b.title().starts_with("foreign|"));
+        t.quiet();
+        assert_eq!(t.names(), None);
+        t.click(place.x + 10.0, place.y + ROW * 1.5);
+        t.quiet();
+        assert_eq!(t.b.title(), "foreign|");
     });
 }
 

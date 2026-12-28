@@ -254,6 +254,33 @@ fn a_request_keeps_a_page_awake() {
 }
 
 #[test]
+fn restart_drafts_skip_secrets_and_recheck_the_destination() {
+    let html = "<input id=q><input id=p type=password><input id=otp autocomplete=one-time-code>
+        <input id=c autocomplete=cc-number><form autocomplete=off><textarea id=t></textarea></form><script>1</script>";
+    let mut bytes = Vec::new();
+    with(html, |s| {
+        s.enable_drafts();
+        type_into(s, "#q", "hello");
+        for field in ["#p", "#otp", "#c", "#t"] {
+            type_into(s, field, "secret");
+        }
+        eval(s, "document.querySelector('#p').type='text'; 1");
+        type_into(s, "#p", "x");
+        bytes = s.take_drafts().unwrap();
+        assert!(!bytes.windows(6).any(|w| w == b"secret"));
+        assert_eq!(FormValue::drafts(&bytes).len(), 1);
+    });
+    with(html, |s| {
+        assert!(s.restore_form(FormValue::drafts(&bytes)).is_empty());
+        assert_eq!(eval(s, "document.querySelector('#q').value"), "hello");
+    });
+    with(&html.replace("id=q", "id=q autocomplete=off"), |s| {
+        assert_eq!(s.restore_form(FormValue::drafts(&bytes)).len(), 1);
+        assert_eq!(eval(s, "document.querySelector('#q').value"), "");
+    });
+}
+
+#[test]
 fn forms_are_filled_in_again() {
     let html = "<input name=q value=a><input type=password name=p><input type=checkbox id=c checked>\
         <select id=s><option>1<option>2<option>3</select><textarea name=t>x</textarea><input name=untouched value=u>";
@@ -271,7 +298,7 @@ fn forms_are_filled_in_again() {
         let extra = [(2, "checkbox", "c", ControlState::Checked(false)), (3, "", "s", ControlState::Chosen(vec![2]))];
         for (index, kind, id, state) in extra {
             let tag = if index == 2 { "input" } else { "select" };
-            kept.push(FormValue { index, name: [tag, kind, "", id].map(str::to_owned), state });
+            kept.push(FormValue { restart: false, index, name: [tag, kind, "", id].map(str::to_owned), state });
         }
     });
     // A password is none of them while the page shows it either.

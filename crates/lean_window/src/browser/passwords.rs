@@ -107,6 +107,10 @@ pub(super) struct Made {
 const NEW: u64 = 0;
 const NEW_NAME: &str = "Use a new strong password";
 
+fn login_heading(german: bool) -> &'static str {
+    if german { "Passwörter für " } else { "Passwords for " }
+}
+
 impl Offer {
     /// How many are in sight.
     fn seen(&self) -> usize {
@@ -343,7 +347,18 @@ impl Browser {
         let s = self.shown().filter(|s| free && s.used && s.live.popup.is_none())?;
         let login = s.live.new_password.as_ref().map(|n| &n.field).or(s.live.login.as_ref());
         let f = login.or(s.live.address_field.as_ref().filter(|_| !self.is_private()))?;
-        let r = self.on_screen(f.rect, f.fixed);
+        let mut r = self.on_screen(f.rect, f.fixed);
+        if s.live.login.is_some() && s.live.new_password.is_none() {
+            // A choice must show the entire origin, including scheme and port.
+            let heading = login_heading(self.home_store().german);
+            let width = self.toolbar.width_of(heading) + self.toolbar.width_of(&f.origin) + 20.0;
+            if width > WIDTH.1.min(self.size.0 as f32 / self.scale) {
+                return None;
+            }
+            if r.width >= LEAST.0 && r.x + r.width > 0.0 {
+                r.width = r.width.max(width);
+            }
+        }
         let (w, h) = (self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale);
         let seen = r.width >= LEAST.0 && r.height >= LEAST.1 && r.x < w && r.x + r.width > 0.0 && r.y < h && r.y + r.height > self.top();
         (seen && self.passwords.done != Some((s.page.id, f.number))).then_some((s.page.id, f.number, f.origin.as_str(), r, f.led, login.is_none()))
@@ -529,7 +544,9 @@ impl Browser {
         let o = self.passwords.offer.as_ref()?;
         let head = if o.address {
             if self.home_store().german { "Adresse für " } else { "Address for " }
-        } else if o.rows.iter().all(|r| r.0 == NEW) { "New password for " } else { "Passwords for " };
+        } else if o.rows.iter().all(|r| r.0 == NEW) {
+            if self.home_store().german { "Neues Passwort für " } else { "New password for " }
+        } else { login_heading(self.home_store().german) };
         let room = o.place.width - 14.0 - self.toolbar.width_of(head);
         let mut rows = vec![(format!("{head}{}", self.toolbar.end_of(&o.origin, room)), false)];
         rows.extend(o.rows.iter().skip(o.top).take(ROWS).map(|r| {
@@ -649,6 +666,12 @@ mod tests {
     use super::*;
     use crate::clipboard::Pasteboard;
     use crate::Options;
+
+    #[test]
+    fn login_heading_in_both_languages() {
+        assert_eq!(login_heading(true), "Passwörter für ");
+        assert_eq!(login_heading(false), "Passwords for ");
+    }
 
     #[test]
     fn a_question_stays_on_its_site() {

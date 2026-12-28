@@ -30,8 +30,10 @@ const MAX_URLS: usize = 1 << 20;
 const MAX_TITLE: usize = 200;
 /// Windows that come back.
 pub const MAX_WINDOWS: usize = 64;
-/// Bytes of a list: all of the above, 34 for each tab and 41 for each window.
-const MAX_LIST: usize = 2 << 20;
+/// The old list, plus length-prefixed histories and room for their lengths.
+const MAX_LIST: usize = 4 << 20;
+pub(crate) const HISTORIES: usize = 1 << 20;
+pub(crate) const HISTORY: usize = 64 << 10;
 /// First bytes of a list, with the version.
 const MAGIC: &[u8; 4] = b"LTL3";
 /// The same of one that knows of no windows, and of one without pinned tabs. They are still
@@ -88,6 +90,8 @@ pub struct SavedTab {
     pub pinned: bool,
     /// Group identity within the row.
     pub group: Option<Arc<TabGroup>>,
+    /// Optional session history. Only the window interprets it.
+    pub history: Vec<u8>,
 }
 
 /// One of several windows.
@@ -225,7 +229,11 @@ impl Saved {
     /// The bytes for the pipe, with their length in front.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = vec![0; 4];
-        out.extend(if self.tabs.iter().any(|t| t.group.is_some()) {
+        let histories = self.tabs.iter().any(|t| !t.history.is_empty());
+        let mut left = HISTORIES;
+        out.extend(if histories {
+            b"LTL5"
+        } else if self.tabs.iter().any(|t| t.group.is_some()) {
             b"LTL4"
         } else {
             MAGIC
@@ -252,6 +260,12 @@ impl Saved {
                 number(&mut out, text.len());
                 out.extend(text.as_bytes());
             }
+            if histories {
+                let bytes = if !t.url.is_empty() && t.history.len() <= left.min(HISTORY) { &t.history[..] } else { &[] };
+                number(&mut out, bytes.len());
+                out.extend(bytes);
+                left -= bytes.len();
+            }
         }
         number(&mut out, self.windows.len());
         for w in &self.windows {
@@ -269,7 +283,9 @@ impl Saved {
     fn parse(bytes: &[u8]) -> Option<Saved> {
         let mut r = Reader(bytes);
         let magic = r.take(4)?;
-        if magic != b"LTL4" && magic != MAGIC && !BEFORE.iter().any(|b| magic == *b) {
+        let histories = magic == b"LTL5";
+        let mut budget = HISTORIES;
+        if !histories && magic != b"LTL4" && magic != MAGIC && !BEFORE.iter().any(|b| magic == *b) {
             return None;
         }
         let crashes = r.length(ENOUGH)?;
@@ -279,7 +295,7 @@ impl Saved {
         for _ in 0..r.length(MAX_TABS)? {
             let pages = [r.u64()?, r.u64()?];
             let &[wake, led] = r.take(2)? else { return None };
-            let flag = if magic == b"LTL4" { wake & (GROUPED | CONTINUED) } else { 0 };
+            let flag = if histories || magic == b"LTL4" { wake & (GROUPED | CONTINUED) } else { 0 };
             let wake = wake & !flag;
             let (pinned, wake) = (wake & PINNED != 0, wake & !PINNED);
             let wake = *[Wake::Shown, Wake::Asked, Wake::Guilty].get(usize::from(wake))?;
@@ -305,7 +321,15 @@ impl Saved {
             };
             let url = r.text(MAX_URL)?;
             let title = r.text(MAX_TITLE)?;
+            let history = if histories {
+                let n = r.length(HISTORY.min(budget))?;
+                budget -= n;
+                r.take(n)?.to_vec()
+            } else {
+                Vec::new()
+            };
             tabs.push(SavedTab {
+                history,
                 url,
                 title,
                 scroll,
@@ -502,6 +526,7 @@ pub fn watch(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), &
     for mut t in saved.tabs {
         wipe_text(&mut t.url);
         wipe_text(&mut t.title);
+        wipe(&mut t.history);
     }
     sent
 }
@@ -524,6 +549,7 @@ mod tests {
             led: Some(1),
             pinned: page % 2 == 0,
             group: None,
+            history: Vec::new(),
         }
     }
 

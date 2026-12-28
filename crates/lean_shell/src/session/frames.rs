@@ -245,6 +245,7 @@ impl PageSession<'_> {
                     self.updates.push(Update::Hover { cursor, link });
                 }
             }
+            News::Login(document, field) => self.frame_login(node, document, field),
             News::Popup(None) => {
                 if self.input.popup_frame.take().is_some() {
                     self.updates.push(Update::Popup(None));

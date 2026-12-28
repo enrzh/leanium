@@ -19,6 +19,8 @@ use lean_sys::FrozenArenas;
 use super::forms::{self, TextKind};
 use super::{above, below, Before, Engine, PageSession, Probe, Update};
 
+mod drafts;
+
 /// Why a page must not be frozen or dropped now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hold {
@@ -37,6 +39,8 @@ pub enum Hold {
 /// The state of a control that the user has changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormValue {
+    /// Restart drafts need stricter matching than in-memory discard.
+    restart: bool,
     /// Where it is among the controls of the document.
     index: usize,
     /// Tag, type, name and id, to know it again.
@@ -72,7 +76,7 @@ impl From<rest::Field> for FormValue {
             rest::State::Checked(on) => ControlState::Checked(on),
             rest::State::Chosen(which) => ControlState::Chosen(which.into_iter().map(|n| n as usize).collect()),
         };
-        FormValue { index: f.index as usize, name: f.name, state }
+        FormValue { restart: false, index: f.index as usize, name: f.name, state }
     }
 }
 
@@ -107,6 +111,7 @@ pub(super) struct Frost {
     pub(super) packed: Option<FrozenArenas>,
     /// Something has to follow when the page goes on.
     asleep: bool,
+    drafts: drafts::Drafts,
 }
 
 impl Frost {
@@ -348,7 +353,7 @@ impl PageSession<'_> {
             };
             let all = all_controls(doc).into_iter().enumerate();
             all.filter(|(_, n)| changed(n))
-                .filter_map(|(index, n)| Some(FormValue { index, name: name_of(doc, n), state: state_of(doc, n)? }))
+                .filter_map(|(index, n)| Some(FormValue { restart: false, index, name: name_of(doc, n), state: state_of(doc, n)? }))
                 .collect()
         });
         if packed {
@@ -364,6 +369,10 @@ impl PageSession<'_> {
         let mut missing = Vec::new();
         for v in values {
             let node = self.engine.doc(|doc| {
+                if v.restart {
+                    return drafts::controls(doc).nth(v.index)
+                        .filter(|&n| drafts::safe(doc, n) && name_of(doc, n) == v.name);
+                }
                 let all = all_controls(doc);
                 let same = |n: &&NodeId| name_of(doc, **n) == v.name;
                 let named = !v.name[2].is_empty() || !v.name[3].is_empty();
@@ -375,6 +384,9 @@ impl PageSession<'_> {
             };
             match &v.state {
                 ControlState::Text(text) => {
+                    if v.restart {
+                        self.note_draft(node, text);
+                    }
                     self.remember(node);
                     if self.engine.doc(|d| forms::text_kind(d, node)) == Some(TextKind::Area) {
                         self.write_area(node, text);

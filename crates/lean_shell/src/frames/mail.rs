@@ -95,6 +95,7 @@ pub(crate) struct Target {
 pub(crate) enum Order {
     /// Input, and what else a page is told.
     Command(Command),
+    Login(u64, Command),
     Size(Viewport),
     EmbedderDark(bool),
     /// Whether it is close to what the user sees.
@@ -123,6 +124,7 @@ pub(crate) enum News {
     Hover(Cursor, Option<String>),
     /// In coordinates of its viewport.
     Popup(Option<Popup>),
+    Login(u64, Option<crate::session::LoginField>),
     Menu(Box<Menu>),
     /// It wants files from the user: the number of the question, and whether it
     /// may be several, and a folder.

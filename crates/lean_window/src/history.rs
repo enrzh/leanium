@@ -22,6 +22,10 @@ pub struct Entry {
     /// The page that led here. Going back does not turn the visit into one
     /// that the user asked for.
     pub initiator: Option<Initiator>,
+    /// POST responses must not be reconstructed as ordinary visits.
+    pub posted: bool,
+    /// Bounded text entered in this document, for encrypted session recovery.
+    pub drafts: std::sync::Arc<[u8]>,
 }
 
 /// A list of entries and the current position in it.
@@ -101,6 +105,8 @@ mod tests {
             document: 0,
             state: 0,
             initiator: None,
+            posted: false,
+            drafts: Default::default(),
         }
     }
 

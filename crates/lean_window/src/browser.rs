@@ -89,6 +89,7 @@ mod luggage;
 mod permissions;
 mod pinch;
 mod print;
+mod restart;
 mod snaps;
 mod sound;
 mod spelling;
@@ -562,6 +563,7 @@ impl Tab {
             led,
             pinned: self.pinned,
             group: self.group.clone(),
+            history: Vec::new(),
         }
     }
 
@@ -577,7 +579,9 @@ impl Tab {
         };
         let (url, title) = (from.url.clone(), from.title.clone());
         if !url.is_empty() {
-            t.history.push(Entry { url, title, scroll: from.scroll, document: 0, state: 0, initiator });
+            let here = Entry { url, title, scroll: from.scroll, document: 0, state: 0, initiator,
+                posted: false, drafts: Default::default() };
+            t.history = restart::restore(here, &from.history);
         }
         t.rest = Some(Rest { url: from.url, title: from.title, forms: Vec::new() });
         t
@@ -1301,7 +1305,24 @@ impl Browser {
 
     /// What comes back of the window after a crash.
     pub fn saved(&self) -> Saved {
-        Saved::of(self.tabs.iter().map(Tab::save), self.active)
+        let encrypted = !self.is_private() && self.shared.client.profile().is_encrypted();
+        let mut saved = Saved::of(self.tabs.iter().map(Tab::save), self.active);
+        if encrypted {
+            let mut room = crate::recover::HISTORIES;
+            let order = (saved.active..saved.tabs.len()).chain(0..saved.active);
+            for i in order {
+                if room == 0 { break; }
+                let Some((tab, out)) = self.tabs.get(i).zip(saved.tabs.get_mut(i)) else { break };
+                if !out.url.is_empty() {
+                    let bytes = restart::save(tab);
+                    if bytes.len() <= room {
+                        room -= bytes.len();
+                        out.history = bytes;
+                    }
+                }
+            }
+        }
+        saved
     }
 
     /// The state and the address of each tab, for tests.
@@ -1910,7 +1931,15 @@ impl Browser {
         };
         // A page that was discarded gets back what the user has entered.
         let back = kind == Kind::Reload && to.cache_mode == CacheMode::ForceCache;
-        let forms = t.rest.as_ref().filter(|r| back && r.url == to.url).map(|r| r.forms.clone());
+        let forms = t.rest.as_ref().filter(|r| back && r.url == to.url && !r.forms.is_empty()).map(|r| r.forms.clone())
+            .or_else(|| {
+                let e = match kind {
+                    Kind::Traverse(i) => t.history.get(i),
+                    Kind::Reload if back => t.history.current(),
+                    _ => None,
+                }?;
+                (e.url == to.url && !e.drafts.is_empty()).then(|| lean_shell::session::FormValue::drafts(&e.drafts))
+            });
         t.later = None;
         t.parting = None;
         // A cancelled load must leave a crashed tab waiting for the user.
@@ -2816,6 +2845,11 @@ impl Browser {
                     t.held = None;
                 }
             }
+            PageEvent::Drafts(url, bytes) if !from_loading => {
+                if let Some(e) = t.history.current_mut().filter(|e| e.document == id && e.url == url && !e.posted) {
+                    e.drafts = bytes.into();
+                }
+            }
             PageEvent::Parting(number, hold, forms) if !active && !from_loading && t.loading.is_none() && t.parting == Some(number) => {
                 t.parting = None;
                 if hold.is_none() {
@@ -2982,6 +3016,8 @@ impl Browser {
                         title: s.info.title.clone(),
                         scroll: s.scroll.offset(),
                         document: s.page.id,
+                        posted: s.posted,
+                        drafts: Default::default(),
                         state,
                         initiator: t.history.current().and_then(|e| e.initiator.clone()),
                     };
@@ -3174,6 +3210,12 @@ impl Browser {
             title: info.title.clone(),
             scroll,
             document: page.id,
+            posted,
+            drafts: match kind {
+                Kind::Traverse(i) => t.history.get(i),
+                Kind::Reload if t.rest.is_some() => t.history.current(),
+                _ => None,
+            }.filter(|e| e.url == info.url).map(|e| e.drafts.clone()).unwrap_or_default(),
             state: 0,
             initiator,
         };

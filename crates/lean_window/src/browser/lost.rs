@@ -154,6 +154,8 @@ impl Browser {
                     document: page,
                     state: 0,
                     initiator: l.initiator,
+                    posted: l.posted,
+                    drafts: Default::default(),
                 },
             );
             t.shown = None;

@@ -302,6 +302,16 @@ fn a_login_goes_into_its_field_once() {
 }
 
 #[test]
+fn a_login_rechecks_the_pair_after_username_events() {
+    with(&format!("{FORM}<script>u.addEventListener('input', () => p.setAttribute('readonly', ''))</script>"), |page| {
+        page.click(0);
+        let field = page.field().unwrap().number;
+        page.send(Command::Fill { field, name: "me".into(), password: Secret::new("made up") });
+        assert_eq!(page.eval("[u.value,p.value].join('|')"), "me|");
+    });
+}
+
+#[test]
 fn not_every_field_is_for_a_login() {
     for html in [
         "<form><input><input type=password autocomplete=new-password></form>",

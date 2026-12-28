@@ -203,6 +203,11 @@ impl Store {
     pub fn session(&self, profile: &Profile) -> Option<Saved> {
         let bytes = profile.read_own("session", MAX_SESSION)?;
         let mut saved = Saved::receive(&bytes[..]);
+        if !profile.is_encrypted() {
+            for tab in &mut saved.tabs {
+                tab.history.clear();
+            }
+        }
         // What was crashes then does not count now.
         saved.crashes.clear();
         Some(saved.with_addresses())
@@ -284,6 +289,11 @@ impl Store {
             zoom.push_str(&format!("<option value={step}{selected}>{step}%</option>"));
         }
         zoom.push_str("</select></label></p>");
+        let restore = if self.german {
+            "Letzte Tabs wieder öffnen. In verschlüsselten Profilen bleiben auch der Tab-Verlauf und geeignete Texteingaben erhalten."
+        } else {
+            "Reopen the last tabs. Encrypted profiles also keep each tab’s history and eligible text entries."
+        };
         let on = if s.restore_tabs { " checked" } else { "" };
         let apart = if s.page_processes.unwrap_or(PAGE_PROCESSES) { " checked" } else { "" };
         let webgl = if s.webgl { " checked" } else { "" };
@@ -303,7 +313,7 @@ impl Store {
              <form method=get action=\"{FORM}\">{}{}{zoom}\
              <p><input type=hidden name=suggestions value=off><label><input type=checkbox name=suggestions value=on{suggest}> {label}</label></p>\
              <p><input type=hidden name=restore-tabs value=off>\
-             <label><input type=checkbox name=restore-tabs value=on{on}> Open the last tabs again</label></p>\
+             <label><input type=checkbox name=restore-tabs value=on{on}> {restore}</label></p>\
              <p><input type=hidden name=bookmark-bar value=off>\
              <label><input type=checkbox name=bookmark-bar value=on{bar}> Bookmark bar</label></p>\
              <p><input type=hidden name=page-processes value=off>\
@@ -383,6 +393,15 @@ mod tests {
                     }));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn restart_explanation_in_both_languages() {
+        let mut store = Store::default();
+        for (german, label) in [(true, "Tab-Verlauf"), (false, "Encrypted%20profiles")] {
+            store.german = german;
+            assert!(store.settings_page().contains(label));
         }
     }
 

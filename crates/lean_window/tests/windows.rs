@@ -80,6 +80,7 @@ fn serve() -> (String, Arc<Mutex<Vec<String>>>) {
             log.lock().unwrap().push(format!("{path} {}", cookie.unwrap_or_default()));
             let (kind, body) = match path.as_str() {
                 "/w.js" => ("text/javascript", WORKER),
+                "/draft" => ("text/html", "<input id=q><input type=password id=p><script>1</script>"),
                 "/kept" => ("text/plain", "kept"),
                 _ => ("text/html", PAGE),
             };
@@ -259,6 +260,43 @@ fn each_window_keeps_the_screen_on_for_itself() {
     assert_eq!(t.ask(1, "l.released"), "false");
     t.close(1);
     assert_eq!(said.lock().unwrap().last(), Some(&(pages[1], false)));
+}
+
+#[test]
+fn restart_keeps_history_and_only_ordinary_text() {
+    let ((site, _), dir) = (serve(), Dir::new("draft"));
+    let profile = Profile::open_with_key(&dir.0, ProfileOptions::default(), [4; 32]).unwrap();
+    let options = || Options { profile: Some(profile.clone()), ..Options::default() };
+    let mut t = Bench::new(options());
+    t.open(0, &format!("{site}/a"));
+    for path in ["b", "draft"] {
+        t.all[0].navigate(&format!("{site}/{path}"), Instant::now());
+        t.settle();
+    }
+    t.ask(0, "q.focus()");
+    t.write(0, "ordinary");
+    t.ask(0, "p.focus()");
+    t.write(0, "madeup");
+    t.settle();
+    let bytes = t.all[0].saved().to_bytes();
+    assert!(bytes.windows(8).any(|w| w == b"ordinary"));
+    assert!(!bytes.windows(6).any(|w| w == b"madeup"));
+    t.all[0].house().quit();
+    t.close(0);
+    drop(t);
+    let bytes = std::fs::read(dir.0.join("own-session")).unwrap();
+    assert!(!bytes.windows(8).any(|w| w == b"ordinary"));
+    // A restart after an unclean shutdown.
+    profile.write_own("running", b"1").unwrap();
+    let mut t = Bench::new(options());
+    t.settle();
+    assert_eq!(t.ask(0, "q.value+'|'+p.value"), "ordinary|");
+    for (delta, path) in [(-1,"b"),(-1,"a"),(1,"b"),(1,"draft")] {
+        t.all[0].traverse(delta, Instant::now());
+        t.settle();
+        assert_eq!(t.all[0].url(), format!("{site}/{path}"));
+    }
+    assert_eq!(t.ask(0, "q.value+'|'+p.value"), "ordinary|");
 }
 
 #[test]
