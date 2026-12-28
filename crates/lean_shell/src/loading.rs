@@ -244,7 +244,10 @@ impl Orders {
     pub fn rest(&mut self, workers: usize) {
         self.workers = workers;
         self.fetcher = None;
-        self.ahead.clear();
+        self.ahead = HashMap::new();
+        self.ready.shrink_to_fit();
+        // Streaming requests can still be tracked independently of the pool.
+        self.flights.shrink_to_fit();
     }
 
     /// How many requests the page is not finished without.
@@ -1118,12 +1121,12 @@ impl Driver {
         self.js.mark_script_started(script.node);
         if script.module {
             let inline = match &script.source {
-                Source::Ready(Ok((text, _))) => Some(text.clone()),
+                Source::Ready(Ok((text, _))) => Some(text.as_str()),
                 Source::Ready(Err(_)) => return,
                 _ => None,
             };
             let url = script.request.as_ref().map_or(&*self.page_url, |r| &r.url).to_string();
-            let Some(module) = self.js.add_module_script(script.node, &url, inline.as_deref()) else { return };
+            let Some(module) = self.js.add_module_script(script.node, &url, inline) else { return };
             script.source = Source::Module(module);
             self.collect();
             self.deliver();
@@ -1323,4 +1326,24 @@ impl Orders {
         let empty = Orders::new(&self.client, &self.budget, self.workers, &self.wake);
         std::mem::replace(self, empty)
     }
+}
+
+#[test]
+fn resting_releases_load_tables_and_keeps_streams() {
+    let client = Arc::new(Client::new(Default::default()));
+    let budget = Arc::new(Budget::new(&LoadOptions::default(), Instant::now()));
+    let mut orders = Orders::new(&client, &budget, 4, &Wake::default());
+    orders.ahead.reserve(128);
+    orders.ready.reserve(128);
+    orders.flights.reserve(128);
+    let id = orders.note(
+        Url::parse("https://example.test/").unwrap(),
+        Patience::Endless,
+    );
+    orders.rest(1);
+    assert_eq!(orders.ahead.capacity() + orders.ready.capacity(), 0);
+    assert!(orders.flights.capacity() < 128);
+    assert_eq!(orders.awaited(), 1);
+    orders.landed(id);
+    assert_eq!(orders.awaited(), 0);
 }

@@ -168,6 +168,7 @@ mod atom;
 pub mod canvas_color;
 mod range;
 pub use range::fit_step;
+mod child_text;
 mod document;
 mod encoding;
 mod guard;

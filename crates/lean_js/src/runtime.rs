@@ -1724,12 +1724,13 @@ impl JsRuntime {
         for shared in self.covered(true) {
             shared.workers.borrow().low_memory(pressure);
         }
-        if pressure == MemoryPressure::Critical {
-            self.collect_garbage();
-        }
         self.with_scope(|scope| {
             frames::each(scope, |scope| {
-                let state = &mut *ffi::shared(scope).state.borrow_mut();
+                let shared = ffi::shared(scope);
+                if pressure == MemoryPressure::Critical {
+                    shared.caches.borrow_mut().clear();
+                }
+                let state = &mut *shared.state.borrow_mut();
                 state.log.reset();
                 state.selectors.clear();
                 state.memo.clear();
@@ -1743,6 +1744,10 @@ impl JsRuntime {
                 scope.memory_pressure_notification(v8::MemoryPressureLevel::None);
             }
         });
+        // Collect after releasing the handles, including those of child frames.
+        if pressure == MemoryPressure::Critical {
+            self.collect_garbage();
+        }
     }
 
     /// Everything in the V8 heap, as JSON in the format of `.heapsnapshot`

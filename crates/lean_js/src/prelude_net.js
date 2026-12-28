@@ -1248,6 +1248,7 @@
         this.#async = !!async;
         this.#headers = internals.headers(undefined, 'request');
         this.#received = this.#bytes = null;
+        this.#cached = this.#document = undefined;
         this.#status = 0;
         this.#to(1);
       }
@@ -1286,18 +1287,25 @@
             this.#finalUrl = url;
             this.#received = headers;
             this.#to(2);
+            if (run !== this.#run) return;
             this.#bytes = bytes;
             this.#cached = this.#document = undefined;
             this.#to(3);
+            if (run !== this.#run) return;
             this.#event('progress', bytes.length);
+            if (run !== this.#run) return;
+            this.#sent = false;
             this.#to(4);
+            if (run !== this.#run) return;
             this.#event('load', bytes.length);
+            if (run !== this.#run) return;
             this.#event('loadend', bytes.length);
           },
           failed: () => run === this.#run && this.#fail('error'),
         });
       }
       #sync(bytes) {
+        const run = this.#run;
         const blob = objectUrls.get(beforeHash(this.#url));
         // The sixth argument requests a bounded wait. Always CORS, with
         // credentials only for the same origin unless explicitly requested.
@@ -1318,28 +1326,39 @@
         this.#bytes = data;
         this.#cached = this.#document = undefined;
         this.#to(4);
+        if (run !== this.#run) return;
         this.#event('load', data.length);
+        if (run !== this.#run) return;
         this.#event('loadend', data.length);
       }
       #fail(type) {
-        this.#run++;
+        const run = ++this.#run;
         forgetFetch(this.#id);
         this.#sent = false;
         clearTimeout(this.#timer);
         this.#status = 0;
         this.#finalUrl = '';
         this.#bytes = this.#received = null;
+        this.#cached = this.#document = undefined;
         this.#to(4);
+        if (run !== this.#run) return;
         this.#event(type);
+        if (run !== this.#run) return;
         this.#event('loadend');
       }
       abort() {
         const running = this.#state === 2 || this.#state === 3 || (this.#state === 1 && this.#sent);
-        if (running) this.#fail('abort');
+        if (running) {
+          const run = this.#run + 1;
+          this.#fail('abort');
+          if (run !== this.#run) return;
+        }
         if (this.#state !== 4) return;
+        this.#run++;
         this.#state = this.#status = 0;
         this.#finalUrl = '';
         this.#bytes = this.#received = null;
+        this.#cached = this.#document = undefined;
       }
       getResponseHeader(k) {
         need(arguments, 1);
@@ -1347,15 +1366,27 @@
       getAllResponseHeaders() {
         return this.#received ? listMap([...each(this.#received)], ({ 0: k, 1: v }) => `${k}: ${v}\r\n`).join('') : '';
       }
+      #cache(run, value) {
+        // Conversion can call script that reopens the request.
+        if (this.#run === run && this.#bytes && value !== undefined) {
+          this.#cached = value;
+          this.#bytes = null;
+        }
+        return value;
+      }
       get responseText() {
         if (this.#type !== '' && this.#type !== 'text') throw new DOMException('the response is not text', 'InvalidStateError');
-        return this.#bytes ? (this.#cached ??= this.#text()) : '';
+        return this.#bytes ? this.#cache(this.#run, this.#text()) : (this.#cached ?? '');
       }
       get responseXML() {
         if (this.#type !== '' && this.#type !== 'document') throw new DOMException('the response is not a document', 'InvalidStateError');
         if (this.#type === 'document') return this.response;
-        if (this.#state !== 4 || !this.#bytes) return null;
-        return this.#document ??= this.#parse(false);
+        if (this.#state !== 4 || (!this.#bytes && this.#cached === undefined)) return null;
+        if (this.#document !== undefined) return this.#document;
+        const run = this.#run;
+        const doc = this.#parse(false);
+        if (run === this.#run) this.#document = doc;
+        return doc;
       }
       #text() {
         const charset = (mime) => native.encodingOf(/;\s*charset="?([^;"\s]+)/i.exec(mime ?? '')?.[1] ?? '');
@@ -1364,7 +1395,7 @@
       // HTML only if a document was asked for.
       #parse(html) {
         const mime = `${this.#mime ?? this.#received.get('content-type') ?? 'text/xml'}`.split(';')[0].trim().toLowerCase();
-        const text = () => this.#text();
+        const text = () => this.#cached ?? this.#text();
         if (mime === 'text/html') return html ? inertDocument(text()) : null;
         if (!/^(text|application)\/xml$|\+xml$/.test(mime)) return null;
         const known = ['text/xml', 'application/xml', 'application/xhtml+xml', 'image/svg+xml'];
@@ -1373,22 +1404,19 @@
       }
       get response() {
         if (this.#type === '' || this.#type === 'text') return this.responseText;
-        if (this.#state !== 4 || !this.#bytes) return null;
-        if (this.#cached === undefined) {
-          const text = () => native.decode(this.#bytes, 0, false).replace(/^\ufeff/, '');
-          const mime = this.#mime ?? this.#received.get('content-type') ?? '';
-          if (this.#type === 'arraybuffer') this.#cached = this.#bytes.slice().buffer;
-          else if (this.#type === 'blob') this.#cached = new (the('Blob'))(each([this.#bytes]), { type: mime });
-          else if (this.#type === 'document') this.#cached = this.#parse(true);
-          else {
-            try {
-              this.#cached = JSON.parse(text());
-            } catch {
-              this.#cached = null;
-            }
-          }
+        if (this.#state !== 4) return null;
+        const run = this.#run;
+        const bytes = this.#bytes;
+        if (!bytes) return this.#cached ?? null;
+        const mime = this.#mime ?? this.#received.get('content-type') ?? '';
+        if (this.#type === 'arraybuffer') return this.#cache(run, bytes.slice().buffer);
+        if (this.#type === 'blob') return this.#cache(run, new (the('Blob'))(each([bytes]), { type: mime }));
+        if (this.#type === 'document') return this.#cache(run, this.#parse(true));
+        try {
+          return this.#cache(run, JSON.parse(native.decode(bytes, 0, false).replace(/^\ufeff/, '')));
+        } catch {
+          return this.#cache(run, null);
         }
-        return this.#cached;
       }
     }
     defineHandlers([XMLHttpRequest.prototype], ['readystatechange']);

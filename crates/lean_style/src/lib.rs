@@ -158,6 +158,12 @@ pub trait StylesheetLoader {
     /// (network error, wrong content type).
     fn load(&self, url: &str) -> Option<LoadedCss>;
 
+    /// Like [`load`](Self::load), allowing a cache to lend the source while
+    /// the collector parses it or looks it up among already parsed sheets.
+    fn load_cow(&self, url: &str) -> Option<std::borrow::Cow<'_, LoadedCss>> {
+        self.load(url).map(std::borrow::Cow::Owned)
+    }
+
     /// What script has made of the sheet at this URL for one `<link>`, instead of
     /// [`load`](Self::load).
     fn changed(&self, link: lean_dom::NodeId, url: &str) -> Option<LoadedCss> {

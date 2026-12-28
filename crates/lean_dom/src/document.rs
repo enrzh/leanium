@@ -397,6 +397,9 @@ pub struct Document {
     held: Option<(NodeId, NodeId)>,
     held_count: u32,
     live: usize,
+    reused: Option<Vec<NodeId>>,
+    /// Low-numbered tag atoms ever created, including detached trees.
+    tags: u64,
     /// Slot 0 is unused.
     elements: PageVec<ElementData>,
     free_elements: PageVec<u32>,
@@ -480,6 +483,8 @@ impl Document {
             nodes: PageVec::from(&[DEAD, root][..]),
             free: None,
             live: 1,
+            reused: None,
+            tags: 0,
             elements: PageVec::from(&[ElementData::default()][..]),
             free_elements: PageVec::new(),
             attrs: SlicePool::default(),
@@ -875,6 +880,9 @@ impl Document {
         self.live += 1;
         if let Some(id) = self.free {
             self.free = self.node(id).next;
+            if let Some(ids) = &mut self.reused {
+                ids.push(id);
+            }
             *self.node_mut(id) = node;
             return id;
         }
@@ -903,6 +911,21 @@ impl Document {
         self.held_count as usize
     }
 
+    /// Start recording allocations from vacant slots for one parser step.
+    pub fn record_reuse(&mut self) {
+        self.reused = Some(Vec::new());
+    }
+
+    /// Stop recording and return just the slots reused since recording began.
+    pub fn take_reused(&mut self) -> Vec<NodeId> {
+        self.reused.take().unwrap_or_default()
+    }
+
+    /// Vacant slots in allocation order. Held ids cannot be reused yet.
+    pub fn reusable_ids(&self) -> impl Iterator<Item = NodeId> + '_ {
+        std::iter::successors(self.free, move |&id| self.node(id).next)
+    }
+
     // ----- creation -----
 
     /// Creates a detached HTML element. The name is ASCII-lowercased.
@@ -914,10 +937,11 @@ impl Document {
     /// Creates a detached element with an exact, case-sensitive name.
     /// HTML `<template>` elements get their contents fragment here.
     pub fn create_element_ns(&mut self, namespace: Namespace, tag: Atom) -> NodeId {
+        let flags = self.new_element_flags(namespace, tag);
         let id = self.alloc(Node {
             kind: Some(NodeKind::Element),
             ns: namespace,
-            flags: Self::new_element_flags(namespace, tag),
+            flags,
             b: tag.0,
             ..DEAD
         });
@@ -935,12 +959,20 @@ impl Document {
     }
 
     #[inline]
-    fn new_element_flags(namespace: Namespace, tag: Atom) -> u16 {
+    fn new_element_flags(&mut self, namespace: Namespace, tag: Atom) -> u16 {
+        self.tags |= 1u64.checked_shl(tag.index()).unwrap_or(0);
         if tag == atoms::SLOT && namespace == Namespace::Html {
             MAY_SLOT
         } else {
             0
         }
+    }
+
+    /// A negative answer rules out the tag anywhere in this document.
+    /// Untracked tags and tags of removed elements always return true.
+    pub fn may_have_tag(&self, tag: Atom) -> bool {
+        1u64.checked_shl(tag.index())
+            .is_none_or(|bit| self.tags & bit != 0)
     }
 
     /// Marks the ancestors of a node with `MAY_SLOT`, from its parent on.
@@ -1039,7 +1071,7 @@ impl Document {
         namespace: Namespace,
         tag: Atom,
     ) -> NodeId {
-        let flags = Self::new_element_flags(namespace, tag);
+        let flags = self.new_element_flags(namespace, tag);
         if let Some(parent) = parent.filter(|_| flags != 0) {
             self.mark_may_slot(parent);
         }

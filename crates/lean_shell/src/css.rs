@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
-use lean_dom::{atoms as a, Document, NodeId, NodeKind};
+use lean_dom::{atoms as a, Document, NodeId};
 use lean_net::{Client, Response};
 use lean_style::{
     Adopted, LoadedCss, MediaQueryList, ScopedSheets, SheetCache, SheetOptions, SheetSet, StyleContext, Stylesheet,
@@ -23,6 +23,9 @@ const MAX_WAVES: usize = 8;
 
 /// The `<base href>` of a document joined to its URL (first `<base>` with an `href`).
 pub(crate) fn document_base(doc: &Document, url: &Url) -> Url {
+    if !doc.may_have_tag(a::BASE) {
+        return url.clone();
+    }
     let href = doc
         .descendants(doc.root())
         .filter(|&n| doc.tag(n) == Some(a::BASE) && doc.is_html_element(n))
@@ -60,13 +63,7 @@ pub(crate) fn sheets_of(
                 if !(kind.is_empty() || kind.eq_ignore_ascii_case("text/css")) || !media_ok(id) {
                     return urls;
                 }
-                let mut css = String::new();
-                for c in doc
-                    .children(id)
-                    .filter(|&c| doc.kind(c) == Some(NodeKind::Text))
-                {
-                    css.push_str(doc.text(c).unwrap_or(""));
-                }
+                let css = doc.child_text(id);
                 urls.extend(imports_of(&css, Some(base), quirks, cx).iter().filter_map(|u| import_request(u)));
             }
             Some(a::LINK) if doc.is_html_element(id) => {
@@ -111,11 +108,11 @@ pub(crate) fn import_request(url: &str) -> Option<SubresourceRequest> {
 
 /// Absolute URLs of the `@import`s that apply, parsing only if the text has one.
 pub(crate) fn imports_of(css: &str, base: Option<&Url>, quirks: bool, cx: &StyleContext) -> Vec<String> {
-    if !css
-        .as_bytes()
-        .windows(7)
-        .any(|w| w.eq_ignore_ascii_case(b"@import"))
-    {
+    let import = |s: &str| {
+        let prefix = &s.as_bytes()[..s.len().min(6)];
+        prefix.eq_ignore_ascii_case(b"import") || prefix.contains(&b'\\')
+    };
+    if !css.split('@').skip(1).any(import) {
         return Vec::new();
     }
     let sheet = Stylesheet::parse(
@@ -157,15 +154,8 @@ pub(crate) fn decode_css(url: &str, res: Result<Response, String>) -> Result<Loa
     if resp.mime == "text/html" {
         return Err("not a style sheet (text/html)".into());
     }
-    let encoding = resp
-        .charset
-        .as_deref()
-        .and_then(|l| encoding_rs::Encoding::for_label(l.as_bytes()))
-        .unwrap_or(encoding_rs::UTF_8);
-    // `decode` honours a byte order mark over the label, as CSS asks.
-    let (text, _, _) = encoding.decode(&resp.body);
+    let mut text = crate::source_text::decode(resp.body, resp.charset.as_deref());
     let final_url = (resp.final_url != url).then_some(resp.final_url);
-    let mut text = text.into_owned();
     text.shrink_to_fit();
     Ok(LoadedCss {
         text,
@@ -339,9 +329,13 @@ impl<'a> FromCache<'a> {
 
 impl StylesheetLoader for FromCache<'_> {
     fn load(&self, url: &str) -> Option<LoadedCss> {
+        self.load_cow(url).map(std::borrow::Cow::into_owned)
+    }
+
+    fn load_cow(&self, url: &str) -> Option<std::borrow::Cow<'_, LoadedCss>> {
         let known = self.cache.get(url);
         self.complete.set(self.complete.get() && known.is_some());
-        known.cloned().flatten()
+        known?.as_ref().map(std::borrow::Cow::Borrowed)
     }
 
     fn changed(&self, link: NodeId, url: &str) -> Option<LoadedCss> {
@@ -381,7 +375,10 @@ pub(crate) fn names_fonts(doc: &Document, cache: &CssCache) -> bool {
 /// Whether there is an element whose content is only for pages without
 /// scripts.
 pub(crate) fn has_noscript(doc: &Document) -> bool {
-    doc.descendants(doc.root()).any(|n| doc.tag(n) == Some(a::NOSCRIPT))
+    doc.may_have_tag(a::NOSCRIPT)
+        && doc
+            .descendants(doc.root())
+            .any(|n| doc.tag(n) == Some(a::NOSCRIPT))
 }
 
 /// `collect_sheets`, and then the rules in `own`. With `hide`, `<noscript>` is not displayed.
@@ -397,6 +394,12 @@ fn collect(doc: &Document, cx: &StyleContext, known: &mut SheetCache, hide: bool
 pub(crate) fn sheet_signature(doc: &Document) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    if ![a::STYLE, a::LINK, a::BASE]
+        .into_iter()
+        .any(|tag| doc.may_have_tag(tag))
+    {
+        return h.finish();
+    }
     for id in doc.descendants(doc.root()) {
         let tag = doc.tag(id);
         if tag != Some(a::STYLE) && tag != Some(a::LINK) && tag != Some(a::BASE) {
@@ -419,6 +422,39 @@ mod tests {
 
     fn cx() -> StyleContext<'static> {
         StyleContext::new(1000.0, 800.0)
+    }
+
+    #[test]
+    fn cached_sheet_is_borrowed_and_only_unknown_urls_are_incomplete() {
+        let mut cache = CssCache::new();
+        cache.insert("ready".into(), Some(LoadedCss::default()));
+        cache.insert("failed".into(), None);
+        let links = LinkSheets::default();
+        let loader = FromCache::new(&cache, &links);
+        assert!(matches!(
+            loader.load_cow("ready"),
+            Some(std::borrow::Cow::Borrowed(_))
+        ));
+        assert!(loader.load_cow("failed").is_none());
+        assert!(loader.complete.get());
+        assert!(loader.load_cow("pending").is_none());
+        assert!(!loader.complete.get());
+    }
+
+    #[test]
+    fn late_style_and_noscript_update_the_scan_results() {
+        let mut doc = lean_dom::parse_html(b"<p>", None);
+        let root = doc.document_element().unwrap();
+        let empty = sheet_signature(&doc);
+        assert!(!has_noscript(&doc));
+        let no = doc.create_element("noscript");
+        doc.append_child(root, no).unwrap();
+        assert!(has_noscript(&doc));
+        let style = doc.create_element("style");
+        doc.append_child(root, style).unwrap();
+        assert_ne!(sheet_signature(&doc), empty);
+        doc.remove(style).unwrap();
+        assert_eq!(sheet_signature(&doc), empty);
     }
 
     #[test]
@@ -452,11 +488,24 @@ mod tests {
     }
 
     #[test]
+    fn escaped_import_keywords_reach_the_parser() {
+        let base = Url::parse("https://a.test/").unwrap();
+        for css in [r"@\69mport 'theme.css';", r"@impor\74 'theme.css';"] {
+            assert_eq!(
+                imports_of(css, Some(&base), false, &cx()),
+                ["https://a.test/theme.css"]
+            );
+        }
+    }
+
+    #[test]
     fn imports_need_a_parse_only_when_present() {
         let base = Url::parse("https://a.test/s/main.css").unwrap();
         assert!(imports_of("p { color: red }", Some(&base), false, &cx()).is_empty());
+        let unrelated = "/* @ */ @media print {} /* @impor */";
+        assert!(imports_of(unrelated, Some(&base), false, &cx()).is_empty());
         let got = imports_of(
-            "@IMPORT url(x.css); @import 'y.css' print;",
+            "/* @ */ @IMPORT url(x.css); @import 'y.css' print;",
             Some(&base),
             false,
             &cx(),

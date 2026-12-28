@@ -90,6 +90,7 @@ mod script_fonts;
 mod script_host;
 mod stream;
 mod scripts;
+mod source_text;
 pub mod security;
 mod segments;
 mod small;

@@ -120,16 +120,16 @@ fn request(font: &Font) -> FontRequest {
 impl FontResolver for Finder<'_> {
     fn select_font(&self, font: &Font) -> Option<FontKey> {
         let (fonts, found) = &mut *self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let stack = fonts.stack(&request(font));
-        let id = fonts.primary(stack)?;
+        let id = fonts.with_stack(&request(font), |fonts, stack| fonts.primary(stack))?;
         found.chosen.insert(font.clone(), id);
         Some(key(id))
     }
 
     fn select_fallback(&self, c: char, font: &Font, _: &[FontKey]) -> Option<FontKey> {
         let (fonts, found) = &mut *self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let stack = fonts.stack(&request(font));
-        let id = fonts.font_for_cluster(stack, c.encode_utf8(&mut [0; 4]))?;
+        let id = fonts.with_stack(&request(font), |fonts, stack| {
+            fonts.font_for_cluster(stack, c.encode_utf8(&mut [0; 4]))
+        })?;
         found.fallbacks.insert((c, font.clone()), id);
         Some(key(id))
     }
