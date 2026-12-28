@@ -179,6 +179,15 @@ fn windows_for(to: Navigation, private: bool) -> Vec<Entry> {
     out
 }
 
+// Cutting a UTF-8 character may leave up to three bytes unused.
+fn selection_label(text: &str) -> &'static str {
+    if text.len() > lean_ipc::act::MAX_EXCERPT - 4 {
+        "Translate Selection (first 1 KB only)"
+    } else {
+        "Translate Selection"
+    }
+}
+
 impl Browser {
     pub(super) fn translation_menu(&mut self, rows: Vec<(String, Option<super::translation::Action>)>) {
         let Some(id) = self.shown().map(|s| s.page.id) else { return };
@@ -204,10 +213,9 @@ impl Browser {
         }
         if !line.is_empty() { entries.push(Entry { label: brief(&line), usable: false, deed: Deed::Nothing }); }
         if let Ok(text) = result {
-            entries.push(Entry { label: "Copy Full Translation".into(), usable: true, deed: Deed::Copy(text) });
+            entries.push(Entry { label: "Copy Translation".into(), usable: true, deed: Deed::Copy(text) });
         }
         entries.push(Entry { label: "Close".into(), usable: true, deed: Deed::Nothing });
-        self.take_keyboard();
         self.show_menu(About::Page(id), self.pointer, entries);
     }
 
@@ -234,7 +242,7 @@ impl Browser {
         let selected = (!what.selected.trim().is_empty() && super::translation::available()).then(|| what.selected.clone());
         let mut entries = entries(what, (can(-1), can(1)), guesses);
         if let Some(text) = selected {
-            entries.push(Entry { label: "Translate Selection".into(), usable: true, deed: Deed::Translate(super::translation::Action::Selection(text)) });
+            entries.push(Entry { label: selection_label(&text).into(), usable: true, deed: Deed::Translate(super::translation::Action::Selection(text)) });
         }
         let paper = entries.iter().position(|e| e.deed == Deed::SavePaper).filter(|_| self.options.prints);
         if let Some(at) = paper {
@@ -482,6 +490,14 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translation_warns_even_when_the_last_character_did_not_fit() {
+        let long = format!("{}😀", "a".repeat(1021));
+        let excerpt = &long[..long.floor_char_boundary(lean_ipc::act::MAX_EXCERPT)];
+        assert!(selection_label(excerpt).contains("first 1 KB"));
+        assert_eq!(selection_label("short"), "Translate Selection");
+    }
 
     fn labels(what: Menu) -> Vec<String> {
         entries(what, (true, false), vec!["word".into()]).into_iter().map(|e| if e.usable { e.label } else { format!("({})", e.label) }).collect()

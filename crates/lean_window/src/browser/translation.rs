@@ -2,7 +2,7 @@
 //! All outstanding work belongs to one Live page and is dropped with it.
 mod helper;
 use super::{Browser, Waker};
-use crate::{page::PageHandle, ui};
+use crate::{page::PageHandle, settings::Store, ui};
 use lean_shell::session::translation::Batch;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -20,6 +20,8 @@ pub(super) enum Action {
 pub(super) fn available() -> bool {
     helper::available()
 }
+
+const BUSY_MESSAGE: &str = "Translator busy. Try again.";
 
 enum Reply {
     Detected(String),
@@ -76,7 +78,7 @@ fn job(wake: Waker, run: impl FnOnce() -> Reply + Send + 'static) -> Receiver<Re
         })
         .is_err()
     {
-        let _ = tx.send(Reply::Error("Translator busy. Try again."));
+        let _ = tx.send(Reply::Error(BUSY_MESSAGE));
         wake();
         return rx;
     }
@@ -98,7 +100,7 @@ fn job(wake: Waker, run: impl FnOnce() -> Reply + Send + 'static) -> Receiver<Re
 }
 
 fn read(page: &PageHandle, wake: Waker, from: String, to: String) -> Receiver<Reply> {
-    let batch = page.read_text();
+    let batch = page.read_text(from.is_empty());
     job(wake, move || {
         let Ok(batch) = batch.recv_timeout(Duration::from_secs(8)) else {
             return Reply::Error("Page unavailable");
@@ -116,7 +118,67 @@ fn read(page: &PageHandle, wake: Waker, from: String, to: String) -> Receiver<Re
     })
 }
 
+fn save_rule(
+    store: &mut Store,
+    host: Option<String>,
+    tag: &str,
+    by_site: bool,
+    always: bool,
+    keep: impl FnOnce(&Store) -> bool,
+) -> Result<(), &'static str> {
+    let rules = &mut store.settings.translation_rules;
+    let mut next = rules.clone();
+    let key = if by_site {
+        host.ok_or("No site for this translation rule")?
+    } else {
+        // A more specific exception on this page would undo the user's choice.
+        if let Some(site) = host {
+            if next.get(&site) == Some(&!always) {
+                next.remove(&site);
+            }
+        }
+        language(tag)
+    };
+    if key.len() > 260 {
+        return Err("Translation rule too long");
+    }
+    next.insert(key, always);
+    if next.len() > 96 {
+        return Err("Translation rules full. Clear rules in Settings.");
+    }
+    let old = std::mem::replace(rules, next);
+    if !keep(store) {
+        store.settings.translation_rules = old;
+        return Err("Could not save translation rule");
+    }
+    Ok(())
+}
+
 impl State {
+    fn selection_ready(&mut self, blocked: bool) -> Option<Result<String, &'static str>> {
+        if blocked {
+            return None;
+        }
+        let result = match self.selection.as_ref()?.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            Ok(Reply::Selection(text)) => Ok(text),
+            Ok(Reply::Error(e)) => Err(e),
+            _ => Err("Translation unavailable"),
+        };
+        self.selection = None;
+        Some(result)
+    }
+
+    fn failed(&mut self, message: &'static str, now: Instant) {
+        if self.source.is_empty() && message == BUSY_MESSAGE {
+            self.layout = None;
+            self.after = Some(now + Duration::from_secs(2));
+        } else {
+            self.error = Some(message);
+            self.hidden = self.source.is_empty();
+        }
+    }
+
     fn detected(
         &mut self,
         tag: String,
@@ -182,21 +244,13 @@ impl Browser {
         if !helper::available() {
             return;
         }
-        if let Some(s) = self.shown_mut() {
-            let slot = &mut s.live.translation.selection;
-            if let Some(rx) = slot {
-                match rx.try_recv() {
-                    Err(TryRecvError::Empty) => {}
-                    result => {
-                        *slot = None;
-                        self.selection_result(match result {
-                            Ok(Reply::Selection(text)) => Ok(text),
-                            Ok(Reply::Error(e)) => Err(e),
-                            _ => Err("Translation unavailable"),
-                        });
-                    }
-                }
-            }
+        let blocked =
+            self.in_field() || self.asked().is_some() || self.is_covered() || self.has_menu();
+        if let Some(result) = self
+            .shown_mut()
+            .and_then(|s| s.live.translation.selection_ready(blocked))
+        {
+            self.selection_result(result);
         }
         if self.shared.page_processes {
             return;
@@ -215,12 +269,7 @@ impl Browser {
             t.pending = None;
             match answer {
                 Reply::Empty => {}
-                Reply::Error(e) => {
-                    t.error = Some(e);
-                    if t.source.is_empty() {
-                        t.hidden = true
-                    }
-                }
+                Reply::Error(e) => t.failed(e, now),
                 Reply::Text(batch, words) => {
                     s.page.translate(Some((batch, words)));
                     t.layout = None;
@@ -343,20 +392,19 @@ impl Browser {
         }
         let Some(s) = self.shown() else { return };
         if let Action::Rule(by_site, always) = action {
-            let key = if by_site {
-                site(&s.info.url)
-            } else {
-                Some(language(&s.live.translation.source))
-            };
-            if let Some(key) = key {
-                let mut store = self.store();
-                let rules = &mut store.settings.translation_rules;
-                if rules.len() < 96 || rules.contains_key(&key) {
-                    rules.insert(key, always);
-                    if !self.is_private() {
-                        store.keep_settings(self.home_profile());
-                    }
-                }
+            let result = save_rule(
+                &mut self.store(),
+                site(&s.info.url),
+                &s.live.translation.source,
+                by_site,
+                always,
+                |store| self.is_private() || store.keep_settings(self.home_profile()),
+            );
+            if let Err(message) = result {
+                self.tell(message.into());
+                self.toolbar_dirty = true;
+                self.dirty = true;
+                return;
             }
         }
         if let Some(s) = self.shown_mut() {
@@ -379,6 +427,66 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selection_waits_while_the_address_is_being_edited() {
+        let (tx, rx) = channel();
+        let mut t = State {
+            selection: Some(rx),
+            ..Default::default()
+        };
+        tx.send(Reply::Selection("hello".into())).ok().unwrap();
+        assert_eq!(t.selection_ready(true), None);
+        assert_eq!(t.selection_ready(false), Some(Ok("hello".into())));
+        assert_eq!(t.selection_ready(false), None);
+    }
+
+    #[test]
+    fn busy_detection_retries_on_the_same_layout() {
+        let mut t = State {
+            layout: Some(1),
+            ..Default::default()
+        };
+        let now = Instant::now();
+        t.failed(BUSY_MESSAGE, now);
+        assert!(t.needs(1));
+        assert_eq!(t.after, Some(now + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn language_choice_removes_a_conflicting_site_exception() {
+        let mut store = Store::default();
+        let host = site("https://example.test");
+        save_rule(&mut store, host.clone(), "fr", true, true, |_| true).unwrap();
+        save_rule(&mut store, host.clone(), "fr", false, false, |_| true).unwrap();
+        let mut t = State::default();
+        t.detected(
+            "fr".into(),
+            &[],
+            &store.settings.translation_rules,
+            host.as_deref(),
+            false,
+        );
+        assert!(t.hidden && !t.active);
+    }
+
+    #[test]
+    fn failed_rule_saves_leave_the_old_rules_in_place() {
+        let mut store = Store::default();
+        store.settings.translation_rules = (0..96).map(|i| (format!("site:{i}"), true)).collect();
+        let old = store.settings.translation_rules.clone();
+        assert!(save_rule(&mut store, None, "fr", false, true, |_| true).is_err());
+        assert!(save_rule(
+            &mut store,
+            Some("site:1".into()),
+            "fr",
+            false,
+            false,
+            |_| false
+        )
+        .is_err());
+        assert_eq!(store.settings.translation_rules, old);
+    }
+
     #[test]
     fn translation_needs_a_choice_or_a_saved_rule() {
         let languages = ["de-AT".into(), "en-US".into()];

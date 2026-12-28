@@ -250,7 +250,7 @@ pub struct Sharp {
 pub type Inbox = Arc<Mutex<VecDeque<(PageId, PageEvent)>>>;
 
 enum Request {
-    ReadText(std::sync::mpsc::Sender<Batch>),
+    ReadText((bool, std::sync::mpsc::Sender<Batch>)),
     Translate(Option<(Batch, Vec<String>)>),
     Session(Command),
     FindLink(String),
@@ -416,9 +416,9 @@ impl PageHandle {
         self.dialogs.answer(number, answer);
     }
 
-    pub(crate) fn read_text(&self) -> std::sync::mpsc::Receiver<Batch> {
+    pub(crate) fn read_text(&self, detect: bool) -> std::sync::mpsc::Receiver<Batch> {
         let (send, receive) = std::sync::mpsc::channel();
-        self.request(Request::ReadText(send));
+        self.request(Request::ReadText((detect, send)));
         receive
     }
 
@@ -1126,8 +1126,8 @@ impl Worker<'_, '_> {
                 let forms = self.session.form_values();
                 self.post.send(PageEvent::Parting(hold, forms));
             }
-            Request::ReadText(send) => {
-                let _ = send.send(self.session.translation_batch());
+            Request::ReadText((detect, send)) => {
+                let _ = send.send(if detect { self.session.language_sample() } else { self.session.translation_batch() });
             }
             Request::Translate(answer) => self.session.translate_text(answer),
             Request::FindLink(text) => {

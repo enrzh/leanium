@@ -2,8 +2,9 @@
 use std::{
     io::{Read, Write},
     path::PathBuf,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::OnceLock,
+    time::{Duration, Instant},
 };
 
 fn program() -> Option<&'static PathBuf> {
@@ -67,30 +68,71 @@ pub(super) fn run(from: &str, to: &str, words: &[&str]) -> Result<Vec<String>, &
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| FAILED)?;
-    let mut data = Vec::new();
-    let result = (|| -> std::io::Result<()> {
-        if let Some(mut pipe) = child.stdin.take() {
-            pipe.write_all(input.as_bytes())?;
+    let (code, data) = exchange(&mut child, input, Duration::from_secs(45))?;
+    decode(code, data, if to.is_empty() { 1 } else { words.len() })
+}
+
+fn exchange(
+    child: &mut Child,
+    input: String,
+    limit: Duration,
+) -> Result<(Option<i32>, Vec<u8>), &'static str> {
+    let end = Instant::now() + limit;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let (send, receive) = std::sync::mpsc::channel();
+    // Keep ownership of the child here even while either pipe is blocked.
+    let io = std::thread::Builder::new()
+        .name("translation pipes".into())
+        .spawn(lean_sys::same_job(move || {
+            let mut data = Vec::new();
+            if let (Some(mut write), Some(read)) = (stdin, stdout) {
+                let wrote = write.write_all(input.as_bytes());
+                drop(write);
+                if wrote.is_ok()
+                    && read.take(262145).read_to_end(&mut data).is_ok()
+                    && data.len() <= 262144
+                {
+                    let _ = send.send(data);
+                }
+            }
+        }));
+    if io.is_ok() {
+        if let Ok(data) = receive.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => return Ok((status.code(), data)),
+                    Ok(None) if Instant::now() < end => {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    _ => break,
+                }
+            }
         }
-        if let Some(pipe) = child.stdout.take() {
-            pipe.take(262145).read_to_end(&mut data)?;
-        }
-        Ok(())
-    })();
-    if result.is_err() || data.len() > 262144 {
-        let _ = child.kill();
     }
-    let status = child.wait().map_err(|_| FAILED)?;
-    decode(
-        status.code(),
-        data,
-        if to.is_empty() { 1 } else { words.len() },
-    )
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(FAILED)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(unix)]
+    fn stalled_translation_is_killed_and_reaped() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        assert!(exchange(&mut child, "a".repeat(65536), Duration::from_millis(100)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(!child.try_wait().unwrap().unwrap().success());
+    }
+
     #[test]
     fn translation_pipe_checks_the_whole_batch() {
         assert_eq!(

@@ -1710,13 +1710,13 @@ impl<'a> PageSession<'a> {
             engine, loading, again, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
             security, budget, page_url, base, url, entry, last_entry, met, late_target, search, framed, passages, passage, states, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
-            observed, parked, exit, inputs, used, printed, sheets, turn, gives, holds, stage, _failures: _,
+            observed, parked, exit, inputs, used, printed, sheets, turn, gives, holds, stage, translations, _failures: _,
         } = self;
         PageSession {
             engine, loading, again, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
             security, budget, page_url, base, url, entry, last_entry, met, late_target, search, framed, passages, passage, states, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
-            observed, parked, exit, inputs, used, printed, sheets, turn, gives, holds, stage, _failures: failures,
+            observed, parked, exit, inputs, used, printed, sheets, turn, gives, holds, stage, translations, _failures: failures,
         }
     }
 
@@ -2995,6 +2995,7 @@ impl<'a> PageSession<'a> {
 
     /// Turns what `lean_js` recorded into what `lean_style` wants to know.
     fn absorb(&mut self, m: Mutations) {
+        self.translations.observe(&m);
         if let Engine::Live(l) = &mut self.engine {
             // No record tells of these.
             let (services, view) = (&self.services, &self.view);
@@ -3162,9 +3163,18 @@ impl<'a> PageSession<'a> {
 
     /// The document was changed behind the back of script.
     fn touched(&mut self, change: StyleChange) {
-        self.view.borrow_mut().look.tell(change.clone());
+        self.touched_many([change]);
+    }
+
+    fn touched_many(&mut self, changes: impl IntoIterator<Item = StyleChange>) {
+        {
+            let mut view = self.view.borrow_mut();
+            for change in changes {
+                view.look.tell(change.clone());
+                self.pending.changes.push(change);
+            }
+        }
         self.version(Probe::Edited);
-        self.pending.changes.push(change);
         self.restate();
     }
 
@@ -3292,6 +3302,9 @@ impl<'a> PageSession<'a> {
             return false;
         }
         let started = Instant::now();
+        if self.translations.retry_restore() {
+            self.translate_text(None);
+        }
         let mut new = self.update();
         // The layout has other things above what is seen, or begins elsewhere.
         self.page_moved();
@@ -3310,6 +3323,9 @@ impl<'a> PageSession<'a> {
     fn update(&mut self) -> bool {
         let version = if self.view.borrow().computed { self.version(Probe::Gather) } else { None };
         let pending = std::mem::take(&mut self.pending);
+        if pending.all || pending.layout || pending.size || pending.sheets || self.is_parsing() {
+            self.translations.invalidate();
+        }
         self.keep_relevant();
         let possible = !self.is_too_deep();
         if possible {

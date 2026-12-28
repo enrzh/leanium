@@ -100,7 +100,7 @@ fn boundary_of(d: &Document, at: TextPosition) -> Boundary {
 }
 
 impl PageSession<'_> {
-    fn is_design(&self) -> bool {
+    pub(in crate::session) fn is_design(&self) -> bool {
         matches!(&self.engine, Engine::Live(l) if l.js().is_design_mode())
     }
 
