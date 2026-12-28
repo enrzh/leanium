@@ -1014,19 +1014,16 @@ impl<'a> Engine<'a> {
     /// The height of an item that fills the only line of a flex container
     /// that is `around` high inside.
     fn stretched_item(&self, id: u32, around: Option<f32>) -> Option<f32> {
-        use lean_style::{Align, FlexDirection, FlexWrap, LengthOrAuto};
+        use lean_style::{Align, FlexWrap, LengthOrAuto};
         let (b, st) = (self.t.b(id), self.st(id));
         let p = b.parent;
         if b.has(ABS) || p == NONE || self.t.b(p).kind != Kind::Flex {
             return None;
         }
         let r = &self.st(p).rare;
-        let row = matches!(
-            r.flex_direction,
-            FlexDirection::Row | FlexDirection::RowReverse
-        );
+        let row = self.lies(p);
         let align = match st.rare.align_self {
-            Align::Auto => r.align_items,
+            Align::Auto => crate::legacy_box::align(self.st(p)),
             a => a,
         };
         let g = st.margin();

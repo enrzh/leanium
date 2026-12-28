@@ -353,7 +353,8 @@ keyword_parsers! {
     content_visibility: ContentVisibility, text_orientation: TextOrientation, text_combine_upright: TextCombineUpright, blend_mode: BlendMode, mask_composite: MaskComposite,
     border_collapse: BorderCollapse, caption_side: CaptionSide, empty_cells: EmptyCells,
     visibility: Visibility, direction: Direction, text_decoration_style: TextDecorationStyle,
-    continue_: Continue, box_orient: BoxOrient,  flex_direction: FlexDirection, grid_lanes_pack: GridLanesPack,
+    continue_: Continue, box_orient: BoxOrient, box_pack: BoxPack, box_align: BoxAlign,
+    flex_direction: FlexDirection, grid_lanes_pack: GridLanesPack,
     appearance: Appearance, object_fit: ObjectFit, repeat_mode: RepeatMode,
     background_attachment: BackgroundAttachment, background_box: BackgroundBox,
 }

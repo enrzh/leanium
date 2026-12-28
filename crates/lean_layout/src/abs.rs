@@ -758,7 +758,7 @@ impl Engine<'_> {
         let own_top = f32::from(!self.starts_first(id, 1));
         let c = &self.st(p).rare;
         let or = |a: Align, b: Align| if a == Align::Auto { b } else { a };
-        let cross = or(own.align_self, c.align_items);
+        let cross = or(own.align_self, crate::legacy_box::align(self.st(p)));
         if b.kind == Kind::Grid {
             let main = or(own.justify_self, c.justify_items);
             let [mx, my] = crate::subgrid::mirrored(self.st(p));
@@ -768,7 +768,7 @@ impl Engine<'_> {
                 (share(cross, 0.0, f32::from(my), own_top, false), h),
             );
         }
-        let main = c.justify_content;
+        let main = crate::legacy_box::pack(self.st(p));
         let turn = |v: f32, turned: bool| if turned { 1.0 - v } else { v };
         let back = matches!(
             c.flex_wrap,
@@ -786,7 +786,7 @@ impl Engine<'_> {
                 (share(main, 0.0, turn(0.0, reverse), 0.0, false), h),
             )
         };
-        match c.flex_direction {
+        match crate::legacy_box::direction(self.st(p)) {
             FlexDirection::Row => row(false),
             FlexDirection::RowReverse => row(true),
             FlexDirection::Column => column(false),

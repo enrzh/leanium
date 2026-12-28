@@ -756,7 +756,13 @@ longhands! {
         /// Whether content after a number of lines, or after those that fit,
         /// is left out.
         "continue" continue_: Continue = Continue::Normal, Continue, p::continue_;
-        /// Only of interest for `-webkit-line-clamp`.
+        /// Legacy flexible box distribution.
+        "-webkit-box-pack" box_pack: BoxPack = BoxPack::Start, BoxPack, p::box_pack;
+        /// Legacy flexible box alignment.
+        "-webkit-box-align" box_align: BoxAlign = BoxAlign::Stretch, BoxAlign, p::box_align;
+        /// Flexibility inside a legacy flexible box.
+        "-webkit-box-flex" box_flex: f32 = 0.0, BoxFlex, p::positive_number;
+        /// Legacy flexible box direction and line clamping.
         "-webkit-box-orient" box_orient: BoxOrient = BoxOrient::Horizontal, BoxOrient, p::box_orient;
         /// An image in place of the border.
         "border-image-source" border_image_source: BackgroundImage = BackgroundImage::None, BorderImageSource, x::image_source;

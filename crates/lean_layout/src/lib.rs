@@ -57,6 +57,7 @@ mod hit_tests;
 mod hostile;
 mod inline;
 mod leads;
+mod legacy_box;
 mod letter;
 #[cfg(test)]
 mod letter_tests;

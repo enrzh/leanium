@@ -620,6 +620,8 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
         | AlignSelf(v) => v.computed().as_str().into();
         BorderTopStyle | BorderRightStyle | BorderBottomStyle | BorderLeftStyle | ColumnRuleStyle
         | OutlineStyle(v) => v.as_str().into();
+        BoxPack(v) => v.as_str().into();
+        BoxAlign(v) => v.as_str().into();
         BoxOrient(v) => v.as_str().into();
         TextOverflow(v) => match v {
             crate::values::TextOverflow::Clip => "clip".into(),
@@ -761,7 +763,7 @@ pub(crate) fn value_text(style: &ComputedStyle, value: Value) -> Option<String> 
         FontSize | WordSpacing | BorderTopWidth | BorderRightWidth | BorderBottomWidth
         | BorderLeftWidth | ColumnRuleWidth | OutlineWidth | OutlineOffset | ScrollMarginTop
         | ScrollMarginRight | ScrollMarginBottom | ScrollMarginLeft(v) => px(v);
-        Opacity | FlexGrow | FlexShrink(v) => number(v);
+        Opacity | BoxFlex | FlexGrow | FlexShrink(v) => number(v);
         // Less than zero is a distance.
         TabSize(v) => if v < 0.0 { px(-v) } else { number(v) };
         FontWeight(v) => v.to_string();

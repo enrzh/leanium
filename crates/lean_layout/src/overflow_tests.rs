@@ -140,3 +140,22 @@ fn the_string_for_the_rest_follows_the_line() {
     let (first, last) = at(&"\u{5D0}\u{5D1} ".repeat(12));
     assert!(first > last, "{first} {last}");
 }
+
+#[test]
+fn clipping_without_scrolling_keeps_the_inline_block_baseline() {
+    let p = page("<style>span{display:inline-block;height:50px}</style>
+        <span id=a>x</span><span id=b style='overflow:clip'>x</span><span id=c style='overflow:hidden'>x</span>");
+    assert_eq!(p.rect("a").y, p.rect("b").y);
+    assert!(p.rect("c").y < p.rect("a").y);
+}
+
+#[test]
+fn clipping_one_axis_keeps_the_flex_content_minimum() {
+    for (overflow, width) in [("clip visible", 100.0), ("clip auto", 40.0)] {
+        let p = page(&format!(
+            "<div style='display:flex;width:40px'>
+            <div id=a style='overflow:{overflow}'><div style='width:100px'></div></div></div>"
+        ));
+        assert_eq!(p.rect("a").width, width, "{overflow}");
+    }
+}

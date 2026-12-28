@@ -41,7 +41,7 @@ impl Engine<'_> {
                 if justify {
                     r.justify_items
                 } else {
-                    r.align_items
+                    crate::legacy_box::align(self.st(parent))
                 }
             }
             a => a,
@@ -75,10 +75,7 @@ impl Engine<'_> {
     /// baseline, if all of them are in one line.
     pub fn flex_cross_axis(&self, id: u32) -> Option<usize> {
         let r = &self.st(id).rare;
-        let row = matches!(
-            r.flex_direction,
-            FlexDirection::Row | FlexDirection::RowReverse
-        );
+        let row = self.lies(id);
         (r.flex_wrap == FlexWrap::Nowrap).then_some(row as usize)
     }
 
@@ -113,12 +110,9 @@ impl Engine<'_> {
     /// shares a baseline in the line at that end, or the one at the end.
     pub fn lead_of_flex(&self, id: u32, last: bool) -> Option<(u32, bool)> {
         let r = &self.st(id).rare;
-        let row = matches!(
-            r.flex_direction,
-            FlexDirection::Row | FlexDirection::RowReverse
-        );
+        let row = self.lies(id);
         let back = matches!(
-            r.flex_direction,
+            crate::legacy_box::direction(self.st(id)),
             FlexDirection::RowReverse | FlexDirection::ColumnReverse
         );
         let up = matches!(
@@ -254,7 +248,7 @@ impl Engine<'_> {
             };
             if let Some(v) = line {
                 // Boxes that scroll have none outside of them.
-                let v = if b.has(CLIP) {
+                let v = if crate::finish::scrolls(self.st(id)) {
                     v.clamp(0.0, b.h.max(0.0))
                 } else {
                     v

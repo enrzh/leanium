@@ -730,7 +730,11 @@ impl Engine<'_> {
                         let base = match (self.st(at).extra().baseline_source, k.kind) {
                             (BaselineSource::First, _) => laid.first,
                             (BaselineSource::Last, _) => laid.last,
-                            (_, Kind::Block) if k.has(CLIP) => None,
+                            (_, Kind::Block)
+                                if k.has(CLIP) && crate::finish::scrolls(self.st(at)) =>
+                            {
+                                None
+                            }
                             (_, Kind::Block) => laid.last,
                             _ => laid.first,
                         };

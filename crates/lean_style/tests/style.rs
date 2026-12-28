@@ -2820,6 +2820,14 @@ fn logical_properties_follow_the_writing_mode() {
             "inline-size: 1em; min-block-size: 2px; max-inline-size: 3px",
             &format!("{w}: 1em; min-{h}: 2px; max-{w}: 3px"),
         );
+        both(
+            "-webkit-logical-width:1em;-webkit-min-logical-height:2px;-webkit-max-logical-width:3px",
+            &format!("{w}:1em;min-{h}:2px;max-{w}:3px"),
+        );
+        both(
+            "-webkit-logical-height:3em;-webkit-min-logical-width:2px;-webkit-max-logical-height:8em",
+            &format!("{h}:3em;min-{w}:2px;max-{h}:8em"),
+        );
         let (x, y) = if vertical { ("y", "x") } else { ("x", "y") };
         both(
             "overflow-inline: scroll; overflow-block: hidden",
@@ -6108,4 +6116,21 @@ fn mask_axes_and_legacy_box_properties_leave_flex_alone() {
     assert_eq!(r.justify_content, Align::Center);
     assert_eq!(r.align_items, Align::Stretch);
     assert_eq!(r.flex_grow, 2.0);
+}
+
+#[test]
+fn legacy_box_values_are_independent_longhands() {
+    let s = inline("display:-webkit-inline-box;-webkit-box-pack:justify;-webkit-box-align:center;-webkit-box-flex:1.5");
+    for (name, value) in [
+        ("display", "-webkit-inline-box"),
+        ("-webkit-box-pack", "justify"),
+        ("-webkit-box-align", "center"),
+        ("-webkit-box-flex", "1.5"),
+    ] {
+        assert!(supports_property(name, value));
+        assert_eq!(property_value(&s, name).as_deref(), Some(value));
+    }
+    assert!(!supports_property("-webkit-box-align", "justify"));
+    assert!(!supports_property("-webkit-box-pack", "space-between"));
+    assert!(!supports_property("-webkit-box-flex", "-1"));
 }

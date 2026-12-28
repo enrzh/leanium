@@ -3035,7 +3035,9 @@ fn is_odd(st: &ComputedStyle) -> bool {
 pub fn box_kind(st: &ComputedStyle) -> Kind {
     match st.layout.display {
         Display::Inline => Kind::Inline,
-        Display::Flex | Display::InlineFlex => Kind::Flex,
+        Display::Flex | Display::InlineFlex | Display::WebkitBox | Display::WebkitInlineBox => {
+            Kind::Flex
+        }
         Display::Grid | Display::InlineGrid | Display::GridLanes | Display::InlineGridLanes => {
             Kind::Grid
         }
