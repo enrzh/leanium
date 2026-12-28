@@ -806,7 +806,8 @@ impl Engine<'_> {
                 breaks.push((i, forced));
             }
         };
-        crate::breaks::find(text, &mut add, &mut s.simple);
+        let atoms = s.items.iter().filter(|k| k.is == Is::Atom).map(|k| k.off);
+        crate::breaks::find(text, atoms, &mut add, &mut s.simple);
         self.space_breaks(text, s);
         if !text.is_ascii() {
             let mut more = Vec::new();

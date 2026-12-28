@@ -317,6 +317,50 @@ fn lines_break_at_words() {
 }
 
 #[test]
+fn ascii_slashes_do_not_split_words() {
+    let lines = |text: &str, fit: &str| {
+        let w = width(fit) + 1.0;
+        page(&format!("<div style='width:{w}px'>{text}</div>")).lines()
+    };
+    let text = "npx skills add htmlstreamofficial/preline";
+    assert_eq!(
+        lines(text, "npx skills add htmlstreamofficial/"),
+        ["npx skills add", "htmlstreamofficial/preline"]
+    );
+    assert_eq!(lines("abc/def", "abc/"), ["abc/def"]);
+    assert_eq!(lines("a b//ccc", "a b//"), ["a", "b//ccc"]);
+    assert_eq!(lines("1/2", "1/"), ["1/2"]);
+}
+
+#[test]
+fn atomic_inlines_wrap_on_either_side() {
+    let w = width("aaaa bbbb\u{a0}") + 1.0;
+    for atom in [
+        "<span style='display:inline-block;width:24px;height:10px'></span>",
+        "<img width=24 height=10>",
+        "<svg width='24' height='10'></svg>",
+    ] {
+        for gap in ["", " ", "\u{a0}"] {
+            let p = page(&format!(
+                "<div style='width:{w}px'>aaaa <span>bbbb</span>{gap}{atom}</div>"
+            ));
+            let first = if gap == "\u{a0}" {
+                "aaaa bbbb\u{a0}"
+            } else {
+                "aaaa bbbb"
+            };
+            assert_eq!(p.lines(), [first, ""], "{gap:?} {atom}");
+        }
+        let p = page(&format!("<div style='width:1px'>a{atom}b</div>"));
+        assert_eq!(p.lines(), ["a", "", "b"], "{atom}");
+        let p = page(&format!(
+            "<div style='width:1px;white-space:nowrap'>a{atom}b</div>"
+        ));
+        assert_eq!(p.lines(), ["ab"], "{atom}");
+    }
+}
+
+#[test]
 fn white_space_modes() {
     let p = page("<div>  a \n  b  </div>");
     assert_eq!(p.lines(), ["a b"]);
@@ -358,6 +402,9 @@ fn breaks_between_letters() {
         .lines()
     };
     let one = |style: &str, text: &str| lines(&format!("width:1px;{style}"), text).join("|");
+    assert_eq!(one("word-break:break-all", "a/b"), "a/|b");
+    assert_eq!(one("overflow-wrap:anywhere", "a/b"), "a|/|b");
+    assert_eq!(one("white-space:nowrap", "a?b-c"), "a?b-c");
     assert_eq!(
         one("word-break:break-all", "ab(c, d\u{A0}e"),
         "a|b|(c,|d\u{A0}e"

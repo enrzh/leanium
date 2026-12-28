@@ -194,7 +194,7 @@ impl Engine<'_> {
         // With an `aspect-ratio`, the content is what `auto` is at least.
         let grows = st.rare.aspect_ratio.ratio.is_some()
             && is_auto(&l.height)
-            && !self.t.b(id).has(crate::boxes::CLIP);
+            && !crate::finish::scrolls(st);
         let of = |s: &Dim| match s {
             Dim::MinContent | Dim::MaxContent | Dim::FitContent => given.map(|_| content),
             _ => (waits(s, basis.is_some()) == Some(Waits::Content))

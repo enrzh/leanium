@@ -422,8 +422,8 @@ impl WebFace {
     }
 }
 
-/// The faces to use for a request, best first: all that share the best rank,
-/// with later rules before earlier ones.
+/// Best first, later rules first on ties. Keep fallback ranks for characters
+/// outside the better faces' unicode ranges, as in the shell's font selection.
 pub(crate) fn matching(
     faces: &[(u32, &WebFace)],
     width: u16,
@@ -431,16 +431,18 @@ pub(crate) fn matching(
     italic: bool,
 ) -> Vec<u32> {
     let rank = |f: &WebFace| f.rank(width, weight, italic);
-    let Some(best) = faces.iter().map(|f| rank(f.1)).min() else {
-        return Vec::new();
-    };
-    let mut out: Vec<u32> = faces
+    let full = faces
         .iter()
-        .filter(|f| rank(f.1) == best)
-        .map(|f| f.0)
+        .filter(|f| f.1.face.unicode_range.is_empty())
+        .map(|f| rank(f.1))
+        .min();
+    let mut out: Vec<_> = faces
+        .iter()
+        .map(|&(i, face)| (rank(face), Reverse(i)))
+        .filter(|(r, _)| full.is_none_or(|limit| *r <= limit))
         .collect();
-    out.sort_unstable_by_key(|i| Reverse(*i));
-    out
+    out.sort_unstable();
+    out.into_iter().map(|(_, Reverse(i))| i).collect()
 }
 
 #[cfg(test)]
@@ -556,6 +558,11 @@ mod tests {
         assert_eq!(matching(&list, 1000, 400, true), [1]);
         assert_eq!(matching(&list, 1000, 900, false), [0]);
         assert_eq!(matching(&[], 1000, 400, true), []);
+
+        let mut subset = make(700, FontFaceStyle::Normal);
+        subset.face.unicode_range = vec![(0, 255)];
+        let list = [(0, &subset), (1, &faces[0]), (2, &faces[1])];
+        assert_eq!(matching(&list, 1000, 700, false), [0, 1]);
     }
 
     #[test]

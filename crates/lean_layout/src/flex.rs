@@ -7,7 +7,7 @@ use std::rc::Rc;
 use lean_style::{
     Align, BoxSizing, ComputedStyle, Direction, Display, FitTolerance, FlexBasis, FlexDirection,
     FlexWrap, GridLanesPack, GridLine, GridRepeat, GridTrack, LengthOrAuto, LengthPercentage,
-    Overflow, Size as Dim, TrackBreadth, TrackSize, Visibility, Within,
+    Size as Dim, TrackBreadth, TrackSize, Visibility, Within,
 };
 use taffy::{
     AlignContent, AlignItems, AlignmentSafety, AvailableSpace, Baselines, Dimension, GridPlacement,
@@ -20,6 +20,7 @@ use lean_sys::PageVec;
 
 use crate::boxes::*;
 use crate::engine::{finite, rare, Cb, Edges, Engine, Laid};
+use crate::finish::scrolls;
 use crate::sized::{is_auto, waits, Waits};
 use crate::subgrid::{
     may_stretch, mirror_align, mirrored, reverse_lines, reverse_tracks, reversed_tracks, Found,
@@ -303,6 +304,29 @@ impl taffy::LayoutPartialTree for Container<'_, '_> {
         self.style_of(id)
     }
 
+    fn resolve_calc_value(&self, handle: taffy::CalcHandle, basis: f32) -> f32 {
+        let bits = handle.to_bits();
+        let id = (bits >> 6) as u32;
+        let st = self.engine.st(id);
+        let l = &st.layout;
+        let size = match (bits >> 3) & 7 {
+            CALC_WIDTH => &l.width,
+            CALC_MIN => &l.min_width,
+            CALC_MAX => &l.max_width,
+            CALC_BASIS => match &st.rare.flex_basis {
+                FlexBasis::Length(v) => return finite(v.resolve(basis)).max(0.0),
+                _ => return 0.0,
+            },
+            _ => return 0.0,
+        };
+        let v = self.engine.length(size, Some(basis)).unwrap_or(0.0);
+        if l.box_sizing == BoxSizing::ContentBox {
+            let bars = crate::finish::gutter(self.engine.t, id, st);
+            return (v - bars[1] - bars[3]).max(0.0);
+        }
+        v
+    }
+
     fn set_unrounded_layout(&mut self, id: NodeId, layout: &Layout) {
         let Some(id) = usize::from(id)
             .checked_sub(1)
@@ -437,8 +461,19 @@ fn swap_sides(v: &mut [f32; 4], [x, y]: [bool; 2]) {
     }
 }
 
-/// A percentage stays one; `calc()` with a percentage is resolved right away
-/// against the container (`taffy` would need a callback).
+const CALC_WIDTH: u64 = 1;
+const CALC_MIN: u64 = 2;
+const CALC_MAX: u64 = 3;
+const CALC_BASIS: u64 = 4;
+
+/// Keep percentage calculations on item sizes until the grid area or flex
+/// main size is definite. The low three bits belong to Taffy. The next three
+/// select the property on the box (see `resolve_calc_value`).
+fn calculation(id: u32, property: u64) -> taffy::CalcHandle {
+    taffy::CalcHandle::from_bits((u64::from(id) << 6) | (property << 3))
+}
+
+/// For lengths whose percentage basis is the container.
 fn length(l: &LengthPercentage, basis: Option<f32>) -> (bool, f32) {
     match l {
         LengthPercentage::Percent(p) => (true, finite(*p)),
@@ -1241,7 +1276,13 @@ impl<'a> Engine<'a> {
             Dim::Stretch => Dimension::stretch(),
             s => keyword(s).map_or(Dimension::auto(), Dimension::length),
         };
+        let deferred = |s: &Dim| {
+            matches!(s, Dim::Length(LengthPercentage::Calc(_)))
+                && s.calc_size().is_none()
+                && s.within().is_none()
+        };
         let size_w = match filled_sides[0] {
+            false if deferred(&l.width) => Dimension::calc(calculation(id, CALC_WIDTH)),
             true => Dimension::auto(),
             false => width(&l.width),
         };
@@ -1262,13 +1303,15 @@ impl<'a> Engine<'a> {
             (_, Some(v)) => Lpa::length(v),
             _ => Lpa::auto(),
         };
-        let limits = [&l.min_width, &l.max_width].map(|s| match s {
-            s if waits(s, w.is_some()) == Some(Waits::Auto) => least
-                .filter(|_| std::ptr::eq(s, &l.min_width))
-                .map_or(Lpa::auto(), Lpa::length),
-            Dim::Auto | Dim::None | Dim::Stretch => Lpa::auto(),
-            s => limit(width(s), s),
-        });
+        let limits =
+            [(&l.min_width, CALC_MIN), (&l.max_width, CALC_MAX)].map(|(s, property)| match s {
+                s if waits(s, w.is_some()) == Some(Waits::Auto) => least
+                    .filter(|_| property == CALC_MIN)
+                    .map_or(Lpa::auto(), Lpa::length),
+                Dim::Auto | Dim::None | Dim::Stretch => Lpa::auto(),
+                s if deferred(s) => Lpa::calc(calculation(id, property)),
+                s => limit(width(s), s),
+            });
         let mut limits = limits;
         if b.kind == Kind::Table && !grid && row {
             // Columns do not get narrower than their content.
@@ -1363,17 +1406,12 @@ impl<'a> Engine<'a> {
                 false => taffy::BoxSizing::BorderBox,
             },
             overflow: match b.has(CLIP) {
-                // This is no scroll container; fields and frames have a
-                // size to shrink from.
-                true if !field
-                    && l.overflow_x == Overflow::Clip
-                    && l.overflow_y == Overflow::Clip =>
-                {
-                    taffy::Point {
-                        x: taffy::Overflow::Clip,
-                        y: taffy::Overflow::Clip,
-                    }
-                }
+                // Paint containment and overflow:clip (even on just one
+                // axis) clip without making the automatic minimum zero.
+                true if !field && !scrolls(st) => taffy::Point {
+                    x: taffy::Overflow::Clip,
+                    y: taffy::Overflow::Clip,
+                },
                 true => taffy::Point {
                     x: taffy::Overflow::Hidden,
                     y: taffy::Overflow::Hidden,
@@ -1417,6 +1455,23 @@ impl<'a> Engine<'a> {
             flex_shrink: finite(r.flex_shrink),
             ..Style::DEFAULT
         };
+        // CSS Sizing 4 §5.3: max-height must not transfer a maximum
+        // smaller than a definite preferred width. When the item cannot
+        // grow past that width, give Taffy the width as the missing limit.
+        // Keep percentages relative to the eventual area.
+        if s.aspect_ratio.is_some()
+            && s.size.height.is_auto()
+            && !s.max_size.height.is_auto()
+            && s.max_size.width.is_auto()
+            && (grid || !row || r.flex_grow == 0.0 && matches!(r.flex_basis, FlexBasis::Auto))
+            && matches!(l.width, Dim::Length(_))
+        {
+            s.max_size.width = if deferred(&l.width) {
+                Lpa::calc(calculation(id, CALC_WIDTH))
+            } else {
+                limit(size_w, &l.width)
+            };
+        }
         // The limits are for what the calculation leads to.
         if filled_sides[0] {
             (s.min_size.width, s.max_size.width) = (Lpa::auto(), Lpa::auto());
@@ -1471,6 +1526,9 @@ impl<'a> Engine<'a> {
                         None => Dimension::content(),
                     },
                 },
+                FlexBasis::Length(LengthPercentage::Calc(_)) => {
+                    Dimension::calc(calculation(id, CALC_BASIS))
+                }
                 FlexBasis::Length(v) => match length(v, w) {
                     (true, v) => Dimension::percent(v.max(0.0)),
                     (false, v) => Dimension::length(v.max(0.0)),
@@ -1519,7 +1577,7 @@ impl<'a> Engine<'a> {
         let least = match crosses || waits(&l.min_width, w.is_some()) != Some(Waits::Auto) {
             true => None,
             false => {
-                let own = match (row || grid) && !b.has(CLIP) {
+                let own = match (row || grid) && !scrolls(st) {
                     true => self.least_width(id, w, e),
                     false => e.x(),
                 };
@@ -1530,7 +1588,7 @@ impl<'a> Engine<'a> {
         let least_h = match waits(&l.min_height, h.is_some()) == Some(Waits::Auto) {
             false => None,
             true => {
-                let own = match !row && !grid && !b.has(CLIP) {
+                let own = match !row && !grid && !scrolls(st) {
                     true => {
                         let v = self.natural_height(id, w, h, outside, e);
                         self.heights(id, h, e).0.map_or(v, |own| own.min(v))
@@ -1542,7 +1600,7 @@ impl<'a> Engine<'a> {
             }
         };
         let by_ratio = match is_auto(&l.width) && l.width.calc_size().is_some() {
-            true => self.width_of_height(id, grid, h, e),
+            true => self.width_of_height(id, grid, w, h, e),
             false => None,
         };
         Made {
@@ -1569,7 +1627,8 @@ impl<'a> Engine<'a> {
         let (l, r) = (&*st.layout, &*st.rare);
         let q = r.aspect_ratio.ratio?;
         if !(q.is_finite() && q > 0.0)
-            || b.has(CLIP | BUTTON)
+            || b.has(BUTTON)
+            || scrolls(st)
             || !matches!(b.kind, Kind::Block | Kind::Flex | Kind::Grid)
             || self.crosses(id)
         {
@@ -1706,7 +1765,14 @@ impl<'a> Engine<'a> {
     /// The width that `calc-size()` makes of the one that `aspect-ratio` and
     /// the height of an item lead to, in a container that is `h` high inside.
     #[cold]
-    fn width_of_height(&mut self, id: u32, grid: bool, h: Option<f32>, e: &Edges) -> Option<f32> {
+    fn width_of_height(
+        &mut self,
+        id: u32,
+        grid: bool,
+        w: Option<f32>,
+        h: Option<f32>,
+        e: &Edges,
+    ) -> Option<f32> {
         let st = self.st(id);
         st.rare.aspect_ratio.ratio?;
         let high = match self.heights(id, h, e).0 {
@@ -1728,7 +1794,7 @@ impl<'a> Engine<'a> {
                 self.sized(id, &st.layout.height, line, h, e, 1).max(e.y())
             }
         };
-        self.ratio_width(id, high, 0.0, 0.0, e)
+        self.ratio_width(id, high, w, w.unwrap_or(0.0), e)
     }
 
     /// How high the content makes an item, whatever its own height is.
@@ -2465,13 +2531,9 @@ impl<'a> Engine<'a> {
             if row {
                 (a, z) = self.by_basis(c, (a, z));
             }
-            if self.t.b(c).has(CLIP) && is_auto(&self.st(c).layout.width) {
-                // Scroll containers can shrink to nothing.
-                let k = self.st(c);
-                if row && k.rare.flex_shrink > 0.0 && k.layout.min_width == Dim::Auto {
-                    a = a.min(self.edges(c, 0.0).x());
-                }
-            }
+            // Flexbox §9.9.3 uses the outer min-content contribution.
+            // A scroller's zero automatic minimum permits shrinking during
+            // flexing, but does not erase its intrinsic content size here.
             widest = (widest.0.max(a), widest.1.max(z));
             sum = (sum.0 + a, sum.1 + z);
         }
@@ -2631,7 +2693,7 @@ impl<'a> Engine<'a> {
         }
         let e = self.edges(id, 0.0);
         let mut least = 0.0;
-        if st.layout.min_width == Dim::Auto && !self.t.b(id).has(CLIP) {
+        if st.layout.min_width == Dim::Auto && !scrolls(st) {
             // Nor do they get narrower than their content.
             least = self.content_sizes(id).0;
             if let Some(w) = self.width_value(id, &plain(&st.layout.width), None, 0.0, &e) {
@@ -2661,8 +2723,9 @@ impl<'a> Engine<'a> {
             return None;
         }
         let (m, e) = (self.margins(id, 0.0), self.edges(id, 0.0));
-        let h = (line - m[0] - m[2]).max(e.y());
-        Some(self.ratio_width(id, h, 0.0, 0.0, &e)? + m[1] + m[3])
+        let (_, min, max) = self.heights(id, Some(line), &e);
+        let h = (line - m[0] - m[2]).min(max).max(min).max(e.y());
+        Some(self.ratio_width(id, h, None, 0.0, &e)? + m[1] + m[3])
     }
 
     /// `aspect-ratio` of a box that is not replaced: its height for a width.

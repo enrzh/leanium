@@ -320,16 +320,21 @@ fn choose(
             continue;
         };
         let Some(list) = families.get(&name.trim().to_lowercase()) else { continue };
-        let best = list.iter().map(|i| rank(&faces[*i], look)).min();
-        let group = || list.iter().filter(|i| Some(rank(&faces[**i], look)) == best);
-        for &i in group() {
-            out[i] |= characters.intersects(&faces[i].unicode_range);
-        }
-        for &i in group() {
-            characters.remove(&faces[i].unicode_range);
-        }
-        if characters.is_empty() {
-            break;
+        // A better weight for one script cannot satisfy a different script.
+        // Consider equal-ranked subsets together, then only missing characters.
+        let mut order = list.clone();
+        let score = |i: &usize| rank(&faces[*i], look);
+        order.sort_unstable_by_key(score);
+        for group in order.chunk_by(|a, b| score(a) == score(b)) {
+            for &i in group {
+                out[i] |= characters.intersects(&faces[i].unicode_range);
+            }
+            for &i in group {
+                characters.remove(&faces[i].unicode_range);
+            }
+            if characters.is_empty() {
+                return;
+            }
         }
     }
 }
@@ -496,6 +501,21 @@ mod tests {
         // 500 falls back to 400, 600 to 700.
         assert_eq!(needs(FACES, "<p style='font-family:A;font-weight:500'>x</p>"), [0]);
         assert_eq!(needs(FACES, "<p style='font-family:A;font-weight:600'>x</p>"), [1]);
+    }
+
+    #[test]
+    fn weight_ranges_match_only_the_characters_they_cover() {
+        let css = "@font-face{font-family:V;src:url(a);font-weight:100 900;unicode-range:U+0-FF}\
+                   @font-face{font-family:V;src:url(b);font-weight:400;unicode-range:U+400-4FF}\
+                   @font-face{font-family:V;src:url(c);font-weight:700;font-style:italic}\
+                   @font-face{font-family:V;src:url(d);font-weight:500;unicode-range:U+400-4FF}";
+        let needs_text = |style: &str, text: &str| {
+            needs(css, &format!("<p style='font:{style} 20px V'>{text}</p>"))
+        };
+        assert_eq!(needs_text("650", "abc"), [0]);
+        assert_eq!(needs_text("650", "aЖ"), [0, 3]);
+        assert_eq!(needs_text("400", "Ж"), [1]);
+        assert_eq!(needs_text("italic 650", "aЖ"), [2]);
     }
 
     #[test]

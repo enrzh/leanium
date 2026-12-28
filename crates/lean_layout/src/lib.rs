@@ -45,6 +45,8 @@ mod engine;
 mod field;
 mod finish;
 mod flex;
+#[cfg(test)]
+mod flex_tests;
 mod flow;
 mod follow;
 mod fragments;

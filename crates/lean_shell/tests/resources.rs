@@ -370,6 +370,30 @@ fn a_live_page_swaps_to_its_font() {
 }
 
 #[test]
+fn a_live_page_fetches_a_subset_on_first_use() {
+    let Some((regular, bold)) = fonts() else {
+        return;
+    };
+    let page = "<!doctype html><style>
+        @font-face{font-family:F;src:url(latin.ttf);font-weight:600 800;unicode-range:U+41-5A}
+        @font-face{font-family:F;src:url(digits.ttf);font-weight:400;unicode-range:U+30-39}
+        span{font:700 20px F}</style><span id=s>ABC</span><script>0</script>";
+    let server = Server::start(vec![
+        route("/p.html", "text/html", page),
+        route("/latin.ttf", "font/ttf", bold),
+        route("/digits.ttf", "font/ttf", regular),
+    ]);
+    let client = Arc::new(Client::new(Default::default()));
+    open(&client, server.url("/p.html"), |p| {
+        p.until("letters", |_| server.hits("/latin.ttf") == 1);
+        assert_eq!(server.hits("/digits.ttf"), 0);
+        p.eval("s.textContent = 'ABC123'");
+        p.until("digits", |_| server.hits("/digits.ttf") == 1);
+        assert_eq!(server.hits("/latin.ttf"), 1);
+    });
+}
+
+#[test]
 fn lazy_pictures_come_when_they_are_near() {
     let body = "<!doctype html><style>body{margin:0}</style><img id=a src=/a.png><div style='height:9000px'></div><img id=b loading=lazy src=/b.png><script>0</script>";
     let server = Server::start(vec![

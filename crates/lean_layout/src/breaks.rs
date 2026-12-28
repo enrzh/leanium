@@ -40,7 +40,8 @@ const GLUED: [u8; 8] = {
     t[WORD as usize] = 1 << WORD | 1 << STOP | 1 << CALL | 1 << QUOTE | 1 << OPEN | 1 << CLOSE;
     t[STOP as usize] = 1 << WORD | 1 << STOP | 1 << CALL | 1 << QUOTE | 1 << CLOSE;
     t[CALL as usize] = 1 << STOP | 1 << CALL | 1 << QUOTE | 1 << CLOSE;
-    t[QUOTE as usize] = 1 << WORD | 1 << STOP | 1 << CALL | 1 << QUOTE | 1 << OPEN | 1 << CLOSE;
+    // A double quote can break before '(', a single quote cannot.
+    t[QUOTE as usize] = 1 << WORD | 1 << STOP | 1 << CALL | 1 << QUOTE | 1 << CLOSE;
     t[OPEN as usize] = 1 << WORD | 1 << STOP | 1 << CALL | 1 << QUOTE | 1 << OPEN | 1 << CLOSE;
     t[CLOSE as usize] = 1 << WORD | 1 << STOP | 1 << CALL | 1 << QUOTE | 1 << CLOSE;
     t
@@ -98,7 +99,12 @@ const NEXT: [u64; 256] = {
 
 /// Calls `add` with the offset of every opportunity inside the text and
 /// whether the break is forced.
-pub fn find(text: &str, add: &mut dyn FnMut(u32, bool), scratch: &mut Vec<u32>) {
+pub fn find(
+    text: &str,
+    atoms: impl Iterator<Item = u32>,
+    add: &mut dyn FnMut(u32, bool),
+    scratch: &mut Vec<u32>,
+) {
     scratch.clear();
     if simple(text.as_bytes(), scratch) {
         for &i in scratch.iter() {
@@ -106,10 +112,43 @@ pub fn find(text: &str, add: &mut dyn FnMut(u32, bool), scratch: &mut Vec<u32>) 
         }
         return;
     }
-    for (i, kind) in unicode_linebreak::linebreaks(text) {
-        if i < text.len() {
-            add(i as u32, kind == BreakOpportunity::Mandatory);
+    // Merge in text order so the caller can check white-space in one pass.
+    // Keep UAX 14's context across ASCII runs and distinguish real boxes
+    // from literal object replacement characters in the text.
+    let mut unicode = unicode_linebreak::linebreaks(text).peekable();
+    let mut atoms = atoms.peekable();
+    let mut previous_atom = false;
+    let bytes = text.as_bytes();
+    for (i, c) in text.char_indices() {
+        let atom = c == '\u{fffc}' && atoms.next_if_eq(&(i as u32)).is_some();
+        let after_atom = std::mem::replace(&mut previous_atom, atom);
+        if i == 0 {
+            continue;
         }
+        let opportunity = unicode.next_if(|&(at, _)| at == i);
+        let forced = matches!(opportunity, Some((_, BreakOpportunity::Mandatory)));
+        let left = bytes[i - 1];
+        let allowed = if left.is_ascii_graphic() && c.is_ascii_graphic() {
+            ascii_pair(&bytes[..i], c as u8)
+        } else {
+            opportunity.is_some() || atom || after_atom && !matches!(c, ' ' | '\t' | '\r' | '\n')
+        };
+        if allowed {
+            add(i as u32, forced);
+        }
+    }
+}
+
+/// The four distinct rows measured in Chrome for printable ASCII pairs.
+fn ascii_pair(prefix: &[u8], right: u8) -> bool {
+    let Some((&left, before)) = prefix.split_last() else {
+        return false;
+    };
+    match left {
+        b'-' if right.is_ascii_digit() => before.last().is_some_and(u8::is_ascii_alphanumeric),
+        b'-' => !b"!$),./:;?]}".contains(&right),
+        b'?' => !b"!\"'),./:;?]}".contains(&right),
+        _ => b"(<[{".contains(&right) && b"!\"#%&)*+,.:;=>\\]|}~".contains(&left),
     }
 }
 
@@ -245,6 +284,54 @@ fn simple(text: &[u8], out: &mut Vec<u32>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn printable_ascii_pairs() {
+        let offsets = |text: &str| {
+            let mut out = Vec::new();
+            find(
+                text,
+                std::iter::empty(),
+                &mut |i, _| out.push(i),
+                &mut Vec::new(),
+            );
+            out
+        };
+        for text in [
+            "http://ex.am/ple/path",
+            "htmlstreamofficial/preline",
+            "a|b!c}d&e",
+            "/1|2!3}4&5",
+            "a(",
+            "1[",
+            "/{",
+            "$<",
+            "@(",
+            "^[",
+            "_{",
+            "`<",
+            "'(",
+            "-1",
+            "+-2",
+            "?!",
+            "?\"",
+            "?'",
+            "-$",
+            "-.",
+            "?]",
+        ] {
+            assert!(offsets(text).is_empty(), "{text:?}");
+        }
+        for text in [
+            "!(", "\"(", "#<", ")[", ">{", "\\(", "?a", "?1", "?$", "-z", "-'", "-\"",
+        ] {
+            assert_eq!(offsets(text), [1], "{text:?}");
+        }
+        assert_eq!(offsets("a-1"), [2]);
+        assert_eq!(offsets("1-2"), [2]);
+        assert_eq!(offsets("ä/ö"), [3]);
+        assert_eq!(offsets("ä/a/b?c"), [7]);
+    }
 
     #[test]
     fn the_table_agrees_with_the_algorithm() {
