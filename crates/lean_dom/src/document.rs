@@ -1326,6 +1326,30 @@ impl Document {
 
     // ----- element data -----
 
+    /// Whether a disabled HTML fieldset disables this control, allowing
+    /// descendants of its first legend through to the next outer fieldset.
+    pub fn disabled_by_fieldset(&self, el: NodeId) -> bool {
+        use crate::atoms as a;
+        let html = |n| self.tag(n).filter(|_| self.is_html_element(n));
+        let disabled = |n| self.attr(n, a::DISABLED).is_some();
+        let mut child = el;
+        for ancestor in self.ancestors(el) {
+            if html(ancestor) == Some(a::FIELDSET) && disabled(ancestor) {
+                // Only the first legend exempts its descendants.
+                if html(child) != Some(a::LEGEND)
+                    || self
+                        .children(ancestor)
+                        .find(|&n| html(n) == Some(a::LEGEND))
+                        != Some(child)
+                {
+                    return true;
+                }
+            }
+            child = ancestor;
+        }
+        false
+    }
+
     /// The element's local name.
     pub fn tag(&self, id: NodeId) -> Option<Atom> {
         let n = self.node(id);

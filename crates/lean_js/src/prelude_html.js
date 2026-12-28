@@ -264,14 +264,33 @@
   };
   // Radios can belong to a form outside their ancestors. Both the tree
   // and the form owner must agree, including for radios without an owner.
+  // The cache must not keep detached subtrees alive after a removal.
+  const radioTrees = new WeakMap(), RadioRef = window.WeakRef;
+  const radioDeref = RadioRef.prototype.deref;
   const radioGroup = (e) => {
     const name = ownAttr(e, 'name');
     if (!name) return [e];
-    const form = formOwner(e);
-    const all = e.getRootNode().querySelectorAll('input[type=radio i]');
-    const group = listFilter([...each(all)], (x) => ownAttr(x, 'name') === name && formOwner(x) === form);
-    if (listIndexOf(group, e) < 0) listPush(group, e);
-    return group;
+    const root = e.getRootNode(), version = native.radioVersion(root);
+    const cached = radioTrees.get(root);
+    let groups = cached && apply(radioDeref, cached, []);
+    if (!groups || groups.version !== version) {
+      groups = { version, owners: new WeakMap() };
+      const add = (radio) => {
+        const key = ownAttr(radio, 'name');
+        if (!key) return;
+        const owner = formOwner(radio) ?? groups;
+        let names = groups.owners.get(owner);
+        if (!names) groups.owners.set(owner, names = new Map());
+        let group = names.get(key);
+        if (!group) names.set(key, group = []);
+        listPush(group, radio);
+      };
+      const selector = 'input[type=radio i]';
+      if (root instanceof Element && apply(isOne, root, [selector])) add(root);
+      for (const radio of each(root.querySelectorAll(selector))) add(radio);
+      radioTrees.set(root, new RadioRef(groups));
+    }
+    return groups.owners.get(formOwner(e) ?? groups)?.get(name) ?? [e];
   };
   const setChecked = (e, checked) => {
     const was = ownAttr(e, 'checked') !== null;

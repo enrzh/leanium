@@ -186,11 +186,18 @@ impl ModuleMap {
             Url::parse(specifier).ok()
         };
         let key = direct.as_ref().map_or(specifier, |u| u.as_str());
+        let prefix_allowed = direct.as_ref().is_none_or(|url| {
+            matches!(
+                url.scheme(),
+                "ftp" | "file" | "http" | "https" | "ws" | "wss"
+            )
+        });
         let mapped = self
             .imports
             .iter()
             .filter(|(from, _)| {
-                from.as_str() == key || (from.ends_with('/') && key.starts_with(from.as_str()))
+                from.as_str() == key
+                    || (prefix_allowed && from.ends_with('/') && key.starts_with(from.as_str()))
             })
             .max_by_key(|(from, _)| from.len());
         if let Some((from, to)) = mapped {

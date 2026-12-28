@@ -68,10 +68,10 @@
     return array;
   };
 
-  // Read-only indexed properties backed by a changing list. Never hand the
+  // Indexed properties backed by a changing list. Never hand the
   // backing array to script, even when it replaces Proxy or an iterator.
   const ListProxy = window.Proxy;
-  const indexedView = (name, read, data) => {
+  const indexedView = (name, read, data, replace = undefined) => {
     const index = (key) => typeof key === 'string' && apply(regexpExec, /^(?:0|[1-9]\d{0,8})$/, [key]);
     const view = new ListProxy(create(the(name).prototype), {
       __proto__: null,
@@ -80,6 +80,12 @@
         const items = read();
         return +key < items.length ? items[key] : undefined;
       },
+      set(target, key, value, self) {
+        if (!index(key)) return Reflect.set(target, key, value, self);
+        if (!replace) return false;
+        replace(value, +key);
+        return true;
+      },
       has: (target, key) => index(key) ? +key < read().length : Reflect.has(target, key),
       defineProperty: (target, key, d) => !index(key) && Reflect.defineProperty(target, key, d),
       deleteProperty: (target, key) => index(key) ? +key >= read().length : Reflect.deleteProperty(target, key),
@@ -87,7 +93,7 @@
       getOwnPropertyDescriptor(target, key) {
         if (!index(key)) return getOwnPropertyDescriptor(target, key);
         const items = read();
-        if (+key < items.length) return { __proto__: null, value: items[key], enumerable: true, configurable: true };
+        if (+key < items.length) return { __proto__: null, value: items[key], writable: !!replace, enumerable: true, configurable: true };
       },
       ownKeys(target) {
         const items = read(), keys = [];
@@ -337,40 +343,47 @@
   const transformNames = ['', 'matrix', 'translate', 'scale', 'rotate', 'skewX', 'skewY'];
   // The text of a transform, and who wants to know when it is another one.
   let transformText;
-  let watchTransform, detachedTransform;
+  let watchTransform, detachedTransform, copyTransform;
   lazy('SVGTransform', () => {
     const newMatrix = (init) => new (the('DOMMatrix'))(init);
     class SVGTransform {
-      #type = 1; #angle = 0; #text = 'matrix(1 0 0 1 0 0)'; #matrix; #changed = null;
+      #type = 1; #angle = 0; #text = 'matrix(1 0 0 1 0 0)'; #matrix; #changed = null; #read;
       constructor(key = undefined) {
         guardHeir(key);
         this.#matrix = newMatrix();
       }
       static {
         transformText = (t) => t.#text;
-        detachedTransform = (t) => {
-          if (t.#changed === null) return t;
-          const copy = new SVGTransform(only);
+        copyTransform = (copy, t) => {
           copy.#type = t.#type;
           copy.#angle = t.#angle;
           copy.#text = t.#text;
-          copy.#matrix = newMatrix(t.#matrix);
+          internals.copyMatrix(copy.#matrix, t.#matrix);
           return copy;
         };
-        watchTransform = (t, changed) => { t.#changed = changed; };
+        detachedTransform = (t) => {
+          t.#read?.();
+          return t.#changed === null ? t : copyTransform(new SVGTransform(only), t);
+        };
+        watchTransform = (t, changed, read) => {
+          t.#changed = changed;
+          t.#read = read;
+          internals.watchMatrix(t.#matrix, read);
+        };
       }
       #set(type, angle, numbers, make) {
+        this.#read?.();
         if (this.#changed === only) throw new DOMException('read only', 'NoModificationAllowedError');
         if (!listEvery(numbers, Number.isFinite)) throw new TypeError('the value is not a finite number');
         this.#type = type;
         this.#angle = angle;
-        this.#matrix = make();
+        internals.copyMatrix(this.#matrix, make());
         this.#text = `${transformNames[type]}(${numbers.join(' ')})`;
         this.#changed?.();
       }
-      get type() { return this.#type; }
-      get angle() { return this.#angle; }
-      get matrix() { return this.#matrix; }
+      get type() { this.#read?.(); return this.#type; }
+      get angle() { this.#read?.(); return this.#angle; }
+      get matrix() { this.#read?.(); return this.#matrix; }
       setMatrix(m) {
         need(arguments, 1);
         const own = the('DOMMatrix').fromMatrix(m);
@@ -463,11 +476,11 @@
     // Not from a list that the attribute no longer has.
     const changed = () => { if ((ownAttr(element, attribute) ?? '') === text) write(); };
     const put = (all) => {
-      if (!readonly) listEach(list, (t) => watchTransform(t, null));
+      listEach(list, (t) => watchTransform(t, null));
       list.length = 0;
       listEach(all, (t) => {
         listPush(list, t);
-        watchTransform(t, readonly ? only : changed);
+        watchTransform(t, changed, read);
       });
     };
     // The attribute may be another one by now.
@@ -475,11 +488,18 @@
       const now = ownAttr(element, attribute) ?? '';
       if (now === text) return;
       text = now;
-      try {
-        put(parseTransforms(now));
-      } catch {
-        put([]);
-      }
+      let parsed;
+      try { parsed = parseTransforms(now); } catch { parsed = []; }
+      // A reference to an item (or just its matrix) follows its position.
+      for (let i = parsed.length; i < list.length; i++) watchTransform(list[i], readonly ? only : null);
+      listEach(parsed, (item, i) => {
+        if (i < list.length) copyTransform(list[i], item);
+        else {
+          listPush(list, item);
+          watchTransform(item, readonly ? only : changed, read);
+        }
+      });
+      list.length = parsed.length;
     };
     const at = (i) => {
       read();
@@ -490,8 +510,8 @@
     const edit = (t, change) => {
       read();
       if (!detachedTransform) throw new InvocationError('Expected an SVGTransform');
-      if (listIndexOf(list, t) < 0) t = detachedTransform(t);
-      const all = listFilter(list, (other) => other !== t);
+      t = detachedTransform(t);
+      const all = listSlice(list);
       change(all, t);
       put(all);
       write();
@@ -510,18 +530,22 @@
         replaceItem: deny, removeItem: deny, consolidate: deny,
       }));
     }
+    const replaceItem = (t, i) => {
+      const index = at(i);
+      return edit(t, (all, item) => { all[index] = item; });
+    };
     return indexedView('SVGTransformList', current, assign(queries, {
       clear: () => { put([]); write(); },
       initialize: (t) => edit(t, (all, item) => { all.length = 0; listPush(all, item); }),
       appendItem: (t) => edit(t, (all, item) => { listPush(all, item); }),
       insertItemBefore: (t, i) => edit(t, (all, item) => { listSplice(all, Math.min(i >>> 0, all.length), 0, item); }),
-      replaceItem: (t, i) => {
-        const old = list[at(i)];
-        return old === t ? t : edit(t, (all, item) => { listSplice(all, listIndexOf(all, old), 1, item); });
-      },
+      replaceItem,
       removeItem: (i) => {
-        const old = list[at(i)];
-        return edit(old, () => {});
+        const index = at(i), old = list[index];
+        listSplice(list, index, 1);
+        watchTransform(old, null);
+        write();
+        return old;
       },
       consolidate: () => {
         read();
@@ -531,7 +555,7 @@
         write();
         return t;
       },
-    }));
+    }), replaceItem);
   };
   // What the shell knows about a shape or a text of a drawing.
   const svgQuery = (el, question) => native.computed(el, '-lean-svg ' + question);
@@ -1058,20 +1082,24 @@
     };
     return { FileSystem, FileSystemEntry, FileSystemFileEntry, FileSystemDirectoryEntry, FileSystemDirectoryReader };
   });
+  let transferData, disableItem;
   lazy('DataTransferItem', () => {
     class DataTransferItem {
-      #type; #give; #file;
-      constructor(key, type, give, file = null) {
+      #data;
+      constructor(key, data) {
         guard(key);
-        this.#type = type;
-        this.#give = give;
-        this.#file = file;
+        this.#data = data;
       }
-      get kind() { return this.#file ? 'file' : 'string'; }
-      get type() { return this.#type; }
-      getAsString(callback) { if (callback != null && !this.#file) this.#give(callbackArg(callback)); }
-      // `true` stands for one that cannot be had before it is dropped.
-      getAsFile() { return this.#file === true ? null : this.#file; }
+      static {
+        transferData = (item) => item.#data;
+        disableItem = (item) => { item.#data = null; };
+      }
+      get kind() { return this.#data?.kind ?? ''; }
+      get type() { return this.#data?.type ?? ''; }
+      getAsString(callback) {
+        if (callback != null && this.#data?.give) this.#data.give(callbackArg(callback));
+      }
+      getAsFile() { return this.#data?.file ?? null; }
       webkitGetAsEntry() {
         const file = this.getAsFile();
         if (file === null) return null;
@@ -1135,8 +1163,8 @@
   lazy('DataTransfer', () => {
     class DataTransfer {
       #data = new Map();
-      #files = [];
-      #list; #view; #current;
+      #items = [];
+      #list; #view;
       // 0: only the types can be seen, 1: all can be read, 2: and changed.
       #access = 2;
       #effect = 'none'; #allowed = 'none';
@@ -1169,28 +1197,45 @@
             const last = apply(cut, name, [apply(lastIndexOf, name, ['/']) + 1]);
             listPush(inside, [name, new (the('File'))(only, last, { file: [id, 0, size], type, lastModified, path: name })]);
           }
-          if (list.length) t.#setFiles(list);
-          for (; i < told.length; i += 2) t.#data.set(told[i], told[i + 1]);
           t.#access = access;
+          for (; i < told.length; i += 2) t.#text(told[i], told[i + 1]);
+          listEach(list, (file) => t.#file(file));
           return t;
         };
         // After the event, nothing in it can be seen any more.
         internals.endTransfer = (t) => {
           const { 0: image = null, 1: x = 0, 2: y = 0 } = t.#image ?? [];
           const all = [t.#allowed, t.#effect, image, `${x}`, `${y}`, ...each(listFlat([...each(t.#data)]))];
-          t.#data = new Map();
           t.#image = null;
-          t.#setFiles([]);
+          t.#clear();
           t.#access = 0;
-          t.#current = undefined;
           return all;
         };
       }
-      #setFiles(files) {
-        this.#files = files;
+      #append(data) {
+        const item = new (the('DataTransferItem'))(only, data);
+        listPush(this.#items, item);
+        return item;
+      }
+      #file(file) {
+        this.#list = undefined;
+        return this.#append({ __proto__: null, kind: 'file', type: file.type, file: this.#access ? file : null });
+      }
+      #text(type, text) {
+        const exists = this.#data.has(type);
+        this.#data.set(type, text);
+        if (!exists) return this.#append({ __proto__: null, kind: 'string', type, give: (f) => {
+          const value = this.#data.get(type);
+          if (this.#access > 0) later(() => f(value));
+        } });
+      }
+      #clear() {
+        for (const item of each(this.#items)) disableItem(item);
+        this.#items.length = 0;
+        this.#data.clear();
         this.#list = undefined;
       }
-      get types() { return freeze([...each(this.#data.keys()), ...each(this.#files.length ? ['Files'] : [])]); }
+      get types() { return freeze([...each(this.#data.keys()), ...each(this.#items.length > this.#data.size ? ['Files'] : [])]); }
       get dropEffect() { return this.#effect; }
       set dropEffect(v) { if (/^(?:none|copy|link|move)$/.test(v = `${v}`)) this.#effect = v; }
       get effectAllowed() { return this.#allowed; }
@@ -1198,42 +1243,37 @@
         if (this.#access === 2 && /^(?:none|copy|copyLink|copyMove|link|linkMove|move|all|uninitialized)$/.test(v = `${v}`)) this.#allowed = v;
       }
       // Before the drop only their number can be seen, in `items`.
-      get files() { return this.#list ??= freeze(asList('FileList', this.#access === 0 ? [] : [...each(this.#files)])); }
-      #items() {
-        const Item = the('DataTransferItem');
-        return [...each(listMap([...each(this.#data)], ({ 0: type, 1: text }) => (
-          new Item(only, type, (f) => { if (this.#access > 0) later(() => f(text)); })))),
-        ...each(listMap(this.#files, (file) => new Item(only, file.type, undefined, this.#access === 0 ? true : file)))];
+      get files() {
+        if (this.#list) return this.#list;
+        const files = [];
+        for (const item of each(this.#items)) {
+          const { file } = transferData(item);
+          if (file) listPush(files, file);
+        }
+        return this.#list = freeze(asList('FileList', files));
       }
       get items() {
         if (this.#view) return this.#view;
-        const read = () => this.#current ??= this.#items();
+        const read = () => this.#items;
         const add = (data, type) => {
           if (this.#access !== 2) return null;
-          if (internals.isFile(data)) this.#setFiles([...each(this.#files), data]);
-          else {
-            if (type === undefined) throw new TypeError('the data is not a File, and has no type');
-            type = DataTransfer.#type(type);
-            if (this.#data.has(type)) throw new DOMException('there is data of this type', 'NotSupportedError');
-            this.#data.set(type, `${data}`);
-          }
-          this.#current = undefined;
-          const items = read();
-          return items[internals.isFile(data) ? items.length - 1 : this.#data.size - 1];
+          if (internals.isFile(data)) return this.#file(data);
+          if (type === undefined) throw new TypeError('the data is not a File, and has no type');
+          const text = `${data}`;
+          type = DataTransfer.#type(type);
+          if (this.#data.has(type)) throw new DOMException('there is data of this type', 'NotSupportedError');
+          return this.#text(type, text);
         };
         const remove = (i) => {
           if (this.#access !== 2) throw new DOMException('the data cannot be changed', 'InvalidStateError');
-          const texts = [...each(this.#data.keys())];
-          if (i < texts.length) this.#data.delete(texts[i]);
-          else this.#setFiles(listFilter(this.#files, (_, k) => k !== i - texts.length));
-          this.#current = undefined;
+          if (i >= this.#items.length) return;
+          const item = this.#items[i], data = transferData(item);
+          if (data.kind === 'string') this.#data.delete(data.type);
+          else this.#list = undefined;
+          listSplice(this.#items, i, 1);
+          disableItem(item);
         };
-        const clear = () => {
-          if (this.#access !== 2) return;
-          this.#data.clear();
-          this.#setFiles([]);
-          this.#current = undefined;
-        };
+        const clear = () => { if (this.#access === 2) this.#clear(); };
         return this.#view = indexedView('DataTransferItemList', read, {
           get length() { return read().length; }, add, remove, clear,
         });
@@ -1245,14 +1285,18 @@
       getData(type) { return this.#access === 0 ? '' : this.#data.get(DataTransfer.#type(type)) ?? ''; }
       setData(type, text) {
         if (this.#access !== 2) return;
-        this.#data.set(DataTransfer.#type(type), `${text}`);
-        this.#current = undefined;
+        this.#text(DataTransfer.#type(type), `${text}`);
       }
       clearData(type) {
         if (this.#access !== 2) return;
         if (type === undefined) this.#data.clear();
         else this.#data.delete(DataTransfer.#type(type));
-        this.#current = undefined;
+        this.#items = listFilter(this.#items, (item) => {
+          const data = transferData(item);
+          if (data.kind === 'file' || this.#data.has(data.type)) return true;
+          disableItem(item);
+          return false;
+        });
       }
       setDragImage(image, x, y) {
         if (arguments.length < 3) throw new TypeError('setDragImage takes an element and a place in it');

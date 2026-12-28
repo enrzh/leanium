@@ -1018,22 +1018,7 @@ fn is_disabled(doc: &Document, el: NodeId) -> bool {
         Some(a::OPTGROUP) => return false,
         _ => {}
     }
-    let mut child = el;
-    for ancestor in doc.ancestors(el) {
-        if doc.tag(ancestor) == Some(a::FIELDSET) && disabled(ancestor) {
-            // Only the first legend exempts its descendants.
-            if doc.tag(child) != Some(a::LEGEND)
-                || doc
-                    .children(ancestor)
-                    .find(|&n| doc.tag(n) == Some(a::LEGEND))
-                    != Some(child)
-            {
-                return true;
-            }
-        }
-        child = ancestor;
-    }
-    false
+    doc.disabled_by_fieldset(el)
 }
 
 const NO: u32 = 0;

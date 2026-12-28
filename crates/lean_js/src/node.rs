@@ -27,6 +27,8 @@ pub(crate) struct TreeIndex {
     pub tree_version: u64,
     /// Counts changes of class attributes.
     pub class_version: u64,
+    /// Attribute changes that can move a radio between groups.
+    pub radio_version: u64,
     /// `<script>` and `<link>` elements that entered the document and were
     /// not looked at yet. With a content security policy, `<style>` and
     /// `<base>` as well, also when they change.
@@ -1274,6 +1276,9 @@ impl State {
             if let Some(new) = self.doc.id(el) {
                 self.index.add_id(new, el);
             }
+        }
+        if matches!(name, atoms::NAME | atoms::ID | atoms::TYPE | atoms::FORM) {
+            self.index.radio_version += 1;
         }
         if name == atoms::NAME || name == atoms::ID {
             self.name_version += 1;

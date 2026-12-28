@@ -725,7 +725,7 @@
       if (body === undefined || body === null) return { bytes: null, type: null };
       if (isA('ReadableStream', body)) {
         if (internals.isLocked(body) || internals.isDisturbed(body)) throw new TypeError('body stream already read');
-        return { stream: body, type: null };
+        return { stream: body, bytes: undefined, type: null };
       }
       if (internals.isBlob(body)) return { bytes: internals.blobBytes(body), type: body.type || null };
       if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return { bytes: bytesOf(body).slice(), type: null };
@@ -752,8 +752,18 @@
       constructor(key, body) { guardHeir(key); this.#body = body; }
       static {
         internals.bodyOf = (b) => b.#body;
-        // Only tee an inherited stream after all request checks passed.
-        internals.inheritBody = (b, from) => { b.#body = internals.cloneBody(from); };
+        // Transfer through an identity transform, with backpressure and cancellation.
+        internals.inheritBody = (b, from, clone) => {
+          const body = from.#body;
+          if (clone || !body.stream) {
+            b.#body = internals.cloneBody(from);
+          } else {
+            if (from.bodyUsed || internals.isLocked(body.stream)) throw new TypeError('body stream already read');
+            const pair = internals.transformPair((chunk, enqueue) => enqueue(chunk), () => {});
+            b.#body = { ...body, stream: apply(originals.ReadableStream.pipeThrough, body.stream, [pair]) };
+          }
+          if (!clone) internals.use(from);
+        };
         internals.cloneBody = (b) => {
           const body = b.#body;
           if (b.bodyUsed || body.stream?.locked) throw new TypeError('body stream already read');
@@ -761,7 +771,7 @@
           if (!body.stream) return { ...body };
           const { 0: one, 1: two } = body.stream.tee();
           body.stream = one;
-          return { stream: two, type: body.type };
+          return { ...body, stream: two };
         };
         // Gives the body away, as `internals.drain` does.
         internals.drainBody = (b, take, end) => {
@@ -845,13 +855,12 @@
       if (!values.includes(value)) throw new TypeError(`'${value}' is not a valid value for '${name}'`);
       return value;
     };
-    // Set while `clone()` runs: only that leaves the body of the original alone.
-    let cloning = 0;
     class Request extends Body {
       #url; #method; #headers; #options;
       constructor(input, init = undefined) {
         if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
-        init = init ?? {};
+        const cloning = init === only;
+        init = cloning ? create(null) : init ?? {};
         const from = typeof input === 'object' && input !== null && #url in input ? input : null;
         const supplied = init.body;
         const hasBody = supplied !== undefined && supplied !== null;
@@ -877,7 +886,8 @@
           signal: init.signal === undefined ? old.signal : init.signal,
         };
         const duplex = oneOf('duplex', ['half'], init.duplex, undefined);
-        if (!inherited && body.stream && (!duplex || options.keepalive || mode === 'no-cors')) {
+        // Reading .body also makes a stream for a byte source.
+        if (body.bytes === undefined && ((!inherited && !duplex) || options.keepalive || mode === 'no-cors')) {
           throw new TypeError('a streaming request requires duplex half, CORS or same-origin mode, and no keepalive');
         }
         if (options.cache === 'only-if-cached' && mode !== 'same-origin') {
@@ -902,10 +912,7 @@
         }
         this.#headers = internals.headers(init.headers, mode === 'no-cors' ? 'request-no-cors' : 'request', from?.#headers);
         if (body.type && !this.#headers.has('content-type')) this.#headers.set('content-type', body.type);
-        if (inherited) {
-          internals.inheritBody(this, from);
-          if (cloning !== run()) internals.use(from);
-        }
+        if (inherited) internals.inheritBody(this, from, cloning);
       }
       static {
         internals.requestOptions = (r) => r.#options;
@@ -935,14 +942,7 @@
       get duplex() { return 'half'; }
       get isHistoryNavigation() { return false; }
       get isReloadNavigation() { return false; }
-      clone() {
-        cloning = run();
-        try {
-          return new Request(this);
-        } finally {
-          cloning = 0;
-        }
-      }
+      clone() { return new Request(this, only); }
     }
     withBody(Request, internals.isRequest);
     // For these, there is no body, whatever arrives.

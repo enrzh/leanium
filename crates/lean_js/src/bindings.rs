@@ -956,7 +956,7 @@ const ABOUT_A_NODE: &[&str] = &[
     "assignSlot", "assigned", "assignedSlot", "attachShadow", "composedEvent", "composedPath", "eventPath",
     "retarget", "rootInfo", "shadowRoot",
     // Frames and forms
-    "chosenFiles", "currentValue", "filesSet", "frameDocument", "globalOf", "nodeKind", "setCurrentValue", "submitForm",
+    "radioVersion", "chosenFiles", "currentValue", "filesSet", "frameDocument", "globalOf", "nodeKind", "setCurrentValue", "submitForm",
     // Layout and media
     "computed", "imageSize", "imageSource", "list", "offset", "offsetParent", "offsetSize", "playing", "rect", "scrollBox",
     "scrollIntoView", "scrollTo", "setTop", "skipped", "start", "zoomOf",
@@ -1035,6 +1035,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "byNamespace", by_namespace);
     add(s, natives, "nodeList", node_list);
     add(s, natives, "byName", by_name);
+    add(s, natives, "radioVersion", radio_version);
     add(s, natives, "elementSet", element_set);
     add(s, natives, "selectorText", selector_text);
     add(s, natives, "serializeXml", serialize_xml);
@@ -3019,6 +3020,12 @@ fn by_namespace(scope: Scope, args: Args, rv: Ret) {
     let Some(arg) = arg else { return throw_too_many_names(scope) };
     let kind = Kind::TagNs;
     return_collection_of(scope, args.get(0), rv, Key { root, kind, arg });
+}
+
+// Checking a radio changes neither its group nor the tree.
+fn radio_version(scope: Scope, _args: Args, mut rv: Ret) {
+    let state = ffi::shared(scope).state.borrow();
+    rv.set_double(state.index.tree_version as f64 + state.index.radio_version as f64);
 }
 
 /// `byName(root, name)`: `getElementsByName`.

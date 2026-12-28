@@ -628,7 +628,7 @@
         toggleSource(e) {
           const source = e.#init?.source;
           if (source == null) return null;
-          return native.retarget(source, e.#current === window ? document : e.#current) ?? source;
+          return native.retarget(source, e.#current != null && isNode(e.#current) ? e.#current : document) ?? null;
         },
         eventType: (e) => e.#type,
         field: (e, name) => e.#init?.[name],

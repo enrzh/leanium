@@ -170,9 +170,7 @@ pub(crate) fn is_disabled(doc: &Document, node: NodeId) -> bool {
     let off = |n| doc.attr(n, a::DISABLED).is_some();
     match html(doc, node) {
         Some(a::BUTTON | a::INPUT | a::SELECT | a::TEXTAREA) => {
-            // The first legend of a disabled fieldset stays usable; rare enough
-            // to leave out here, `lean_style` shows it correctly.
-            off(node) || doc.ancestors(node).any(|p| html(doc, p) == Some(a::FIELDSET) && off(p))
+            off(node) || doc.disabled_by_fieldset(node)
         }
         Some(a::OPTION | a::OPTGROUP) => {
             off(node) || doc.parent(node).is_some_and(|p| html(doc, p) == Some(a::OPTGROUP) && off(p))
@@ -626,6 +624,9 @@ mod tests {
             let body = body.unwrap();
             (body.kind, String::from_utf8(body.bytes).unwrap())
         };
+        let legends = "<form id=f method=POST><fieldset disabled><p></p><legend><span><input name=a value=1></span></legend>
+            <legend><input name=b></legend><fieldset disabled><legend><input name=c></legend></fieldset></fieldset></form>";
+        assert_eq!(sent(legends).1, "a=1");
         // In the encoding of the document, or its own.
         let url_encoded = "application/x-www-form-urlencoded".to_owned();
         assert_eq!(sent("<form id=f method=POST><input name=a value='1あ\u{1f600}'></form>"), (url_encoded.clone(), "a=1%A4%A2%26%23128512%3B".into()));

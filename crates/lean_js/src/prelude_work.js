@@ -20,6 +20,8 @@
     // Interfaces that can be cloned: what they consist of, and back.
     const portable = {
       __proto__: null,
+      FileList: [(list) => [listSlice(list, 0, recordOf(list, 'FileList').length)],
+        ({ 0: files }) => freeze(asList('FileList', files))],
       Blob: [(b) => [internals.blobBytes(b), b.type], ({ 0: bytes, 1: type }) => new (the('Blob'))(only, { bytes, type })],
       File: [(b) => [internals.blobBytes(b), b.type, b.name, b.lastModified],
         ({ 0: bytes, 1: type, 2: name, 3: lastModified }) => new (the('File'))(only, name, { bytes, type, lastModified })],
@@ -82,7 +84,7 @@
           listPush(out.specials, [c, name, ...each(listMap(made, copy))]);
           return c;
         }
-        return keep(v, entry[1](name === 'ImageData' ? listMap(made, copy) : made));
+        return keep(v, entry[1](name === 'ImageData' || name === 'FileList' ? listMap(made, copy) : made));
       };
       const copy = (v) => {
         const type = typeof v;
@@ -212,6 +214,9 @@
           const canvas = canvas2d().canvasFrom(made[0], made[1], port === null ? null : internals.takePipe(port));
           listPush(moved, canvas);
           seen.set(c, canvas);
+        } else if (name === 'FileList') {
+          // File records precede their list, including files also sent separately.
+          seen.set(c, portable.FileList[1]([listMap(made[0], (file) => seen.get(file))]));
         } else seen.set(c, name === 'MessagePort' ? ports[made[0]] : portable[name][1](made));
       }
       for (const port of each(pipes)) listSplice(ports, listIndexOf(ports, port), 1);

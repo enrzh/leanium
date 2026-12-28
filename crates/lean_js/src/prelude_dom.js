@@ -1292,25 +1292,45 @@
         const entry = m[key];
         if (entry === undefined) continue;
         const i = axis[key], value = +entry;
-        if (values[i] !== undefined && !Object.is(values[i], value)) throw new InvocationError('Conflicting matrix entries');
-        values[i] = value;
+        if (values[i] === undefined) values[i] = value;
+        else if (values[i] !== value && !(Number.isNaN(values[i]) && Number.isNaN(value))) {
+          throw new InvocationError('Conflicting matrix entries');
+        }
       }
       const result = new cls(each(listMap(values, (v, i) => v ?? identity[i])));
-      if (m.is2D && !result.is2D) throw new InvocationError('Expected a 2D matrix');
+      const dimension = m.is2D;
+      if (dimension && !result.is2D) throw new InvocationError('Expected a 2D matrix');
+      if (dimension !== undefined && !dimension) force3D(result);
       return result;
     };
+    let force3D;
     class DOMMatrixReadOnly {
-      #m = identity;
+      #values = identity; #read; #three = false;
+      get #m() { this.#read?.(); return this.#values; }
+      set #m(values) { this.#values = values; }
+      static {
+        force3D = (matrix) => { matrix.#three = true; };
+        internals.watchMatrix = (matrix, read) => { matrix.#read = read; };
+        internals.copyMatrix = (matrix, other) => {
+          matrix.#m = other.#m;
+          matrix.#three = other.#three;
+        };
+      }
       constructor(init = undefined) {
         if (typeof init === 'string') this.#m = parse(init);
-        else if (init instanceof DOMMatrixReadOnly) this.#m = init.#m;
+        else if (init instanceof DOMMatrixReadOnly) internals.copyMatrix(this, init);
         else if (init !== undefined && init !== null) {
           const values = [...each(pageSequence(init))];
           if (values.length !== 6 && values.length !== 16) throw new TypeError('expected 6 or 16 numbers');
           this.#m = values.length === 6 ? from2d(values) : values;
         }
       }
-      static #of(m) { const r = new DOMMatrix(); r.#m = m; return r; }
+      #of(m, three = this.#three) {
+        const r = new DOMMatrix();
+        r.#m = m;
+        r.#three = three;
+        return r;
+      }
       static get(matrix, i) {
         if (typeof matrix !== 'object' || matrix === null || !(#m in matrix)) badReceiver();
         return matrix.#m[i];
@@ -1319,27 +1339,33 @@
       static fromMatrix(m = {}) { return fromMatrix(DOMMatrixReadOnly, m); }
       static fromFloat32Array(m) { return fromArray(DOMMatrixReadOnly, m, 'Float32Array'); }
       static fromFloat64Array(m) { return fromArray(DOMMatrixReadOnly, m, 'Float64Array'); }
-      get is2D() { return listEvery([2, 3, 6, 7, 8, 9, 11, 14], (i) => !this.#m[i]) && this.#m[10] === 1 && this.#m[15] === 1; }
+      get is2D() {
+        const m = this.#m;
+        return !this.#three && listEvery([2, 3, 6, 7, 8, 9, 11, 14], (i) => m[i] === 0) && m[10] === 1 && m[15] === 1;
+      }
       get isIdentity() { return listEvery(this.#m, (v, i) => v === identity[i]); }
-      multiply(other) { return DOMMatrixReadOnly.#of(times(this.#m, DOMMatrix.fromMatrix(other).#m)); }
+      multiply(other) {
+        const rhs = DOMMatrix.fromMatrix(other);
+        return this.#of(times(this.#m, rhs.#m), this.#three || rhs.#three);
+      }
       translate(x = 0, y = 0, z = 0) {
-        return DOMMatrixReadOnly.#of(times(this.#m, identity.with(12, x).with(13, y).with(14, z)));
+        return this.#of(times(this.#m, identity.with(12, x).with(13, y).with(14, z)));
       }
       scale(x = 1, y = x, z = 1, ox = 0, oy = 0, oz = 0) {
         const m = times(this.translate(ox, oy, oz).#m, identity.with(0, x).with(5, y).with(10, z));
-        return DOMMatrixReadOnly.#of(m).translate(-ox, -oy, -oz);
+        return this.#of(m).translate(-ox, -oy, -oz);
       }
       scale3d(by = 1, ox = 0, oy = 0, oz = 0) { return this.scale(by, by, by, ox, oy, oz); }
       rotate(x = 0, y, z) {
         // A single one is around the z axis.
-        if (y === undefined && z === undefined) return DOMMatrixReadOnly.#of(times(this.#m, turn(0, 0, 1, x)));
+        if (y === undefined && z === undefined) return this.#of(times(this.#m, turn(0, 0, 1, x)));
         const m = times(times(this.#m, turn(0, 0, 1, z ?? 0)), turn(0, 1, 0, y ?? 0));
-        return DOMMatrixReadOnly.#of(times(m, turn(1, 0, 0, x)));
+        return this.#of(times(m, turn(1, 0, 0, x)));
       }
-      rotateAxisAngle(x = 0, y = 0, z = 0, angle = 0) { return DOMMatrixReadOnly.#of(times(this.#m, turn(x, y, z, angle))); }
+      rotateAxisAngle(x = 0, y = 0, z = 0, angle = 0) { return this.#of(times(this.#m, turn(x, y, z, angle))); }
       rotateFromVector(x = 0, y = 0) { return this.rotate(Math.atan2(y, x) * 180 / Math.PI); }
-      skewX(x = 0) { return DOMMatrixReadOnly.#of(times(this.#m, from2d([1, 0, Math.tan(x * Math.PI / 180), 1, 0, 0]))); }
-      skewY(y = 0) { return DOMMatrixReadOnly.#of(times(this.#m, from2d([1, Math.tan(y * Math.PI / 180), 0, 1, 0, 0]))); }
+      skewX(x = 0) { return this.#of(times(this.#m, from2d([1, 0, Math.tan(x * Math.PI / 180), 1, 0, 0]))); }
+      skewY(y = 0) { return this.#of(times(this.#m, from2d([1, Math.tan(y * Math.PI / 180), 0, 1, 0, 0]))); }
       scaleNonUniform(x = 1, y = 1) { return this.scale(x, y); }
       flipX() { return this.scale(-1, 1); }
       flipY() { return this.scale(1, -1); }
@@ -1349,7 +1375,7 @@
         for (let i = 0; i < 4; i++) {
           let best = i;
           for (let k = i + 1; k < 4; k++) if (Math.abs(m[k][i]) > Math.abs(m[best][i])) best = k;
-          if (!m[best][i]) return DOMMatrixReadOnly.#of(listMap(identity, () => NaN));
+          if (!m[best][i]) return this.#of(listMap(identity, () => NaN));
           [m[i], m[best]] = each([m[best], m[i]]);
           const pivot = m[i][i];
           m[i] = listMap(m[i], (v) => v / pivot);
@@ -1358,18 +1384,21 @@
             if (k !== i && factor) m[k] = listMap(m[k], (v, j) => v - factor * m[i][j]);
           }
         }
-        return DOMMatrixReadOnly.#of(listFlatMap(m, (c) => listSlice(c, 4)));
+        return this.#of(listFlatMap(m, (c) => listSlice(c, 4)));
       }
       transformPoint({ x = 0, y = 0, z = 0, w = 1 } = {}) {
         const m = this.#m;
         return new (the('DOMPoint'))(...each(listMap([0, 1, 2, 3], (r) => m[r] * x + m[r + 4] * y + m[r + 8] * z + m[r + 12] * w)));
       }
       static preMultiplySelf(other) {
-        this.#m = times(DOMMatrix.fromMatrix(other).#m, this.#m);
+        const lhs = DOMMatrix.fromMatrix(other);
+        this.#m = times(lhs.#m, this.#m);
+        this.#three ||= lhs.#three;
         return this;
       }
       static setMatrixValue(text) {
         this.#m = parse(text);
+        this.#three = false;
         return this;
       }
       toJSON() {
@@ -1412,7 +1441,7 @@
       define(DOMMatrix.prototype, {
         [`${name}Self`](...args) {
           check(this);
-          listEach(this[name](...each(args)).toFloat64Array(), (v, i) => put(this, i, v));
+          internals.copyMatrix(this, this[name](...each(args)));
           return this;
         },
       });

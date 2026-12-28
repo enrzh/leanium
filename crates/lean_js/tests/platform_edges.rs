@@ -80,7 +80,7 @@ fn urls_and_same_document_history() {
 #[test]
 fn import_map_prefixes_and_blocks() {
     let (mut js, _) = page("<script type=module></script>");
-    js.set_import_map(r#"{"imports":{"pkg/":"/lib/", "bad/":"/file", "/deny":null}}"#)
+    js.set_import_map(r#"{"imports":{"pkg/":"/lib/", "bad/":"/file", "/deny":null, "data:text/":null, "data:text/exact":"/exact"}}"#)
         .unwrap();
     js.set_import_map(r#"{"imports":{"pkg/":"/other/"}}"#)
         .unwrap();
@@ -92,12 +92,12 @@ fn import_map_prefixes_and_blocks() {
     let script = js.add_module_script(
         node,
         "https://example.com:8080/a/b",
-        Some("globalThis.result = ['pkg/a/../b','pkg/%2e%2e/x','bad/x','/deny'].map(s => { try { return import.meta.resolve(s) } catch(e) { return e.name } }).join()"),
+        Some("globalThis.result = ['pkg/a/../b','pkg/%2e%2e/x','bad/x','/deny','data:text/plain,x','data:text/exact'].map(s => { try { return import.meta.resolve(s) } catch(e) { return e.name } }).join()"),
     );
     js.run_module(&script).unwrap();
     assert_eq!(
         run(&mut js, "result"),
-        "https://example.com:8080/lib/b,TypeError,TypeError,TypeError"
+        "https://example.com:8080/lib/b,TypeError,TypeError,TypeError,data:text/plain,x,https://example.com:8080/exact"
     );
 }
 
@@ -117,4 +117,78 @@ fn invalid_worker_options_fail_before_startup() {
         run(&mut js, "[{credentials:'invalid'}, {credentials:null}, {type:null}].map(o => { try { new Worker('/worker.js', o) } catch(e) { return e.name } }).join()"),
         "TypeError,TypeError,TypeError"
     );
+}
+
+#[test]
+fn file_lists_clone_locally_and_over_the_wire() {
+    let (mut js, _) = page("<input type=file>");
+    check(&mut js, &[
+        ("const dt = new DataTransfer(), file = new File(['abc'], 'a', {lastModified:12}); dt.items.add(file); const files = dt.files; structuredClone(document.querySelector('input').files).length", "0"),
+        ("const valid = ([l,f]) => l instanceof FileList && l !== files && l.length === 1 && l.item(0) === f && f !== file && f instanceof File && f.name === 'a' && f.size === 3 && f.lastModified === 12; valid(structuredClone([files,file]))", "true"),
+        ("const channel = new MessageChannel(); let received = false; channel.port1.onmessage = e => received = valid(e.data); channel.port2.postMessage([files,file], [new ArrayBuffer(1)]); 0", "0"),
+    ]);
+    js.run_until_idle(std::time::Duration::from_secs(1));
+    assert_eq!(run(&mut js, "received"), "true");
+}
+
+#[test]
+fn request_transfer_proxies_only_after_mode_checks() {
+    let (mut js, _) = page("");
+    check(&mut js, &[
+        ("let reason; const source = new ReadableStream({cancel(r){reason=r}}), r = new Request('/s',{method:'POST',body:source,duplex:'half'}); try { new Request(r,{mode:'no-cors'}) } catch(e) { [e.name,r.bodyUsed,source.locked].join() }", "TypeError,false,false"),
+        ("const moved = new Request(r); [r.body === source,r.bodyUsed,source.locked,moved.body === source,moved.bodyUsed].join()", "true,true,true,false,false"),
+        ("moved.body.cancel('stop'); 0", "0"),
+        ("reason", "stop"),
+        ("const bytes = new Request('/s',{method:'POST',body:'abc'}); void bytes.body; const twin = bytes.clone(); [bytes.bodyUsed,new Request(twin,{mode:'no-cors'}).mode].join()", "false,no-cors"),
+    ]);
+}
+
+#[test]
+fn toggle_source_after_dispatch_stays_outside_closed_roots() {
+    let (mut js, _) = page("<div></div>");
+    check(&mut js, &[
+        ("const host = document.querySelector('div'), root = host.attachShadow({mode:'closed'}), source = document.createElement('span'); root.append(source); const event = new ToggleEvent('toggle',{source}); let inside; source.addEventListener('toggle', e => inside = e.source); source.dispatchEvent(event); inside === source && event.currentTarget === null && event.source === host", "true"),
+    ]);
+}
+
+#[test]
+fn radio_groups_reuse_the_tree_walk_until_membership_changes() {
+    let (mut js, _) = page("<form id=f><input type=radio name=q></form><form id=g><input type=radio name=q></form><input type=radio name=q form=f>");
+    check(&mut js, &[
+        ("const [a,b,c] = document.querySelectorAll('input'), query = document.querySelectorAll; let scans = 0; document.querySelectorAll = function(s){ scans++; return query.call(this,s) }; a.checked = b.checked = c.checked = true; [a.checked,b.checked,c.checked,scans <= 1].join()", "false,true,true,true"),
+        ("c.setAttribute('form','g'); b.checked = true; !c.checked", "true"),
+        ("c.name = 'other'; c.checked = true; b.checked", "true"),
+        ("c.removeAttribute('form'); c.name = 'q'; a.parentNode.append(c); a.checked = true; !c.checked", "true"),
+    ]);
+}
+
+#[test]
+fn transfer_items_keep_order_and_disable_removed_handles() {
+    let (mut js, _) = page("");
+    check(&mut js, &[
+        ("const dt = new DataTransfer(), items = dt.items, f = items.add(new File([], 'a')), t = items.add('abc','text/plain'); dt.setData('text','new'); items[0] === f && items[1] === t && dt.getData('text') === 'new'", "true"),
+        ("items.remove(0); items[0] === t && !dt.files.length && f.kind === '' && f.type === '' && f.getAsFile() === null", "true"),
+        ("const other = items.add(new File([], 'b')); dt.clearData(); const kept = items[0] === other && t.kind === ''; items.clear(); kept && other.kind === '' && other.getAsFile() === null", "true"),
+    ]);
+}
+
+#[test]
+fn transform_items_follow_positions_and_copy_bound_arguments() {
+    let (mut js, _) = page("<svg><g transform='translate(1 2) scale(3)'></g></svg>");
+    check(&mut js, &[
+        ("const g = document.querySelector('g'), list = g.transform.baseVal, first = list[0], matrix = first.matrix, second = list[1]; g.setAttribute('transform','scale(4)'); matrix.a === 4 && first.type === 3 && first === list[0] && first.matrix === matrix", "true"),
+        ("second.setTranslate(9,9); const copy = list.appendItem(first); copy !== first && list.length === 2 && list[0] === first && copy.matrix.a === 4", "true"),
+        ("const replaced = list.replaceItem(first,1); replaced !== first && replaced !== copy && list.length === 2 && list[0] === first", "true"),
+        ("list[0] = second; list[0] === second && list[1] === replaced && g.getAttribute('transform') === 'translate(9 9) scale(4 4)'", "true"),
+        ("try { list[2] = first } catch(e) { e.name }", "IndexSizeError"),
+    ]);
+}
+
+#[test]
+fn matrix_aliases_and_explicit_dimension() {
+    let (mut js, _) = page("");
+    check(&mut js, &[
+        ("Object.is(DOMMatrix.fromMatrix({a:0,m11:-0}).a,-0) && Number.isNaN(DOMMatrix.fromMatrix({a:NaN,m11:NaN}).a)", "true"),
+        ("const m = DOMMatrixReadOnly.fromMatrix({is2D:false}); m.isIdentity && !m.is2D && !DOMMatrix.fromMatrix(m).translate(1).is2D", "true"),
+    ]);
 }
