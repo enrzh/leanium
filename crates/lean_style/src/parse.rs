@@ -2612,8 +2612,13 @@ pub(crate) fn clip_path(input: &mut Parser, cx: &Cx) -> Res<Option<Rc<ClipPath>>
         return Ok(None);
     }
     // What is not done: other boxes, drawings and `shape()`.
-    if input.try_parse(|i| i.expect_url()).is_ok() {
-        return Ok(Some(Rc::new(ClipPath::Other)));
+    if let Ok(url) = input.try_parse(|i| i.expect_url()) {
+        let path = if url.starts_with('#') {
+            ClipPath::Fragment((&*url).into())
+        } else {
+            ClipPath::Other
+        };
+        return Ok(Some(Rc::new(path)));
     }
     const BOXES: [&str; 7] = [
         "border-box",

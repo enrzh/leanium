@@ -1968,6 +1968,8 @@ pub enum ClipPath {
     /// The data of `path()` in pixels from the corner of the border box, and
     /// whether it is `evenodd`.
     Path(Rc<str>, bool),
+    /// A local SVG clip path reference, including its leading hash.
+    Fragment(Rc<str>),
     /// Another shape, which is not supported and does not clip.
     Other,
 }
@@ -2206,6 +2208,9 @@ impl Field for Rc<[Color; 2]> {
 impl Field for Rc<ClipPath> {
     fn feed<H: Hasher>(&self, h: &mut H) {
         discriminant(&**self).hash(h);
+        if let ClipPath::Fragment(url) = &**self {
+            url.hash(h);
+        }
         if let ClipPath::Inset(sides, _) = &**self {
             sides.iter().for_each(|s| s.feed(h));
         }
@@ -2213,7 +2218,7 @@ impl Field for Rc<ClipPath> {
     fn heap(&self) -> usize {
         let points = match &**self {
             ClipPath::Polygon(points, _) => size_of_val(&**points),
-            ClipPath::Path(data, _) => data.heap(),
+            ClipPath::Path(data, _) | ClipPath::Fragment(data) => data.heap(),
             _ => 0,
         };
         16 + size_of::<ClipPath>() + points

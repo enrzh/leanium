@@ -829,7 +829,9 @@ impl<'a> Painter<'a> {
             cut = true;
         }
         let opacity = st.rare.opacity;
-        if self.probe.is_some() {
+        if st.is_spatial() && self.projected(id, r) {
+            // The projected face handled painting or hit testing.
+        } else if self.probe.is_some() {
             self.look_into(id, x, y, r);
         } else if held && self.parts(id, cut) {
             self.record_apart(id, (x, y), fixed);
@@ -1183,6 +1185,14 @@ impl<'a> Painter<'a> {
         let (cx, cy) = (x - dx, y - dy);
         let (mut w, mut h) = (k.w - all(1), k.h - all(2));
         let (mut left, mut up) = (all(3), all(0));
+        // Captions belong to the wrapper, outside the table grid that
+        // constrains sticky cells, rows and row groups.
+        if k.kind == Kind::Table && matches!(b.kind, Kind::Cell | Kind::Row | Kind::RowGroup) {
+            if let Some(area) = t.tables.get(k.aux as usize) {
+                up += area.y;
+                h = area.y + area.h - all(2);
+            }
+        }
         if c == p {
             // Of the box that scrolls it, all there is to scroll to counts.
             if let Some(s) = self.r.scroller(p) {

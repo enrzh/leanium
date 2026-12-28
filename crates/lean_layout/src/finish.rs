@@ -466,6 +466,12 @@ impl Walk {
             if done.floats && record {
                 t.m(done.id).flags |= FLOATS_IN;
             }
+            let projected = if b.has(LAYER) && st.is_spatial() {
+                crate::projection::project(t, styles, done.id, Point::new(0.0, 0.0))
+                    .map(|f| f.bounds)
+            } else {
+                None
+            };
             let mut layers = done.layers;
             if b.has(LAYER) && done.layer != NONE {
                 let context = done.context == done.id;
@@ -484,7 +490,7 @@ impl Walk {
                     all.add(r[0] - by, r[1] - by, r[2] + by, r[3] + by);
                 }
                 if st.is_transformed() {
-                    all = turned(all, st, &b);
+                    all = projected.unwrap_or_else(|| turned(all, st, &b));
                 }
                 // Those with anchors move without a layout, too.
                 let owner = t.layers[done.layer as usize].owner;
@@ -533,6 +539,9 @@ impl Walk {
             parent.count(done.id, Some(own), chunks);
             if st.is_transformed() && scroll.0[0] <= scroll.0[2] {
                 scroll = turned(scroll, st, &b);
+                if let Some(face) = projected {
+                    scroll.merge(face, 0.0, 0.0);
+                }
             }
             match st.layout.position {
                 Position::Fixed => {}

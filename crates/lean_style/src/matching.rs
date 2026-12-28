@@ -482,6 +482,8 @@ impl<const FLAT: bool> Search<'_, '_, FLAT> {
                             Some(PseudoElement::FirstLetter) => 5,
                             Some(PseudoElement::FirstLine) => 6,
                             Some(PseudoElement::Scrollbar) => 7,
+                            Some(PseudoElement::ScrollbarThumb) => 10,
+                            Some(PseudoElement::ScrollbarTrack) => 11,
                             Some(PseudoElement::Marker | PseudoElement::Placeholder) => 3,
                             Some(p) if p.is_kept() => {
                                 let ElementRef { tree, id } = self.element;

@@ -1013,7 +1013,7 @@ impl Engine<'_> {
     }
 
     /// The gap of a subgrid next to one of the grid around it.
-    fn own_gap(&self, id: u32, axis: usize, around: f32) -> f32 {
+    fn own_gap(&self, id: u32, axis: usize, around: f32, basis: f32) -> f32 {
         let r = &self.st(id).rare;
         let (gap, normal) = match axis {
             0 => (&r.column_gap, r.column_gap_normal),
@@ -1021,7 +1021,7 @@ impl Engine<'_> {
         };
         match normal {
             true => around,
-            false => gap.to_px().map_or(0.0, finite),
+            false => finite(gap.resolve(basis)).max(0.0),
         }
     }
 
@@ -1081,7 +1081,12 @@ impl Engine<'_> {
         } else {
             around
         };
-        let gap = self.own_gap(id, k, around);
+        // Once the parent tracks are known, percentages refer to the
+        // content box of the subgrid, before changing its gutters.
+        let ends = self.ends(id, k);
+        let span = sizes.iter().sum::<f32>() + gaps.iter().sum::<f32>();
+        let basis = (span - ends.0 - ends.1).max(0.0);
+        let gap = self.own_gap(id, k, around, basis);
         for (i, g) in gaps.iter().enumerate() {
             sizes[i] -= (gap - g) / 2.0;
             sizes[i + 1] -= (gap - g) / 2.0;
@@ -1101,7 +1106,6 @@ impl Engine<'_> {
             sizes.reverse();
             names.reverse();
         }
-        let ends = self.ends(id, k);
         if let Some(s) = sizes.first_mut() {
             *s -= ends.0;
         }
@@ -1133,7 +1137,7 @@ impl Engine<'_> {
             true => self.gap_of(self.t.b(id).parent, axis),
             false => 0.0,
         };
-        self.own_gap(id, axis, around)
+        self.own_gap(id, axis, around, 0.0)
     }
 
     /// The gap between the tracks that a subgrid takes, wherever they are from.

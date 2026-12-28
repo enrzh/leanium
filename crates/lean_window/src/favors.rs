@@ -226,6 +226,7 @@ fn bar(b: &ScrollMark, now: Instant) -> Bar {
     let rect = |[x, y, width, height]: [f32; 4]| Rect::new(x, y, width, height);
     let mut shape = Scrollbar::new(rect(b.area), b.vertical, b.content, b.offset);
     shape.thin = b.style.thin;
+    shape.sizes = b.style.sizes;
     (shape.both, shape.wide, shape.dark) = (b.both, b.wide, b.dark);
     let since = now.checked_sub(Duration::from_millis(b.age.into())).unwrap_or(now);
     Bar { style: b.style, shape, clip: rect(b.clip), fixed: b.fixed, since, held: b.held }
@@ -436,8 +437,23 @@ mod tests {
     #[test]
     fn scrollbars_keep_their_age() {
         let now = Instant::now();
-        let shape = Scrollbar { both: true, dark: true, ..Scrollbar::new(Rect::new(1.0, 2.0, 30.0, 40.0), true, 400.0, 12.0) };
-        let old = Bar { style: Default::default(), shape, clip: shape.area, fixed: true, since: now, held: false };
+        let shape = Scrollbar {
+            sizes: [11, 7],
+            both: true,
+            dark: true,
+            ..Scrollbar::new(Rect::new(1.0, 2.0, 30.0, 40.0), true, 400.0, 12.0)
+        };
+        let old = Bar {
+            style: lean_ipc::favor::BarStyle {
+                sizes: shape.sizes,
+                ..Default::default()
+            },
+            shape,
+            clip: shape.area,
+            fixed: true,
+            since: now,
+            held: false,
+        };
         let later = now + Duration::from_millis(300);
         let all = bars(&[old], later);
         let [sent] = &all[..] else { panic!("one") };

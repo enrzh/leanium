@@ -32,6 +32,8 @@ pub struct Scrollbar {
     pub wide: bool,
     /// CSS requests a narrower bar.
     pub thin: bool,
+    /// Vertical width and horizontal height. Zero uses the default.
+    pub sizes: [u8; 2],
     /// The content is dark, so the bar is bright.
     pub dark: bool,
     /// 1 is opaque. [`opacity_after`](Self::opacity_after) has the fading.
@@ -49,6 +51,7 @@ impl Scrollbar {
             both: false,
             wide: false,
             thin: false,
+            sizes: [0; 2],
             dark: false,
             opacity: 1.0,
         }
@@ -60,6 +63,15 @@ impl Scrollbar {
     }
 
     fn thickness(&self) -> f32 {
+        let custom = self.sizes[usize::from(!self.vertical)];
+        if custom > 0 {
+            let room = if self.vertical {
+                self.area.width
+            } else {
+                self.area.height
+            };
+            return f32::from(custom).min((room - GAP).max(0.0));
+        }
         let normal = if self.wide { WIDE } else { THIN };
         if self.thin {
             normal / 2.0
@@ -74,7 +86,12 @@ impl Scrollbar {
             true => (self.area.y, self.area.height),
             false => (self.area.x, self.area.width),
         };
-        let corner = if self.both { WIDE + GAP } else { 0.0 };
+        let other = self.sizes[usize::from(self.vertical)];
+        let corner = if self.both {
+            GAP + if other == 0 { WIDE } else { f32::from(other) }
+        } else {
+            0.0
+        };
         (start + GAP, (size - 2.0 * GAP - corner).max(0.0))
     }
 
@@ -118,7 +135,15 @@ impl Scrollbar {
     /// it changes, and the one where the pointer makes it wide.
     pub fn track(&self) -> Rect {
         let (start, room) = self.room();
-        self.across(start, room, if self.thin { WIDE / 2.0 } else { WIDE })
+        self.across(
+            start,
+            room,
+            Self {
+                wide: true,
+                ..*self
+            }
+            .thickness(),
+        )
     }
 
     /// The offset that puts the start of the thumb at `at`, while it is
@@ -175,6 +200,14 @@ mod tests {
         assert_eq!(bar(408.0, f32::NAN).thumb(), bar(408.0, 0.0).thumb());
         assert_eq!(bar(408.0, 0.0).offset_at(72.0), 102.0);
         let normal = bar(408.0, 0.0);
+        let custom = Scrollbar {
+            sizes: [12, 8],
+            both: true,
+            ..normal
+        };
+        assert_eq!(custom.track().width, 12.0);
+        assert_eq!(custom.track().height, 190.0);
+        assert_eq!(custom.thumb().unwrap().width, 12.0);
         let thin = Scrollbar {
             thin: true,
             ..normal

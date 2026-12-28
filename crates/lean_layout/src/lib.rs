@@ -72,6 +72,7 @@ mod overflow;
 mod overflow_tests;
 mod paint;
 mod paint_box;
+mod projection;
 pub use paint_box::{slider_thumb_height, slider_thumb_width};
 mod pieces;
 #[cfg(test)]

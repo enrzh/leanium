@@ -111,7 +111,12 @@ impl Engine<'_> {
             return (0.0, 0.0);
         }
         let s = self.st(id).text.border_spacing;
-        (finite(s.x).max(0.0), finite(s.y).max(0.0))
+        // The two lengths are physical horizontal and vertical distances.
+        let (x, y) = (finite(s.x).max(0.0), finite(s.y).max(0.0));
+        match crate::turn::Turn::inside(self.st(id)) {
+            crate::turn::Turn::None => (x, y),
+            _ => (y, x),
+        }
     }
 
     fn slots(&mut self, id: u32) -> Grid {
@@ -472,13 +477,14 @@ impl Engine<'_> {
         }
         // Left edge of every column, and one more.
         let mut xs = Vec::with_capacity(n + 1);
-        let mut x = e.left() + gx;
+        let rtl = self.st(id).text.direction == Direction::Rtl;
+        // These offsets are measured from inline-start before mirroring.
+        let mut x = if rtl { e.right() } else { e.left() } + gx;
         for (i, v) in widths.iter().enumerate() {
             xs.push(x);
             x += if g.is_gone(i) { 0.0 } else { v + gx };
         }
         xs.push(x);
-        let rtl = self.st(id).text.direction == Direction::Rtl;
         let span_x = |c: &Cell| {
             let (a, z) = (xs[c.col as usize], xs[(c.col + c.cols) as usize] - gx);
             // Rounding must not make it less than nothing.

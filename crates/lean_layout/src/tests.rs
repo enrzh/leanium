@@ -966,6 +966,19 @@ fn table_columns() {
 }
 
 #[test]
+fn table_edges_follow_direction_and_physical_spacing() {
+    let p = page(
+        "<table id=t style='direction:rtl;width:200px;border-spacing:0;padding:0 20px 0 5px'>
+        <tr><td id=c style='padding:0;height:20px'></table>",
+    );
+    p.at("c", [5.0, 0.0, 175.0, 20.0]);
+    let p = page("<div style='writing-mode:vertical-rl;width:200px;height:200px'>
+        <table id=t style='border-spacing:4px 12px'><tr><td id=c style='padding:0;width:30px;height:40px'></table></div>");
+    let (t, c) = (p.rect("t"), p.rect("c"));
+    assert_eq!((c.x - t.x, c.y - t.y), (4.0, 12.0));
+}
+
+#[test]
 fn table_percent_and_auto_width() {
     let p = page(
         "<table id=t cellspacing=0 cellpadding=0 width=100%><tr><td id=a width=25%><td id=b><td id=c width=200></table>
@@ -2485,6 +2498,19 @@ fn column_fill_and_height() {
 }
 
 #[test]
+fn spanner_balances_only_the_preceding_row_with_auto_fill() {
+    let p = page(&format!(
+        "{COLUMNS}<div class=c style='height:200px;column-fill:auto'>
+        <div class=h>x</div><div class=h id=a>x</div>
+        <div id=s style='column-span:all;height:20px'></div>
+        <div class=h>x</div><div class=h id=b>x</div></div>"
+    ));
+    p.at("a", [100.0, 0.0, 100.0, 30.0]);
+    p.at("s", [0.0, 30.0, 300.0, 20.0]);
+    p.at("b", [0.0, 80.0, 100.0, 30.0]);
+}
+
+#[test]
 fn an_empty_block_is_cut_between_columns() {
     let p = page(&format!(
         "{COLUMNS}<div class=c id=c><div id=a style='height:90px;background:green'></div></div>"
@@ -3972,4 +3998,54 @@ fn foreign_block_has_its_own_containing_block_and_no_page_background() {
     .unwrap();
     assert_eq!(pixels.pixel(30, 35).unwrap().blue(), 255);
     assert_eq!(pixels.pixel(90, 35).unwrap().alpha(), 0);
+}
+
+#[test]
+fn solid_faces_project_for_paint_and_hits() {
+    let view = Rect::new(0.0, 0.0, 800.0, 600.0);
+    for (parent, transform) in [
+        (
+            "perspective:100px;perspective-origin:0 0",
+            "translateZ(50px)",
+        ),
+        ("", "perspective(100px) translateZ(50px)"),
+    ] {
+        let p = page(&format!("<section style='{parent}'><div id=f style='width:80px;height:60px;background:red;transform-origin:0 0;transform:{transform}'></div></section>"));
+        assert!(p.paint().commands().iter().any(|c| matches!(c, Command::FillRect(r, _) if (r.width-160.0).abs()<0.01 && (r.height-120.0).abs()<0.01)));
+        let seen = p
+            .out
+            .transformed(p.node("f"), p.rect("f"), &mut BoxIndex::default());
+        assert!((seen.width - 160.0).abs() < 0.01 && (seen.height - 120.0).abs() < 0.01);
+        let hit = p
+            .out
+            .hit_test(&p.doc, &fonts(), view, Point::new(150.0, 110.0));
+        assert_eq!(hit.map(|h| h.node), Some(p.node("f")));
+    }
+    let p = page("<div id=f style='width:100px;height:100px;background:red;transform-origin:0 0;transform:perspective(100px) rotateY(45deg)'></div>");
+    let pixels = lean_paint::render(
+        &p.paint(),
+        &lean_paint::ImageStore::default(),
+        &fonts(),
+        100,
+        100,
+        1.0,
+        Color::TRANSPARENT,
+    )
+    .unwrap();
+    for (x, inside) in [(5.0, true), (38.0, false)] {
+        let pixel = pixels.pixel(x as u32, 85).unwrap();
+        assert_eq!(pixel.red() > pixel.green(), inside);
+        let hit = p.out.hit_test(&p.doc, &fonts(), view, Point::new(x, 85.0));
+        assert_eq!(hit.map(|h| h.node) == Some(p.node("f")), inside);
+    }
+    let behind = page("<div style='width:100px;height:100px;background:red;transform:perspective(100px) translateZ(150px)'></div>");
+    assert!(!behind.fills().contains(&RED));
+    let crossing = page("<div id=f style='width:100px;height:100px;background:red;transform-origin:0 0;transform:perspective(40px) rotateY(-45deg)'></div>");
+    let bounds = crossing.out.transformed(
+        crossing.node("f"),
+        crossing.rect("f"),
+        &mut BoxIndex::default(),
+    );
+    assert!(bounds.width > 100.0 && bounds.width <= 1e7);
+    assert!(bounds.height > 100.0 && bounds.height <= 1e7);
 }

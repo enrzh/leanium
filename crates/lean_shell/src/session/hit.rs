@@ -244,10 +244,10 @@ impl PageSession<'_> {
         let v = self.view.borrow();
         let (layout, styles) = (v.layout.as_ref()?, v.styles.as_ref()?);
         let style = |id: Option<NodeId>| {
-            let pseudo = id.and_then(|n| styles.scrollbar(n)).map(|s| &**s);
             layout
                 .scrolled_style(node)
-                .map(|s| crate::bars::bar_style(s, pseudo))
+                .zip(id)
+                .map(|(s, n)| crate::bars::bar_style(s, styles, n))
                 .unwrap_or_default()
         };
         let bright = |n: NodeId| {
@@ -267,7 +267,13 @@ impl PageSession<'_> {
                 content: (content.width, content.height),
                 offset: v.scroll,
                 ways: (true, true),
-                style: style(body.filter(|&n| styles.scrollbar(n).is_some()).or(root)),
+                style: style(
+                    body.filter(|&n| {
+                        styles.scrollbar(n).is_some()
+                            || styles.scrollbar_parts(n).iter().any(Option::is_some)
+                    })
+                    .or(root),
+                ),
                 dark: root.and_then(bright).unwrap_or(false),
             });
         };

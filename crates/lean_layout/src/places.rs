@@ -341,7 +341,17 @@ impl LayoutResult {
     /// with the transforms of the node and of everything around it: the box
     /// around the result.
     pub fn transformed(&self, node: NodeId, rect: Rect, index: &mut BoxIndex) -> Rect {
-        let Some(all) = self.transform_of(node, index) else {
+        let Some(&id) = self.boxes_of(node, index).first() else {
+            return rect;
+        };
+        let b = self.tree.b(id);
+        if self.styles[b.style as usize].is_spatial() && rect == self.page_rect(id) {
+            if let Some(face) = self.face(id) {
+                let outer = self.transform_from(b.parent).unwrap_or(Affine::IDENTITY);
+                return face.seen(rect, outer);
+            }
+        }
+        let Some(all) = self.transform_from(id) else {
             return rect;
         };
         let out = all.map_rect(&rect);
@@ -358,7 +368,10 @@ impl LayoutResult {
     /// What the transforms of a node and of everything around it do together to page
     /// coordinates. `None` if there are none.
     pub fn transform_of(&self, node: NodeId, index: &mut BoxIndex) -> Option<Affine> {
-        let mut at = self.boxes_of(node, index).first().copied()?;
+        self.transform_from(self.boxes_of(node, index).first().copied()?)
+    }
+
+    fn transform_from(&self, mut at: u32) -> Option<Affine> {
         let mut all = Affine::IDENTITY;
         let mut turned = false;
         while at != NONE {

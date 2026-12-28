@@ -434,6 +434,18 @@ fn table_heads_stick() {
 }
 
 #[test]
+fn sticky_header_stops_before_bottom_caption() {
+    let p = page(
+        "<style>table{border-spacing:0}th,td{padding:0}
+        th{position:sticky;top:0;background:#010000;height:30px}</style>
+        <table><caption style='caption-side:bottom;height:80px'></caption>
+        <tr><th>head<tr><td style='height:100px'></table><div style='height:900px'></div>",
+    );
+    let view = Rect::new(0.0, 115.0, 800.0, 600.0);
+    assert_eq!(fills(&p, view, 1)[0].y, -15.0);
+}
+
+#[test]
 fn selections_have_rectangles() {
     let p = page(
         "<style>body{margin:0;font:16px monospace}p{margin:0}</style>

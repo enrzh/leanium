@@ -215,11 +215,23 @@ impl Parts<'_> {
                 .filter_map(|s| s.split_once(':'))
                 .rfind(|(k, _)| k.trim().eq_ignore_ascii_case("clip-path"))
         });
-        let value = inline
-            .map(|(_, v)| v)
-            .or_else(|| doc.attr_by_name(node, "clip-path"));
-        let link = value.and_then(|v| v.trim().strip_prefix("url("));
-        let Some(link) = link.and_then(|v| v.strip_suffix(')')) else { return false };
+        let path = self
+            .styles
+            .get(node)
+            .and_then(|s| s.rare.clip_path.as_deref());
+        let link = match path {
+            Some(lean_style::ClipPath::Fragment(url)) => &**url,
+            _ => {
+                let value = inline
+                    .map(|(_, v)| v)
+                    .or_else(|| doc.attr_by_name(node, "clip-path"));
+                let link = value.and_then(|v| v.trim().strip_prefix("url("));
+                let Some(link) = link.and_then(|v| v.strip_suffix(')')) else {
+                    return false;
+                };
+                link
+            }
+        };
         let id = link.trim().trim_matches(['"', '\'']).strip_prefix('#');
         let Some(clip) = id.and_then(|id| self.find(node, id)) else { return false };
         if doc.tag_name(clip) != Some("clipPath") {

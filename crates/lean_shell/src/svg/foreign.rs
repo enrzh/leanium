@@ -346,9 +346,24 @@ mod tests {
     }
 
     #[test]
+    fn foreign_sheet_masks_and_clips() {
+        let html = "<style>.part {clip-path:url(#clip); mask:url(#fade)}</style>
+          <svg width=100 height=100>
+          <clipPath id=clip><rect width=60 height=100 /></clipPath>
+          <mask id=fade><rect width=100 height=60 fill=white /></mask>
+          <foreignObject class=part width=100 height=100>
+            <div style='height:100%;background:red'></div>
+          </foreignObject></svg>";
+        let p = paint(html, &ImageStore::default(), &NoImages);
+        assert_eq!(p.pixel(25, 25).unwrap().red(), 255);
+        assert_eq!(p.pixel(75, 25).unwrap().alpha(), 0);
+        assert_eq!(p.pixel(25, 75).unwrap().alpha(), 0);
+    }
+
+    #[test]
     fn foreign_geometry_and_hits_use_the_same_space() {
-        let html = "<svg id=s viewBox='0 0 50 50'><clipPath id=c><rect width=22 height=50 /></clipPath>
-          <g style='clip-path:url(#c)' transform='translate(5 0)'><foreignObject x=5 y=10 width='40%' height=20>
+        let html = "<style>.cut{clip-path:url(#c)}</style><svg id=s viewBox='0 0 50 50'><clipPath id=c><rect width=22 height=50 /></clipPath>
+          <g class=cut transform='translate(5 0)'><foreignObject x=5 y=10 width='40%' height=20>
           <div style='margin-left:5px;height:100%'><div id=h style='height:100%'></div></div>
           </foreignObject></g><rect id=top x=16 y=12 width=3 height=3 /></svg>";
         let doc = lean_dom::parse_html(html.as_bytes(), None);

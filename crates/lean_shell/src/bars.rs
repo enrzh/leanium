@@ -93,35 +93,39 @@ pub struct Scrolled {
 
 pub(crate) fn bar_style(
     st: &lean_style::ComputedStyle,
-    pseudo: Option<&lean_style::ComputedStyle>,
+    map: &lean_style::StyleMap,
+    id: lean_dom::NodeId,
 ) -> BarStyle {
     use lean_style::{Display, ScrollbarWidth};
     let width = st.scroll().scrollbar_width;
+    let rgba = |c: lean_style::Rgba| u32::from_be_bytes([c.r, c.g, c.b, c.a]);
     let colors = st.fine().scrollbar_color.as_deref().map(|pair| {
-        pair.map(|ink| {
-            let c = ink.resolve(st.text.color);
-            u32::from_be_bytes([c.r, c.g, c.b, c.a])
-        })
+        pair.map(|ink| rgba(ink.resolve(st.text.color)))
     });
-    let hide = |vertical: bool| {
-        width == ScrollbarWidth::None
-            || width == ScrollbarWidth::Auto
-                && colors.is_none()
-                && pseudo.is_some_and(|p| {
-                    let size = if vertical {
-                        &p.layout.width
-                    } else {
-                        &p.layout.height
-                    };
-                    p.layout.display == Display::None || size.resolve(100.0) == Some(0.0)
-                })
-    };
-    BarStyle {
-        hide_vertical: hide(true),
-        hide_horizontal: hide(false),
+    let mut bar = BarStyle {
+        hide_vertical: width == ScrollbarWidth::None,
+        hide_horizontal: width == ScrollbarWidth::None,
         thin: width == ScrollbarWidth::Thin,
         colors,
+        ..Default::default()
+    };
+    if width != ScrollbarWidth::Auto || colors.is_some() {
+        return bar;
     }
+    let base = map.scrollbar(id);
+    if let Some(p) = base {
+        let sizes = [&p.layout.width, &p.layout.height].map(|s| s.resolve(100.0));
+        bar.hide_vertical = p.layout.display == Display::None || sizes[0] == Some(0.0);
+        bar.hide_horizontal = p.layout.display == Display::None || sizes[1] == Some(0.0);
+        bar.sizes = sizes.map(|s| s.map_or(0, |v| v.round().clamp(1.0, 255.0) as u8));
+    }
+    let [thumb, track] = map.scrollbar_parts(id);
+    let background = |p: &std::rc::Rc<lean_style::ComputedStyle>| rgba(p.background_color());
+    let back = track.or(base).map(background).unwrap_or(0);
+    if thumb.is_some() || track.is_some() || back != 0 {
+        bar.colors = Some([thumb.map(background).unwrap_or(0x808080ff), back]);
+    }
+    bar
 }
 
 impl Scrolled {
@@ -138,6 +142,7 @@ impl Scrolled {
         shape.both = self.ways.0 && self.ways.1 && !style.hide_horizontal && !style.hide_vertical;
         shape.dark = self.dark;
         shape.thin = self.style.thin;
+        shape.sizes = self.style.sizes;
         shape.thumb().filter(|_| way).map(|_| shape)
     }
 
@@ -331,7 +336,7 @@ mod tests {
             let map =
                 lean_style::compute_styles(&doc, &lean_style::StyleContext::new(800.0, 600.0));
             let mut s = long(0.0);
-            s.style = bar_style(map.get(id).unwrap(), map.scrollbar(id).map(|p| &**p));
+            s.style = bar_style(map.get(id).unwrap(), &map, id);
             s.content.0 = 400.0;
             s.ways.0 = true;
             assert_eq!(s.shape(true).is_none(), vertical, "{css}");
@@ -341,6 +346,26 @@ mod tests {
                 assert_eq!(s.style.colors, Some([0xff0000ff, 0x0000ffff]));
             }
         }
+    }
+
+    #[test]
+    fn webkit_bar_geometry_and_colors() {
+        let doc = lean_dom::parse_html(
+            b"<!doctype html><style>
+            ::-webkit-scrollbar{width:13px;height:7px}
+            ::-webkit-scrollbar-thumb{background:red}
+            ::-webkit-scrollbar-track{background:blue}</style>",
+            None,
+        );
+        let id = doc.document_element().unwrap();
+        let map = lean_style::compute_styles(&doc, &lean_style::StyleContext::new(800.0, 600.0));
+        let mut s = long(0.0);
+        s.style = bar_style(map.get(id).unwrap(), &map, id);
+        assert_eq!(s.style.colors, Some([0xff0000ff, 0x0000ffff]));
+        assert_eq!(s.shape(true).unwrap().thumb().unwrap().width, 13.0);
+        s.content.0 = 400.0;
+        s.ways.0 = true;
+        assert_eq!(s.shape(false).unwrap().track().height, 7.0);
     }
 
     #[test]

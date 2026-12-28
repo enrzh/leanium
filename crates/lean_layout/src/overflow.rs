@@ -272,6 +272,12 @@ fn reach(t: &Tree, styles: &[Rc<ComputedStyle>], root: u32) -> Reach {
         }
         if st.is_transformed() && done.reach.0[0] <= done.reach.0[2] {
             done.reach = turned(done.reach, st, b);
+            if st.is_spatial() {
+                let origin = lean_paint::Point::new(0.0, 0.0);
+                if let Some(face) = crate::projection::project(t, styles, done.id, origin) {
+                    done.reach.merge(face.bounds, 0.0, 0.0);
+                }
+            }
         }
         let (x, y) = if b.kind == Kind::Inline {
             (0.0, 0.0)

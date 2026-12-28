@@ -398,6 +398,7 @@ pub(crate) fn shape(c: &ClipPath) -> String {
             format!("polygon({}{points})", rule(*r))
         }
         ClipPath::Path(d, r) => format!("path({}\"{d}\")", rule(*r)),
+        ClipPath::Fragment(url) => format!("url({})", string(url)),
         ClipPath::Other => "none".into(),
     }
 }

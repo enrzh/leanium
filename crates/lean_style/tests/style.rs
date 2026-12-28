@@ -2654,6 +2654,12 @@ fn math_functions() {
 }
 
 #[test]
+fn local_clip_paths_keep_their_fragment() {
+    let st = inline("clip-path:url('#cut')");
+    assert!(matches!(st.rare.clip_path.as_deref(), Some(ClipPath::Fragment(u)) if &**u == "#cut"));
+}
+
+#[test]
 fn data_urls_keep_their_white_space() {
     let p = sheet("#x { background-image: url('data:image/svg+xml,<svg \\\n\twidth=\"1\">') }");
     let want = BackgroundImage::Url("data:image/svg+xml,<svg %09width=\"1\">".into(), 1.0);
@@ -5829,11 +5835,16 @@ fn control_parts_only_match_their_own_controls() {
          ::-webkit-progress-value{width:24px}
          ::file-selector-button{width:32px}
          ::-webkit-file-upload-button{height:16px}
+         ::-webkit-scrollbar-thumb{width:7px} ::-webkit-scrollbar-track{width:13px}
          ::-webkit-scrollbar{display:none}</style>
          <input type=range id=r><input type=file id=f><progress id=p></progress><div id=d></div>",
     );
     let parts = |id| p.map.control_parts(p.node(id));
     let width = |s: &ComputedStyle| s.layout.width.resolve(100.0);
+    let [thumb, track] = p.map.scrollbar_parts(p.node("r"));
+    assert_eq!(width(thumb.unwrap()), Some(7.0));
+    assert_eq!(width(track.unwrap()), Some(13.0));
+    assert!(!p.map.has_first_letters());
     assert_eq!(width(parts("r")[1].unwrap()), Some(12.0));
     assert_eq!(width(parts("p")[1].unwrap()), Some(24.0));
     let button = parts("f")[0].unwrap();
