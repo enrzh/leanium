@@ -857,3 +857,35 @@ fn partial_blits_preserve_the_other_aspect_and_obey_scissor() {
         assert_eq!(pixel(&mut c, 0, 0), [0; 4]);
     }
 }
+
+#[test]
+fn subimages_flip_across_strips_with_no_waiting_space() {
+    let Some(mut c) = context() else { return };
+    texture(&mut c, 20, TEXTURE_2D);
+    say(&mut c, Call::texStorage, &[TEXTURE_2D, 1, RGBA8, 1024, 1025, 1]);
+    frame(&mut c, 30, &[20]);
+    c.waiting.set(objects::MOST_WAITING);
+    say(&mut c, Call::pixelStorei, &[UNPACK_FLIP_Y, 1]);
+    let mut bytes = vec![0; 4096 * 1025];
+    bytes[..4].copy_from_slice(&[1, 2, 3, 255]);
+    bytes[4096..4100].copy_from_slice(&[4, 5, 6, 255]);
+    send(&mut c, Call::texSubImage2D, &[TEXTURE_2D, 0, 0, 0, 1024, 1025, RGBA, UNSIGNED_BYTE], bytes);
+    fine(&mut c);
+    assert_eq!(pixel(&mut c, 0, 1023), [4, 5, 6, 255]);
+    assert_eq!(pixel(&mut c, 0, 1024), [1, 2, 3, 255]);
+}
+
+#[test]
+fn compressed_subimage_borrows_a_block_with_no_waiting_space() {
+    let Some(mut c) = context() else { return };
+    extend(&mut c, Extension::WEBGL_compressed_texture_s3tc);
+    texture(&mut c, 20, TEXTURE_2D);
+    say(&mut c, Call::texStorage, &[TEXTURE_2D, 1, 0x83f1, 4, 4, 1]);
+    say(&mut c, Call::create, &[0, 9]);
+    say(&mut c, Call::bindBuffer, &[PIXEL_UNPACK_BUFFER, 9]);
+    send(&mut c, Call::bufferData, &[PIXEL_UNPACK_BUFFER, STATIC_DRAW], vec![7; 32]);
+    fine(&mut c);
+    c.waiting.set(objects::MOST_WAITING);
+    say(&mut c, Call::compressedTexSubImage, &[TEXTURE_2D, 0, 0, 0, 0, 4, 4, 1, 0x83f1, 2, 8]);
+    fine(&mut c);
+}

@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use lean_sys::metal::{Spot, MAX_LAYERS, MAX_SIDE, MAX_SOLID};
+use lean_sys::metal::{Gpu, Spot, MAX_LAYERS, MAX_SIDE, MAX_SOLID};
 use lean_sys::shader::Form;
 
 use super::context::{check, refused, Args, Context, Outcome};
@@ -14,6 +14,9 @@ use super::{Call, Data};
 
 /// Pictures that wait for the rest of their texture go to the graphics processor above this.
 const MANY_WAITING: usize = 32 << 20;
+
+/// Maximum converted bytes or compressed bytes staged per subimage upload.
+const STAGING: usize = 4 << 20;
 
 /// The place of a form among the textures of a unit.
 pub fn place_of(form: Form) -> usize {
@@ -102,17 +105,17 @@ impl Context {
     }
 
     /// The bytes that a call has: those of script, or a part of the buffer for pixels, from the byte at `offset` on.
-    fn given(&mut self, data: Data, mode: u32, offset: f64) -> Outcome<Option<Cow<'_, [u8]>>> {
+    fn given<'a>(gpu: &mut Gpu, id: u32, buffers: &'a std::collections::HashMap<u32, BufferObject>,
+        data: Data, mode: u32, offset: f64) -> Outcome<Option<Cow<'a, [u8]>>> {
         if mode != 2 {
-            check(self.s.buffers[UNPACK_PLACE] == 0 || matches!(data, Data::None), INVALID_OPERATION)?;
+            check(id == 0 || matches!(data, Data::None), INVALID_OPERATION)?;
             return Ok(match data {
                 Data::Bytes(bytes) => Some(Cow::Owned(bytes)),
                 _ => None,
             });
         }
-        let id = self.s.buffers[UNPACK_PLACE];
-        let buffer = self.objects.buffers.get(&id).and_then(|b| b.data.as_ref()).ok_or(INVALID_OPERATION)?;
-        self.gpu.settle(buffer).map_err(refused)?;
+        let buffer = buffers.get(&id).and_then(|b| b.data.as_ref()).ok_or(INVALID_OPERATION)?;
+        gpu.settle(buffer).map_err(refused)?;
         check(offset >= 0.0, INVALID_VALUE)?;
         let rest = buffer.bytes().get(offset as usize..).ok_or(INVALID_OPERATION)?;
         Ok(Some(Cow::Borrowed(rest)))
@@ -120,7 +123,7 @@ impl Context {
 
     fn packed_bytes(&mut self, data: Data, mode: u32, offset: f64, need: usize) -> Outcome<Vec<u8>> {
         check(need <= MOST_WAITING.saturating_sub(self.waiting.get()), OUT_OF_MEMORY)?;
-        match self.given(data, mode, offset)?.ok_or(INVALID_VALUE)? {
+        match Self::given(&mut self.gpu, self.s.buffers[UNPACK_PLACE], &self.objects.buffers, data, mode, offset)?.ok_or(INVALID_VALUE)? {
             Cow::Owned(bytes) => {
                 check(bytes.len() == need, INVALID_VALUE)?;
                 Ok(bytes)
@@ -147,7 +150,7 @@ impl Context {
         self.texture(goal.form)?;
         check(goal.form != Form::Solid || !to.is_depth(), INVALID_OPERATION)?;
         let (unpack, budget) = (self.s.unpack, MOST_WAITING.saturating_sub(self.waiting.get()));
-        let pixels = self.given(data, mode, a.f(9 + n))?
+        let pixels = Self::given(&mut self.gpu, self.s.buffers[UNPACK_PLACE], &self.objects.buffers, data, mode, a.f(9 + n))?
             .map(|bytes| pixels::unpack(to, format, kind, size, &bytes, &unpack, mode == 1, deep, budget))
             .transpose()?;
         let place = pixels.map(|bytes| self.memory(bytes)).transpose()?.unwrap_or(Place::Zero);
@@ -172,27 +175,44 @@ impl Context {
         self.rights().takes(format, kind)?;
         let (own, part) = self.part(goal, at, size)?;
         check(own.takes.contains(&(format, kind)), INVALID_OPERATION)?;
-        let (unpack, budget) = (self.s.unpack, MOST_WAITING.saturating_sub(self.waiting.get()));
-        let bytes = self.given(data, mode, a.f(n + 3))?.ok_or(INVALID_VALUE)?;
-        let pixels = pixels::unpack(own, format, kind, part.1, &bytes, &unpack, mode == 1, deep, budget)?;
-        drop(bytes);
-        self.patch(goal, part, own, &pixels)
+        let mode_offset = a.f(n + 3);
+        let bytes = Self::given(&mut self.gpu, self.s.buffers[UNPACK_PLACE], &self.objects.buffers, data, mode, mode_offset)?.ok_or(INVALID_VALUE)?;
+        let ([x, y, z], [w, h, d]) = part;
+        if part.1.contains(&0) { return Ok(()); }
+        let whole = mode == 1;
+        let mut how = self.s.unpack;
+        let one = if whole { 4 } else { pixels::size_of(format, kind).ok_or(INVALID_OPERATION)? };
+        // Validate the entire input before changing any rows. Keep its original strides
+        // and reverse the order of strips as well as the rows within them.
+        let layout = if whole { pixels::Unpack::PLAIN } else { how };
+        let (stride, picture, start, end) = pixels::layout(one, part.1.map(|n| n as usize), &layout, deep).ok_or(INVALID_OPERATION)?;
+        check(end <= bytes.len(), INVALID_OPERATION)?;
+        how.skip = [0; 3];
+        let id = self.s.units[self.s.unit][place_of(goal.form)];
+        let texture = self.objects.textures.get_mut(&id).ok_or(INVALID_OPERATION)?;
+        let rows = (STAGING / own.pixels.size(w, 1)).max(1);
+        for layer in 0..d {
+            for row in (0..h).step_by(rows) {
+                let count = (h - row).min(rows as u32);
+                let first = if how.flip { h - row - count } else { row };
+                let at = start + layer as usize * picture + first as usize * stride;
+                let size = [w, count, 1];
+                let pixels = pixels::unpack(own, format, kind, size, &bytes[at..], &how, whole, deep, STAGING)?;
+                Self::patch(&mut self.gpu, texture, &self.waiting, goal, ([x, y + row, z + layer], size), own, &pixels)?;
+            }
+        }
+        Ok(())
     }
 
     /// Replaces a part of an image that is known to have it.
-    fn patch(&mut self, goal: Goal, ([x, y, z], [w, h, d]): Part, format: &Format, pixels: &[u8]) -> Outcome<()> {
-        if w == 0 || h == 0 || d == 0 {
-            return Ok(());
-        }
-        let id = self.s.units[self.s.unit][place_of(goal.form)];
-        let waiting = self.waiting.clone();
-        let texture = self.objects.textures.get_mut(&id).ok_or(INVALID_OPERATION)?;
-        texture.settle(&mut self.gpu).map_err(refused)?;
+    fn patch(gpu: &mut Gpu, texture: &mut Tex, waiting: &std::rc::Rc<std::cell::Cell<usize>>, goal: Goal,
+        ([x, y, z], [w, h, d]): Part, format: &Format, pixels: &[u8]) -> Outcome<()> {
+        texture.settle(gpu).map_err(refused)?;
         let image = texture.image(goal.face, goal.level).ok_or(INVALID_OPERATION)?;
         if matches!(image.place, Place::Store) {
             let store = texture.store().ok_or(INVALID_OPERATION)?;
             let at = Spot { level: goal.level, face: goal.face as u32 + z };
-            return self.gpu.upload(store, at, [x, y, w, h], d, pixels).map_err(refused);
+            return gpu.upload(store, at, [x, y, w, h], d, pixels).map_err(refused);
         }
         // It does not fit the others yet.
         check(!format.pixels.is_packed(), INVALID_OPERATION)?;
@@ -210,7 +230,7 @@ impl Context {
             if blank.iter().any(|b| *b != 0) {
                 for pixel in bytes.chunks_exact_mut(blank.len()) { pixel.copy_from_slice(&blank); }
             }
-            image.place = Place::Memory(Waiting::new(bytes, &waiting).ok_or(OUT_OF_MEMORY)?);
+            image.place = Place::Memory(Waiting::new(bytes, waiting).ok_or(OUT_OF_MEMORY)?);
         }
         if let Place::Memory(memory) = &mut image.place {
             let lines = pixels.chunks_exact(w as usize * one).enumerate();
@@ -274,9 +294,30 @@ impl Context {
         let format = self.rights().packed(a.u(8)).ok_or(INVALID_ENUM)?;
         let (own, part) = self.part(goal, [a.i(2), a.i(3), a.i(4)], [a.i(5), a.i(6), a.i(7)])?;
         check(own == format, INVALID_OPERATION)?;
-        let need = format.pixels.size(part.1[0], part.1[1]).saturating_mul(part.1[2] as usize);
-        let bytes = self.packed_bytes(data, a.u(9), a.f(10), need)?;
-        self.patch(goal, part, format, &bytes)
+        let ([x, y, z], [w, h, d]) = part;
+        let (line, lines) = format.pixels.lines(w, h);
+        let need = line.checked_mul(lines).and_then(|n| n.checked_mul(d as usize)).ok_or(OUT_OF_MEMORY)?;
+        let bytes = Self::given(&mut self.gpu, self.s.buffers[UNPACK_PLACE], &self.objects.buffers, data, a.u(9), a.f(10))?.ok_or(INVALID_VALUE)?;
+        check(bytes.len() == need || a.u(9) == 2 && bytes.len() >= need, INVALID_VALUE)?;
+        if need == 0 { return Ok(()); }
+        let id = self.s.units[self.s.unit][place_of(goal.form)];
+        let texture = self.objects.textures.get_mut(&id).ok_or(INVALID_OPERATION)?;
+        let (bw, bh) = format.pixels.block();
+        let image = texture.image(goal.face, goal.level).ok_or(INVALID_OPERATION)?;
+        check(x % bw == 0 && y % bh == 0 && (w % bw == 0 || x + w == image.size.0)
+            && (h % bh == 0 || y + h == image.size.1), INVALID_OPERATION)?;
+        let blocks = (STAGING / line).max(1);
+        for layer in 0..d {
+            for row in (0..lines).step_by(blocks) {
+                let count = (lines - row).min(blocks);
+                let at = (layer as usize * lines + row) * line;
+                let dy = row as u32 * bh;
+                let size = [w, (h - dy).min(count as u32 * bh), 1];
+                let strip = &bytes[at..at + count * line];
+                Self::patch(&mut self.gpu, texture, &self.waiting, goal, ([x, y + dy, z + layer], size), format, strip)?;
+            }
+        }
+        Ok(())
     }
 
     /// target, level, format, x, y, width, height, border
@@ -332,7 +373,8 @@ impl Context {
         }
         let bytes = self.gpu.read(from, spot, [x, y, w, h]).map_err(refused)?;
         let pixels = pixels::convert(own, format, &bytes).ok_or(INVALID_OPERATION)?;
-        self.patch(goal, ([place[0], place[1], to[2]], [w, h, 1]), format, &pixels)
+        let texture = self.objects.textures.get_mut(&id).ok_or(INVALID_OPERATION)?;
+        Self::patch(&mut self.gpu, texture, &self.waiting, goal, ([place[0], place[1], to[2]], [w, h, 1]), format, &pixels)
     }
 
     /// The format of what is read, which is made ready.

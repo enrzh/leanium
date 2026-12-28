@@ -45,7 +45,7 @@ pub fn size_of(format: u32, kind: u32) -> Option<usize> {
 }
 
 /// Bytes from one row to the next, from one picture to the next, before the first pixel, and in all.
-fn layout(size: usize, [w, h, d]: [usize; 3], how: &Unpack, deep: bool) -> Option<(usize, usize, usize, usize)> {
+pub(super) fn layout(size: usize, [w, h, d]: [usize; 3], how: &Unpack, deep: bool) -> Option<(usize, usize, usize, usize)> {
     let in_row = if how.row > 0 { how.row as usize } else { w };
     let stride = in_row.checked_mul(size)?.checked_next_multiple_of(how.alignment.max(1) as usize)?;
     let rows = if how.rows > 0 { how.rows as usize } else { h };
