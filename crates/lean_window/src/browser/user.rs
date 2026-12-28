@@ -8,6 +8,7 @@ use lean_net::{Profile, ProfileMode};
 use lean_shell::session::Navigation;
 use lean_style::Url;
 
+use super::access::TabNumber;
 use super::files::Wanted;
 use super::{Above, Browser, Kind};
 use crate::import;
@@ -16,9 +17,9 @@ use crate::settings::{Store, FORM, PASSWORDS};
 use crate::ui;
 use crate::urlbar::interpret;
 use crate::visits::{Match, Visits};
+
 mod open_tabs;
 mod queries;
-mod open_tabs;
 
 enum Choice {
     Visit(String),
