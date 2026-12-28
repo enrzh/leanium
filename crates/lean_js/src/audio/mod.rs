@@ -66,8 +66,8 @@ pub trait AudioHost: Send + Sync {
         None
     }
     /// A context has been made. `freeze` stops it while the page is frozen; it returns
-    /// `false` once it is gone.
-    fn opened(&self, freeze: Box<dyn Fn(bool) -> bool + Send>) {
+    /// `false` once it is gone. `None` only checks whether it is still there.
+    fn opened(&self, freeze: Box<dyn Fn(Option<bool>) -> bool + Send>) {
         let _ = freeze;
     }
     /// Something has just been given to a loudspeaker that can be heard.
@@ -363,7 +363,7 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
         let id = audio.new_number();
         if frames == 0 {
             let to = Arc::downgrade(&words_in);
-            audio.host.opened(Box::new(move |on| to.upgrade().is_some_and(|to| to.send(Word::Freeze(on)).is_ok())));
+            audio.host.opened(Box::new(move |on| to.upgrade().is_some_and(|to| on.is_none_or(|on| to.send(Word::Freeze(on)).is_ok()))));
         }
         let context = Context { words: words_in, waits: Some((words, engine)), begun: Arc::default(), held: audio.held.clone(), clock: Arc::default(), rate, channels, frames, nodes: HashMap::new(), last: 0 };
         audio.contexts.insert(id, context);

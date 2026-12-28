@@ -9,7 +9,7 @@ use lean_shell::download::Kept;
 pub(super) const NAME: &str = "downloads";
 pub(super) const MAX_FILE: usize = 2 << 20;
 const HEAD: &str = "leanium-downloads 1";
-const PARTS: usize = 11;
+const PARTS: usize = 12;
 
 /// An entry as it is written down.
 #[derive(Clone, Debug, PartialEq)]
@@ -64,6 +64,7 @@ pub(super) fn to_bytes(lines: &[Line]) -> Vec<u8> {
                     number(resume.map(|r| r.received)),
                     resume.map(|r| r.validator.clone()).unwrap_or_default(),
                     number(resume.and_then(|r| r.total)),
+                    k.identity.clone().unwrap_or_default(),
                 ]
             }
         };
@@ -89,18 +90,23 @@ pub(super) fn parse(bytes: &[u8], most: usize) -> Vec<Line> {
 }
 
 fn line(line: &str) -> Option<Line> {
-    let parts: Vec<&str> = line.splitn(PARTS + 1, '\t').collect();
+    let mut parts: Vec<&str> = line.splitn(PARTS + 1, '\t').collect();
+    // A legacy entry can be requested again but cannot claim its old path.
+    if parts.len() == PARTS - 1 {
+        parts.push("");
+    }
     let some = |text: &str| Some(text.to_owned()).filter(|t| !t.is_empty());
     let whole = |path: &str| Some(PathBuf::from(path)).filter(|p| p.is_absolute());
     match parts[..] {
         ["d", name, path] => Some(Line::Done(name.into(), whole(path)?)),
         ["f", name, why] => Some(Line::Stopped(name.into(), why.into(), None)),
-        [kind @ ("s" | "r"), name, why, url, referrer, space, cookies, part, received, validator, total] => {
-            let part = whole(part);
+        [kind @ ("s" | "r"), name, why, url, referrer, space, cookies, part, received, validator, total, id] => {
+            let identity = some(id);
+            let part = whole(part).filter(|_| identity.is_some());
             let resume = received.parse().ok().filter(|_| part.is_some() && !validator.is_empty());
             let resume = resume.map(|received| ResumePoint { received, validator: validator.into(), total: total.parse().ok() });
             let space = if space.is_empty() { None } else { Some(space.parse().ok()?) };
-            let kept = Kept { name: name.into(), part, url: url.into(), referrer: some(referrer), space, cookies: cookies.parse().ok()?, resume };
+            let kept = Kept { name: name.into(), part, identity, url: url.into(), referrer: some(referrer), space, cookies: cookies.parse().ok()?, resume };
             Some(match kind {
                 "r" => Line::Running(name.into(), Some(kept)),
                 _ => Line::Stopped(name.into(), why.into(), Some(kept)),
@@ -115,17 +121,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn old_records_can_retry_but_do_not_own_a_path() {
+        let old = "s\tb\tstop\thttp://a.test/\t\t\t0\t/a/b.part\t1\ttag\t2";
+        let Some(Line::Stopped(_, _, Some(k))) = line(old) else { panic!() };
+        assert!(k.part.is_none() && k.resume.is_none() && k.identity.is_none());
+    }
+
+    #[test]
     fn a_list_comes_back() {
         let kept = Kept {
             name: "b.bin".into(),
             part: Some("/a/b.bin.part".into()),
+            identity: Some("1-2-0".into()),
             url: "https://a.test/b?c".into(),
             referrer: Some("https://a.test/".into()),
             space: Some(2),
             cookies: 1,
             resume: Some(ResumePoint { received: 7, validator: "\"v\"".into(), total: Some(9) }),
         };
-        let bare = Kept { part: None, referrer: None, space: None, cookies: 0, resume: None, ..kept.clone() };
+        let bare = Kept { part: None, identity: None, referrer: None, space: None, cookies: 0, resume: None, ..kept.clone() };
         let lines = [
             Line::Done("a.txt".into(), "/a/a.txt".into()),
             Line::Stopped("b.bin".into(), "it is late".into(), Some(kept.clone())),

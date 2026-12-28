@@ -29,7 +29,11 @@ fn run(page: &'static str, when: &str, code: &str, more: &[&str], done: impl Fn(
     let world = format!(
         r#"{{"worlds":[{{"id":"abc","key":"k1","base":"https://abc.extension.invalid/","manifest":{{"name":"T"}},"messages":{{}},"locale":"en","private":false,"css":[],"scripts":[{{"when":"document_{when}","files":[{{"name":"a.js","code":{code:?}}}]}}]}}]}}"#
     );
-    let options = SessionOptions { world: Some(Arc::new(World { own: false, text: world })), ..SessionOptions::default() };
+    run_world(page, World { own: false, text: world }, more, done)
+}
+
+fn run_world(page: &'static str, world: World, more: &[&str], done: impl Fn(&PageSession, &[Update]) -> bool) -> (String, Vec<Update>) {
+    let options = SessionOptions { world: Some(Arc::new(world)), ..SessionOptions::default() };
     let client = Arc::new(Client::new(Default::default()));
     let mut arrived = Arrived::fetch(&client, &Navigation::to(serve(page)), options).unwrap();
     let mut s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
@@ -165,6 +169,19 @@ fn the_page_sees_nothing_of_the_script() {
     let code = "var mine = 1; Promise.reject(new Error('own')); (async () => { throw {}; })(); document.addEventListener('x', () => { throw mine; }); document.dispatchEvent(new Event('x'));";
     let (title, _) = run(page, "start", code, &[], |s, _| s.title() != "-");
     assert_eq!(title, "undefinedundefined");
+}
+
+#[test]
+fn screenshot_parts_are_joined_in_order() {
+    let page = "<title>-</title><script>chrome.tabs.captureVisibleTab().then(value => document.title = value);</script>";
+    let world = World { own: true, text: r#"{"own":true,"id":"abc","key":"k1","manifest":{"name":"T"}}"#.into() };
+    let parts = [
+        r#"{"x":"abc","do":"part","n":1,"value":"data:image/png;base64,"}"#,
+        r#"{"x":"abc","do":"part","n":1,"value":"YWJj"}"#,
+        r#"{"x":"abc","do":"result","n":1,"value":"ZA=="}"#,
+    ];
+    let (title, _) = run_world(page, world, &parts, |s, _| s.title().starts_with("data:"));
+    assert_eq!(title, "data:image/png;base64,YWJjZA==");
 }
 
 #[test]

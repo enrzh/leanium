@@ -115,7 +115,12 @@ impl DownloadFile {
 
     /// Where the download could go on if it ended now.
     pub fn resume_point(&self) -> Option<ResumePoint> {
-        let validator = self.validator.clone().filter(|_| self.received > 0)?;
+        self.checkpoint().filter(|_| self.received > 0)
+    }
+
+    /// Includes a fresh header before the first byte, for crash recovery by file length.
+    pub fn checkpoint(&self) -> Option<ResumePoint> {
+        let validator = self.validator.clone()?;
         Some(ResumePoint { received: self.received, validator, total: self.total })
     }
 
@@ -165,6 +170,14 @@ enum Verdict {
     Complete,
 }
 
+enum Target<'a> {
+    Path(&'a Path),
+    Handles {
+        partial: Option<File>,
+        fresh: &'a mut dyn FnMut(&Response, Option<u64>) -> Result<DownloadFile, NetError>,
+    },
+}
+
 impl Client {
     /// Fetches into a file. `progress` is called when the head is there and after every piece
     /// written; `false` ends the download. Only statuses 200 and 206 are saved.
@@ -178,9 +191,41 @@ impl Client {
     ///
     /// Those of [`fetch`](Self::fetch), a status that is no success, and errors of the file.
     pub fn download(&self, d: &Download, mut progress: impl FnMut(&DownloadProgress) -> bool) -> Result<Downloaded, DownloadFailed> {
-        let mut resume = d.resume.clone().filter(|r| r.received > 0 && !r.validator.is_empty());
+        self.transfer(&d.request, d.resume.clone(), Target::Path(&d.path), &mut progress)
+    }
+
+    /// Resumes on a verified handle. Every full response gets a fresh file so a
+    /// persisted checkpoint can never refer to bytes of a different version.
+    pub fn download_into(
+        &self,
+        request: &Request,
+        partial: Option<(File, ResumePoint)>,
+        mut fresh: impl FnMut(&Response, Option<u64>) -> Result<DownloadFile, NetError>,
+        mut progress: impl FnMut(&DownloadProgress) -> bool,
+    ) -> Result<Downloaded, DownloadFailed> {
+        let (file, resume) = partial.unzip();
+        self.transfer(request, resume, Target::Handles { partial: file, fresh: &mut fresh }, &mut progress)
+    }
+
+    fn transfer(
+        &self,
+        request: &Request,
+        resume: Option<ResumePoint>,
+        mut target: Target<'_>,
+        progress: &mut dyn FnMut(&DownloadProgress) -> bool,
+    ) -> Result<Downloaded, DownloadFailed> {
+        let mut resume = resume.filter(|r| r.received > 0 && !r.validator.is_empty());
         loop {
-            match self.download_once(d, resume.as_ref(), &mut progress) {
+            let keep = resume.as_ref().map(|r| r.received);
+            let opened = match &mut target {
+                Target::Path(path) => open(path, keep),
+                Target::Handles { partial, .. } => match partial.take().zip(keep) {
+                    Some((file, keep)) => prepare(file, keep),
+                    None => Ok(None),
+                },
+            };
+            let opened = opened.map_err(|error| DownloadFailed { error, status: None, resume: resume.clone() })?;
+            match self.download_once(request, resume.as_ref(), opened, &mut target, progress) {
                 Err((Verdict::Restart, _)) if resume.is_some() => resume = None,
                 Err((Verdict::Bad(error, status), left)) => return Err(DownloadFailed { error, status, resume: left }),
                 Err((Verdict::Restart | Verdict::Complete, _)) => {
@@ -191,12 +236,20 @@ impl Client {
         }
     }
 
-    fn download_once(&self, d: &Download, resume: Option<&ResumePoint>, progress: &mut dyn FnMut(&DownloadProgress) -> bool) -> Result<Downloaded, (Verdict, Option<ResumePoint>)> {
+    fn download_once(
+        &self,
+        request: &Request,
+        resume: Option<&ResumePoint>,
+        file: Option<File>,
+        target: &mut Target<'_>,
+        progress: &mut dyn FnMut(&DownloadProgress) -> bool,
+    ) -> Result<Downloaded, (Verdict, Option<ResumePoint>)> {
         let fail = |e, left: Option<&ResumePoint>| (Verdict::Bad(e, None), left.cloned());
-        let file = open(&d.path, resume.map(|r| r.received)).map_err(|e| fail(e, resume))?;
-        let Some(file) = file else { return Err((Verdict::Restart, None)) };
+        if resume.is_some() && file.is_none() {
+            return Err((Verdict::Restart, None));
+        }
 
-        let mut req = d.request.clone();
+        let mut req = request.clone();
         req.headers.retain(|(k, _)| !["range", "if-range", "accept-encoding"].iter().any(|n| k.eq_ignore_ascii_case(n)));
         // The bytes on disk are counted, so they have to be those of the server.
         req.headers.push(("Accept-Encoding".into(), "identity".into()));
@@ -211,14 +264,18 @@ impl Client {
         }
 
         // Both callbacks need these.
-        let state = std::cell::RefCell::new((Some(file), None::<DownloadFile>, None::<Verdict>, false));
+        let state = std::cell::RefCell::new((file, None::<DownloadFile>, None::<Verdict>, false));
         let progress = std::cell::RefCell::new(progress);
         let result = self.fetch_streaming_sized(
             &req,
             |head, _, length| {
                 let mut s = state.borrow_mut();
                 let (file, out, verdict, resumed) = &mut *s;
-                match begin(head, length, resume, file) {
+                let start = match &mut *target {
+                    Target::Handles { fresh, .. } if head.status == 200 => fresh(head, length).map_err(|e| Verdict::Bad(e, None)),
+                    _ => begin(head, length, resume, file),
+                };
+                match start {
                     Ok(f) => {
                         *resumed = f.received > 0;
                         let go = (progress.borrow_mut())(&f.progress());
@@ -250,7 +307,7 @@ impl Client {
         match (verdict, result, out) {
             (Some(Verdict::Complete), ..) => {
                 let bytes = resume.map_or(0, |r| r.received);
-                let response = Response { status: 206, headers: Vec::new(), body: Vec::new(), final_url: d.request.url.clone(), mime: String::new(), charset: None };
+                let response = Response { status: 206, headers: Vec::new(), body: Vec::new(), final_url: request.url.clone(), mime: String::new(), charset: None };
                 Ok(Downloaded { response, bytes, resumed: true })
             }
             (Some(v), ..) => Err((v, left)),
@@ -267,9 +324,10 @@ impl Client {
 /// Decides from the head how the file goes on.
 fn begin(head: &Response, length: Option<u64>, resume: Option<&ResumePoint>, file: &mut Option<File>) -> Result<DownloadFile, Verdict> {
     let bad = |m: &str| Verdict::Bad(NetError::Protocol(m.into()), None);
-    let mut file = file.take().ok_or_else(|| bad("second response head"))?;
+    let mut take = || file.take().ok_or_else(|| bad("missing download file"));
     match (head.status, resume) {
         (200, _) => {
+            let mut file = take()?;
             // Another version, or no ranges here: what is there is worth nothing.
             file.set_len(0).and_then(|()| file.seek(SeekFrom::Start(0))).map_err(|e| Verdict::Bad(io(e), None))?;
             Ok(DownloadFile::new(file, head, length))
@@ -283,7 +341,7 @@ fn begin(head: &Response, length: Option<u64>, resume: Option<&ResumePoint>, fil
             if first != r.received || !same || !tag || !whole {
                 return Err(Verdict::Restart);
             }
-            Ok(DownloadFile { file, received: r.received, total: Some(last + 1), validator: Some(r.validator.clone()) })
+            Ok(DownloadFile { file: take()?, received: r.received, total: Some(last + 1), validator: Some(r.validator.clone()) })
         }
         (416, Some(r)) => {
             let total = head.header("content-range").and_then(|v| v.trim().strip_prefix("bytes */")?.trim().parse::<u64>().ok());
@@ -299,11 +357,15 @@ fn open(path: &Path, keep: Option<u64>) -> Result<Option<File>, NetError> {
     let Some(keep) = keep else {
         return OpenOptions::new().write(true).create(true).truncate(true).open(path).map(Some).map_err(io);
     };
-    let mut file = match OpenOptions::new().write(true).open(path) {
+    let file = match OpenOptions::new().write(true).open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io(e)),
     };
+    prepare(file, keep)
+}
+
+fn prepare(mut file: File, keep: u64) -> Result<Option<File>, NetError> {
     if file.metadata().map_err(io)?.len() < keep {
         return Ok(None);
     }

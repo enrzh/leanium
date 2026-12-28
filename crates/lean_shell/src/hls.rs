@@ -63,10 +63,16 @@ const LOCKED: Failure = (MediaFailure::NotSupported, "the stream is protected");
 /// What came for a request.
 pub(crate) struct Answer {
     pub bytes: Vec<u8>,
+    pub opaque: bool,
     /// After all redirections.
     pub url: String,
     /// Its room.
     pub held: Held,
+}
+
+/// Addresses read from lists become visible to the page through resource timing.
+pub(crate) fn list_text(bytes: Vec<u8>, opaque: bool) -> Option<String> {
+    if opaque { None } else { String::from_utf8(bytes).ok() }
 }
 
 /// Fetches for a stream.
@@ -374,6 +380,16 @@ struct Work {
 }
 
 impl Work {
+    fn flush(&mut self, at: i64) -> Result<(), Failure> {
+        if !self.pending.is_empty() {
+            let pieces = std::mem::take(&mut self.pending).into_iter().map(|w| (w.events, w.offset)).collect();
+            if !self.stock.give(pieces, at) {
+                return Err(DAMAGED);
+            }
+        }
+        Ok(())
+    }
+
     fn run(&mut self, first: First) -> Result<(), Failure> {
         let (text, url) = first().ok_or(BROKEN)?;
         self.begin(&text, url)?;
@@ -382,6 +398,11 @@ impl Work {
                 Job::Load(at) => self.load(at)?,
                 Job::Reload(at) => self.reload(at)?,
                 Job::End => {
+                    let at = self.shared.lock().at;
+                    self.flush(at)?;
+                    if self.stock.info().is_none() {
+                        return Err(UNKNOWN);
+                    }
                     let (finish, order) = (self.finish(), |o| drop(self.stock.order(o)));
                     order(SourceOrder::Duration(seconds(finish)));
                     order(SourceOrder::Ended(true));
@@ -464,7 +485,8 @@ impl Work {
     fn list(&self, url: &str) -> Option<(Pieces, String)> {
         let place = Place { url: url.to_owned(), range: None };
         let answer = self.get.get(&place, MAX_LIST).ok()?;
-        match playlists::read(std::str::from_utf8(&answer.bytes).ok()?, &answer.url)? {
+        let text = list_text(answer.bytes, answer.opaque)?;
+        match playlists::read(&text, &answer.url)? {
             Playlist::Pieces(list) => Some((list, answer.url)),
             Playlist::Master(_) => None,
         }
@@ -525,7 +547,7 @@ impl Work {
                     s = self.rest(s, &shared, long);
                 }
                 // Said once.
-                Job::End if ended || self.stock.info().is_none_or(|i| i.ended) => {
+                Job::End if ended || self.stock.info().is_some_and(|i| i.ended) => {
                     s.idle = true;
                     ended = true;
                     s = self.rest(s, &shared, None);
@@ -815,11 +837,7 @@ impl Work {
             let all = self.pending.iter().fold(0usize, |sum, w| sum.saturating_add(w.held.bytes()));
             return if all > WAITING { Err(DAMAGED) } else { Ok(()) };
         }
-        // The stock takes room of its own for them at once.
-        let pieces = std::mem::take(&mut self.pending).into_iter().map(|w| (w.events, w.offset)).collect();
-        if !self.stock.give(pieces, s.at) {
-            return Err(DAMAGED);
-        }
+        self.flush(s.at)?;
         let ahead = self.tracks[0].end.saturating_sub(s.at);
         drop(s);
         if index == 0 && self.variants.len() > 1 && self.speed.is_some() {
@@ -906,7 +924,7 @@ mod tests {
                 None => std::fs::read(format!("{}/tests/data/hls/{name}", env!("CARGO_MANIFEST_DIR"))).map_err(|e| e.to_string())?,
             };
             assert!(bytes.len() <= most);
-            Ok(Answer { bytes, url: place.url.clone(), held: HELD.share() })
+            Ok(Answer { bytes, url: place.url.clone(), held: HELD.share(), opaque: name == "hidden" })
         }
     }
 
@@ -940,6 +958,25 @@ mod tests {
 
     fn ended(stock: &Stock, at: i64) -> bool {
         stock.info().is_some_and(|i| i.ended) && stock.span(at, ALL) == Some(i64::MAX)
+    }
+
+    #[test]
+    fn a_finite_list_of_gaps_fails() {
+        let list = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n#EXT-X-GAP\nmissing\n#EXT-X-ENDLIST\n";
+        let (mut feeder, stock, asked, _) = open("gaps", vec![("gaps", list.into())], true);
+        assert_eq!(until(&mut feeder, &stock, 0, ALL, &ended), Err(UNKNOWN));
+        assert_eq!(*asked.lock().unwrap(), ["gaps"]);
+    }
+
+    #[test]
+    fn opaque_lists_do_not_issue_requests() {
+        let list = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nsecret?token\n#EXT-X-ENDLIST\n";
+        assert!(list_text(list.as_bytes().to_vec(), true).is_none());
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100000\nhidden\n";
+        let lists = vec![("master", master.into()), ("hidden", list.into())];
+        let (mut feeder, stock, asked, _) = open("master", lists, true);
+        assert!(until(&mut feeder, &stock, 0, ALL, &ended).is_err());
+        assert_eq!(*asked.lock().unwrap(), ["master", "hidden"]);
     }
 
     /// Six seconds in three pieces of TS, each locked.

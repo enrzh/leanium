@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use lean_net::{
-    create_unique, suggested_file_name, AddressPolicy, AddressSpace, CancelHandle, Client, CookieContext, CookiePartition, Download,
-    DownloadFile, DownloadProgress, RedirectMode, Request, RequestCookies, Response, ResumePoint,
+    create_unique, suggested_file_name, AddressPolicy, AddressSpace, CancelHandle, Client, CookieContext, CookiePartition,
+    DownloadFile, DownloadProgress, NetError, RedirectMode, Request, RequestCookies, Response, ResumePoint,
 };
 use lean_style::Url;
 
@@ -210,7 +210,7 @@ impl Answer {
     /// it cannot be had again.
     pub fn later(self) -> Result<Partial, Box<Answer>> {
         match self.request.clone() {
-            Some(request) => Ok(Partial { name: self.name, part: None, request: Some(request), resume: None }),
+            Some(request) => Ok(Partial { name: self.name, part: None, identity: None, request: Some(request), resume: None }),
             None => Err(Box::new(self)),
         }
     }
@@ -228,7 +228,7 @@ impl Answer {
     ) -> Result<PathBuf, Stopped> {
         let stop = |why: String| Stopped { why, partial: None };
         let (part, file) = new_part(dir, &self.name).map_err(stop)?;
-        let mut partial = Partial { name: self.name, part: Some(part), request: self.request, resume: None };
+        let mut partial = Partial { name: self.name, identity: file.metadata().ok().as_ref().and_then(identity), part: Some(part), request: self.request, resume: None };
         let mut file = DownloadFile::new(file, &self.head, self.total);
         let mut go = progress(&file.progress());
         let mut why = None;
@@ -278,6 +278,26 @@ fn new_part(dir: &Path, name: &str) -> Result<(PathBuf, File), String> {
     Ok((part, file))
 }
 
+// Include birth time where available, since a deleted inode can be reused.
+fn identity(m: &std::fs::Metadata) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let born = m.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos());
+    (m.is_file() && m.nlink() == 1).then(|| format!("{}-{}-{}", m.dev(), m.ino(), born.unwrap_or_default()))
+}
+
+fn verified(part: Option<&Path>, expected: Option<&str>) -> Option<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use nix::fcntl::OFlag;
+    let (part, expected) = (part?, expected?);
+    // Avoid even opening a device. Check again on the handle before writing.
+    if identity(&std::fs::symlink_metadata(part).ok()?)? != expected {
+        return None;
+    }
+    let flags = (OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits();
+    let file = File::options().write(true).custom_flags(flags).open(part).ok()?;
+    (identity(&file.metadata().ok()?)? == expected).then_some(file)
+}
+
 /// What is written down of a download that has stopped, for the next start of the program.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Kept {
@@ -285,6 +305,8 @@ pub struct Kept {
     pub name: String,
     /// What there is of it.
     pub part: Option<PathBuf>,
+    /// Identity of the original open file. Older records have none.
+    pub identity: Option<String>,
     /// Where it comes from, after redirects.
     pub url: String,
     /// The page that has led there, as the server was told.
@@ -303,7 +325,11 @@ impl Kept {
     /// What was noted while the file still came: all that has reached it by now is good, as it is
     /// written from its beginning to its end.
     pub fn after_a_crash(mut self) -> Kept {
-        let there = self.part.as_ref().and_then(|p| std::fs::symlink_metadata(p).ok()).filter(|m| m.is_file());
+        let there = verified(self.part.as_deref(), self.identity.as_deref()).and_then(|f| f.metadata().ok());
+        if there.is_none() {
+            self.part = None;
+            self.identity = None;
+        }
         self.resume = self.resume.zip(there).map(|(r, m)| ResumePoint { received: m.len(), ..r });
         self
     }
@@ -323,19 +349,25 @@ pub struct Stopped {
 pub struct Partial {
     name: String,
     part: Option<PathBuf>,
+    identity: Option<String>,
     request: Option<Request>,
     resume: Option<ResumePoint>,
 }
 
 impl Drop for Partial {
     fn drop(&mut self) {
-        if let Some(part) = self.part.take() {
-            let _ = std::fs::remove_file(part);
-        }
+        self.discard();
     }
 }
 
 impl Partial {
+    fn discard(&mut self) {
+        let file = verified(self.part.as_deref(), self.identity.take().as_deref());
+        if let (Some(part), Some(_file)) = (self.part.take(), file) {
+            let _ = std::fs::remove_file(part);
+        }
+    }
+
     /// What to write down of it. `None` if it cannot be asked for again, or must not be written
     /// down.
     pub fn kept(&self) -> Option<Kept> {
@@ -347,6 +379,7 @@ impl Partial {
         Some(Kept {
             name: self.name.clone(),
             part: self.part.clone(),
+            identity: self.identity.clone(),
             url: request.url.clone(),
             referrer,
             space: match request.addresses {
@@ -382,7 +415,14 @@ impl Partial {
             _ => RequestCookies::Omit,
         };
         request.cookie_partition = Some(CookiePartition::top_level());
-        Partial { name: kept.name, part: kept.part, request: Some(request), resume: kept.resume }
+        let valid = verified(kept.part.as_deref(), kept.identity.as_deref()).is_some();
+        Partial {
+            name: kept.name,
+            part: kept.part.filter(|_| valid),
+            identity: kept.identity.filter(|_| valid),
+            request: Some(request),
+            resume: kept.resume.filter(|_| valid),
+        }
     }
 
     /// Lets go of it. What is there stays, as it is written down.
@@ -402,22 +442,33 @@ impl Partial {
         client: &Client,
         dir: &Path,
         cancel: CancelHandle,
-        note: impl FnMut(Kept),
+        mut note: impl FnMut(Kept),
         progress: impl FnMut(&DownloadProgress) -> bool,
     ) -> Result<PathBuf, Stopped> {
         let Some(request) = self.request.clone() else {
             return Err(Stopped { why: "it cannot be asked for again".into(), partial: Some(self) });
         };
-        let path = match &self.part {
-            Some(part) => part.clone(),
-            None => {
-                let (part, _) = new_part(dir, &self.name).map_err(|why| Stopped { why, partial: None })?;
-                self.part.insert(part).clone()
-            }
-        };
-        self.kept().into_iter().for_each(note);
+        let file = verified(self.part.as_deref(), self.identity.as_deref());
+        if file.is_none() {
+            self.part = None;
+            self.identity = None;
+            self.resume = None;
+        }
+        self.kept().into_iter().for_each(&mut note);
         let request = Request { cancel: Some(cancel), ..request };
-        match client.download(&Download { request, path, resume: self.resume.take() }, progress) {
+        let partial = file.zip(self.resume.take());
+        let fresh = |head: &Response, total| {
+            let (part, file) = new_part(dir, &self.name).map_err(NetError::Io)?;
+            // The profile writer may still have the old record when we crash.
+            self.discard();
+            self.identity = file.metadata().ok().as_ref().and_then(identity);
+            self.part = Some(part);
+            let out = DownloadFile::new(file, head, total);
+            self.resume = out.checkpoint();
+            self.kept().into_iter().for_each(&mut note);
+            Ok(out)
+        };
+        match client.download_into(&request, partial, fresh, progress) {
             Ok(_) => self.finish(dir),
             Err(e) => {
                 let why = e.status.map_or_else(|| e.to_string(), |s| format!("HTTP {s}"));
@@ -431,6 +482,7 @@ impl Partial {
     fn finish(mut self, dir: &Path) -> Result<PathBuf, Stopped> {
         let done = (|| {
             let part = self.part.as_deref().ok_or("there is no file")?;
+            let _file = verified(Some(part), self.identity.as_deref()).ok_or("the partial file changed")?;
             let dir = part.parent().unwrap_or(dir);
             mark(part)?;
             // An empty file holds the name, so that no other is replaced.
@@ -470,3 +522,7 @@ pub fn mark(path: &Path) -> Result<(), String> {
 pub fn mark(_: &Path) -> Result<(), String> {
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "download_tests.rs"]
+mod tests;

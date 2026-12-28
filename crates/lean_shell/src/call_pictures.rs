@@ -4,7 +4,7 @@
 //! that does not keep up leaves pictures out; whatever is missing is mended by a picture that needs no other one, which
 //! is asked for.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -84,7 +84,7 @@ fn shared(sizes: &[(u32, u32)], limits: &[CallLimit], all: u32) -> Vec<Option<u3
 // ----- what goes out -----
 
 enum Go {
-    Picture(Arc<Picture>),
+    Picture(u64, Arc<Picture>),
     /// The other side needs one that needs no other, of this quality or of all.
     Key(String),
     /// Something else is agreed on.
@@ -92,27 +92,50 @@ enum Go {
 }
 
 /// A track shows what this sends.
-pub(crate) struct Show(SyncSender<Go>, Arc<Agreed>);
+pub(crate) struct Show(SyncSender<Go>, Arc<Agreed>, Arc<AtomicU64>);
+
+/// A distinct key even if a track is removed and later attached again.
+struct Source(Arc<Show>, u64);
 
 /// The name of the medium and its qualities, until the thread has them.
 type Agreed = Mutex<Option<(String, Vec<CallLimit>)>>;
 
-impl Sink for Show {
+impl Sink for Source {
     fn picture(&self, _: u64, picture: &Arc<Picture>) {
-        // If it is not done with the one before, this one is left out.
-        let _ = self.0.try_send(Go::Picture(picture.clone()));
+        let show = &self.0;
+        if show.2.load(Ordering::Acquire) == self.1 {
+            let _ = show.0.try_send(Go::Picture(self.1, picture.clone()));
+        }
+    }
+
+    fn over(&self, _: u64) {
+        self.0.leave(self.1);
     }
 }
 
 impl Show {
+    pub fn bind(self: &Arc<Self>, key: u64) -> Arc<dyn Sink> {
+        self.2.store(key, Ordering::Release);
+        Arc::new(Source(self.clone(), key))
+    }
+
+    pub fn leave(&self, key: u64) {
+        if self.2.compare_exchange(key, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            // A full queue already guarantees the worker will check the key.
+            let _ = self.0.try_send(Go::Settled);
+        }
+    }
+
     /// `rate` is what the network carries, in bits in a second for each of the pictures.
     pub fn start(say: Arc<OnceLock<Say>>, rate: Arc<AtomicU32>) -> Option<Show> {
         let (to, from) = sync_channel(GOING);
         let agreed = Arc::<Agreed>::default();
         let its = agreed.clone();
-        let run = lean_sys::same_job(move || send(&from, &its, &say, &rate));
+        let source = Arc::<AtomicU64>::default();
+        let active = source.clone();
+        let run = lean_sys::same_job(move || send(&from, &its, &say, &rate, &active));
         std::thread::Builder::new().name("call-show".into()).stack_size(512 << 10).spawn(run).ok()?;
-        Some(Show(to, agreed))
+        Some(Show(to, agreed, source))
     }
 
     pub fn settle(&self, mid: &str, limits: Vec<CallLimit>) {
@@ -162,7 +185,7 @@ impl Sending<'_> {
         }
     }
 
-    fn show(&mut self, picture: &Picture, rate: u32, now: Instant) {
+    fn show(&mut self, picture: &Picture, rate: u32, now: Instant, source: &Arc<AtomicU64>, key: u64) {
         // The clock of pictures, which never stands still.
         self.time = (now.saturating_duration_since(self.began).as_micros() as u64 * 9 / 100).max(self.time + 1);
         let full = (picture.width, picture.height);
@@ -197,8 +220,9 @@ impl Sending<'_> {
                 }
                 layer.encoder = None;
                 let (say, mid, name) = (self.say.clone(), self.mid.clone(), layer.limit.name.clone());
+                let active = source.clone();
                 let out = move |coded: Coded| {
-                    if coded.bytes.len() <= lean_ipc::call::MAX_BYTES {
+                    if active.load(Ordering::Acquire) == key && coded.bytes.len() <= lean_ipc::call::MAX_BYTES {
                         let frame = Frame { mid: mid.clone(), layer: name.clone(), codec: Codec::H264, time: coded.time, follows: true, bytes: coded.bytes };
                         say.get().map(|say| say(Order::Frame(frame)));
                     }
@@ -223,8 +247,9 @@ impl Sending<'_> {
     }
 }
 
-fn send(from: &Receiver<Go>, agreed: &Agreed, say: &Arc<OnceLock<Say>>, rate: &AtomicU32) {
+fn send(from: &Receiver<Go>, agreed: &Agreed, say: &Arc<OnceLock<Say>>, rate: &AtomicU32, source: &Arc<AtomicU64>) {
     let mut sending = Sending { say, mid: String::new(), layers: Vec::new(), began: Instant::now(), time: 0, shrunk: None };
+    let mut key = 0;
     let mut last: Option<Arc<Picture>> = None;
     loop {
         // Nothing to be shown yet: it sleeps.
@@ -232,8 +257,19 @@ fn send(from: &Receiver<Go>, agreed: &Agreed, say: &Arc<OnceLock<Say>>, rate: &A
         if let Some((mid, limits)) = lock(agreed).take() {
             sending.settle(mid, limits);
         }
+        let active = source.load(Ordering::Acquire);
+        if key != active {
+            key = active;
+            last = None;
+            for layer in &mut sending.layers {
+                layer.encoder = None;
+                layer.last = None;
+                layer.made_key = None;
+            }
+        }
         let is_due = match got {
-            Ok(Go::Picture(picture)) => {
+            Ok(Go::Picture(id, _)) if id != key => continue,
+            Ok(Go::Picture(_, picture)) => {
                 last = Some(picture);
                 true
             }
@@ -247,7 +283,7 @@ fn send(from: &Receiver<Go>, agreed: &Agreed, say: &Arc<OnceLock<Say>>, rate: &A
             Err(RecvTimeoutError::Disconnected) => return,
         };
         if let Some(picture) = last.as_ref().filter(|_| is_due && !sending.mid.is_empty()) {
-            sending.show(picture, rate.load(Ordering::Relaxed), Instant::now());
+            sending.show(picture, rate.load(Ordering::Relaxed), Instant::now(), source, key);
         }
     }
 }
@@ -395,6 +431,24 @@ mod tests {
         fn picture(&self, _: u64, picture: &Arc<Picture>) {
             let _ = lock(&self.0).send(picture.clone());
         }
+    }
+
+    #[test]
+    fn stopped_and_replaced_sources_lose_queued_pictures() {
+        let (to, from) = sync_channel(GOING);
+        let show = Arc::new(Show(to, Arc::default(), Arc::default()));
+        let first = show.bind(1);
+        let picture = Arc::new(Picture { width: 1, height: 1, pixels: vec![0; 4] });
+        first.picture(7, &picture);
+        let second = show.bind(2);
+        first.over(7);
+        let Ok(Go::Picture(old, _)) = from.try_recv() else { panic!() };
+        assert_ne!(old, show.2.load(Ordering::Acquire));
+        assert_eq!(show.2.load(Ordering::Acquire), 2);
+        second.over(8);
+        second.picture(8, &picture);
+        assert_eq!(show.2.load(Ordering::Acquire), 0);
+        assert!(!from.try_iter().any(|g| matches!(g, Go::Picture(..))));
     }
 
     /// What one side shows the other one sees, in the larger of two qualities. Needs `leanium-decode` beside the test.

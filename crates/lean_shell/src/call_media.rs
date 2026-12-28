@@ -55,6 +55,9 @@ struct Wire {
 impl Wire {
     fn leave(&mut self) {
         if let Some((key, track)) = self.source.take() {
+            if let Some(show) = &self.show {
+                show.leave(key);
+            }
             track.detach(key);
         }
     }
@@ -105,6 +108,10 @@ impl Media {
         let mut wires = lock(&self.wires);
         let Some(wire) = wires.get_mut(&wanted.line) else { return };
         let track = track.filter(|t| t.is_sound == wire.is_sound);
+        let changed = wire.source.as_ref().map(|s| s.1.number) != track.as_ref().map(|t| t.number);
+        if changed {
+            wire.leave();
+        }
         wire.mid = wanted.mid;
         if wire.receives && !wanted.receives {
             self.hand(Heard::Stop(wanted.line));
@@ -118,7 +125,6 @@ impl Media {
             wire.talk.settle(&wire.mid, wanted.limits);
         } else {
             if track.is_none() {
-                wire.leave();
                 wire.show = None;
             } else if wire.show.is_none() {
                 wire.show = Show::start(self.say.clone(), self.share.clone()).map(Arc::new);
@@ -127,12 +133,11 @@ impl Media {
                 show.settle(&wire.mid, wanted.limits);
             }
         }
-        if wire.source.as_ref().map(|s| s.1.number) != track.as_ref().map(|t| t.number) {
-            wire.leave();
+        if changed {
             wire.source = track.map(|track| {
                 let key = number();
                 match &wire.show {
-                    Some(show) => track.attach(key, show.clone()),
+                    Some(show) => track.attach(key, show.bind(key)),
                     None if track.is_sound => track.attach(key, wire.talk.clone()),
                     None => {}
                 }

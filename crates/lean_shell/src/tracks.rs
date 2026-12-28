@@ -111,10 +111,13 @@ impl Track {
 
     /// Gives this to all who want it, under a number by which it can be taken back.
     pub fn attach(&self, key: u64, sink: Arc<dyn Sink>) {
+        let mut sinks = lock(&self.sinks);
         if self.is_over() {
+            drop(sinks);
             return sink.over(self.number);
         }
-        lock(&self.sinks).push((key, sink));
+        sinks.push((key, sink));
+        drop(sinks);
         // A newly attached recorder also needs the first black frame.
         lock(&self.shape).dark = false;
         let wake = match &*lock(&self.source) {
@@ -673,9 +676,10 @@ impl TrackHost for Tracks {
 
     fn tap(&self, id: u32) -> Option<Arc<dyn AudioTap>> {
         let track = self.get(id).filter(|t| t.is_sound)?;
-        let tap = Arc::<Tap>::default();
+        let key = number();
+        let tap = Arc::new(Tap::for_track(&track, key));
         tap.judge(&Arc::default());
-        track.attach(number(), Arc::new(ToTap(Arc::downgrade(&tap))));
+        track.attach(key, Arc::new(ToTap(Arc::downgrade(&tap))));
         Some(tap)
     }
 }
@@ -701,6 +705,19 @@ impl Sink for ToTap {
 mod tests {
     use super::*;
     use std::sync::mpsc::channel;
+
+    #[test]
+    fn dropping_a_tap_detaches_it() {
+        let tracks = Tracks::default();
+        tracks.feed(1, true, &Arc::default(), Box::new(|_| {}));
+        let track = tracks.get(1).unwrap();
+        for _ in 0..100 {
+            let tap = tracks.tap(1).unwrap();
+            assert!(track.is_wanted());
+            drop(tap);
+            assert!(!track.is_wanted());
+        }
+    }
 
     fn picture(width: u32, height: u32) -> Picture {
         let pixels = (0..width * height).flat_map(|i| [(i % width) as u8, (i / width) as u8, 7, 255]).collect();
