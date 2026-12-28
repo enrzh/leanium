@@ -71,6 +71,8 @@ pub enum Zone {
     UrlBar,
     /// Opens the list of downloads.
     Downloads,
+    /// Controls playback in any tab.
+    Media,
     /// The star at the end of the address: the page is a bookmark, or becomes one.
     Star,
     /// A page or a folder in the bookmark bar.
@@ -184,6 +186,8 @@ pub struct State<'a> {
     pub hover: Option<Zone>,
     /// There are downloads to list.
     pub downloads: bool,
+    /// There are media sessions to control.
+    pub media: bool,
     /// The user looks for text in the page: this is in place of the address.
     pub find: Option<FindState<'a>>,
     /// The host of the document that fills the screen. That is all there is
@@ -243,12 +247,25 @@ pub struct AskState {
 
 /// The question whether a page may do something.
 pub struct WishState {
+    /// Whether to label the answers in German.
+    pub german: bool,
     /// Its origin.
     pub origin: String,
     /// The rest of the sentence.
     pub wants: String,
     /// The same where there is little room.
     pub short: String,
+}
+
+impl WishState {
+    pub(crate) fn answers(&self, width: f32) -> [(bool, &'static str, f32, f32); 2] {
+        let mut answers = wish_answers(width);
+        if self.german {
+            answers[0].1 = "Erlauben";
+            answers[1].1 = "Blockieren";
+        }
+        answers
+    }
 }
 
 /// The answers to that, from where to where they are.
@@ -457,6 +474,7 @@ pub fn place_of(zone: Zone, width: f32, ends: Ends, row: impl Into<TabRow>, down
             let end = width - 8.0 - if downloads { BUTTON } else { 0.0 };
             Rect::new(URL_X, TABS + 5.0, (end - URL_X).max(0.0), 30.0)
         }
+        Zone::Media => extension_place(width, if downloads { 2.0 * BUTTON } else { BUTTON }, 0),
         Zone::Downloads => Rect::new(width - 3.0 - BUTTON, TABS + 5.0, 30.0, 30.0),
         Zone::Star => {
             let end = width - if downloads { BUTTON } else { 0.0 };
@@ -757,6 +775,14 @@ impl Toolbar {
             }
             self.centered(&mut l, "↓", 18.0, r, c.ink);
         }
+        if s.media {
+            end -= BUTTON;
+            let r = place_of(Zone::Media, w, s.ends, row, s.downloads);
+            if s.hover == Some(Zone::Media) {
+                l.fill_rounded_rect(r, CornerRadii::uniform(15.0), c.hover);
+            }
+            self.centered(&mut l, "♫", 18.0, r, c.ink);
+        }
         let right = w - 8.0 - end + s.extensions.len() as f32 * BUTTON;
         end = w - 8.0 - right;
         for (i, e) in s.extensions.iter().enumerate() {
@@ -933,7 +959,7 @@ impl Toolbar {
         l.fill_rounded_rect(field, CornerRadii::uniform(15.0), c.accent);
         let inner = Rect::new(field.x + 2.0, field.y + 2.0, (field.width - 4.0).max(0.0), 26.0);
         l.fill_rounded_rect(inner, CornerRadii::uniform(13.0), c.surface);
-        let answers = wish_answers(field.right() + 8.0);
+        let answers = wish.answers(field.right() + 8.0);
         let room = (answers[0].2 - 8.0 - field.x - 14.0).max(0.0);
         // Without its end an origin says nothing, and neither does half a question.
         let wants = if room < self.width_of(&wish.wants) + LEAST_SITE { &wish.short } else { &wish.wants };
@@ -1326,6 +1352,7 @@ mod tests {
             focused: true,
             hover: None,
             downloads: true,
+            media: false,
             find: None,
             full: None,
             zoom: None,
@@ -1360,7 +1387,7 @@ mod tests {
         assert!(private[..1600].contains(&dark), "the row of the tabs");
         assert!(private[1600 * 78..1600 * 138] != ordinary[1600 * 78..1600 * 138], "a word beside the address");
 
-        let wish = WishState { origin: "https://a.test".into(), wants: " wants to read the clipboard".into(), short: ": read clipboard?".into() };
+        let wish = WishState { german: false, origin: "https://a.test".into(), wants: " wants to read the clipboard".into(), short: ": read clipboard?".into() };
         let wish = Asks::Permission(wish);
         t.draw(&State { focused: false, asks: Some(&wish), ..state }, 1600, 2.0);
         assert!(t.pixels().pixels.contains(&0xff1a_73e8), "outline");

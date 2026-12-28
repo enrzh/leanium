@@ -51,6 +51,7 @@ const REFUSALS: u64 = 14;
 const STAR: u64 = 15;
 const MARKS: u64 = 16;
 const MORE_MARKS: u64 = 17;
+const MEDIA: u64 = 18;
 const QUESTION: u64 = 20;
 const ANSWERS: u64 = 21;
 const DIALOG: u64 = 30;
@@ -411,7 +412,19 @@ impl Browser {
             p.button(strip, id + 1, &format!("Close {title}"), place(Zone::CloseTab(i)), true);
             if t.sound != ui::Sound::None {
                 let is_on = super::capture::is_capture(t.sound);
-                let what = if is_on { "Turn off camera, microphone and sharing of" } else if t.muted { "Unmute" } else { "Mute" };
+                let what = if is_on {
+                    "Turn off camera, microphone and sharing of"
+                } else if t.muted {
+                    if self.german() {
+                        "Stummschaltung aufheben"
+                    } else {
+                        "Unmute site"
+                    }
+                } else if self.german() {
+                    "Website stummschalten"
+                } else {
+                    "Mute site"
+                };
                 p.button(strip, id + 2, &format!("{what} {title}"), place(Zone::Sound(i)), true);
             }
         }
@@ -472,7 +485,7 @@ impl Browser {
                 }
                 ui::Asks::Permission(q) => {
                     let group = p.add(bar, QUESTION, Role::Alert, &format!("{}{}", q.origin, q.wants), area);
-                    for (i, (_, label, from, to)) in ui::wish_answers(width).into_iter().enumerate() {
+                    for (i, (_, label, from, to)) in q.answers(width).into_iter().enumerate() {
                         p.button(group, ANSWERS + i as u64, label, answer(from, to), true);
                     }
                 }
@@ -482,6 +495,10 @@ impl Browser {
             p.button(bar, EXTENSION + i as u64, &name, area, true);
             p.set(opens, state::EXPANDABLE);
             p.set(opens && is_open, state::EXPANDED);
+        }
+        if self.staged.visible {
+            p.button(bar, MEDIA, if self.german() { "Mediensteuerung" } else { "Media controls" }, place(Zone::Media), true);
+            p.set(true, state::EXPANDABLE);
         }
         if downloads {
             p.button(bar, DOWNLOADS, "Downloads", place(Zone::Downloads), true);

@@ -291,6 +291,8 @@ pub enum MediaControl {
     Volume(f64),
     /// Without sound, or with.
     Muted(bool),
+    /// The user chose picture-in-picture in the media menu.
+    Picture,
 }
 
 /// Whether the page says that it plays.
@@ -550,6 +552,7 @@ impl JsRuntime {
             MediaControl::Seek(at) => (3, Arg::Number(if at.is_finite() { at } else { 0.0 })),
             MediaControl::Volume(v) => (4, Arg::Number(v.clamp(0.0, 1.0))),
             MediaControl::Muted(muted) => (5, Arg::Flag(muted)),
+            MediaControl::Picture => (6, Arg::Nothing),
         };
         if matches!(control, MediaControl::Volume(v) if v.is_nan()) {
             return;

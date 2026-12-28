@@ -105,7 +105,7 @@ impl Bench {
 fn the_menu_of_a_tab_is_about_that_tab() {
     let (site, asked) = serve();
     let mut t = Bench::new(&site, &["/a", "/b", "/c"]);
-    assert_eq!(t.menu(0), ["Reload", "Duplicate", "Pin Tab", "Mute Tab", "Close Tab", "Close Other Tabs", "Close Tabs to the Right", "(Reopen Closed Tab)"]);
+    assert_eq!(t.menu(0), ["Reload", "Duplicate", "Pin Tab", "Mute Site", "Close Tab", "Close Other Tabs", "Close Tabs to the Right", "(Reopen Closed Tab)"]);
     assert_eq!(t.b.title(), "/c", "the one in front stays there");
     t.b.key(&Key::Escape, Mods::default(), Instant::now());
     assert!(t.b.menu().is_none());

@@ -732,10 +732,17 @@
   // What needs a word of the user. The browser asks him, and says later what came of it.
   const permissions = () => permissions.made ??= (() => {
     const waiting = new Map();
+    const notices = new Map();
     let last = 0;
     // What the user has said since the page is there.
     let said;
     internals.permissionAnswered = (id, answer) => {
+      const click = notices.get(id);
+      if (click) {
+        notices.delete(id);
+        if (answer === '\x01click') click();
+        return;
+      }
       const settle = waiting.get(id);
       // The pointer is held from now on, and the next answer says that it is over.
       if (answer !== '\x01held') waiting.delete(id);
@@ -752,6 +759,21 @@
         waiting.delete(id);
         resolve(null);
       })),
+      notify(title, body, done, click) {
+        const id = ++last;
+        waiting.set(id, (answer) => {
+          if (answer === '\x01notice') {
+            if (notices.size >= 64) notices.delete(notices.keys().next().value);
+            notices.set(id, click);
+          }
+          done(answer !== null);
+        });
+        if (rare(8).permission(3, id, title, body)) return id;
+        waiting.delete(id);
+        later(() => done(false));
+        return 0;
+      },
+      closeNotice(id) { waiting.delete(id); notices.delete(id); },
       // The same for what lasts: its number, or 0. It is `over` when the answer comes.
       hold(what, over, node) {
         const id = ++last;
@@ -765,14 +787,15 @@
   })();
   lazy('Notification', () => {
     class Notification extends EventTarget {
+      #number = 0;
       constructor(title, options) {
         super();
         Object.assign(this, { body: '', tag: '', icon: '', ...options, title: `${title}` });
         const done = (shown) => dispatch(this, new Event(shown ? 'show' : 'error'), true);
         if (permissions().notifications() !== 'granted') later(() => done(false));
-        else whenSettled(permissions().ask(3, this.title, `${this.body}`), (answer) => done(answer !== null));
+        else this.#number = permissions().notify(this.title, String(this.body), done, () => dispatch(this, new Event('click'), true));
       }
-      close() {}
+      close() { permissions().closeNotice(this.#number); }
       static get permission() { return permissions().notifications(); }
       static async requestPermission(f) {
         if (permissions().notifications() === 'default') permissions().learn(await permissions().ask(2));

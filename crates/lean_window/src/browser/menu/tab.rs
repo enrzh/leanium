@@ -35,6 +35,7 @@ struct Facts {
     can_reopen: bool,
     pinned: bool,
     muted: bool,
+    de: bool,
     /// How many windows of this kind there are; 0 if there can be only one.
     windows: usize,
 }
@@ -42,11 +43,17 @@ struct Facts {
 /// What is in the menu of a tab.
 fn entries(f: Facts) -> Vec<Entry> {
     let Facts { at, count, can_copy, can_reopen, .. } = f;
+    let sound = match (f.de, f.muted) {
+        (true, true) => "Stummschaltung der Website aufheben",
+        (true, false) => "Website stummschalten",
+        (false, true) => "Unmute Site",
+        (false, false) => "Mute Site",
+    };
     [
         ("Reload", true, TabDeed::Reload),
         ("Duplicate", can_copy, TabDeed::Duplicate),
         (if f.pinned { "Unpin Tab" } else { "Pin Tab" }, true, TabDeed::Pin),
-        (if f.muted { "Unmute Tab" } else { "Mute Tab" }, true, TabDeed::Mute),
+        (sound, true, TabDeed::Mute),
         ("Move Tab to New Window", count > 1, TabDeed::ToNewWindow),
         ("Move Tab to Other Window", f.windows > 1, TabDeed::ToOtherWindow),
         ("Close Tab", true, TabDeed::Close),
@@ -85,6 +92,7 @@ impl Browser {
             can_reopen: self.house.has_closed(),
             pinned: tab.pinned,
             muted: tab.muted,
+            de: self.german(),
             windows: if self.options.windows { self.house.count() } else { 0 },
         };
         self.take_keyboard();
@@ -137,6 +145,13 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sound_choice_names_the_site() {
+        let labels = |de, muted| entries(Facts { de, muted, ..Facts::default() })[3].label.clone();
+        assert_eq!(labels(true, false), "Website stummschalten");
+        assert_eq!(labels(false, true), "Unmute Site");
+    }
 
     #[test]
     fn only_what_can_be_done_can_be_chosen() {

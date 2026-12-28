@@ -85,6 +85,7 @@ pub mod updates;
 pub mod urlbar;
 mod visits;
 mod zoom;
+mod quiet;
 
 #[cfg(target_os = "macos")]
 pub use browser::{wanted, ReaderWish};

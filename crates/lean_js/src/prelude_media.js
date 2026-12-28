@@ -623,6 +623,7 @@
         else if (what === 3) seek(el, s, value);
         else if (what === 4) el.volume = value;
         else if (what === 5) el.muted = value;
+        else if (what === 6) whenSettled(small().enter(el), () => {}, () => {});
       },
       (action, seekTime, seekOffset) => {
         const details = {};

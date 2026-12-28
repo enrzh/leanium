@@ -687,13 +687,13 @@ fn drags() {
 #[test]
 fn what_plays() {
     use lean_ipc::stage::{Do, Film, Playing, MAX_HEIGHT, MAX_NAME, MAX_WIDTH, NEXT};
-    for d in [Do::Play, Do::Pause, Do::Next, Do::Previous, Do::Seek(1.5), Do::Shown, Do::Toggle] {
+    for d in [Do::Play, Do::Pause, Do::Next, Do::Previous, Do::Seek(1.5), Do::Shown, Do::Toggle, Do::Picture] {
         there_and_back(Down::Act(Act::Stage(d)));
     }
-    let playing = Playing { title: "a".into(), artist: "b".into(), album: String::new(), plays: true, at: 1.5, long: 60.0, actions: NEXT };
+    let playing = Playing { title: "a".into(), artist: "b".into(), album: String::new(), plays: true, at: 1.5, long: 60.0, actions: NEXT | lean_ipc::stage::VIDEO };
     there_and_back(Up::Tell(Tell::Playing(Some(playing.clone()))));
     there_and_back(Up::Tell(Tell::Playing(None)));
-    assert!(is_refused(&Up::Tell(Tell::Playing(Some(Playing { actions: 4, ..playing.clone() })))));
+    assert!(is_refused(&Up::Tell(Tell::Playing(Some(Playing { actions: 8, ..playing.clone() })))));
     assert!(is_refused(&Up::Tell(Tell::Playing(Some(Playing { at: -1.0, ..playing.clone() })))));
     // A long name is cut, not refused.
     assert!(!is_refused(&Up::Tell(Tell::Playing(Some(Playing { title: "a".repeat(MAX_NAME + 9), ..playing })))));

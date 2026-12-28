@@ -86,6 +86,7 @@ mod panes;
 mod passwords;
 mod luggage;
 mod permissions;
+mod notification;
 mod pinch;
 mod print;
 mod snaps;
@@ -336,6 +337,9 @@ enum Kind {
 /// What a page has told about itself.
 #[derive(Default)]
 struct Live {
+    notifications: notification::Inbox,
+    sound_host: std::sync::OnceLock<Option<String>>,
+    local_mute: bool,
     listens: Listens,
     cursor: Option<Cursor>,
     link: Option<String>,
@@ -1248,6 +1252,10 @@ impl Browser {
         self.house.clone()
     }
 
+    fn german(&self) -> bool {
+        self.options.languages.first().is_some_and(|l| l.split('-').next().is_some_and(|s| s.eq_ignore_ascii_case("de")))
+    }
+
     /// Whether this is a private window: nothing of it is kept.
     pub fn is_private(&self) -> bool {
         self.options.private
@@ -2023,6 +2031,7 @@ impl Browser {
             self.forget_visits();
         }
         self.downloads.forget();
+        self.store().quiet.clear(self.shared.client.profile());
         self.store().zooms.clear(self.shared.client.profile());
         self.store().permissions.clear(self.shared.client.profile());
         self.store().shelved.clear(self.shared.client.profile());
@@ -2270,6 +2279,10 @@ impl Browser {
         ui::zone_at(width - button, self.ends, self.tab_row(), x, y)
             .map(|zone| if on_star(&zone) { Zone::Star } else { self.on_sound(zone, x) })
             .or_else(|| (!self.downloads.is_empty() && ui::on_downloads(width, x, y)).then_some(Zone::Downloads))
+            .or_else(|| {
+                let w = if self.downloads.is_empty() { width } else { width - ui::BUTTON };
+                (self.staged.visible && ui::on_downloads(w, x, y)).then_some(Zone::Media)
+            })
             .or_else(|| self.button_at(x, y))
     }
 
@@ -3618,6 +3631,7 @@ impl Browser {
         }
         match zone {
             Some(Zone::Downloads) => self.toggle_list(),
+            Some(Zone::Media) => self.open_media(0),
             Some(Zone::Star) => self.press_star(),
             Some(Zone::Extension(i)) => self.press_button(i, now),
             Some(Zone::Mark(_) | Zone::MoreMarks) if mods.ctrl && cfg!(target_os = "macos") => self.secondary(true, mods, now),
@@ -3787,6 +3801,7 @@ impl Browser {
         }
         if !notched {
             let went = (new.0 - old.0, new.1 - old.1);
+            self.pulls.panned(by.0 - dx);
             self.pull_on(went, (dx - went.0, dy - went.1), now);
         }
     }
@@ -4446,6 +4461,7 @@ impl Browser {
                 find: self.find.as_ref().map(|f| ui::FindState { edit: &f.edit, focused: f.focused, found: f.found }),
                 hover: self.hover,
                 downloads: !self.downloads.is_empty(),
+                media: self.staged.visible,
                 extensions: &extensions,
                 full: full.as_ref(),
                 zoom: self.zoom_notice(),

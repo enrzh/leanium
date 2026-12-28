@@ -240,3 +240,19 @@ fn a_film_for_the_small_window() {
     ]);
     assert!(host.1.borrow().is_empty());
 }
+
+#[test]
+fn notification_clicks_reach_only_the_open_notification_once() {
+    let (mut js, host) = runtime(Permission::Granted);
+    eval(&mut js, "said = []; a = new Notification('a'); b = new Notification('b'); a.onclick = b.onclick = e => said.push(e.target.title)");
+    let a = host.1.borrow()[0].0;
+    let b = host.1.borrow()[1].0;
+    for id in [a, b] {
+        js.permission_answered(id, Some("\x01notice"));
+    }
+    eval(&mut js, "a.close()");
+    for id in [a, b, b] {
+        js.permission_answered(id, Some("\x01click"));
+    }
+    check(&mut js, &[("said.join()", "b")]);
+}

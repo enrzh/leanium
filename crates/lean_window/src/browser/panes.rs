@@ -502,7 +502,7 @@ impl Browser {
     }
 
     fn downloads_room(&self) -> f32 {
-        if self.downloads.is_empty() { 0.0 } else { ui::BUTTON }
+        (usize::from(!self.downloads.is_empty()) + usize::from(self.staged.visible)) as f32 * ui::BUTTON
     }
 
     /// What is right of the address (CSS px): these buttons and that for downloads.

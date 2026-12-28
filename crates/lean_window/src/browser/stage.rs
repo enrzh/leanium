@@ -62,12 +62,23 @@ struct Small {
 struct List {
     /// The one that has begun last is the last.
     pages: Vec<(PageId, Playing)>,
+    // Never considered by owner() or published to the system.
+    private: Vec<(PageId, Playing)>,
+    picture: Option<(PageId, Instant)>,
     small: Option<Small>,
     /// For pages, maybe of other windows.
     waiting: Vec<(PageId, Command)>,
 }
 
 impl List {
+    fn sessions(&self, private: bool) -> &[(PageId, Playing)] {
+        if private {
+            &self.private
+        } else {
+            &self.pages
+        }
+    }
+
     /// Whose the keys are.
     fn owner(&self) -> Option<&(PageId, Playing)> {
         self.pages.iter().rev().find(|p| p.1.plays).or(self.pages.last())
@@ -137,6 +148,7 @@ impl Stage {
             self.close(&mut list, false);
         }
         list.waiting.retain(|w| w.0 != page);
+        list.private.retain(|p| p.0 != page);
     }
 
     /// Hands what the user has pressed to the pages that it is for.
@@ -227,6 +239,7 @@ impl Drop for OnStage {
 pub(super) struct State {
     stage: Option<Stage>,
     pages: Vec<OnStage>,
+    pub(super) visible: bool,
 }
 
 impl State {
@@ -276,13 +289,16 @@ impl Browser {
             stage.tools.plays(plays);
         }
         // The system shows it on the locked screen, too.
-        if self.is_private() {
-            return;
-        }
         if let Some(p) = playing.as_mut().filter(|p| p.title.is_empty()) {
             p.title = self.tabs.get(index).map(|t| t.title()).unwrap_or_default();
         }
-        stage.put(page, playing);
+        if self.is_private() {
+            let mut list = stage.list();
+            list.private.retain(|p| p.0 != page);
+            list.private.extend(playing.map(|p| (page, p)));
+        } else {
+            stage.put(page, playing);
+        }
     }
 
     /// A page of `origin` wants its film in the small window, or not any more. An answer says that it
@@ -307,10 +323,11 @@ impl Browser {
             let mut list = stage.list();
             // The one that is there makes room, and hears of it. If it is of the same page, that has
             // given it up already, whatever comes of the new wish.
-            if touched.is_some() || list.small.as_ref().is_some_and(|s| s.page == page) {
+            let menu = list.picture.take_if(|p| p.0 == page).is_some_and(|p| now.saturating_duration_since(p.1) < ACTIVATION);
+            if menu || touched.is_some() || list.small.as_ref().is_some_and(|s| s.page == page) {
                 stage.close(&mut list, true);
             }
-            if touched.is_none() {
+            if !menu && touched.is_none() {
                 return self.answer_wish(index, from_loading, number, None);
             }
             let site = origin.split_once("://").map_or(origin, |o| o.1).to_owned();
@@ -337,17 +354,48 @@ impl Browser {
 
     /// Lets go of pages that are gone, and hands the others what is for them.
     pub(super) fn tend_stage(&mut self) {
-        // Nothing has been on it yet.
-        let Some(stage) = self.staged.stage.clone() else { return };
+        let Some(stage) = self.options.stage.clone() else { return };
+        // A window with no sessions of its own can still control other windows.
+        if self.staged.pages.is_empty() {
+            let visible = !stage.list().sessions(self.is_private()).is_empty();
+            self.toolbar_dirty |= std::mem::replace(&mut self.staged.visible, visible) != visible;
+            return;
+        }
         let pages: Vec<PageId> = self.tabs.iter().filter_map(|t| t.shown.as_ref()).map(|s| s.page.id).collect();
         self.staged.pages.retain(|p| pages.contains(&p.page));
         let mut list = stage.list();
+        let visible = !list.sessions(self.is_private()).is_empty();
+        self.toolbar_dirty |= std::mem::replace(&mut self.staged.visible, visible) != visible;
         stage.press(&mut list);
         for (page, command) in list.waiting.extract_if(.., |w| pages.contains(&w.0)) {
             if let Some(s) = self.tabs.iter().filter_map(|t| t.shown.as_ref()).find(|s| s.page.id == page) {
                 s.page.send(command);
             }
         }
+    }
+
+    pub(super) fn media_sessions(&self, start: usize, count: usize) -> Vec<(PageId, Playing, bool)> {
+        let Some(stage) = &self.options.stage else { return Vec::new() };
+        let list = stage.list();
+        list.sessions(self.is_private()).iter().rev().skip(start).take(count).map(|(page, p)| {
+            (*page, p.clone(), list.small.as_ref().is_some_and(|s| s.page == *page))
+        }).collect()
+    }
+
+    pub(super) fn media_choice(&self, page: PageId, action: Do, now: Instant) {
+        let Some(stage) = &self.options.stage else { return };
+        let mut list = stage.list();
+        if !list.sessions(self.is_private()).iter().any(|p| p.0 == page) || list.waiting.len() >= WAITING {
+            return;
+        }
+        if action == Do::Picture {
+            if list.small.as_ref().is_some_and(|s| s.page == page) {
+                stage.close(&mut list, true);
+                return;
+            }
+            list.picture = Some((page, now));
+        }
+        list.send(page, Command::Stage(action));
     }
 
     /// Something waits for a page of this window.
@@ -400,6 +448,24 @@ mod tests {
 
     fn song(title: &str, plays: bool) -> Option<Playing> {
         Some(Playing { title: title.into(), plays, ..Playing::default() })
+    }
+
+    #[test]
+    fn menu_actions_address_the_older_session_without_switching_the_keys() {
+        let stage = Stage::new(Arc::new(Tools::default()));
+        let options = crate::Options { stage: Some(stage.clone()), ..crate::Options::default() };
+        let mut browser = Browser::new(options, (600, 400), 1.0, Arc::new(|| ()));
+        stage.put(1, Some(Playing { title: "old".into(), plays: true, actions: lean_ipc::stage::VIDEO, ..Playing::default() }));
+        stage.put(2, song("new", true));
+        let now = Instant::now();
+        for label in ["Pause · old", "Picture in Picture · old"] {
+            browser.open_media(0);
+            assert!(browser.choose_menu(label, now));
+        }
+        let list = stage.list();
+        assert_eq!(list.owner().map(|p| p.0), Some(2));
+        assert!(matches!(list.waiting.as_slice(), [(1, Command::Stage(Do::Pause)), (1, Command::Stage(Do::Picture))]));
+        assert_eq!(list.picture, Some((1, now)));
     }
 
     #[test]

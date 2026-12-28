@@ -165,6 +165,31 @@ impl Bench {
 }
 
 #[test]
+fn a_background_film_can_be_paused_and_detached() {
+    for page_processes in [false, true] {
+        let at = serve();
+        let mut t = Bench::new(page_processes, false);
+        t.open(&format!("{at}/"));
+        t.titled("NotAllowedError");
+        t.until("first video", |t| t.tools.playing.lock().unwrap().as_ref().is_some_and(|p| p.actions & lean_ipc::stage::VIDEO != 0));
+        t.b.open_tab(&format!("{at}/two"), false, Instant::now());
+        t.titled("ready");
+        let choose = |t: &mut Bench, label: &str| {
+            t.b.pointer_moved(SIZE.0 as f32 - 20.0, HEIGHT - 20.0);
+            t.b.pointer_pressed(Mods::default(), Instant::now());
+            t.b.pointer_released(false, Instant::now());
+            assert!(t.b.choose_menu(label, Instant::now()), "{:?}", t.b.menu());
+        };
+        choose(&mut t, "Pause · song");
+        t.until("older film paused", |t| t.b.saved().tabs[0].title.ends_with("pause"));
+        choose(&mut t, "Picture in Picture · song");
+        t.until("a paused picture", |t| t.tools.film.lock().unwrap().is_some());
+        assert_eq!(*t.tools.plays.lock().unwrap(), Some(false));
+        assert!(t.b.url().ends_with("/two"));
+    }
+}
+
+#[test]
 fn a_film_in_a_small_window() {
     for (page_processes, private) in [(false, false), (true, false), (true, true)] {
         let at = serve();
@@ -184,7 +209,7 @@ fn a_film_in_a_small_window() {
         } else {
             t.until("the name", |t| t.tools.playing.lock().unwrap().as_ref().is_some_and(|p| p.plays));
             let playing = t.tools.playing.lock().unwrap().clone().unwrap();
-            assert_eq!((&*playing.title, &*playing.artist, playing.actions), ("song", "who", NEXT));
+            assert_eq!((&*playing.title, &*playing.artist, playing.actions), ("song", "who", NEXT | lean_ipc::stage::VIDEO));
             t.press(StageKey::Next);
             t.titled("NotAllowedError intruetrue next");
         }

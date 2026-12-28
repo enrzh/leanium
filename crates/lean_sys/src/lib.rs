@@ -71,6 +71,10 @@ pub mod metal;
 #[cfg(target_os = "macos")]
 mod mac_app;
 #[cfg(target_os = "macos")]
+mod notifications;
+#[cfg(target_os = "macos")]
+pub use notifications::notify;
+#[cfg(target_os = "macos")]
 mod menu_bar;
 mod motion;
 mod network;

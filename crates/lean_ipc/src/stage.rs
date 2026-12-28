@@ -14,6 +14,8 @@ pub const MAX_HEIGHT: u32 = 400;
 pub const NEXT: u8 = 1;
 /// See [`NEXT`].
 pub const PREVIOUS: u8 = 2;
+/// A player has supplied pictures for this session.
+pub const VIDEO: u8 = 4;
 
 /// What a page plays, or has played and could go on with.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -49,7 +51,7 @@ impl Playing {
         let mut name = || from.text(MAX_NAME, "name").map(str::to_owned);
         let (title, artist, album) = (name()?, name()?, name()?);
         let playing = Playing { title, artist, album, plays: from.bool()?, at: from.f32()?, long: from.f32()?, actions: from.u8()? };
-        let sound = playing.at >= 0.0 && playing.long >= 0.0 && playing.actions <= NEXT | PREVIOUS;
+        let sound = playing.at >= 0.0 && playing.long >= 0.0 && playing.actions <= NEXT | PREVIOUS | VIDEO;
         sound.then_some(playing).ok_or(Fault::Value("what plays"))
     }
 }
@@ -99,6 +101,8 @@ pub enum Do {
     Pause,
     /// The one or the other, by what it does.
     Toggle,
+    /// Open the current film in picture-in-picture.
+    Picture,
     /// The next one.
     Next,
     /// The one before.
@@ -119,6 +123,7 @@ impl Do {
             Do::Seek(at) => (4, Some(at)),
             Do::Shown => (5, None),
             Do::Toggle => (6, None),
+            Do::Picture => (7, None),
         };
         to.u8(what);
         if let Some(seconds) = seconds {
@@ -135,6 +140,7 @@ impl Do {
             4 => Do::Seek(from.f32()?),
             5 => Do::Shown,
             6 => Do::Toggle,
+            7 => Do::Picture,
             _ => return Err(Fault::Value("what to do with what plays")),
         })
     }

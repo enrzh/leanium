@@ -76,6 +76,7 @@ impl PageSession<'_> {
             }
             return;
         };
+        let video = if media.has_picture(node) { lean_ipc::stage::VIDEO } else { 0 };
         let info = services.session.as_deref();
         let name = |of: fn(&lean_js::MediaSessionInfo) -> &str| cut(info.map_or("", of), MAX_NAME).to_owned();
         let can = |action: &str| info.is_some_and(|i| i.actions.iter().any(|a| a == action));
@@ -87,7 +88,7 @@ impl PageSession<'_> {
             plays: state.playing,
             at: seconds(state.at),
             long: seconds(state.duration),
-            actions: if can("nexttrack") { NEXT } else { 0 } | if can("previoustrack") { PREVIOUS } else { 0 },
+            actions: video | if can("nexttrack") { NEXT } else { 0 } | if can("previoustrack") { PREVIOUS } else { 0 },
         };
         drop(services);
         let same = self.stage.told.as_ref().is_some_and(|(old, at, of)| *of == node && !is_news(old, at.elapsed().as_secs_f32(), &new));
@@ -137,6 +138,17 @@ impl PageSession<'_> {
             Do::Next => ("nexttrack", None),
             Do::Previous => ("previoustrack", None),
             Do::Seek(at) => ("seekto", Some(f64::from(at.max(0.0)))),
+            Do::Picture => {
+                let Some((_, _, node)) = self.stage.told.as_ref().filter(|t| t.0.actions & lean_ipc::stage::VIDEO != 0) else { return };
+                let node = *node;
+                self.touch(Instant::now());
+                self.stir(|js| {
+                    js.media_control(node, MediaControl::Picture);
+                    js.use_activation();
+                });
+                self.services.borrow_mut().touched = None;
+                return;
+            }
             Do::Shown => {
                 if let Engine::Live(live) = &mut self.engine {
                     live.media().small_is_free();
@@ -169,6 +181,7 @@ mod tests {
         assert!(!is_news(&old, 5.0, &at(15.2)) && is_news(&old, 5.0, &at(30.0)) && is_news(&old, 5.0, &at(10.0)));
         assert!(is_news(&old, 0.0, &Playing { plays: false, ..old.clone() }));
         assert!(is_news(&old, 0.0, &Playing { title: "a".into(), ..old.clone() }));
+        assert!(is_news(&old, 0.0, &Playing { actions: lean_ipc::stage::VIDEO, ..old.clone() }));
         let rests = Playing { plays: false, ..old };
         assert!(!is_news(&rests, 100.0, &rests));
     }

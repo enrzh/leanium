@@ -152,13 +152,20 @@ fn a_tab_that_is_heard_has_a_sign_and_can_be_silenced() {
     d.click(0, 4.0 + 220.0 - 33.0, 15.0);
     assert_eq!((d.all[0].b.sounds()[0], d.all[0].b.title()), (Sound::Muted, "/b"), "the tab does not come to the front");
     assert!(lean_sys::sound::is_muted(page));
+    assert_eq!(d.all[0].b.sounds(), [Sound::Muted, Sound::Muted]);
+    d.all[0].b.open_tab(&format!("{site}/third"), true, Instant::now());
+    d.settle();
+    assert_eq!(d.all[0].b.sounds(), [Sound::Muted; 3]);
+    d.all[0].b.navigate("about:blank", Instant::now());
+    d.settle();
+    assert_eq!(d.all[0].b.sounds(), [Sound::Muted, Sound::None, Sound::Muted]);
     // The next page is silent, too.
     d.all[0].b.select_tab(0, Instant::now());
     d.all[0].b.navigate(&format!("{site}/c"), Instant::now());
     d.settle();
     let next = d.all[0].b.saved().tabs[0].pages[0];
     assert!(next != page && lean_sys::sound::is_muted(next) && !lean_sys::sound::is_muted(page));
-    d.choose(0, "Unmute Tab");
+    d.choose(0, "Unmute Site");
     assert!(!lean_sys::sound::is_muted(next));
     assert_eq!(d.all[0].b.sounds()[0], Sound::None);
 }

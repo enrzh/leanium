@@ -83,6 +83,11 @@ impl Browser {
             Which::Password => Some(self.password_question()?.2),
             Which::Permission | Which::Outside | Which::Updates => None,
         };
+        let label = match label {
+            "Erlauben" if self.wish_state().is_some_and(|q| q.german) => "Allow",
+            "Blockieren" if self.wish_state().is_some_and(|q| q.german) => "Block",
+            other => other,
+        };
         ui::answer_place(self.question_width(), update, label)
     }
 
