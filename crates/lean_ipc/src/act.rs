@@ -29,9 +29,10 @@ const COPIES: u8 = 3;
 const FILES: u8 = 7;
 const SHARE: u8 = 10;
 /// How many it is for, see `hand.rs` in `lean_window`.
-const ASKS: u8 = 18;
+const ASKS: u8 = 21;
 
 fn longest(what: u8) -> usize {
+    if matches!(what, 18 | 19) { return 131072; }
     if matches!(what, COPIES | FILES | SHARE) { MAX_PASTE } else { MAX_NOTICE }
 }
 
@@ -685,5 +686,19 @@ impl Tell {
             82 => Tell::ExtensionIn { frame: from.u32()?, parent: from.u32()?, document: from.u32()?, gone: from.bool()?, text: text(from, MAX_PASTE)? },
             _ => return Err(Fault::Value("what a page tells")),
         })
+    }
+}
+
+#[test]
+fn webauthn_options_and_cancel_round_trip() {
+    for what in 18..=20 {
+        let body = if what == 20 { String::new() } else { "A".repeat(8192) };
+        let request = Tell::Permission { number: 42, what, title: String::new(), body };
+        let mut writer = Writer::default();
+        request.write(&mut writer);
+        let wire = writer.finish();
+        let mut reader = Reader::new(&wire);
+        assert_eq!(Tell::read(&mut reader).unwrap(), request);
+        reader.finish().unwrap();
     }
 }

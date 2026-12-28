@@ -17,6 +17,9 @@ libmimalloc-sys = { version = "0.1", optional = true, default-features = false, 
 # Bindings to what the system has for `WindowSurface` (Zlib OR Apache-2.0 OR MIT; the last one
 # MIT OR Apache-2.0 OR Zlib) and for `watch_escape` and `authenticate` (`block2`, MIT). `softbuffer` and `winit`
 # bring the same ones.
+# USB FIDO usage page only (MIT, bundled HIDAPI under BSD).
+hidapi = { version = "2.6", default-features = false, features = ["macos-shared-device"] }
+zeroize = "1"
 block2 = "0.6"
 objc2 = "0.6"
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFBase", "CFCGTypes", "CFDictionary", "CFNumber", "CFString"] }

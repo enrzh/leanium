@@ -153,17 +153,20 @@ fn own_unforgeable_properties() {
 }
 
 #[test]
-fn credentials_have_no_provider() {
+fn webauthn_has_only_a_roaming_authenticator() {
     let (mut js, _) = page("");
     assert_eq!(settled(&mut js, "const c = navigator.credentials;
         return [c === navigator.credentials, c instanceof CredentialsContainer, typeof Credential,
                 typeof PublicKeyCredential, (await c.get()) === null, (await c.preventSilentAccess()) === undefined]"),
-        "true,true,function,undefined,true,true");
-    for call in ["get({publicKey:{}})", "get({identity:{}})", "create({publicKey:{}})", "store({})"] {
+        "true,true,function,function,true,true");
+    assert_eq!(settled(&mut js, "return [await PublicKeyCredential.isConditionalMediationAvailable(), await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()]"), "false,false");
+    assert_eq!(settled(&mut js, "return navigator.credentials.get({publicKey:{}})"), "TypeError");
+    assert_eq!(settled(&mut js, "return PublicKeyCredential.parseRequestOptionsFromJSON({challenge:'+'})"), "EncodingError");
+    for call in ["get({identity:{}})", "store({})"] {
         assert_eq!(settled(&mut js, &format!("return navigator.credentials.{call}")), "NotSupportedError");
     }
     js.replace_document(lean_dom::Document::new(), "http://example.com/").unwrap();
-    assert_eq!(run(&mut js, "['credentials' in navigator, typeof Credential, typeof CredentialsContainer].join()"), "false,undefined,undefined");
+    assert_eq!(run(&mut js, "['credentials' in navigator, typeof Credential, typeof CredentialsContainer, typeof PublicKeyCredential].join()"), "false,undefined,undefined,undefined");
 }
 
 #[test]

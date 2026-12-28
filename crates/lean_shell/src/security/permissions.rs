@@ -40,6 +40,8 @@ impl PageSecurity {
                 let (hears, sees) = self.allows_capture();
                 (hears || !sound) && (sees || !pictures)
             },
+            PermissionAsk::SecurityKey { options: None, .. } => true,
+            PermissionAsk::SecurityKey { create, .. } => if *create { self.security_key.0 } else { self.security_key.1 },
             PermissionAsk::Screen => self.allows_sharing(),
             PermissionAsk::Notifications | PermissionAsk::Notify { .. } | PermissionAsk::Files(_) | PermissionAsk::Small(_) => true,
             PermissionAsk::Pointer(_) | PermissionAsk::Share(_) => true,
@@ -72,6 +74,16 @@ mod tests {
         for url in ["https://a.test/", "http://a.test/", "data:text/html,x"] {
             assert!(of(url, "img-src *") && of(url, "sandbox allow-pointer-lock") && !of(url, "sandbox allow-scripts"), "{url}");
         }
+    }
+
+    #[test]
+    fn webauthn_policies_are_independent() {
+        let headers = [("Permissions-Policy".into(), "publickey-credentials-get=(), publickey-credentials-create=(self)".into())];
+        let allowed = |url, create| PageSecurity::new(&lean_style::Url::parse(url).unwrap(), &headers, None)
+            .asks_as(&PermissionAsk::SecurityKey { create, options: Some("{}".into()) }).is_some();
+        assert!(allowed("https://a.test/", true));
+        assert!(!allowed("https://a.test/", false));
+        assert!(!allowed("http://a.test/", true));
     }
 
     #[test]

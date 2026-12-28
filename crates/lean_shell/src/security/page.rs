@@ -56,6 +56,8 @@ pub struct PageSecurity {
     capture: (bool, bool),
     /// Whether it may ask for the screen.
     shares: bool,
+    /// Permissions Policy for WebAuthn registration and authentication, respectively.
+    pub(super) security_key: (bool, bool),
     /// `content` of the `<meta>` policies already in `policies`.
     pub(super) seen_meta: Vec<String>,
     /// In the process of a page: the number by which the browser knows the
@@ -145,6 +147,7 @@ impl PageSecurity {
             url: url.clone(),
             rights: Rights::new(&origin, headers),
             clipboard: (keeps("clipboard-read", &origin, headers), keeps("clipboard-write", &origin, headers)),
+            security_key: (keeps("publickey-credentials-create", &origin, headers), keeps("publickey-credentials-get", &origin, headers)),
             shares: keeps("display-capture", &origin, headers),
             capture: (keeps("microphone", &origin, headers), keeps("camera", &origin, headers)),
             origin,

@@ -1096,6 +1096,8 @@ impl Open {
             }
         }
         #[cfg(target_os = "macos")]
+        o.browser.tend_security_key(&o.window, now);
+        #[cfg(target_os = "macos")]
         if let Some(share) = o.browser.take_share() {
             // The window can have another scale than the display.
             let by = f64::from(scale_of(&o.window, app.args.scale)) / o.window.scale_factor();

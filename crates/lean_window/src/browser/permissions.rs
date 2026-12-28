@@ -235,6 +235,10 @@ impl Browser {
                 return answer.into_iter().for_each(|a| self.answer_wish(index, from_loading, number, a));
             }
             PermissionAsk::Pointer(element) => return self.heed_pointer(index, from_loading, number, element.is_some(), now),
+            #[cfg(target_os = "macos")]
+            PermissionAsk::SecurityKey { create, options } => return self.heed_key(index, from_loading, number, origin, create, options, now),
+            #[cfg(not(target_os = "macos"))]
+            PermissionAsk::SecurityKey { .. } => return self.answer_wish(index, from_loading, number, None),
             PermissionAsk::Share(words) => return self.heed_share(index, from_loading, number, &words, now),
             PermissionAsk::Small(film) => return self.heed_small(index, from_loading, number, &origin, film.is_some(), now),
             PermissionAsk::Capture { .. } | PermissionAsk::Screen if from_loading => return self.answer_wish(index, true, number, None),

@@ -11,25 +11,27 @@
       get credentials() { checkNavigator(this); the('CredentialsContainer'); return values.credentialsContainer; },
     });
   };
-  // No credential providers are enabled. Never collect, persist or return a secret.
-  section('Credential CredentialsContainer', () => {
+  section('Credential CredentialsContainer ' + keyInterfaces, () => {
     class Credential {
       constructor(key) { guard(key); }
       get id() { throw new TypeError('Illegal invocation'); }
       get type() { throw new TypeError('Illegal invocation'); }
     }
+    const keys = webAuthn(Credential);
     const unsupported = () => new DOMException('No credential provider is available', 'NotSupportedError');
     class CredentialsContainer {
       constructor(key) { guard(key); }
       async get(options = {}) {
         if (options?.signal?.aborted) throw options.signal.reason;
-        for (const kind of each(['publicKey', 'identity', 'otp', 'federated', 'password', 'digital'])) {
+        if (options?.publicKey != null) return keys.request(false, options);
+        for (const kind of each(['identity', 'otp', 'federated', 'password', 'digital'])) {
           if (options?.[kind]) throw unsupported();
         }
         return null;
       }
       async create(options = {}) {
         if (options?.signal?.aborted) throw options.signal.reason;
+        if (options?.publicKey != null) return keys.request(true, options);
         throw unsupported();
       }
       async store(credential) {
@@ -40,7 +42,7 @@
     }
     tag(Credential);
     tag(CredentialsContainer);
-    return { Credential, CredentialsContainer, credentialsContainer: new CredentialsContainer(only) };
+    return { ...keys.interfaces, Credential, CredentialsContainer, credentialsContainer: new CredentialsContainer(only) };
   });
 
   // No deprecations or interventions are reported yet.

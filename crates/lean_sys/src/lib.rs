@@ -84,6 +84,8 @@ pub mod probe;
 pub mod shader;
 #[cfg(target_os = "macos")]
 mod share;
+#[cfg(target_os = "macos")]
+pub mod security_key;
 mod sheet;
 pub mod sound;
 mod spelling;

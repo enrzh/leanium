@@ -45,7 +45,7 @@ pub(super) struct State {
 impl Browser {
     /// Whether the user has just done something in this page, which he looks at, with nothing
     /// of the browser in between.
-    fn is_at(&self, index: usize, from_loading: bool, now: Instant) -> Option<PageId> {
+    pub(super) fn is_at(&self, index: usize, from_loading: bool, now: Instant) -> Option<PageId> {
         let free = index == self.active && !from_loading && self.in_front && !self.in_field() && !self.has_menu() && self.asked().is_none();
         let tab = self.tabs.get(index).filter(|t| free && t.loading.is_none())?;
         let shown = tab.shown.as_ref()?;

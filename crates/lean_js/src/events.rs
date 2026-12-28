@@ -1788,6 +1788,11 @@ fn permission(scope: Scope, args: Args, mut rv: Ret) {
         }
         13 => PermissionAsk::Pointer(None),
         15 => PermissionAsk::Screen,
+        16 | 17 => {
+            let Some(text) = to_text(scope, args.get(2)).filter(|s| s.len() <= 131072) else { return rv.set_bool(false) };
+            PermissionAsk::SecurityKey { create: what == 16, options: Some(text) }
+        }
+        18 => PermissionAsk::SecurityKey { create: false, options: None },
         14 => PermissionAsk::Capture { sound: args.get(2).is_true(), pictures: args.get(3).is_true() },
         4 => {
             let Some(text) = to_text(scope, args.get(2)) else { return };

@@ -70,6 +70,8 @@ mod dialogs;
 mod files;
 mod handles;
 mod held;
+#[cfg(any(test, target_os = "macos"))]
+mod webauthn;
 pub use held::Share;
 mod drag;
 mod extend;
@@ -899,6 +901,8 @@ pub struct Browser {
     notices: permissions::State,
     /// The pointer that a page holds, and what one hands on.
     held: held::State,
+    #[cfg(target_os = "macos")]
+    security_key: Option<webauthn::Job>,
     /// Pages that did not come.
     trouble: trouble::State,
     /// The bookmark bar.
@@ -1140,6 +1144,8 @@ impl Browser {
             copy: copy::State::default(),
             notices: permissions::State::default(),
             held: held::State::default(),
+            #[cfg(target_os = "macos")]
+            security_key: None,
             trouble: trouble::State::default(),
             marks: marks::State::default(),
             sounds: sound::State::default(),
@@ -1420,6 +1426,8 @@ impl Browser {
             self.row.wake_at(),
             self.leave_at(),
             self.wishes_at(),
+            #[cfg(target_os = "macos")]
+            self.security_key.as_ref().map(|_| now + Duration::from_millis(40)),
             self.stage_at(),
             self.outside_at(),
             self.trouble.wake_at(),
