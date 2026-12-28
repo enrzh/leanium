@@ -960,7 +960,7 @@ impl Remote<'_> {
             }
             Up::Far(Word::Screen(said)) if about == 0 => self.far.screen(None, said, &mut self.pressed),
             Up::Far(Word::Sheets(sheets)) if about == 0 => {
-                let may = self.process.desk.is_printing() || self.process.documents.first().may_save();
+                let may = self.process.desk.is_printing(sheets.job) || (sheets.job == 0 && self.process.documents.first().may_save());
                 self.far.print(*sheets, may);
             }
             Up::Far(word) => self.far.from_page(about, word),

@@ -90,6 +90,7 @@ impl SheetCache {
 
 #[derive(Debug)]
 pub(crate) struct SheetEntry {
+    size_dependent: bool,
     pub sheet: Rc<Stylesheet>,
     /// Node in the layer tree for each of the sheet's layers.
     pub layers: Vec<u32>,
@@ -273,7 +274,7 @@ impl<'a> Collector<'a> {
         for id in doc.descendants(doc.root()) {
             if let Some(sheet) = self.sheet_of(doc, id) {
                 self.owner = doc.parent_element(id);
-                self.add(sheet, 0);
+                self.add_under(sheet, 0, doc.attr(id, a::MEDIA).is_some_and(|m| MediaQueryList::parse(m).depends_on_size()));
             }
         }
         self.owner = None;
@@ -387,6 +388,10 @@ impl<'a> Collector<'a> {
 
     /// Adds a sheet's imports, then the sheet, under a layer.
     pub fn add(&mut self, sheet: Rc<Stylesheet>, layer: u32) {
+        self.add_under(sheet, layer, false);
+    }
+
+    fn add_under(&mut self, sheet: Rc<Stylesheet>, layer: u32, size_dependent: bool) {
         if self.set.entries.len() >= MAX_SHEETS {
             return;
         }
@@ -425,7 +430,7 @@ impl<'a> Collector<'a> {
             };
             if let Some(s) = self.load(&import.url) {
                 self.imports.push(import.url.clone());
-                self.add(s, target);
+                self.add_under(s, target, size_dependent || import.media.depends_on_size());
                 self.imports.pop();
             }
         }
@@ -437,6 +442,7 @@ impl<'a> Collector<'a> {
             );
         }
         self.set.entries.push(SheetEntry {
+            size_dependent,
             sheet,
             layers,
             owner: self.owner,
@@ -448,7 +454,7 @@ impl SheetSet {
     /// Whether the other one has the same sheets in the same layers.
     pub(crate) fn is_same(&self, other: &SheetSet) -> bool {
         let same = |(a, b): (&SheetEntry, &SheetEntry)| {
-            Rc::ptr_eq(&a.sheet, &b.sheet) && a.layers == b.layers
+            Rc::ptr_eq(&a.sheet, &b.sheet) && a.layers == b.layers && a.size_dependent == b.size_dependent
         };
         self.entries.len() == other.entries.len()
             && self.entries.iter().zip(&other.entries).all(same)
@@ -511,6 +517,26 @@ impl SheetSet {
     /// name override earlier ones.
     pub fn keyframes(&self, cx: &StyleContext) -> Vec<Rc<Keyframes>> {
         self.active(cx, |s| &s.keyframes)
+    }
+
+    /// Applies unqualified @page rules to paper size and TRBL margins in CSS pixels.
+    pub fn page_geometry(&self, cx: &StyleContext, paper: &mut (f32, f32), margins: &mut [f32; 4]) {
+        let mut page = crate::page::Rule::default();
+        for entry in self.entries.iter().filter(|e| !e.sheet.pages.is_empty()) {
+            let sheet = &entry.sheet;
+            let mut sized = Vec::with_capacity(sheet.conditions.len());
+            for c in &sheet.conditions {
+                let parent = sized.get(c.parent as usize).copied().unwrap_or(entry.size_dependent);
+                sized.push(parent || c.query.depends_on_size());
+            }
+            let active = sheet.active_conditions(cx);
+            for (condition, rule) in &sheet.pages {
+                if active.get(*condition as usize) == Some(&true) {
+                    page.merge(rule, sized.get(*condition as usize) == Some(&false));
+                }
+            }
+        }
+        page.apply(paper, margins);
     }
 
     fn active<T: Clone>(

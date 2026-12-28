@@ -2974,9 +2974,10 @@ impl Browser {
                     self.toolbar_dirty = true;
                 }
             }
-            Update::Save(what) => {
+            Update::Save(what) | Update::Printed(0, what) => self.save(what),
+            Update::Printed(job, what) => {
                 let page = t.shown.as_ref().filter(|_| !from_loading).map(|s| s.page.id);
-                if let Some(what) = self.keep_from_printer(page, what, now) {
+                if let Some(what) = self.keep_from_printer(page, job, what, now) {
                     self.save(what);
                 }
             }

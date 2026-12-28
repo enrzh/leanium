@@ -5,14 +5,14 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use lean_shell::download::{Offer, Save};
+use lean_shell::download::Save;
 use lean_shell::prints::Prints;
 use lean_shell::session::Command;
 
 use super::Browser;
 use crate::page::PageId;
 
-/// A page that takes longer for its file saves it as any other.
+/// Discard late print replies.
 const PATIENCE: Duration = Duration::from_secs(120);
 /// Bytes of a file for the printer.
 const MOST: usize = 256 << 20;
@@ -29,20 +29,27 @@ type Opened = Arc<Mutex<Option<Result<Print, String>>>>;
 
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) backgrounds: bool,
+    pub(super) percent: Option<u16>,
     /// The page whose file goes to the printer, and since when it is asked for that.
-    asked: Option<(PageId, Instant)>,
+    asked: Option<(PageId, Instant, u64, bool)>,
     /// The file that is being opened.
     opening: Option<Opened>,
     ready: Option<Print>,
 }
 
 impl State {
+    fn complete(&mut self, page: Option<PageId>, job: u64) -> Option<(Instant, bool)> {
+        let (_, at, _, keep) = self.asked.take_if(|a| Some(a.0) == page && a.2 == job)?;
+        Some((at, keep))
+    }
+
     /// Whether this page is to be printed, for another window.
-    pub(super) fn take_asked(&mut self, page: PageId) -> Option<(PageId, Instant)> {
+    pub(super) fn take_asked(&mut self, page: PageId) -> Option<(PageId, Instant, u64, bool)> {
         self.asked.take_if(|a| a.0 == page)
     }
 
-    pub(super) fn put_asked(&mut self, asked: (PageId, Instant)) {
+    pub(super) fn put_asked(&mut self, asked: (PageId, Instant, u64, bool)) {
         self.asked = Some(asked);
     }
 }
@@ -50,36 +57,46 @@ impl State {
 impl Browser {
     /// Prints the page in front, or saves it as a PDF file where there is no dialog.
     pub(super) fn print_page(&mut self, now: Instant) {
-        let page = self.shown().map(|s| s.page.id);
-        self.print.asked = page.filter(|_| self.options.prints).map(|p| (p, now));
-        // What was filled in is on paper then, and nowhere else.
-        self.make_paper(self.print.asked.is_none());
+        self.make_paper(!self.options.prints, now);
     }
 
     /// Saves the page in front as a PDF file.
     pub(super) fn save_paper(&mut self) {
-        self.print.asked = None;
-        self.make_paper(true);
+        self.make_paper(true, Instant::now());
     }
 
-    fn make_paper(&mut self, keep: bool) {
+    fn make_paper(&mut self, keep: bool, now: Instant) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let Some(page) = self.shown().map(|s| s.page.id) else { return };
+        if self.print.asked.is_some() || self.print.opening.is_some() {
+            return self.print_failed();
+        }
+        let job = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.print.asked = Some((page, now, job, keep));
         if let Some(s) = self.shown() {
-            s.page.send(Command::Print { keep });
+            s.page.send(Command::PrintWith {
+                job,
+                keep,
+                backgrounds: self.print.backgrounds,
+                percent: self.print.percent.unwrap_or(100),
+            });
         }
     }
 
-    /// A page has something to be saved. Returns it if it is not what the printer waits for.
-    pub(super) fn keep_from_printer(&mut self, page: Option<PageId>, what: Save, now: Instant) -> Option<Save> {
-        let waits = self.print.asked.is_some_and(|(p, at)| Some(p) == page && now.saturating_duration_since(at) < PATIENCE);
-        let Save::Take(offer) = &what else { return Some(what) };
-        if !waits {
-            return Some(what);
+    pub(super) fn keep_from_printer(&mut self, page: Option<PageId>, job: u64, what: Save, now: Instant) -> Option<Save> {
+        let (at, keep) = self.print.complete(page, job)?;
+        if now.saturating_duration_since(at) >= PATIENCE {
+            self.tell("Printing timed out".into());
+            return None;
         }
+        if let Save::Failed { why, .. } = &what {
+            self.tell(why.clone());
+            return None;
+        }
+        if keep { return Some(what); }
+        let Save::Take(offer) = what else { return None };
         let answer = offer.take()?;
-        if answer.mime() != "application/pdf" {
-            return Some(Save::Take(Offer::from(answer)));
-        }
-        self.print.asked = None;
         let Some((name, _, bytes)) = answer.into_bytes(MOST) else {
             self.tell("This page is too large to be printed".into());
             return None;
@@ -96,11 +113,15 @@ impl Browser {
         });
         if begun.is_err() {
             self.print.opening = None;
+            self.tell("Could not start the print reader".into());
         }
         None
     }
 
     pub(super) fn tend_print(&mut self) {
+        if self.print.asked.take_if(|a| a.1.elapsed() >= PATIENCE).is_some() {
+            self.tell("Printing timed out".into());
+        }
         let opened = self.print.opening.as_ref().and_then(|o| o.lock().unwrap_or_else(PoisonError::into_inner).take());
         let Some(opened) = opened else { return };
         self.print.opening = None;
@@ -124,4 +145,15 @@ impl Browser {
         self.tell("Something else is being printed".into());
         self.dirty = true;
     }
+}
+
+#[test]
+fn print_replies_must_match_page_and_job() {
+    let mut state = State::default();
+    let now = Instant::now();
+    state.asked = Some((4, now, 7, false));
+    assert_eq!(state.complete(Some(4), 6), None);
+    assert_eq!(state.complete(Some(5), 7), None);
+    assert_eq!(state.complete(Some(4), 7), Some((now, false)));
+    assert_eq!(state.complete(Some(4), 7), None);
 }

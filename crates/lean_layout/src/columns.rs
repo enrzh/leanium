@@ -99,8 +99,8 @@ impl Cutter {
     }
 
     fn between(&mut self, b: BreakBetween) {
-        self.forced |= b == BreakBetween::Column;
-        self.glued |= b == BreakBetween::Avoid;
+        self.forced |= matches!(b, BreakBetween::Column | BreakBetween::All);
+        self.glued |= matches!(b, BreakBetween::Avoid | BreakBetween::AvoidColumn);
     }
 
     /// A box with this margin begins at `y`. After a forced break it stays, together with
@@ -499,7 +499,7 @@ impl Engine<'_> {
             out.glued |= stay;
             stay = together;
             if self.cuttable(k) {
-                let together = together || r.break_inside == BreakInside::Avoid;
+                let together = together || matches!(r.break_inside, BreakInside::Avoid | BreakInside::AvoidColumn);
                 crate::engine::deep(|| self.cut_up(k, y + b.y, together, out));
             }
             if out.cut.len() == start {
@@ -507,7 +507,7 @@ impl Engine<'_> {
                 out.push(y + b.y, y + b.y + h, false);
                 // An empty block can be cut anywhere.
                 let empty = b.kind == Kind::Block && b.first == NONE && self.cuttable(k);
-                if empty && !together && r.break_inside != BreakInside::Avoid {
+                if empty && !together && !matches!(r.break_inside, BreakInside::Avoid | BreakInside::AvoidColumn) {
                     if let Some(p) = out.cut.last_mut() {
                         p.slice = true;
                     }

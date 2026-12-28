@@ -261,7 +261,7 @@ impl GlyphImage {
 }
 
 /// From where to where a path has something between two heights.
-fn path_ink(path: &Path, top: f32, bottom: f32) -> Option<(f32, f32)> {
+pub(crate) fn path_ink(path: &Path, top: f32, bottom: f32) -> Option<(f32, f32)> {
     let bounds = path.bounds();
     if bounds.bottom() <= top || bounds.top() >= bottom {
         return None;

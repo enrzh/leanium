@@ -114,6 +114,29 @@ impl Op {
 }
 
 impl MediaQueryList {
+    pub(crate) fn depends_on_size(&self) -> bool {
+        fn sized(c: &Condition) -> bool {
+            match c {
+                Condition::Not(inner) => sized(inner),
+                Condition::And(all) | Condition::Or(all) => all.iter().any(sized),
+                Condition::Landscape(_) => true,
+                Condition::Range(f, ..) | Condition::Length(f, ..) => matches!(
+                    f,
+                    Feature::Width
+                        | Feature::Height
+                        | Feature::AspectRatio
+                        | Feature::ScreenWidth
+                        | Feature::ScreenHeight
+                        | Feature::ScreenRatio
+                ),
+                _ => false,
+            }
+        }
+        self.0
+            .iter()
+            .any(|q| q.condition.as_ref().is_some_and(sized))
+    }
+
     /// Parses a list, such as the value of a `media` attribute. Queries that
     /// cannot be parsed match nothing.
     pub fn parse(text: &str) -> MediaQueryList {

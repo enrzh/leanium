@@ -82,6 +82,7 @@ mod places;
 mod random;
 mod scroll;
 mod sheets;
+pub use sheets::{Pagination, PrintPage};
 #[cfg(test)]
 mod scroll_tests;
 mod shape;

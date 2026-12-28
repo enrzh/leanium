@@ -87,6 +87,17 @@ fn pages_are_drawn_and_the_process_comes_and_goes() {
 }
 
 #[test]
+fn print_beyond_the_initial_sizes() {
+    let _alone = alone();
+    let mut pages = vec![RED; lean_ipc::media::MAX_SHEETS];
+    pages.push(BLUE);
+    let paper = Paper::open(pdf(&pages, "")).unwrap();
+    assert_eq!(paper.sizes().len(), pages.len() - 1);
+    assert_eq!(color(&paper, paper.count() - 1), Some([0, 0, 255, 255]));
+    assert_eq!(color(&paper, paper.count()), None);
+}
+
+#[test]
 fn files_that_are_refused() {
     let _alone = alone();
     let bytes = |c: &str| format!("<{}>", c.repeat(32));

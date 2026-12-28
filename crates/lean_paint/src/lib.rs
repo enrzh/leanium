@@ -90,6 +90,7 @@ mod jpeg;
 mod nested;
 mod opened;
 mod pack;
+pub mod pdf;
 #[cfg(test)]
 mod random;
 mod raster;

@@ -2920,3 +2920,35 @@ fn video_choices_are_for_one_menu_and_one_element() {
         assert_eq!(p.s.overlay().players.len(), 1);
     });
 }
+
+#[test]
+fn printing_restores_inner_scroll_before_afterprint() {
+    with("<style>#port{overflow:auto;height:40px}@media print{#port{height:400px}}</style>
+        <div id=port><div style='height:300px'></div></div>
+        <script>let seen = -1; addEventListener('afterprint', () => seen = document.querySelector('#port').scrollTop)</script>", |p| {
+        assert_eq!(p.eval("document.querySelector('#port').scrollTop = 90; document.querySelector('#port').scrollTop"), "90");
+        p.send(Command::Print { keep: true });
+        assert_eq!(p.eval("[seen,document.querySelector('#port').scrollTop].join()"), "90,90");
+    });
+}
+
+#[test]
+fn print_budget_failure_returns_the_job_and_restores_screen_media() {
+    with(
+        "<style>@page{size:100px 32px;margin:0}@media print{body{height:100000px}}</style>
+        <script>window.done = 0; addEventListener('afterprint', () => window.done++)</script>",
+        |p| {
+            p.send(Command::PrintWith {
+                job: 17,
+                keep: false,
+                backgrounds: false,
+                percent: 100,
+            });
+            assert!(p.updates.iter().any(|u| matches!(u, Update::Printed(17, lean_shell::download::Save::Failed { why, .. }) if !why.is_empty())));
+            assert_eq!(
+                p.eval("[window.done,matchMedia('print').matches].join()"),
+                "1,false"
+            );
+        },
+    );
+}

@@ -59,6 +59,8 @@ enum Deed {
     Reload,
     Print,
     SavePaper,
+    Backgrounds,
+    Scale(u16),
     /// Something with the tab that the menu is about.
     Tab(tab::TabDeed),
     /// Something with bookmarks.
@@ -253,8 +255,18 @@ impl Browser {
         let link = what.link.clone().filter(|_| self.options.windows);
         let under = under(&what);
         let mut entries = entries(what, (can(-1), can(1)), guesses, self.store().german);
-        let paper = entries.iter().position(|e| e.deed == Deed::SavePaper).filter(|_| self.options.prints);
+        let paper = entries.iter().position(|e| e.deed == Deed::SavePaper);
         if let Some(at) = paper {
+            let switch = if self.print.backgrounds { "Disable print backgrounds" } else { "Enable print backgrounds" };
+            let percent = match self.print.percent.unwrap_or(100) {
+                100 => 75,
+                75 => 125,
+                _ => 100,
+            };
+            entries.insert(at + 1, Entry { label: switch.into(), usable: true, deed: Deed::Backgrounds });
+            entries.insert(at + 2, Entry { label: format!("Set print scale to {percent}%"), usable: true, deed: Deed::Scale(percent) });
+        }
+        if let Some(at) = paper.filter(|_| self.options.prints) {
             entries.insert(at, Entry { label: "Print\u{2026}".into(), usable: true, deed: Deed::Print });
         }
         if let Some(to) = link {
@@ -470,6 +482,8 @@ impl Browser {
             Deed::Reload => self.reload(false, now),
             Deed::Print => self.print_page(now),
             Deed::SavePaper => self.save_paper(),
+            Deed::Backgrounds => self.print.backgrounds = !self.print.backgrounds,
+            Deed::Scale(percent) => self.print.percent = Some(percent),
             Deed::Tab(deed) => {
                 if let Some(About::Tab(tab)) = about {
                     self.do_to_tab(tab, deed, now);

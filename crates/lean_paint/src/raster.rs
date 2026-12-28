@@ -35,7 +35,7 @@ use std::sync::Arc as Shared;
 use tiny_skia::{LineCap, Path, PathBuilder, Pixmap, PixmapRef, Stroke, StrokeDash};
 
 #[path = "lines.rs"]
-mod lines;
+pub(crate) mod lines;
 
 /// Why nothing could be rendered.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -169,8 +169,42 @@ pub(crate) fn paint(
         r: region.x.saturating_add_unsigned(region.width),
         b: region.y.saturating_add_unsigned(region.height),
     };
-    let (picture, _) = paint_within(list, images, fonts, scale, background, rect, Budget::new(&rect))?;
+    let (picture, _) = paint_within(
+        list,
+        images,
+        fonts,
+        scale,
+        background,
+        rect,
+        Budget::new(&rect),
+        None,
+    )?;
     Ok(picture)
+}
+
+/// Replay a balanced part of the list for one patch of a PDF sheet.
+pub(crate) fn patch(
+    list: &DisplayList,
+    images: &ImageStore,
+    fonts: &FontContext,
+    rect: IRect,
+    ts: Affine,
+    range: std::ops::Range<u32>,
+    background: Color,
+    clips: &[(Command, Affine)],
+) -> Option<Pixmap> {
+    paint_within(
+        list,
+        images,
+        fonts,
+        1.,
+        background,
+        rect,
+        Budget::new(&rect),
+        Some((ts, range, clips)),
+    )
+    .ok()
+    .map(|p| p.0)
 }
 
 /// The same with a budget, and with what is left of it.
@@ -182,11 +216,13 @@ fn paint_within(
     background: Color,
     rect: IRect,
     budget: Budget,
+    patch: Option<(Affine, std::ops::Range<u32>, &[(Command, Affine)])>,
 ) -> Result<(Pixmap, Budget), RenderError> {
     if !(scale.is_finite() && scale > 0.0) {
         return Err(RenderError::BadScale);
     }
-    let ts = Affine::scale(scale, scale);
+    let partial = patch.is_some();
+    let (ts, range, clips) = patch.unwrap_or((Affine::scale(scale, scale), 0..u32::MAX, &[]));
     let (whole, beyond) = with_backdrops(list, ts, rect);
     let mut surface = Surface::new(whole).ok_or(RenderError::BadSize)?;
     if background.a > 0 {
@@ -228,7 +264,16 @@ fn paint_within(
         painter.clips.clear();
         painter.transforms.clear();
         painter.ts = ts;
-        painter.run();
+        if partial {
+            for &(clip, transform) in clips {
+                painter.ts = transform;
+                painter.apply_clip(clip);
+            }
+            painter.ts = ts;
+            painter.run_range::<true>(range.clone());
+        } else {
+            painter.run();
+        }
         top = bottom;
     }
     scratch::put_scanner(painter.scanner);
@@ -625,7 +670,7 @@ impl<'a> Skipping<'a> {
 
 /// How many pixels a filter spreads its input at a scale. Offsets may be
 /// turned, so that they count in all directions.
-fn filters_reach(filters: &[Filter], ts: &Affine) -> i32 {
+pub(crate) fn filters_reach(filters: &[Filter], ts: &Affine) -> i32 {
     let scale = ts.reach();
     let one = |f: &Filter| (f.reach() * scale).min(MAX_SIGMA * 6.0).ceil() as i32;
     filters.iter().fold(0, |all, f| all.saturating_add(one(f)))
@@ -633,21 +678,26 @@ fn filters_reach(filters: &[Filter], ts: &Affine) -> i32 {
 
 impl Painter<'_> {
     fn run(&mut self) {
+        self.run_range::<false>(0..u32::MAX);
+    }
+
+    fn run_range<const PARTIAL: bool>(&mut self, range: std::ops::Range<u32>) {
         let list = self.list;
-        let mut commands = Skipping::new(list, list.packed());
-        while let Some(command) = commands.next(|chunk| self.misses(chunk)) {
+        let commands = if PARTIAL && range.start != 0 {
+            list.packed_at(range.start)
+        } else {
+            list.packed()
+        };
+        let mut commands = Skipping::new(list, commands);
+        while !PARTIAL || commands.place() < range.end {
+            let Some(command) = commands.next(|chunk| self.misses(chunk)) else {
+                break;
+            };
+            if PARTIAL && commands.place() > range.end {
+                break;
+            }
             match command {
-                Command::PushClipRect(rect) => self.push_clip(rect, CornerRadii::ZERO),
-                Command::PushClipRoundedRect(n) => match list.rounded_at(n) {
-                    Some(r) => self.push_clip(r.rect, r.radii),
-                    None => self.clips.push(self.clip.clone()),
-                },
-                Command::PushClipPath(n) => {
-                    self.clips.push(self.clip.clone());
-                    if let Some(p) = list.clip_paths().get(n as usize) {
-                        self.clip_to_path(p);
-                    }
-                }
+                Command::PushClipRect(_) | Command::PushClipRoundedRect(_) | Command::PushClipPath(_) => self.apply_clip(command),
                 Command::PopClip => self.pop_clip(),
                 Command::PushTransform(n) => {
                     self.transforms.push(self.ts);
@@ -824,6 +874,24 @@ impl Painter<'_> {
     }
 
     // --- Clips and groups ---
+
+    fn apply_clip(&mut self, command: Command) {
+        let list = self.list;
+        match command {
+            Command::PushClipRect(rect) => self.push_clip(rect, CornerRadii::ZERO),
+            Command::PushClipRoundedRect(n) => match list.rounded_at(n) {
+                Some(r) => self.push_clip(r.rect, r.radii),
+                None => self.clips.push(self.clip.clone()),
+            },
+            Command::PushClipPath(n) => {
+                self.clips.push(self.clip.clone());
+                if let Some(p) = list.clip_paths().get(n as usize) {
+                    self.clip_to_path(p);
+                }
+            }
+            _ => {}
+        }
+    }
 
     fn push_clip(&mut self, rect: Rect, radii: CornerRadii) {
         self.clips.push(self.clip.clone());
@@ -1093,9 +1161,15 @@ impl Painter<'_> {
         scratch::put(cover);
     }
 
+    fn measure_group(&self, start: u32) -> (u32, IRect, usize) {
+        self.list.group_bounds(self.ts, start)
+    }
+}
+
+impl DisplayList {
     /// Finds the end of a group (the place after its `PopLayer`), the device
     /// area it can touch, and how many drawing commands it has.
-    fn measure_group(&self, start: u32) -> (u32, IRect, usize) {
+    pub(crate) fn group_bounds(&self, mut ts: Affine, start: u32) -> (u32, IRect, usize) {
         let mut area = IRect::EMPTY;
         let mut draws = 0;
         // For each group inside, the area before it, and how far it spreads.
@@ -1104,10 +1178,9 @@ impl Painter<'_> {
             true => before,
             false => before.union(&area.inflate(reach)),
         };
-        let mut ts = self.ts;
         let mut stack = Vec::new();
-        let mut commands = Skipping::new(self.list, self.list.packed_at(start));
-        let nested = !self.list.nested_lists().is_empty();
+        let mut commands = Skipping::new(self, self.packed_at(start));
+        let nested = !self.nested_lists().is_empty();
         loop {
             // Upright boxes have the same bounds together as one by one.
             let command = commands.next(|chunk| {
@@ -1127,7 +1200,7 @@ impl Painter<'_> {
                     groups.push((std::mem::replace(&mut area, IRect::EMPTY), 0));
                 }
                 Command::PushFilter(n) => {
-                    let reach = filters_reach(self.list.filters(n), &ts);
+                    let reach = filters_reach(self.filters(n), &ts);
                     groups.push((std::mem::replace(&mut area, IRect::EMPTY), reach));
                 }
                 Command::PopLayer => match groups.pop() {
@@ -1136,13 +1209,13 @@ impl Painter<'_> {
                 },
                 Command::PushTransform(n) => {
                     stack.push(ts);
-                    if let Some(t) = self.list.transforms().get(n as usize) {
+                    if let Some(t) = self.transforms().get(n as usize) {
                         ts = ts.concat(t);
                     }
                 }
                 Command::PopTransform => ts = stack.pop().unwrap_or(ts),
                 _ => {
-                    let Some(b) = self.list.bounds(&command) else {
+                    let Some(b) = self.bounds(&command) else {
                         continue;
                     };
                     // Another list may draw things on top of each other, and
@@ -1160,7 +1233,9 @@ impl Painter<'_> {
         }
         (commands.place(), area, draws)
     }
+}
 
+impl Painter<'_> {
     fn pop_layer(&mut self) {
         match self.layers.pop() {
             None => {}
@@ -2594,7 +2669,7 @@ mod tests {
     fn spent(list: &DisplayList, budget: Budget) -> (Pixmap, Budget) {
         let fonts = FontContext::without_system_fonts(crate::FontBudget::default());
         let images = ImageStore::default();
-        paint_within(list, &images, &fonts, 1.0, Color::WHITE, TILE, budget).unwrap()
+        paint_within(list, &images, &fonts, 1.0, Color::WHITE, TILE, budget, None).unwrap()
     }
 
     const TILE: IRect = IRect { l: 0, t: 0, r: 64, b: 64 };

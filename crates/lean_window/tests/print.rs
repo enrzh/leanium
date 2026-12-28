@@ -56,6 +56,22 @@ fn a_page_goes_to_the_printer_or_to_a_file() {
     let picture = print.sheets.draw(0, (59, 84)).expect("a sheet");
     assert_eq!(picture.len(), 59 * 84 * 4);
     let middle = &picture[(42 * 59 + 29) * 4..][..4];
+    assert!(middle[..3].iter().all(|&v| v > 200), "{middle:?}");
+
+    b.pointer_moved(300.0, 300.0);
+    b.secondary(true, Mods::default(), Instant::now());
+    b.secondary(false, Mods::default(), Instant::now());
+    until(&mut b, "the print options", &mut |b| b.menu().is_some());
+    assert!(b.choose_menu("Enable print backgrounds", Instant::now()));
+    b.key_up(&key, mods);
+    b.key(&key, mods, Instant::now());
+    let mut again = None;
+    until(&mut b, "print with backgrounds", &mut |b| {
+        again = b.take_print();
+        again.is_some()
+    });
+    let picture = again.unwrap().sheets.draw(0, (59, 84)).unwrap();
+    let middle = &picture[(42 * 59 + 29) * 4..][..4];
     assert!(middle[0] > 200 && middle[1] < 60 && middle[2] < 60, "{middle:?}");
 
     // The other way there is still a file.

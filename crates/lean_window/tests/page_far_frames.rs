@@ -1148,8 +1148,12 @@ fn a_far_frame_stays_with_the_box_around_it() {
 
 /// A far frame with one of a third site in it, and one that is out of sight.
 const PRINTED: Pages = &[
-    ("/", "", "<title>sheets</title><body style='background:#00f'><iframe src='FAR/red' width=300 height=200 style='margin:50px 0 0 20px'></iframe>
-        <iframe src='FAR/yellow' width=300 height=100 style='margin:1800px 0 200px 20px'></iframe><script>0</script>"),
+    ("/", "", "<title>sheets</title><style>@page{size:360px 40px;margin:0}</style><body style='background:#00f'><iframe src='FAR/red' width=300 height=200 style='margin:50px 0 0 20px'></iframe>
+        <iframe src='FAR/yellow' width=300 height=100 style='margin:1800px 0 200px 20px'></iframe>
+        <canvas id=stamp width=20 height=20 style='position:absolute;top:450px;left:10px'></canvas>
+        <script>const ctx=document.querySelector('#stamp').getContext('2d');
+        ctx.fillStyle='#ff00ff';ctx.fillRect(0,0,20,20);
+        addEventListener('afterprint',()=>{ctx.clearRect(0,0,20,20);window.finished=true})</script>"),
     ("/red", "", "<body style='background:#f00'><iframe src='THIRD/green' width=100 height=100 style='margin:50px'></iframe>"),
     ("/green", "", "<body style='background:#0f0'>"),
     ("/yellow", "", "<body style='background:#ff0'>"),
@@ -1206,13 +1210,16 @@ fn check_print(separate: bool) {
     t.until("the file", |t| path.is_file() && t.b.downloads().running() == 0);
     let sheets = sheets(&std::fs::read(&path).unwrap());
     std::fs::remove_dir_all(&dir).unwrap();
-    assert!(sheets.len() >= 2);
+    assert!(sheets.len() > 40);
+    assert_eq!(sheets[0].width(), 540);
     // One and a half pixels for each of the page, and hardly any at the edges is mixed.
     let count = |color: [u8; 3]| sheets.iter().flat_map(|s| s.data().chunks(4)).filter(|p| p[..3] == color).count() as f32 / 2.25;
     for (color, area) in [([255, 0, 0], 300.0 * 200.0 - 100.0 * 100.0), ([0, 255, 0], 100.0 * 100.0), ([255, 255, 0], 300.0 * 100.0)] {
         let is = count(color);
         assert!((is / area - 1.0f32).abs() < 0.05, "{color:?}: {is} instead of {area}");
     }
+    assert!(count([255, 0, 255]) > 300., "canvas before afterprint");
+    assert_eq!(t.eval("String(window.finished)"), "true");
     // The page goes on, and so do its frames.
     assert_eq!(t.eval("document.title"), "sheets");
     t.colored((30, 60), 0xff_0000);

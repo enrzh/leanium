@@ -235,7 +235,7 @@ impl Painter<'_> {
                 });
             }
         }
-        if id != self.r.canvas.source {
+        if self.backgrounds && id != self.r.canvas.source {
             let n = v.background_image.len();
             let clip = |i: usize| {
                 let b = nth(&v.background_clip, i).copied();
