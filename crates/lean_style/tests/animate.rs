@@ -325,6 +325,10 @@ fn hidden_ones_sleep_but_end_in_time() {
     p.set("b", "class", "s");
     p.tick(2500.0);
     about(p.next(), 2750.0);
+    let mut fade = Page::new("<style>p{opacity:0;animation:k 1s forwards}@keyframes k{to{opacity:1}}</style><p id=c>x");
+    fade.seen = false;
+    assert_eq!(fade.tick(1001.0), ["animationstart c k 0", "animationend c k 1"]);
+    assert_eq!(fade.style("c").rare.opacity, 1.0);
 }
 
 #[test]

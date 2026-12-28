@@ -3100,7 +3100,8 @@ impl StyleMap {
                 Cost::Paint => Damage::Repaint,
                 _ => Damage::Relayout,
             };
-            if !is_seen(node, kind) {
+            let ended = |a: &Animation| a.moment.phase == AnimationPhase::After && a.shown != a.moment.progress;
+            if !is_seen(node, kind) && !t.animations.iter().filter_map(list_of).any(ended) {
                 continue;
             }
             let Some(base) = self.styles.get(t.base as usize).cloned() else {

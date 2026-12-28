@@ -77,7 +77,7 @@ fn main() -> ExitCode {
             let _ = writeln!(std::io::stderr(), "\nleanium-panic {file}:{}:{}", at.line(), at.column());
         }
     }));
-    match serve() {
+    match serve().inspect_err(|_| eprintln!("\nleanium-page: failed")) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }

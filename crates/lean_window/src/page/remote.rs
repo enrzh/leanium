@@ -246,6 +246,10 @@ fn last_panic(output: &[u8]) -> Option<&str> {
     })
 }
 
+fn page_error(log: &[u8]) -> Option<&'static str> {
+    log.split(|b| *b == b'\n').any(|line| line == b"leanium-page: failed").then_some("leanium-page: failed")
+}
+
 /// Starts a program that shows pages, and greets it for as long as `wanted` says so.
 pub(super) fn start_program(program: &PageProgram, instance: u32, wanted: impl Fn() -> bool) -> Result<Begun, String> {
     let path = match &program.path {
@@ -268,6 +272,7 @@ pub(super) fn start_program(program: &PageProgram, instance: u32, wanted: impl F
     thread.spawn(lean_sys::same_job(move || {
         let mut output = tail(said);
         let log = output.make_contiguous();
+        if let Some(error) = page_error(log) { eprintln!("{error} (pid {pid})"); }
         if let Some(site) = last_panic(log) {
             eprintln!("leanium-window: page process {pid} last panic at {site}");
         }
@@ -1588,6 +1593,7 @@ mod tests {
 
     #[test]
     fn what_a_page_prints_cannot_drive_a_terminal() {
+        assert_eq!(page_error(b"private\nleanium-page: failed\n"), Some("leanium-page: failed"));
         let to = tail(&b"ok\n\x1b]0;title\x07\r\xc2\x9b"[..]);
         let to = Vec::from(to);
         assert_eq!(to, b"ok\n?]0;title????");

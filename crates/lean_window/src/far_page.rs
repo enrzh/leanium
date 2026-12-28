@@ -385,8 +385,8 @@ impl Rooms {
         let write = move |letter| send(u64::from(number), Up::Far(Word::Letter(Box::new(letter)))).is_ok();
         match FarPage::open(&self.client, options, number, opened, body, self.ring.clone(), write) {
             Ok(page) => (room.page, room.supply) = (Some(page), Some(supply)),
-            Err(why) => {
-                eprintln!("leanium-page: a frame stays empty: {why}");
+            Err(_) => {
+                eprintln!("\nleanium-page: failed");
                 room.state = State { loads: 1, settled: true, ..State::default() };
             }
         }
