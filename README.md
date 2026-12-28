@@ -1,10 +1,57 @@
+<p align="center">
+  <img src="https://enrzh.github.io/leanium/icon.png" width="96" alt="Leanium icon">
+</p>
+
 # Leanium
 
-Leanium is an independent browser engine, written from the web specifications.
-It has two equal goals: low memory and full speed. The engine is Rust, with V8
-for JavaScript. It is early (version 0.0.1) and runs on macOS only. See
-`MILESTONES.md` for what works, what is partly done and what is missing, and
-`ARCHITECTURE.md` for how it is built.
+Leanium is an independent browser engine written in Rust with V8 for JavaScript.
+
+[Website](https://enrzh.github.io/leanium/) · [Website in German](https://enrzh.github.io/leanium/de/) · [aiity.de](https://aiity.de/)
+
+| Leanium | Chrome 158 |
+|:---:|:---:|
+| ![Day home page rendered by Leanium](https://enrzh.github.io/leanium/render-leanium.jpg) | ![Day home page rendered by Chrome 158](https://enrzh.github.io/leanium/render-chrome.jpg) |
+| **21.8 MB · 38.2 ms** | **399.9 MB · 446.4 ms** |
+
+> **Early release (0.0.1).** Leanium runs on macOS only.
+> Avoid everyday browsing and sensitive sites.
+
+## Memory and time
+
+Each pair shows **Leanium / Chrome**. The images above show the Day home page.
+
+| Page | Peak memory (MB) | Both started fresh (ms) | Chrome already open (ms) |
+|---|---:|---:|---:|
+| Day | 21.8 / 399.9 | 38.2 / 446.4 | 36.8 / 108.2 |
+| Hacker News | 10.9 / 323.1 | 19.8 / 454.3 | 17.8 / 99.8 |
+| Wikipedia with scripts | 21.7 / 397.7 | 95.7 / 492.9 | 93.8 / 153.7 |
+
+Across **47 real pages** with scripts enabled in both engines, Chrome used
+**30.1×** as much memory as Leanium at the median. The smallest ratio was
+**8.1×**. There were **0 crashes or hangs in 188 loads**.
+
+On December 28, 2026, we ran Leanium `1e565b02` and Google Chrome for Testing
+158.0.8127.88 on an Apple M6 with 16 GB of memory and macOS 27.2.1.
+Both loaded saved pages offline without a window.
+
+The table shows medians from seven runs for Day and five for each other page.
+Peak memory includes all processes. Fresh runs timed launch through saving
+the PNG. With Chrome already open, only Chrome's time included writing the
+PNG. Leanium's time still included launch.
+
+For the 47 pages, we used a 1280 × 720 viewport. We compared Leanium's
+lifetime peak with one reading of all Chrome processes after each load.
+That reading may miss Chrome's peak.
+
+Chrome isolates sites in separate processes, has a strong sandbox and offers
+many more features. These use memory. Both engines use V8. We did not compare
+JavaScript performance in isolation.
+
+[Measurements (JSON)](https://enrzh.github.io/leanium/leanium-measurements.json) · [Benchmark tools](tools/bench)
+
+Leanium passed **95.1% of runnable subtests in a selection of Web Platform Tests**.
+See [MILESTONES.md](MILESTONES.md) for what works and what is missing, and
+[ARCHITECTURE.md](ARCHITECTURE.md) for how the engine is built.
 
 ## Build
 
@@ -12,7 +59,7 @@ for JavaScript. It is early (version 0.0.1) and runs on macOS only. See
 
 On a machine with a shared target directory, use your own:
 
-    CARGO_TARGET_DIR=/Volumes/Predator/Caches/cargo-target/leanium-<name> cargo build -j 3 --release -p lean_shell -p lean_window -p lean_decode
+    CARGO_TARGET_DIR=~/cargo-target/leanium cargo build -j 3 --release -p lean_shell -p lean_window -p lean_decode
 
 This produces in `<target>/release/`:
 
