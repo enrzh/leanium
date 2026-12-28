@@ -17,7 +17,11 @@ pub(super) struct Patience {
 
 impl Patience {
     pub fn new(silence: Duration, whole: Duration) -> Patience {
-        Patience { silence, end: Instant::now() + silence, whole }
+        Patience {
+            silence,
+            end: Instant::now() + silence,
+            whole,
+        }
     }
 
     /// The process has said something, or a new wait begins.
@@ -32,7 +36,9 @@ impl Patience {
             self.renew(to);
         }
         if !for_user {
-            self.whole = self.whole.saturating_sub(to.saturating_duration_since(from));
+            self.whole = self
+                .whole
+                .saturating_sub(to.saturating_duration_since(from));
         }
     }
 
@@ -47,6 +53,56 @@ impl Patience {
     }
 }
 
+/// After layout there may be no work at all. Ask the page thread itself,
+/// with at most one question outstanding, also when the tab is hidden.
+pub(super) struct Probe {
+    last_answer: Instant,
+    waiting: Option<(Instant, Patience)>,
+}
+
+impl Probe {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            last_answer: now,
+            waiting: None,
+        }
+    }
+
+    pub fn answered(&mut self, now: Instant) {
+        if self.waiting.take().is_some() {
+            self.last_answer = now;
+        }
+    }
+
+    /// Whether to send a probe, and when to look again. Dialogs and synchronous
+    /// requests can block the page thread just as they can during first layout.
+    pub fn check(
+        &mut self,
+        now: Instant,
+        visible: bool,
+        user: bool,
+        server: bool,
+    ) -> Result<(bool, Instant), String> {
+        let again = now + Duration::from_secs(1);
+        if let Some((last, budget)) = &mut self.waiting {
+            budget.passes(*last, now, user, server);
+            *last = now;
+            if budget.is_over(now) {
+                return Err("the page thread no longer answers".into());
+            }
+            return Ok((false, again));
+        }
+        let due = self.last_answer + Duration::from_secs(if visible { 10 } else { 60 });
+        if now < due {
+            return Ok((false, due));
+        }
+        let mut budget = Patience::new(super::LAYOUT, super::WHOLE_ROW);
+        budget.renew(now);
+        self.waiting = Some((now, budget));
+        Ok((true, again))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -54,6 +110,29 @@ mod tests {
     const STEP: Duration = Duration::from_millis(50);
     const SILENCE: Duration = Duration::from_secs(20);
     const WHOLE: Duration = Duration::from_secs(300);
+
+    #[test]
+    fn only_a_missing_answer_costs_the_page() {
+        let start = Instant::now();
+        let mut probe = Probe::new(start);
+        let (send, due) = probe.check(start, true, false, false).unwrap();
+        assert!(!send);
+        assert!(!probe.check(due, false, false, false).unwrap().0);
+        assert!(probe.check(due, true, false, false).unwrap().0);
+        assert!(
+            !probe
+                .check(due + SILENCE - STEP, true, false, false)
+                .unwrap()
+                .0
+        );
+        let later = due + WHOLE;
+        assert!(!probe.check(later, true, true, false).unwrap().0);
+        probe.answered(later);
+        let (send, next) = probe.check(later, true, false, false).unwrap();
+        assert!(!send);
+        assert!(probe.check(next, true, false, false).unwrap().0);
+        assert!(probe.check(next + WHOLE, true, false, true).is_err());
+    }
 
     /// How long a process that says nothing is waited for, an hour at most.
     fn waits(for_user: bool, for_server: bool) -> Duration {

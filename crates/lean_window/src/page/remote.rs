@@ -55,10 +55,10 @@
 //! | `FindLink`             | asked of the page process, once at a time   |
 //! | `Part`, `Freeze`       | asked of the page process, see `remote/rest.rs` |
 //! | `Relieve`              | passed on                                   |
-//! | `Crash`                | ends the browser, as for a local page       |
+//! | `Crash`                | gives up just this page process for tests   |
 //! | rows that are wanted   | painted in the page process                 |
 //!
-//! Sent to the window: `Loaded`, `Layout`, `Parting`, `Frozen`, `Memory` (what the
+//! Sent to the window: `Lost`, `Loaded`, `Layout`, `Parting`, `Frozen`, `Memory` (what the
 //! system says of its processes, not what they say themselves), `LinkRect`. A
 //! file to save is taken care of before this.
 //!
@@ -734,6 +734,7 @@ struct Remote<'a> {
     passed: u64,
     echoed: u64,
     idle: bool,
+    probe: patience::Probe,
     /// What was sent: keys, turns of the wheel, and whether the answer to a
     /// copy, a script or a search is still open.
     keys: VecDeque<(u64, Key, Mods)>,
@@ -906,8 +907,11 @@ impl Remote<'_> {
 
     /// Takes in what the page process says.
     fn hear(&mut self, about: u64, message: Up, post: &Post) -> Result<(), String> {
-        self.rest.changed();
+        if !matches!(message, Up::Alive) {
+            self.rest.changed();
+        }
         match message {
+            Up::Alive => self.probe.answered(Instant::now()),
             Up::Laid(laid) => {
                 self.process.order.begin();
                 let event = self.show_layout(&laid, Duration::ZERO)?;
@@ -1193,14 +1197,26 @@ impl Remote<'_> {
         Ok(())
     }
 
+    fn check_page(&mut self) -> Result<Instant, String> {
+        let p = &self.process;
+        let user = p.asking.load(Ordering::Acquire) > 0;
+        let server = p.loading.held() > 0 || p.arriving.waits_for_server();
+        let (send, next) = self
+            .probe
+            .check(Instant::now(), self.rest.is_seen(), user, server)?;
+        if send {
+            p.send(0, Down::Probe)?;
+        }
+        Ok(next)
+    }
+
     fn quiet(&self) -> bool {
         self.idle && self.passed == self.echoed && self.process.loading.held() == 0 && self.process.turns.is_empty() && !self.process.arriving.is_going() && self.far.is_quiet()
     }
 }
 
-/// Shows the document in a process of its own, until the page is dropped. An
-/// error means that nothing has been shown yet; the page is then never shown in
-/// this process instead.
+/// Shows the document in its own process. Startup can fail even after the
+/// first layout has been posted. The caller reports that loss to the window.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn show(
     shared: &Shared,
@@ -1279,6 +1295,7 @@ pub(super) fn show(
         layout: 0,
         passed: 0,
         echoed: 0,
+        probe: patience::Probe::new(Instant::now()),
         idle: false,
         keys: VecDeque::new(),
         wheels: VecDeque::new(),
@@ -1347,6 +1364,13 @@ pub(super) fn show(
             r.attend(post);
             r.send_saved(post);
         }
+        let probe = match remote.as_mut().map(Remote::check_page).transpose() {
+            Ok(next) => next,
+            Err(why) => {
+                fail(&mut remote, why);
+                None
+            }
+        };
         let waits = remote.as_ref().and_then(|r| r.far.waits());
         let report = remote.as_mut().and_then(|r| r.report(post));
         let rest = remote.as_mut().and_then(|r| r.rest_pictures(Instant::now()));
@@ -1372,7 +1396,7 @@ pub(super) fn show(
             let has_next = if held.is_some() { ahead.is_some() } else { !s.requests.is_empty() };
             if !has_next && s.wanted.1.is_empty() && s.sharp.1.is_empty() && !s.news {
                 s.quiet = remote.as_ref().is_none_or(|r| r.quiet());
-                s = match held.into_iter().chain(report).chain(rest).chain(prints).chain(turns).chain(drags).min() {
+                s = match held.into_iter().chain(report).chain(rest).chain(prints).chain(turns).chain(drags).chain(probe).min() {
                     Some(until) => mailbox.wake.wait_timeout(s, until.saturating_duration_since(now)).unwrap_or_else(|e| e.into_inner()).0,
                     None => mailbox.wake.wait(s).unwrap_or_else(|e| e.into_inner()),
                 };

@@ -10,6 +10,8 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use lean_ipc::access::{state, Role, Touch};
+use lean_window::input::{Key, Mods};
 use lean_window::{Browser, Options};
 
 const SIZE: (u32, u32) = (600, 400);
@@ -23,9 +25,10 @@ fn serve(pages: Vec<(&'static str, &'static str, Vec<u8>)>, asked: Asked) -> Str
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             let mut lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
-            let path = lines.next().unwrap_or_default().split(' ').nth(1).unwrap_or_default().to_owned();
+            let request = lines.next().unwrap_or_default();
+            let path = request.split(' ').nth(1).unwrap_or_default().to_owned();
             lines.take_while(|l| !l.is_empty()).for_each(drop);
-            asked.lock().unwrap().push(path.clone());
+            asked.lock().unwrap().push(if request.starts_with("POST ") { format!("POST {path}") } else { path.clone() });
             let (status, kind, body) = pages.iter().find(|p| path.split('?').next() == Some(p.0)).map_or(("404 X", "text/plain", &[][..]), |p| ("200 OK", p.1, &p.2));
             let _ = write!(stream, "HTTP/1.1 {status}\r\nconnection: close\r\ncache-control: no-store\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\r\n", body.len());
             let _ = stream.write_all(body);
@@ -160,48 +163,138 @@ fn an_icon_can_be_a_drawing() {
     }
 }
 
-#[test]
-fn a_page_whose_process_ends_is_loaded_again_once() {
-    let mut t = Bench::html("<title>t</title><style>body{margin:0;background:#123456}p{height:3000px}</style><p>text</p>");
-    t.go("/");
-    let count = |t: &Bench| t.asked.lock().unwrap().iter().filter(|p| *p == "/").count();
-    t.b.scroll_to(500.0, Instant::now());
-    t.until("the scroll", |t| t.b.scroll().0.1 == 500.0);
-    assert!(t.b.crash("/"));
-    // By itself, and to where it was.
-    t.until("the page again", |t| count(t) == 2 && t.b.complete() && !t.b.loading());
-    assert_eq!((t.b.scroll().0.1, t.middle()), (500.0, 0x123456));
-    assert!(t.b.crash("/"));
-    t.until("the note", |t| t.b.tabs_line().contains("stopped"));
-    for _ in 0..50 {
-        t.step();
+impl Bench {
+    fn count(&self, path: &str) -> usize {
+        self.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.as_str() == path)
+            .count()
     }
-    assert_eq!((count(&t), t.b.loading()), (2, false));
-    // The button of the toolbar does it.
-    t.b.reload(false, Instant::now());
-    t.until("the page once more", |t| count(t) == 3 && t.b.complete() && !t.b.loading());
-    assert!(!t.b.tabs_line().contains("stopped"));
-    // Elsewhere it begins anew.
-    t.go("/?other");
-    assert!(t.b.crash("/?other"));
-    t.until("the other page again", |t| !t.b.tabs_line().contains("stopped") && t.b.complete() && !t.b.loading());
+
+    fn click(&mut self, x: f32, y: f32) {
+        self.b.pointer_moved(x, y);
+        self.b.pointer_pressed(Mods::default(), Instant::now());
+        self.b.pointer_released(false, Instant::now());
+    }
+
+    fn stopped(&mut self) {
+        self.until("the crash page", |t| t.b.tabs_line().contains("*stopped "));
+        assert!(!self.b.loading());
+    }
 }
 
 #[test]
-fn a_tab_in_the_background_waits_until_it_is_seen() {
-    let mut t = Bench::html("<title>t</title>text");
+fn every_crash_waits_for_the_reload_button() {
+    let mut t = Bench::html("<title>t</title><style>body{margin:0;background:#123456}p{height:3000px}</style><p>text</p>");
+    t.b.read_aloud(true);
+    t.go("/");
+    t.b.scroll_to(500.0, Instant::now());
+    t.until("the scroll", |t| t.b.scroll().0.1 == 500.0);
+    for attempt in 1..=4 {
+        assert!(t.b.crash("/"));
+        t.stopped();
+        t.until("the alert", |t| {
+            t.b.reading().is_some_and(|r| {
+                r.find("Alert", "crashed")
+                    .or_else(|| r.find("Alert", "abgestürzt"))
+                    .is_some()
+            })
+        });
+        let (id, button) = t.b.reading().unwrap().focused().unwrap();
+        assert_eq!(button.role, Role::Button);
+        assert!(button.is(state::PRESSABLE) && button.is(state::FOCUSABLE));
+        assert!(matches!(button.name.as_str(), "Reload" | "Neu laden"));
+        let [x, y, w, h] = button.area;
+        assert!(w < 200.0 && h < 60.0);
+        let pixel = |x: f32, y: f32| t.pixels[y as usize * SIZE.0 as usize + x as usize];
+        assert_ne!(pixel(x + 10.0, y + h / 2.0), pixel(x - 10.0, y + h / 2.0));
+        t.click(x - 1.0, y + h / 2.0);
+        for _ in 0..30 {
+            t.step();
+        }
+        assert_eq!((t.count("/"), t.b.loading()), (attempt, false));
+        match attempt {
+            1 => t.click(x + w / 2.0, y + h / 2.0),
+            2 => {
+                let (key, mods) = lean_window::input::parse_key("cmd+l").unwrap();
+                t.b.key(&key, mods, Instant::now());
+                t.b.key(&Key::Tab, Mods::default(), Instant::now());
+                assert!(t.b.key(&Key::Enter, Mods::default(), Instant::now()));
+            }
+            3 => assert!(t
+                .b
+                .key(&Key::Text(" ".into()), Mods::default(), Instant::now())),
+            _ => {
+                assert!(t.b.reader_wants(id, Touch::Focus, Instant::now()));
+                assert!(!t.b.loading());
+                assert!(t.b.reader_wants(id, Touch::Press, Instant::now()));
+            }
+        }
+        t.until("manual reload", |t| {
+            t.count("/") == attempt + 1 && t.b.complete()
+        });
+        assert_eq!((t.b.scroll().0 .1, t.middle()), (500.0, 0x123456));
+        assert!(!t.b.tabs_line().contains("stopped"));
+    }
+}
+
+#[test]
+fn a_background_crash_waits_even_when_selected() {
+    let (program, sign) = signed("behind");
+    let mut t = Bench::with(
+        vec![(
+            "/",
+            "text/html",
+            b"<!doctype html><title>t</title>text".to_vec(),
+        )],
+        program,
+    );
     t.go("/");
     t.b.open_tab("about:newtab", false, Instant::now());
-    t.until("the new tab", |t| t.b.complete() && !t.b.loading());
-    assert!(t.b.crash("127.0.0.1"));
-    for _ in 0..100 {
+    t.until("the new tab", |t| t.b.complete());
+    signal(&sign, "-KILL");
+    t.until("the background crash", |t| {
+        t.b.tabs_line().contains("stopped ")
+    });
+    assert!(t.b.complete());
+    t.b.select_tab(0, Instant::now());
+    t.stopped();
+    for _ in 0..50 {
         t.step();
     }
-    assert_eq!(t.asked.lock().unwrap().iter().filter(|p| *p == "/").count(), 1);
-    t.b.select_tab(0, Instant::now());
-    t.step();
-    t.until("the page", |t| t.b.complete() && !t.b.loading());
+    assert_eq!(t.count("/"), 1);
+    assert_eq!(t.b.saved().tabs[0].wake, lean_window::recover::Wake::Asked);
+    t.b.reload(false, Instant::now());
+    t.until("the page", |t| t.b.complete());
     assert_eq!(t.b.title(), "t");
+}
+
+#[test]
+fn a_crashed_form_result_never_posts_again() {
+    let mut t = Bench::new(vec![
+        (
+            "/",
+            "text/html",
+            b"<!doctype html><form method=post action=/sent></form><script>0</script>".to_vec(),
+        ),
+        (
+            "/sent",
+            "text/html",
+            b"<!doctype html><title>sent</title>".to_vec(),
+        ),
+    ]);
+    t.go("/");
+    t.b.eval("document.querySelector('form').submit(); 0");
+    t.until("the result", |t| t.b.complete() && t.b.title() == "sent");
+    assert_eq!(t.count("POST /sent"), 1);
+    assert!(t.b.crash("/sent"));
+    t.stopped();
+    assert_eq!(t.count("/sent"), 0);
+    t.b.key(&Key::Enter, Mods::default(), Instant::now());
+    t.until("a GET", |t| t.b.complete() && t.count("/sent") == 1);
+    assert_eq!(t.count("POST /sent"), 1);
 }
 
 #[test]
@@ -269,12 +362,107 @@ fn a_page_knows_from_the_start_that_less_motion_is_wanted() {
 /// The program for pages, and a file to which each one that starts adds its number.
 fn signed(name: &str) -> (PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
+    let run = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}-{run}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (program, sign) = (dir.join("page"), dir.join("started"));
     std::fs::write(&program, format!("#!/bin/sh\necho $$ >> '{}'\nexec '{}'\n", sign.display(), env!("CARGO_BIN_EXE_leanium-page"))).unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
     (program, sign)
+}
+
+#[test]
+fn a_missing_helper_never_runs_the_document_in_the_window() {
+    let absent = Path::new(env!("CARGO_TARGET_TMPDIR")).join("absent-page-helper");
+    let mut t = Bench::with(
+        vec![(
+            "/",
+            "text/html",
+            b"<!doctype html><title>untrusted</title>".to_vec(),
+        )],
+        absent,
+    );
+    t.b.navigate(&format!("{}/", t.at), Instant::now());
+    t.stopped();
+    t.b.reload(false, Instant::now());
+    t.stopped();
+    assert_eq!(t.count("/"), 2);
+    t.b.navigate("about:newtab", Instant::now());
+    t.until("internal navigation", |t| t.b.complete());
+}
+
+/// Only the helper started for this test. The wrapper execs it in place.
+fn signal(sign: &Path, signal: &str) {
+    let started = std::fs::read_to_string(sign).unwrap();
+    let pid = started.trim().parse::<u32>().unwrap();
+    assert!(pid > 1);
+    assert!(Command::new("/bin/kill")
+        .args([signal, &pid.to_string()])
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[test]
+fn a_disconnect_before_first_layout_replaces_the_old_page() {
+    let (program, sign) = signed("early-loss");
+    let mut t = Bench::with(
+        vec![(
+            "/early",
+            "text/html",
+            b"<!doctype html><script>alert('before')</script><title>back</title>".to_vec(),
+        )],
+        program,
+    );
+    t.b.navigate("about:newtab", Instant::now());
+    t.until("the original page", |t| t.b.complete());
+    t.b.navigate(&format!("{}/early", t.at), Instant::now());
+    t.until("the parser waiting for a dialog", |t| {
+        t.b.dialog().is_some()
+    });
+    assert!(t.b.loading());
+    signal(&sign, "-KILL");
+    t.stopped();
+    assert!(t.b.dialog().is_none());
+    assert!(t.b.address().ends_with("/early"));
+    assert_eq!(t.count("/early"), 1);
+    t.b.reload(false, Instant::now());
+    t.until("the new helper", |t| t.b.dialog().is_some());
+    t.b.answer_dialog(true, false);
+    t.until("the destination", |t| {
+        t.b.complete() && t.b.title() == "back"
+    });
+    t.b.traverse(-1, Instant::now());
+    t.until("back", |t| t.b.complete() && t.b.url() == "about:newtab");
+}
+
+#[test]
+fn a_blocked_idle_process_is_given_up() {
+    let (program, sign) = signed("hung");
+    let mut t = Bench::with(
+        vec![(
+            "/",
+            "text/html",
+            b"<!doctype html><title>ready</title>".to_vec(),
+        )],
+        program,
+    );
+    t.go("/");
+    t.until("idle", |t| t.b.settled());
+    signal(&sign, "-STOP");
+    let end = Instant::now() + Duration::from_secs(50);
+    while !t.b.tabs_line().contains("*stopped ") {
+        assert!(Instant::now() < end, "the page thread never answered");
+        t.step();
+    }
+    assert_eq!(t.count("/"), 1);
+    t.b.reload(false, Instant::now());
+    t.until("another helper", |t| t.b.complete());
+    assert_eq!(t.count("/"), 2);
 }
 
 #[test]

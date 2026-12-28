@@ -45,6 +45,8 @@ fn a_long_body_has_its_limits() {
 
 #[test]
 fn messages_arrive_as_sent() {
+    there_and_back(Down::Probe);
+    there_and_back(Up::Alive);
     let window = Window { width: 800.0, height: 600.0, scale: 2.0 };
     there_and_back(Down::Open(Open {
         url: "http://127.0.0.1/".into(),

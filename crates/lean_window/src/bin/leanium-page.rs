@@ -568,6 +568,10 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
                 page.paint_sharp(part)?;
                 continue;
             }
+            Some((number, Down::Probe)) => {
+                send(port, number, Up::Alive)?;
+                continue;
+            }
             Some((_, Down::Shown)) => page.awaiting = false,
             Some((number, Down::Resize(to))) => {
                 page.window = to;

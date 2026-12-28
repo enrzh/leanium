@@ -64,6 +64,7 @@ const LIST: u64 = 40;
 const BESIDE: u64 = 50;
 const END_BESIDE: u64 = 51;
 const POPUP: u64 = 52;
+const TRY_AGAIN: u64 = 53;
 /// One for each entry of the bookmark bar, which has not so many.
 const MARK: u64 = 0x1000;
 /// One for each button of an extension.
@@ -329,7 +330,15 @@ impl Browser {
             }
             None => self.read_bars(&mut p, w),
         };
-        if let Some(note) = self.tab().filter(|t| t.waits()).map(super::Tab::note) {
+        let crash = self.crash_notice();
+        if let Some(n) = &crash {
+            let alert = p.add(0, NOTE, Role::Alert, n.title, n.area);
+            if let Some(node) = p.0.last_mut() {
+                node.live = Live::Assertive;
+            }
+            p.button(alert, TRY_AGAIN, n.label, n.button, true);
+            p.set(true, state::FOCUSABLE);
+        } else if let Some(note) = self.tab().filter(|t| t.waits()).map(super::Tab::note) {
             p.button(0, NOTE, note, Rect::new(0.0, self.top(), w, (h - self.top()).max(0.0)), true);
         }
         let vault = self.read_vault(&mut p);
@@ -372,7 +381,7 @@ impl Browser {
             Some(Below { page: *page, number: self.access.count, tree: tree.clone(), scroll: s.scroll.offset(), density: zoom::density(s) * look.scale, aside: (look.left, look.top) })
         });
         let in_page = page.as_ref().and_then(|b| b.tree.focus.or(b.tree.nodes.first().map(|n| n.id)));
-        let focus = focus.or(in_page.map(|id| PAGE | u64::from(id))).unwrap_or(WINDOW);
+        let focus = focus.or(crash.map(|_| TRY_AGAIN)).or(in_page.map(|id| PAGE | u64::from(id))).unwrap_or(WINDOW);
         Reading { parts: p.0, page, panes: asides, focus, scale: self.scale, top: self.toolbar_px() as f32 }
     }
 
@@ -636,6 +645,10 @@ impl Browser {
         }
         if let Some(number) = id.checked_sub(PAGE).and_then(|n| u32::try_from(n).ok()) {
             self.touch_page(number, touch, now);
+            return true;
+        }
+        if id == TRY_AGAIN && touch == Touch::Focus && self.crash_notice().is_some() {
+            self.focus_reload();
             return true;
         }
         if touch != Touch::Press && !(touch == Touch::Focus && id == ADDRESS) {

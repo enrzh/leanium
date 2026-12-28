@@ -348,8 +348,8 @@ impl PageHandle {
             lean_sys::release_free_memory();
         });
         if thread.is_err() {
-            // Out of threads: nothing will arrive. Report an empty page.
-            failed.send(PageEvent::Loaded);
+            // No layout will arrive. Leave the tab usable.
+            failed.send(PageEvent::Lost);
         }
         PageHandle { id, mailbox, cancel, dialogs, address }
     }
@@ -616,7 +616,10 @@ fn run(
     let ahead = ((shared.page_processes || own) && remote::wants(&to.url))
         .then(|| ahead::Ahead::start(shared.page_program.clone(), post.id as u32, mailbox.clone(), shared.pages.clone()))
         .flatten();
-    let Some((mut arrived, mut failed)) = fetch(shared, to, storage.clone(), viewport, dialogs, &post) else { return };
+    let Some((mut arrived, failed)) = fetch(shared, to, storage.clone(), viewport, dialogs, &post)
+    else {
+        return;
+    };
     // The page that explains an error is shown here, and stays.
     let ahead = ahead.filter(|_| !failed);
     if cancel.is_cancelled() {
@@ -633,16 +636,20 @@ fn run(
     // A page that script has made goes where that of its maker would.
     let address = if to.url.starts_with("blob:") { arrived.judge().url().to_owned() } else { to.url.clone() };
     if (shared.page_processes || own) && !failed && remote::wants(&address) {
-        match remote::show(shared, arrived, to, viewport, visible, forms.clone(), mailbox, cancel, dialogs, &post, fonts, storage.clone(), ahead) {
-            Ok(()) => return,
-            Err(why) => {
-                // Never in this process instead. The page that says so is the
-                // browser's own.
-                let error = explained(shared, to, &why, &post);
-                let Some((page, _)) = fetch(shared, &error, storage, viewport, dialogs, &post) else { return };
-                (arrived, failed) = (page, true);
+        let result = remote::show(
+            shared, arrived, to, viewport, visible, forms, mailbox, cancel, dialogs, &post, fonts,
+            storage, ahead,
+        );
+        if let Err(why) = result {
+            if !cancel.is_cancelled() && !mailbox.lock().quit {
+                eprintln!(
+                    "leanium-window: the process of page {} is given up: {why}",
+                    post.id
+                );
+                post.send(PageEvent::Lost);
             }
         }
+        return;
     }
     post.send(PageEvent::Tally(arrived.judge().tally()));
     post.send(PageEvent::Loaded);

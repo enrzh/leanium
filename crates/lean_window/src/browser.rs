@@ -450,7 +450,7 @@ struct Tab {
     /// When that is loaded again.
     wake: Wake,
     /// Whether the process of its page has ended.
-    stops: lost::Stops,
+    stopped: bool,
     /// What it looked like when it was left.
     picture: Option<Picture>,
     /// The same for other pages of its history.
@@ -579,6 +579,24 @@ impl Tab {
     /// Whether it may be asked to give up memory.
     fn is_spare(&self, now: Instant) -> bool {
         self.shown.is_some() && self.loading.is_none() && self.held.is_none_or(|t| now >= t)
+    }
+
+    fn record_entry(&mut self, kind: Kind, entry: Entry) {
+        // Opening the current address again does not add an entry.
+        let same = self.history.current().is_some_and(|e| e.url == entry.url);
+        match kind {
+            Kind::New if !same => self.history.push(entry),
+            Kind::New | Kind::Replace | Kind::Reload => match self.history.current_mut() {
+                Some(e) => *e = entry,
+                None => self.history.push(entry),
+            },
+            Kind::Traverse(i) => {
+                self.history.go_to(i);
+                if let Some(e) = self.history.current_mut() {
+                    *e = entry;
+                }
+            }
+        }
     }
 
     /// Notes the scroll offset in the history before leaving the page.
@@ -1275,7 +1293,7 @@ impl Browser {
         let state = |i: usize, t: &Tab| match (t.wake, t.waits()) {
             (Wake::Guilty, true) => "guilty",
             (_, true) if t.url().is_empty() => "lost",
-            (_, true) if t.stops == lost::Stops::Stays => "stopped",
+            (_, true) if t.stopped => "stopped",
             (_, true) => "asks",
             _ if i == self.active => "active",
             _ => t.state().name(),
@@ -1873,7 +1891,10 @@ impl Browser {
         let back = kind == Kind::Reload && to.cache_mode == CacheMode::ForceCache;
         let forms = t.rest.as_ref().filter(|r| back && r.url == to.url).map(|r| r.forms.clone());
         t.later = None;
-        t.wake = Wake::Shown;
+        // A cancelled load must leave a crashed tab waiting for the user.
+        if !t.stopped {
+            t.wake = Wake::Shown;
+        }
         // Replacing `loading` drops the handle of the old load, which cancels it.
         t.loading = Some(Loading {
             url: to.url.clone(),
@@ -3119,7 +3140,6 @@ impl Browser {
             page,
             initiator,
             kind,
-            wanted,
             info: Some(mut info),
             scroll,
             target,
@@ -3141,21 +3161,7 @@ impl Browser {
             state: 0,
             initiator,
         };
-        // Opening the current address again does not add an entry.
-        let same = t.history.current().is_some_and(|e| e.url == entry.url);
-        match kind {
-            Kind::New if !same => t.history.push(entry),
-            Kind::New | Kind::Replace | Kind::Reload => match t.history.current_mut() {
-                Some(e) => *e = entry,
-                None => t.history.push(entry),
-            },
-            Kind::Traverse(i) => {
-                t.history.go_to(i);
-                if let Some(e) = t.history.current_mut() {
-                    *e = entry;
-                }
-            }
-        }
+        t.record_entry(kind, entry);
         for (url, state, push) in moves {
             info.url.clone_from(&url);
             let Some(now) = t.history.current().cloned() else { break };
@@ -3168,9 +3174,7 @@ impl Browser {
         }
         t.rest = None;
         t.wake = Wake::Shown;
-        if !matches!(kind, Kind::Reload | Kind::Replace) && !matches!(wanted, Wanted::No) {
-            t.stops = lost::Stops::None;
-        }
+        t.stopped = false;
         t.frozen = false;
         t.set_memory(PageMemory::default());
         let asked = info.viewport;
@@ -3556,7 +3560,13 @@ impl Browser {
     fn press(&mut self, button: u8, mods: Mods, now: Instant) {
         if self.tab().is_some_and(Tab::waits) {
             if button == 0 {
-                self.wake(now);
+                if let Some(notice) = self.crash_notice() {
+                    if notice.hit(self.pointer) {
+                        self.reload(false, now);
+                    }
+                } else {
+                    self.wake(now);
+                }
             }
             return;
         }
@@ -4041,7 +4051,13 @@ impl Browser {
         if !again && self.extension_key(key, bare, mods, now) {
             return true;
         }
-        if self.finds() {
+        if *key == Key::Tab
+            && mods == Mods::default()
+            && self.in_field()
+            && self.tab().is_some_and(Tab::crashed)
+        {
+            self.focus_reload();
+        } else if self.finds() {
             self.find_key(key, mods, now);
         } else if self.focused {
             self.edit_key(key, mods, now);
@@ -4049,6 +4065,13 @@ impl Browser {
             self.dialog_key(key, mods, again);
         } else if self.dev_has_keys() {
             self.dev_key(key, mods);
+        } else if self.tab().is_some_and(Tab::crashed) {
+            if !again
+                && mods == Mods::default()
+                && (*key == Key::Enter || matches!(key, Key::Text(s) if s == " "))
+            {
+                self.reload(false, now);
+            }
         } else if !self.vault_key(key, mods, again, now) {
             self.page_key(key, mods, now);
         }
@@ -4619,12 +4642,15 @@ impl Browser {
                 self.showing = Showing::Picture;
             } else if t.shown.is_none() {
                 self.showing = Showing::Nothing;
-                if t.waits() {
+                if t.waits() && !t.stopped {
                     let (pixels, size) = self.toolbar.panel(&[t.note().into()], self.scale);
                     let at = |room: i32, of: u32| (room - of as i32) / 2;
                     above.push(Above::new((area.x + at(area.w, size.0), area.y + at(area.h, size.1)), pixels, size.0));
                 }
             }
+        }
+        if let Some(notice) = self.crash_notice() {
+            above.push(notice.draw(&self.toolbar, scale, !self.in_field()));
         }
         if let (Some((r, rows)), Some(s)) = (self.popup_rect(), self.shown()) {
             if let Some(p) = &s.live.popup {

@@ -42,7 +42,7 @@ use crate::wire::{Fault, Reader, Writer};
 use crate::FIRST_OWN;
 
 /// Names these messages in the greeting; change it with them.
-pub const BUILD: u64 = 130;
+pub const BUILD: u64 = 131;
 /// Longest piece of a document.
 pub const MAX_DATA: usize = 64 << 10;
 /// Longest document of a page, as long as one that is shown in the browser itself.
@@ -76,6 +76,7 @@ const OPEN: u16 = FIRST_OWN + 32;
 const DATA: u16 = FIRST_OWN + 33;
 const ROW: u16 = FIRST_OWN + 34;
 const RESIZE: u16 = FIRST_OWN + 35;
+const PROBE: u16 = FIRST_OWN + 45;
 const SHOWN: u16 = FIRST_OWN + 36;
 const ACT: u16 = FIRST_OWN + 37;
 const ANSWER: u16 = FIRST_OWN + 38;
@@ -266,6 +267,8 @@ pub enum Down {
     Resize(Window),
     /// The last [`Up::Laid`] is taken in.
     Shown,
+    /// Ask the page thread (not its IPC reader) whether it can still run.
+    Probe,
     /// Input; `about` is its number.
     Act(Act),
     /// The answer to [`Up::Ask`].
@@ -341,6 +344,7 @@ impl Message for Down {
             Down::Sharp(_) => SHARP,
             Down::Resize(_) => RESIZE,
             Down::Shown => SHOWN,
+            Down::Probe => PROBE,
             Down::Act(_) => ACT,
             Down::Answer(_) => ANSWER,
             Down::Got(_) => GOT,
@@ -413,7 +417,7 @@ impl Message for Down {
             Down::Pad(at) => to.u32(*at),
             Down::Sharp(part) => part.write(to),
             Down::Resize(window) => window.write(to),
-            Down::Shown | Down::Done | Down::Bye => {}
+            Down::Shown | Down::Probe | Down::Done | Down::Bye => {}
             Down::Act(act) => act.write(to),
             Down::Answer(reply) => reply.write(to),
             Down::Got(got) => got.write(to),
@@ -448,7 +452,7 @@ impl Message for Down {
             PAD => Some(Rule::urgent(4)),
             SHARP => Some(Rule::urgent(21)),
             RESIZE => Some(Rule::urgent(12)),
-            SHOWN => Some(Rule::urgent(0)),
+            SHOWN | PROBE => Some(Rule::urgent(0)),
             ACT => Some(Rule::urgent(Act::MAX)),
             ANSWER => Some(Rule::urgent(Reply::MAX)),
             // All in one lane, so that they stay in order.
@@ -512,6 +516,7 @@ impl Message for Down {
             SHARP => Sharp::read(from).map(Down::Sharp),
             RESIZE => Window::read(from).map(Down::Resize),
             SHOWN => Ok(Down::Shown),
+            PROBE => Ok(Down::Probe),
             ACT => Act::read(from).map(Down::Act),
             ANSWER => Reply::read(from).map(Down::Answer),
             GOT => Got::read(from).map(Down::Got),
@@ -565,6 +570,8 @@ pub struct Laid {
 /// From the page process.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Up {
+    /// Answer to [`Down::Probe`].
+    Alive,
     /// The document, or the same at another size, is laid out.
     Laid(Laid),
     /// Parts of the last layout that the page moves by itself are elsewhere now.
@@ -642,6 +649,7 @@ impl Message for Up {
             Up::Shifts(_) => SHIFTS,
             Up::Picture(news) => news.kind(),
             Up::Done { .. } => DONE,
+            Up::Alive => PROBE,
             Up::Tell(_) => TELL,
             Up::Ask(_) => ASK,
             Up::Want(_) => WANT,
@@ -687,6 +695,7 @@ impl Message for Up {
             }
             Up::Shifts(all) => pad::write_shifts(all, to),
             Up::Done { quiet } => to.bool(*quiet),
+            Up::Alive => {}
             Up::Tell(tell) => tell.write(to),
             Up::Ask(question) => question.write(to),
             Up::Want(want) => want.write(to),
@@ -724,6 +733,7 @@ impl Message for Up {
             // In one lane with the layout.
             SHIFTS => Some(Rule::urgent(pad::MAX_SHIFTS)),
             DONE => Some(Rule::urgent(1)),
+            PROBE => Some(Rule::urgent(0)),
             TELL => Some(Rule::urgent(Tell::MAX)),
             ASK => Some(Rule::urgent(Question::MAX)),
             WANT => Some(Rule::bulk(MAX_WANT)),
@@ -774,6 +784,7 @@ impl Message for Up {
             }
             SHIFTS => pad::read_shifts(from).map(Up::Shifts),
             DONE => from.bool().map(|quiet| Up::Done { quiet }),
+            PROBE => Ok(Up::Alive),
             TELL => Tell::read(from).map(Up::Tell),
             ASK => Question::read(from).map(Up::Ask),
             WANT => Want::read(from).map(Up::Want),
