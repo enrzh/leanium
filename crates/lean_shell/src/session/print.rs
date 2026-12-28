@@ -228,6 +228,7 @@ impl PageSession<'_> {
         }
         let paper = Paper::new(size, margins, percent, backgrounds);
         self.change_media(MediaType::Print, paper.viewport, (0., 0.));
+        self.collect_print_pictures();
         let places: Vec<Place> = self
             .far_frames()
             .into_iter()
@@ -272,6 +273,28 @@ impl PageSession<'_> {
     /// The browser has finished or cancelled frame composition.
     pub fn finish_print(&mut self) {
         self.call("printing('afterprint')");
+    }
+
+    fn collect_print_pictures(&mut self) {
+        let (done, replies) = std::sync::mpsc::channel();
+        let guests = self.services.borrow().frames.request_print_pictures(&done);
+        drop(done);
+        if guests {
+            if let super::Engine::Live(live) = &mut self.engine {
+                live.step_guests(Instant::now());
+            }
+        }
+        // One deadline for all frame threads, including any that get stuck.
+        let until = Instant::now() + std::time::Duration::from_secs(5);
+        while !self.cancel.is_cancelled()
+            && replies
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+                .is_ok()
+        {}
+        if self.services.borrow_mut().receive_frames() {
+            self.show_drawn();
+            self.refresh_now();
+        }
     }
 
     fn change_media(&mut self, media: MediaType, viewport: (f32, f32), scroll: (f32, f32)) {

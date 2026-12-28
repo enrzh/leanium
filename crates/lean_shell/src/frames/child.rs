@@ -809,6 +809,14 @@ impl Page {
                 state.shown = on;
                 self.set_shown(on);
             }
+            Order::ForPrint(done) => {
+                if !self.session.is_frozen() {
+                    self.session.hurry();
+                    self.session.refresh();
+                    self.paint(state.embedder_dark);
+                }
+                let _ = done.send(());
+            }
             Order::Visible(on) => {
                 state.visible = on;
                 if !on {

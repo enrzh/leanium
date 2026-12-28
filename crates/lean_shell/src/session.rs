@@ -2426,6 +2426,12 @@ impl<'a> PageSession<'a> {
 
     /// Takes what the page wants from the browser.
     pub fn take_updates(&mut self) -> Vec<Update> {
+        // Hidden tabs do not refresh their layout, but the tab strip still
+        // needs title changes made by background scripts.
+        if self.pending.title && !self.visible && !self.frozen && !self.is_gone() {
+            self.pending.title = false;
+            self.update_title();
+        }
         self.follow_logins();
         self.follow_words();
         self.follow_reading();

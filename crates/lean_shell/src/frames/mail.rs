@@ -102,6 +102,8 @@ pub(crate) enum Order {
     EmbedderDark(bool),
     /// Whether it is close to what the user sees.
     Shown(bool),
+    /// Record a parked frame once without resuming its animations.
+    ForPrint(std::sync::mpsc::Sender<()>),
     /// The tab went to the back or came to the front.
     Visible(bool),
     /// The window was covered or uncovered.

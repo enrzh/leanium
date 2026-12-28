@@ -247,7 +247,7 @@ impl Birth {
                     Order::ReduceMotion(on) => line.say(Word::Motion(on)),
                     Order::Freeze => line.say(Word::Freeze),
                     // The browser says it to that process itself.
-                    Order::Relieve(_) => {}
+                    Order::Relieve(_) | Order::ForPrint(_) => {}
                     Order::Turn(number) => turn = number,
                     Order::Focus(back) => line.say(Word::Focus(std::mem::take(&mut turn), back)),
                     Order::Blur => line.say(Word::Blur),

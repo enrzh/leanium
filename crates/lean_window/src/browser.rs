@@ -3360,6 +3360,8 @@ impl Browser {
         for wish in wishes {
             self.heed_wish(index, false, wish, now);
         }
+        // A tile can commit after the regular sound pass, with no further wakeup.
+        self.tend_sounds(now);
         self.toolbar_dirty = true;
     }
 

@@ -826,6 +826,20 @@ impl Frames {
         !self.list.is_empty() && self.seat.group.is_asking(self.seat.me)
     }
 
+    /// Frames outside the screen may never have painted. The browser
+    /// collects pictures from other processes separately.
+    pub fn request_print_pictures(&self, done: &std::sync::mpsc::Sender<()>) -> bool {
+        let mut guests = false;
+        for frame in &self.list {
+            let Some(mail) = &frame.mail else { continue };
+            if !frame.shown && mail.document() != 0 && mail.far().is_none() {
+                guests |= frame.near.is_some();
+                mail.order(Order::ForPrint(done.clone()));
+            }
+        }
+        guests
+    }
+
     /// Takes what frames have sent, pictures right to the canvases. Returns
     /// whether there was anything.
     pub fn receive(&mut self, canvases: &mut Canvases) -> bool {
