@@ -375,12 +375,12 @@ fn covered(list: &DisplayList, command: &Command, ink: &mut Ink) -> Option<Rect>
 
 /// What a list draws: calls `f` with the number of marks before it, the
 /// innermost layer around it if those are marked, and the area, after clips
-/// and transforms.
+/// and transforms, and the drawing command.
 pub(crate) fn each_drawn(
     list: &DisplayList,
     ink: &mut Ink,
     near: impl Fn(usize, &Rect) -> bool,
-    mut f: impl FnMut(usize, Option<u32>, Rect),
+    mut f: impl FnMut(usize, Option<u32>, Rect, &Command),
 ) {
     // Looking at the commands leaves a copy of them in the list.
     let list = list.clone();
@@ -469,7 +469,7 @@ pub(crate) fn each_drawn(
                     None => Some(r),
                 };
                 if let Some(r) = r {
-                    f(marks, layers.last().copied(), r);
+                    f(marks, layers.last().copied(), r, command);
                 }
             }
         }
@@ -558,7 +558,7 @@ impl Painter<'_> {
             self.list.push_blend(lean_paint::BlendMode::Normal);
         }
         self.ride = wanted.stick.map(|_| None);
-        self.effects(id, x, y, r);
+        self.effects(id, x, y, r, u8::from(blends));
         let off = self.ride.take().flatten();
         if blends {
             self.list.pop_layer();
@@ -681,7 +681,7 @@ impl LayoutResult {
                     &m.list,
                     &mut ink,
                     |_, _| true,
-                    |_, _, r| {
+                    |_, _, r, _| {
                         area = Some(area.map_or(r, |a| join(a, r)));
                     },
                 );
@@ -1154,7 +1154,7 @@ fn off_the_page(
                 .get(before - 1)
                 .is_some_and(|t| overlap(t, &on_page(r)))
     };
-    each_drawn(page, ink, near, |before, layer, r| {
+    each_drawn(page, ink, near, |before, layer, r, _| {
         let r = on_page(&r);
         for i in 0..before {
             if off[i].is_none() && overlap(&areas[i].0, &r) && !layer.is_some_and(&mut lift) {

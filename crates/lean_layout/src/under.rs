@@ -38,10 +38,11 @@ impl Painter<'_> {
         }
     }
 
-    /// Whether anything can be painted over a fixed box, by the order of the layers alone.
+    /// Whether a pin might need page pixels or be covered by the page.
     fn may_cover_pins(&self) -> bool {
         let pins: Vec<&Layer> = self.t.layers.iter().filter(|l| self.pinned(l.id)).collect();
-        if pins.len() > MOST {
+        let glass = |l: &Layer| !self.st(l.id).rare.backdrop_filter.is_empty();
+        if pins.len() > MOST || !pins.is_empty() && self.t.layers.iter().any(glass) {
             return true;
         }
         pins.into_iter().any(|l| {
@@ -124,7 +125,19 @@ impl LayoutResult {
         let list = std::mem::take(&mut p.list);
 
         let mut drawn: Vec<(Option<u32>, Rect)> = Vec::new();
-        each_drawn(&list, &mut Ink::new(fonts), |_, _| true, |_, pin, r| drawn.push((pin, r)));
+        each_drawn(
+            &list,
+            &mut Ink::new(fonts),
+            |_, _| true,
+            |_, pin, r, command| {
+                // A separate fixed surface cannot sample the scrolling page.
+                // Keep the entire pin in order, including earlier pins it covers.
+                if matches!(command, lean_paint::Command::Backdrop(_)) {
+                    out.extend(pin);
+                }
+                drawn.push((pin, r));
+            },
+        );
         if !covered(&drawn, &mut out, 1 << 20) {
             // Keep the entire stacking order in the page on expensive scenes.
             out.extend(p.t.layers.iter().filter(|l| p.pinned(l.id)).map(|l| l.id));

@@ -847,16 +847,6 @@ impl<'a> Painter<'a> {
             self.record_apart(id, (x, y), fixed);
         } else if opacity > 0.0 {
             let turn = st.is_transformed().then(|| transform(st, r));
-            if self.pins != Pins::Over && !st.rare.backdrop_filter.is_empty() {
-                if let Some(t) = turn {
-                    self.list.push_transform(t);
-                }
-                let filters = filters(&st.rare.backdrop_filter, st);
-                self.list.backdrop(r, radii(st, r), opacity, &filters);
-                if turn.is_some() {
-                    self.list.pop_transform();
-                }
-            }
             self.mark_layer(id, true);
             let mut groups = 0;
             let mode = blend_mode(st.rare.mix_blend_mode);
@@ -880,7 +870,7 @@ impl<'a> Painter<'a> {
                     a.block(Stays::Effect);
                 }
             }
-            self.effects(id, x, y, r);
+            self.effects(id, x, y, r, groups);
             self.visible = visible;
             if turn.is_some() {
                 self.turned -= 1;
@@ -916,7 +906,7 @@ impl<'a> Painter<'a> {
     }
 
     /// Paints what is inside of the transform and the opacity of a layer.
-    pub fn effects(&mut self, id: u32, x: f32, y: f32, r: Rect) {
+    pub fn effects(&mut self, id: u32, x: f32, y: f32, r: Rect, groups: u8) {
         let st = self.st(id);
         let b = *self.t.b(id);
         if let Some(a) = &mut self.apart {
@@ -940,6 +930,11 @@ impl<'a> Painter<'a> {
         }
         let turned =
             around != Turn::None && b.kind != Kind::Inline && !st.rare.mask_image.is_empty();
+        if self.pins != Pins::Over && !st.rare.backdrop_filter.is_empty() {
+            let filters = filters(&st.rare.backdrop_filter, st);
+            self.list
+                .group_backdrop(r, radii(st, r), 1.0, &filters, groups + u8::from(masked));
+        }
         if !st.rare.filter.is_empty() {
             let filters = filters(&st.rare.filter, st);
             if !filters.is_empty() {

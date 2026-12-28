@@ -135,6 +135,8 @@ pub enum Command {
 /// A filter for what is below a box (CSS `backdrop-filter`).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Backdrop {
+    /// Groups of this box whose surfaces have yet to receive the backdrop.
+    pub groups: u8,
     /// The box.
     pub shape: RoundedRect,
     /// How much of the result covers the original.
@@ -966,7 +968,21 @@ impl DisplayList {
     /// Filters what is painted so far inside of a box. With an `opacity`
     /// below 1 the original shows through.
     pub fn backdrop(&mut self, rect: Rect, radii: CornerRadii, opacity: f32, filters: &[Filter]) {
+        self.group_backdrop(rect, radii, opacity, filters, 0);
+    }
+
+    /// Draws the backdrop as the first content of a box, sampling below
+    /// its own groups so that its mask and opacity apply to the result too.
+    pub fn group_backdrop(
+        &mut self,
+        rect: Rect,
+        radii: CornerRadii,
+        opacity: f32,
+        filters: &[Filter],
+        groups: u8,
+    ) {
         let backdrop = Backdrop {
+            groups,
             shape: RoundedRect { rect, radii },
             opacity,
             filters: self.add_filters(filters),
@@ -1767,7 +1783,7 @@ impl DisplayList {
                 let find = |l: &Self, i: u32| l.backdrops.get(i as usize).copied();
                 match (find(self, i), find(other, j)) {
                     (Some(s), Some(t)) => {
-                        (s.shape, s.opacity) == (t.shape, t.opacity)
+                        (s.shape, s.opacity, s.groups) == (t.shape, t.opacity, t.groups)
                             && self.filters(s.filters) == other.filters(t.filters)
                     }
                     _ => false,
