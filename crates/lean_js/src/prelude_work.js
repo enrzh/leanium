@@ -415,9 +415,9 @@
     const makeWorker = () => {
       class Worker extends EventTarget {
         #id = 0; #pipe = null;
-        constructor(url, options) {
+        constructor(url, options, key = undefined, rate = undefined) {
           if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
-          url = typed('TrustedScriptURL', url, 'Worker constructor');
+          if (key !== only) url = typed('TrustedScriptURL', url, 'Worker constructor');
           const to = native.resolve(`${url}`);
           if (to === null) throw new DOMException(`'${url}' is not a valid URL`, 'SyntaxError');
           const type = `${options?.type ?? 'classic'}`;
@@ -435,7 +435,7 @@
           let source = blob ? native.decode(internals.blobBytes(blob), 0, false) : undefined;
           if (blob && begins(source, '\ufeff')) source = apply(cut, source, [1]);
           const made = blob === undefined ? 'there is no such blob' : rare(6).worker(to, type === 'module',
-            `${options?.name ?? ''}`, ['same-origin', 'omit', 'include'].indexOf(`${options?.credentials}`), source);
+            `${options?.name ?? ''}`, ['same-origin', 'omit', 'include'].indexOf(`${options?.credentials}`), source, key === only ? rate : undefined);
           if (typeof made === 'string') {
             // As with connections, the object is there and reports that its
             // script cannot be loaded, so pages take the way they have for that.
@@ -449,7 +449,11 @@
           remote.set(this.#pipe.id, this.#pipe);
           startPipe(this.#pipe);
         }
-        static { internals.endWorker = (worker) => worker.#end(); }
+        static {
+          internals.endWorker = (worker) => worker.#end();
+          internals.workerId = (worker) => worker.#id;
+          internals.toWorker = (worker, data, transfer) => post(worker.#pipe, data, transfer);
+        }
         #end() {
           workers.delete(this.#id);
           for (const { 0: url, 1: owner } of each(blobOwners)) if (owner === this.#id) forgetBlob(url);
@@ -623,16 +627,13 @@
       + 'WebGLTexture WebGLRenderbuffer WebGLFramebuffer WebGLShader WebGLProgram WebGLVertexArrayObject WebGLSampler WebGLQuery '
       + 'WebGLSync WebGLTransformFeedback WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent';
     const enterWorker = (port, name) => {
-      const keep = new Set(each(workerNames.split(' ')));
+      const audio = typeof name === 'number';
+      const names = audio ? 'WebAssembly console DOMException MessagePort MessageEvent Event EventTarget ErrorEvent' : workerNames;
+      const keep = new Set(each(names.split(' ')));
       for (const key of each(languageNames)) keep.add(key);
       if (services === 2) for (const key of each(innerServiceNames.split(' '))) keep.add(key);
       for (const key of each(ownKeys(window))) if (typeof key !== 'string' || !keep.has(key)) Reflect.deleteProperty(window, key);
       inWorker = true;
-      lazy('FileReaderSync', () => (the('FileReader'), values.FileReaderSync));
-      if (services !== 2 && services !== 3) {
-        internals.dedicated = true;
-        lazy('FileSystemSyncAccessHandle', () => (the('FileSystemHandle'), values.FileSystemSyncAccessHandle));
-      }
       const make = (cls, members) => {
         const proto = getPrototypeOf(members);
         const f = { [cls]: function () { throw new TypeError('Illegal constructor'); } }[cls];
@@ -643,6 +644,18 @@
         expose(cls, f);
         return f.prototype;
       };
+      if (audio) {
+        const pipe = newPipe(null, port);
+        remote.set(port, pipe);
+        pipe.started = true;
+        pipe.hear = enterAudioWorklet(make, name, (data) => post(pipe, data));
+        return;
+      }
+      lazy('FileReaderSync', () => (the('FileReader'), values.FileReaderSync));
+      if (services !== 2 && services !== 3) {
+        internals.dedicated = true;
+        lazy('FileSystemSyncAccessHandle', () => (the('FileSystemHandle'), values.FileSystemSyncAccessHandle));
+      }
       const pageNavigator = the('navigator');
       const members = {};
       for (const key of each(['userAgent', 'appVersion', 'appName', 'appCodeName', 'product', 'platform', 'language',

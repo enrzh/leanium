@@ -1,7 +1,7 @@
 
   // ===== prelude_audio.js: Web Audio, see audio/mod.rs =====
 
-  section('BaseAudioContext AudioContext webkitAudioContext OfflineAudioContext webkitOfflineAudioContext AudioBuffer AudioNode AudioParam '
+  section('Worklet AudioWorklet AudioWorkletNode AudioParamMap BaseAudioContext AudioContext webkitAudioContext OfflineAudioContext webkitOfflineAudioContext AudioBuffer AudioNode AudioParam '
     + 'AudioDestinationNode AudioListener AudioScheduledSourceNode AudioBufferSourceNode OscillatorNode ConstantSourceNode PeriodicWave GainNode '
     + 'BiquadFilterNode IIRFilterNode AnalyserNode StereoPannerNode PannerNode DynamicsCompressorNode DelayNode ConvolverNode WaveShaperNode '
     + 'ChannelSplitterNode ChannelMergerNode MediaElementAudioSourceNode MediaStreamAudioSourceNode MediaStreamAudioDestinationNode MediaStreamTrackAudioSourceNode OfflineAudioCompletionEvent', () => {
@@ -145,7 +145,7 @@
     const setUp = (node, owner, kind, about = {}) => {
       const context = need(contexts, owner);
       const { inputs = 1, outputs = 1, most = 0, factors, count = 2, mode = 0, meaning = 0, fixed = false } = about;
-      const id = lent.audioNode(context.id, node, kind, inputs, outputs, most, factors);
+      const id = lent.audioNode(context.id, node, kind, inputs, outputs, most, factors, about.worker, about.processor);
       if (id === 0 && !context.over) fail('NotSupportedError', 'there are too many nodes');
       const known = { context, owner, id, most, inputs, outputs, count, mode, meaning, fixed, params: {} };
       nodes.set(node, known);
@@ -661,6 +661,7 @@
     };
     class BaseAudioContext extends EventTarget {
       constructor(key) { guardHeir(key); super(); }
+      get audioWorklet() { return worklets.get(need(contexts, this)); }
       get destination() { return need(contexts, this).destination; }
       get sampleRate() { return need(contexts, this).rate; }
       get currentTime() {
@@ -714,6 +715,7 @@
       if (c.over) fail('InvalidStateError', 'the context is closed');
       return c;
     };
+    const worklets = workletInterfaces(AudioNode, setUp, settle, paramOf, params, live, fail);
     class AudioContext extends BaseAudioContext {
       constructor(options) {
         super(heir);
@@ -752,6 +754,7 @@
         const c = live(this);
         c.last = lent.audioDo(9, c.id);
         c.over = true;
+        worklets.close(c);
         lent.audioDo(7, c.id);
         open.delete(c.id);
         const { promise, resolve } = Promise.withResolvers();
@@ -818,13 +821,14 @@
       const buffer = bufferOf({ arrays, id: 0, length: c.frames, count: arrays.length, rate: c.rate });
       later(c, 'closed', () => {
         c.over = true;
+        worklets.close(c);
         c.last = c.frames / c.rate;
         c.done.resolve(buffer);
         dispatch(c.object, new OfflineAudioCompletionEvent('complete', { renderedBuffer: buffer }), true);
       });
     };
     return {
-      BaseAudioContext, AudioContext, webkitAudioContext: AudioContext, OfflineAudioContext, webkitOfflineAudioContext: OfflineAudioContext, AudioBuffer,
+      ...worklets.classes, BaseAudioContext, AudioContext, webkitAudioContext: AudioContext, OfflineAudioContext, webkitOfflineAudioContext: OfflineAudioContext, AudioBuffer,
       AudioNode, AudioParam, AudioDestinationNode, AudioListener, AudioScheduledSourceNode, AudioBufferSourceNode, OscillatorNode, ConstantSourceNode,
       PeriodicWave, GainNode, BiquadFilterNode, IIRFilterNode, AnalyserNode, StereoPannerNode, PannerNode, DynamicsCompressorNode, DelayNode, ConvolverNode,
       WaveShaperNode, ChannelSplitterNode, ChannelMergerNode, MediaElementAudioSourceNode,

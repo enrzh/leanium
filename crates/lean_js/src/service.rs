@@ -168,6 +168,7 @@ impl ServiceWorker {
         family.databases(&origin.map_err(|e| e.to_string())?, || Some(databases));
         let (outer, inner) = Endpoint::pair(&family);
         let handle = WorkerHandle(Arc::new(Common {
+            worklet_rate: None,
             id: 1,
             url: source.url.clone(),
             mail: Arc::default(),

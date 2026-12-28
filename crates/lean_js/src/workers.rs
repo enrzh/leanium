@@ -164,6 +164,7 @@ pub(crate) enum Order {
 
 /// The part of a worker that both threads see.
 struct Common {
+    worklet_rate: Option<f64>,
     id: u32,
     url: String,
     mail: Arc<Mailbox>,
@@ -188,6 +189,10 @@ fn epoch() -> Instant {
 pub struct WorkerHandle(Arc<Common>);
 
 impl WorkerHandle {
+    pub(crate) fn worklet_mail(&self) -> Option<std::sync::Weak<Mailbox>> {
+        self.0.worklet_rate.map(|_| Arc::downgrade(&self.0.mail))
+    }
+
     /// Its number within the page.
     pub fn id(&self) -> u32 {
         self.0.id
@@ -419,6 +424,7 @@ pub(crate) fn create(
     name: String,
     credentials: FetchCredentials,
     source: Option<String>,
+    worklet_rate: Option<f64>,
 ) -> Result<(u32, u32), String> {
     let kind = if module {
         WorkerScriptKind::Module
@@ -473,6 +479,7 @@ pub(crate) fn create(
         (ports.adopt(outer), inner)
     };
     let handle = WorkerHandle(Arc::new(Common {
+        worklet_rate,
         id,
         url: url.to_owned(),
         mail: Arc::default(),
@@ -1013,6 +1020,10 @@ pub(crate) struct Inside {
 const SHARED_BLOBS: (usize, usize) = (64 << 20, 1000);
 
 impl Inside {
+    pub(crate) fn worklet_rate(&self) -> Option<f64> {
+        self.handle.0.worklet_rate
+    }
+
     fn expect(&self, cache: Cached) {
         self.caches.borrow_mut().extend(cache);
     }
@@ -1392,6 +1403,10 @@ fn live(luggage: Luggage) -> Result<(), JsError> {
                 js.report_uncaught(error);
             }
             js.start_port(inside.port_id.get());
+            if inside.worklet_rate().is_some() && ran.is_ok() {
+                // Node construction on the implicit port must precede audio mail.
+                js.with_scope(|scope| messages::tell(scope, Event::Audio, 0, &[]));
+            }
             service::ran(&mut js, &inside, ran.is_ok());
             continue;
         }

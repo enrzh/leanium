@@ -98,6 +98,16 @@ pub(crate) struct Mailbox {
 }
 
 impl Mailbox {
+    /// Only for a dedicated audio worker. The output must never wait for the
+    /// inbox lock or invoke a page waker. A missed quantum is silence.
+    pub(crate) fn try_audio(&self, jobs: &mut VecDeque<crate::audio::AudioMail>) {
+        if let Ok(mut inbox) = self.inbox.try_lock() {
+            inbox.queue.extend(jobs.drain(..).map(Mail::Audio));
+            self.full.store(true, Ordering::Release);
+            self.arrived.notify_one();
+        }
+    }
+
     pub fn push(&self, mail: Mail) {
         let waker = {
             let mut inbox = lock(&self.inbox);

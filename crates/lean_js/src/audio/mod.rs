@@ -13,6 +13,7 @@ mod fft;
 mod nodes;
 mod param;
 mod thread;
+mod worklet;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -94,6 +95,7 @@ pub trait AudioTap: Send + Sync {
 
 /// Something for script.
 pub(crate) enum AudioMail {
+    Process(Box<worklet::Quantum>),
     News(u32, News),
     Decoded(u32, Option<Pcm>),
 }
@@ -386,6 +388,12 @@ fn node(scope: Scope, args: Args, mut rv: Ret) {
     if let (Some(forward), Some(back)) = (factors(scope, args.get(6), 0), factors(scope, args.get(6), 1)) {
         extra.filter = Some((forward, back));
     }
+    if kind == kind::WORKLET {
+        extra.processor = worklet::Processor::new(scope, &args);
+        if extra.processor.is_none() {
+            return rv.set_uint32(0);
+        }
+    }
     let look = (kind == kind::ANALYSER).then(Look::default);
     let reduction = Arc::<AtomicU32>::default();
     extra.seen = look.as_ref().map(|l| l.seen.clone());
@@ -395,7 +403,14 @@ fn node(scope: Scope, args: Args, mut rv: Ret) {
         if context.nodes.len() >= MAX_NODES {
             return None;
         }
-        let params: Vec<_> = ranges(kind, context.rate as f32).iter().map(|r| Arc::new(Shown::new(r.0))).collect();
+        let limits = match &mut extra.processor {
+            Some(p) => {
+                p.offline = context.frames != 0;
+                p.ranges.clone()
+            }
+            None => ranges(kind, context.rate as f32),
+        };
+        let params: Vec<_> = limits.iter().map(|r| Arc::new(Shown::new(r.0))).collect();
         extra.room = Some(Held::node(&context.held, params.len(), extra.outputs.min(MAX_CHANNELS))?);
         // The first is the destination.
         context.last += 1;
@@ -670,6 +685,7 @@ fn decode(scope: Scope, args: Args, mut rv: Ret) {
 /// Hands news to script.
 pub(crate) fn deliver(scope: &mut v8::PinScope, mail: AudioMail) {
     let (id, more): (u32, Vec<v8::Local<v8::Value>>) = match mail {
+        AudioMail::Process(job) => return worklet::deliver(scope, job),
         AudioMail::News(id, News::Ended(nodes)) => {
             let list: Vec<v8::Local<v8::Value>> = nodes.into_iter().map(|n| v8::Integer::new_from_unsigned(scope, n).into()).collect();
             (id, vec![v8::Integer::new(scope, 0).into(), v8::Array::new_with_elements(scope, &list).into()])

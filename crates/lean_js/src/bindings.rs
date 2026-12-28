@@ -3870,7 +3870,10 @@ fn environment(scope: Scope, _args: Args, mut rv: Ret) {
         inside.map_or(undefined, |i| {
             v8::Integer::new_from_unsigned(scope, i.port_id.get()).into()
         }),
-        inside.map_or(undefined, |i| js_str(scope, &i.name).into()),
+        inside.map_or(undefined, |i| match i.worklet_rate() {
+            Some(rate) => v8::Number::new(scope, rate).into(),
+            None => js_str(scope, &i.name).into(),
+        }),
         js_str(scope, origin.text()).into(),
         // Whether there is a `MediaSource`.
         v8::Boolean::new(scope, feeds).into(),
@@ -4064,7 +4067,8 @@ fn create_worker(scope: Scope, args: Args, mut rv: Ret) {
         _ => None,
     };
     let module = args.get(1).is_true();
-    match workers::create(ffi::shared(scope), &url, module, name, credentials, source) {
+    let rate = args.get(5).number_value(scope).filter(|r| (3000.0..=384_000.0).contains(r));
+    match workers::create(ffi::shared(scope), &url, module, name, credentials, source, rate) {
         Ok((worker, port)) => {
             let ids = [worker, port].map(|id| v8::Integer::new_from_unsigned(scope, id).into());
             rv.set(v8::Array::new_with_elements(scope, &ids).into());
