@@ -163,7 +163,7 @@ pub use desk::{
     DatabaseSaid,
 };
 pub use error::{JsError, JsErrorKind};
-pub use own_files::{FileAsk, FileDeed, FILES as OWN_FILES};
+pub use own_files::{FileAsk, FileDeed};
 pub use event_loop::{Activity, IdleState, Pending};
 pub use events::{
     EventData, EventOutcome, EventTarget, FormEntry, FormState, FormValue, KeyFields, Listening,

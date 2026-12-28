@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::desk::DatabaseLine;
 use crate::messages::{Mail, Mailbox};
-use crate::own_files::{FileAsk, FileSaid, OwnFiles, FILES};
+use crate::own_files::{FileAsk, FileSaid, OwnFiles};
 
 /// Values from this size on are kept in pieces.
 const LARGE: usize = 64 << 10;
@@ -106,6 +106,20 @@ pub trait DatabaseStore: Send {
 
 /// All databases of one storage partition, as the host keeps them.
 pub trait DatabaseBackend: Send {
+    /// Opens the private file store outside IndexedDB. Without creation, a missing
+    /// store returns `None` so estimating usage does not consume a database slot.
+    ///
+    /// # Errors
+    ///
+    /// If the store cannot be opened.
+    fn files(&mut self, create: bool) -> Result<Option<Box<dyn DatabaseStore>>, StoreError> {
+        if create {
+            Err(StoreError::Failed("private files unavailable".into()))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// The names of those that have something in them.
     ///
     /// # Errors
@@ -136,17 +150,32 @@ const MAX_DATABASES: usize = 5000;
 
 /// Keeps databases in memory.
 #[derive(Default)]
-struct Memory(HashMap<String, Arc<Mutex<Map>>>);
+struct Memory(HashMap<String, Arc<Mutex<Map>>>, Option<Arc<Mutex<Map>>>);
 
 struct MemoryStore(Arc<Mutex<Map>>);
 
 impl DatabaseBackend for Memory {
+    fn files(&mut self, create: bool) -> Result<Option<Box<dyn DatabaseStore>>, StoreError> {
+        if create && self.1.is_none() {
+            if self.0.len() >= MAX_DATABASES {
+                return Err(StoreError::Full);
+            }
+            self.1 = Some(Arc::default());
+        }
+        Ok(self
+            .1
+            .as_ref()
+            .map(|map| Box::new(MemoryStore(map.clone())) as Box<dyn DatabaseStore>))
+    }
+
     fn names(&mut self) -> Result<Vec<String>, StoreError> {
         Ok(self.0.keys().cloned().collect())
     }
 
     fn open(&mut self, name: &str) -> Result<Box<dyn DatabaseStore>, StoreError> {
-        if self.0.len() >= MAX_DATABASES && !self.0.contains_key(name) {
+        if self.0.len() + usize::from(self.1.is_some()) >= MAX_DATABASES
+            && !self.0.contains_key(name)
+        {
             return Err(StoreError::Full);
         }
         let map = self.0.entry(name.to_owned()).or_default();
@@ -330,26 +359,40 @@ impl Databases {
     /// Bytes in all databases, for the usage a browser shows. Reads what it
     /// needs once.
     pub fn usage(self: &Arc<Self>) -> u64 {
+        self.checked_usage().unwrap_or(u64::MAX)
+    }
+
+    pub(crate) fn checked_usage(self: &Arc<Self>) -> Result<u64, Fail> {
         if let Some(used) = *lock(&self.used) {
-            return used;
+            return Ok(used);
         }
-        let names = lock(&self.backend).names().unwrap_or_default();
-        let sizes = names.iter().filter(|name| *name != FILES).filter_map(|name| {
-            let database = self.database(name).ok()?;
-            let sum = lock(&database.inner).sizes.values().sum::<u64>();
-            Some(sum)
-        });
-        let mut sum: u64 = sizes.sum();
-        if names.iter().any(|name| name == FILES) {
-            sum += self.with_files(|files| Ok(files.total())).unwrap_or(0);
+        // Never cache a partial estimate if either store could not be opened.
+        let names = lock(&self.backend).names()?;
+        let mut sum = 0u64;
+        for name in names {
+            let database = self.database(&name)?;
+            for size in lock(&database.inner).sizes.values() {
+                sum = sum.saturating_add(*size);
+            }
         }
-        *lock(&self.used).get_or_insert(sum)
+        let mut files = lock(&self.files);
+        if files.is_none() {
+            *files = lock(&self.backend)
+                .files(false)?
+                .map(OwnFiles::read)
+                .transpose()?;
+        }
+        sum = sum.saturating_add(files.as_ref().map_or(0, OwnFiles::total));
+        drop(files);
+        Ok(*lock(&self.used).get_or_insert(sum))
     }
 
     fn with_files<R>(&self, f: impl FnOnce(&mut OwnFiles) -> Result<R, Fail>) -> Result<R, Fail> {
         let files = &mut *lock(&self.files);
         if files.is_none() {
-            *files = Some(OwnFiles::read(lock(&self.backend).open(FILES)?)?);
+            *files = Some(OwnFiles::read(
+                lock(&self.backend).files(true)?.ok_or(Fail::Gone)?,
+            )?);
         }
         files.as_mut().map_or(Err(Fail::Gone), f)
     }
@@ -358,7 +401,7 @@ impl Databases {
     /// `total`. See [`OwnFiles::ask`].
     pub(crate) fn ask_files(self: &Arc<Self>, ask: FileAsk, total: u64, number: u32) -> Result<FileSaid, Fail> {
         // Initialise before locking. The initial scan itself takes database and file locks.
-        self.usage();
+        self.checked_usage()?;
         let mut usage = lock(&self.used);
         let used = usage.as_mut().ok_or(Fail::Gone)?;
         let left = total.saturating_sub(*used);
@@ -395,7 +438,6 @@ impl Databases {
     /// Names and versions.
     pub(crate) fn list(self: &Arc<Self>) -> Result<Vec<(String, u64)>, Fail> {
         let mut names = lock(&self.backend).names()?;
-        names.retain(|name| name != FILES);
         names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
         let mut found = Vec::new();
         for name in names {
@@ -1306,7 +1348,7 @@ impl Transaction {
         let total = self
             .database
             .all
-            .usage()
+            .checked_usage()?
             .saturating_add(grown)
             .saturating_add(bytes as u64);
         // A single value counts before it is in the sum.
