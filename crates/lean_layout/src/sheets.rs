@@ -149,6 +149,21 @@ impl LayoutResult {
         page: PrintPage,
         backgrounds: bool,
     ) -> DisplayList {
+        self.sheet_list(fonts, page, backgrounds, false)
+    }
+
+    /// Keep shaping clusters only for sheets going to the PDF writer.
+    pub fn pdf_list(&self, fonts: &FontContext, page: PrintPage, backgrounds: bool) -> DisplayList {
+        self.sheet_list(fonts, page, backgrounds, true)
+    }
+
+    fn sheet_list(
+        &self,
+        fonts: &FontContext,
+        page: PrintPage,
+        backgrounds: bool,
+        pdf: bool,
+    ) -> DisplayList {
         let width = self.viewport.width;
         let clip = Rect::new(0., page.top, width, page.height);
         let mut p = crate::paint::painter(
@@ -162,6 +177,9 @@ impl LayoutResult {
             None,
         );
         p.backgrounds = backgrounds;
+        if pdf {
+            p.list.keep_clusters();
+        }
         let h = page.heading();
         p.origin.y -= h;
         p.visible.y += h;
@@ -232,6 +250,33 @@ impl Iterator for Pagination {
 #[cfg(test)]
 mod tests {
     use crate::tests::{fonts, page};
+    #[test]
+    fn print_retains_sources_only_for_pdf() {
+        let p = page("<p>Test word</p>");
+        let first = p.out.paginate(200.).next().unwrap();
+        let f = fonts();
+        let list = p.out.pdf_list(&f, first, false);
+        assert_eq!(
+            list.commands(),
+            p.out.print_list(&f, first, false).commands()
+        );
+        let mut pdf =
+            lean_paint::pdf::Pdf::new([400., 200., 0., 0., 400.], "", "", 1 << 20).unwrap();
+        pdf.sheet(
+            &list,
+            &f,
+            &lean_paint::ImageStore::default(),
+            (400., 200.),
+            1.,
+            std::iter::empty(),
+        )
+        .unwrap();
+        let bytes = pdf.finish().unwrap();
+        let doc = String::from_utf8_lossy(&bytes);
+        assert!(doc.contains("<0054>") && doc.contains("<0077>"));
+        assert!(!doc.contains("/Subtype /Image"));
+    }
+
     #[test]
     fn print_breaks() {
         let p=page("<div style='height:35px;break-after:page'></div><div style='height:60px'></div><div style='height:70px;break-inside:avoid-page'></div><div style='page-break-before:always;height:50px'></div>");

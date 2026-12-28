@@ -535,6 +535,7 @@ pub struct BoxShadow {
 /// are closed at the end of the list.
 #[derive(Clone, Debug, Default)]
 pub struct DisplayList {
+    pub(crate) print: Option<Box<crate::pdf::Sources>>,
     stream: Stream,
     /// Something was put into a group.
     groups: bool,
@@ -694,6 +695,9 @@ impl DisplayList {
             origin,
             width,
         };
+        if let Some(print) = &mut self.print {
+            print.finish_run(self.stream.len());
+        }
         self.stream_mut().text(&run, style.reach(), glyphs);
     }
 

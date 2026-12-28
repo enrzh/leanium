@@ -1,15 +1,15 @@
-//! Print media is laid out at paper width. PDF pages remain raster pictures.
+//! Print media is laid out at paper width. Ordinary sheets go directly to PDF.
 //! Other processes supply their frames only to the browser, never to this page.
 use std::time::Instant;
 
 use lean_ipc::far_frame::Place;
 use lean_layout::{LayoutResult, Pagination, PrintPage};
-use lean_paint::{encode_png, render, Color, DisplayList, RasterAssets};
+use lean_paint::{pdf::Pdf, DisplayList, RasterAssets};
 use lean_style::MediaType;
 
 use super::{PageSession, Update};
 use crate::download::{Answer, Offer, Save};
-use crate::pdf::PicturePdf;
+use lean_dom::atoms as a;
 
 /// Output budget, independent of sheet count.
 pub const MOST_BYTES: usize = 64 << 20;
@@ -234,13 +234,86 @@ impl PageSession<'_> {
 
     fn sheets_as_pdf(&self, paper: Paper) -> Option<Vec<u8>> {
         self.paint(|layout, fonts, images| {
-            let mut file = PicturePdf::new(paper.geometry);
+            let mut links = Vec::new();
+            let encoding = self.services.borrow().encoding;
+            let lang = self.engine.doc(|doc| {
+                let mut index = lean_layout::BoxIndex::default();
+                let mut room = 2usize << 20;
+                for node in doc
+                    .descendants(doc.root())
+                    .filter(|&n| doc.tag(n) == Some(a::A))
+                    .take(8192)
+                {
+                    let Some(href) = doc.attr(node, a::HREF).filter(|h| h.len() <= 8192) else {
+                        continue;
+                    };
+                    let Some(r) = layout.node_rect_with(node, &mut index) else {
+                        continue;
+                    };
+                    let Some(url) =
+                        super::resolve_link_in(&self.page_url, &self.base, href, encoding)
+                    else {
+                        continue;
+                    };
+                    if !matches!(url.scheme(), "https" | "http")
+                        || !url.username().is_empty()
+                        || url.password().is_some()
+                    {
+                        continue;
+                    }
+                    let Some(left) = room.checked_sub(url.as_str().len()) else {
+                        break;
+                    };
+                    room = left;
+                    links.push((layout.transformed(node, r, &mut index), url));
+                }
+                doc.document_element()
+                    .and_then(|n| doc.attr_by_name(n, "lang"))
+                    .filter(|s| s.len() <= 128)
+                    .unwrap_or("")
+                    .to_owned()
+            });
+            // Visit an anchor only on the sheets it crosses.
+            links.retain(|(r, _)| {
+                r.width > 0.
+                    && r.height > 0.
+                    && r.y.is_finite()
+                    && r.bottom().is_finite()
+                    && r.right() > 0.
+                    && r.x < paper.viewport.0
+            });
+            links.sort_unstable_by(|a, b| a.0.y.total_cmp(&b.0.y));
+            let mut upcoming = links.into_iter().peekable();
+            let mut active = Vec::new();
+            let mut file = Pdf::new(paper.geometry, self.title(), &lang, MOST_BYTES)?;
             for page in layout.paginate(paper.viewport.1) {
-                let mut list = layout.print_list(fonts, page, paper.backgrounds);
+                let mut list = layout.pdf_list(fonts, page, paper.backgrounds);
                 self.nest_frames(&mut list);
-                let (w, h) = paper.pixels(page);
-                let image = render(&list, images, fonts, w, h, paper.scale, Color::WHITE).ok()?;
-                file.push(&encode_png(&image))?;
+                let heading = page.heading();
+                while let Some(link) = upcoming.next_if(|(r, _)| r.y < page.top + page.height) {
+                    active.push(link);
+                }
+                active.retain(|(r, _)| r.bottom() > page.top);
+                let annotations = active.iter().map(|(r, url)| {
+                    let top = r.y.max(page.top);
+                    (
+                        lean_paint::Rect::new(
+                            r.x,
+                            top - page.top + heading,
+                            r.width,
+                            r.bottom() - top,
+                        ),
+                        url.as_str(),
+                    )
+                });
+                file.sheet(
+                    &list,
+                    fonts,
+                    images,
+                    (paper.viewport.0, page.height + heading),
+                    paper.scale,
+                    annotations,
+                )?;
             }
             file.finish()
         })?

@@ -161,7 +161,7 @@ pub(crate) fn serial() -> u64 {
 /// An image without its decoded pixels.
 #[derive(Clone)]
 pub(crate) struct Entry {
-    source: Source,
+    pub(crate) source: Source,
     /// Names the image among those of all stores.
     serial: u64,
     /// Size after applying the EXIF orientation.

@@ -11,8 +11,9 @@ pub struct Prints {
 }
 
 // The decoder reports the count but caps its initial list of dimensions.
-// A generated PDF uses one paper size and well over 256 bytes per image
-// object and page. Neither its hint nor the decoder count is trusted.
+// A generated PDF uses one paper size and at least 256 bytes per sheet
+// including the page, content stream and cross-reference entries.
+// Neither its hint nor the decoder count is trusted.
 fn sizes(bytes: &[u8], known: &[(f32, f32)], count: usize) -> Result<Vec<(f32, f32)>, String> {
     let Some(&first) = known.first() else {
         return Err("It has no pages".into());

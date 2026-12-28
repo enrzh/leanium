@@ -2,7 +2,7 @@
 //! files without transparency, whose data a PDF file takes as it is.
 
 /// Hint for native printing that all sheets have the same size.
-pub(crate) const HEADER: &[u8] = b"%PDF-1.4\n%Leanium uniform sheets\n";
+pub(crate) use lean_paint::pdf::HEADER;
 
 /// A4 in points.
 const SHEET: (f32, f32) = (595.0, 842.0);

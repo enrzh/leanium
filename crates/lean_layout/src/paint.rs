@@ -2072,6 +2072,7 @@ impl<'a> Painter<'a> {
         let n = runs.len();
         for i in 0..n {
             let r = &runs[n - 1 - i];
+            self.list.clusters(r, text);
             if f.h == 0.0 {
                 self.list.shaped_run(r, Point::new(x, y), c, d);
                 x += r.advance;
@@ -2111,13 +2112,13 @@ impl<'a> Painter<'a> {
     ) -> f32 {
         let font = self.texts.of(info);
         // Pieces of the text with their places.
-        let mut parts: Vec<(f32, crate::text::Shaped)> = Vec::new();
+        let mut parts: Vec<(f32, crate::text::Shaped, &str)> = Vec::new();
         let wide = |runs: &[lean_paint::ShapedRun]| runs.iter().map(|r| r.advance).sum::<f32>();
         let mut pen = 0.0;
         if f.rtl || font.letters == Letters::Combined {
             let all = self.texts.shape(info, f.rtl, text, self.fonts);
             pen = wide(&all);
-            parts.push((0.0, all));
+            parts.push((0.0, all, text));
         } else {
             let (mut rest, mut before) = (text, None);
             while !rest.is_empty() {
@@ -2146,7 +2147,7 @@ impl<'a> Painter<'a> {
                 before = word.chars().next_back();
                 let all = self.texts.shape(info, false, word, self.fonts);
                 let next = pen + wide(&all) + more;
-                parts.push((std::mem::replace(&mut pen, next), all));
+                parts.push((std::mem::replace(&mut pen, next), all, word));
             }
         }
         let first = parts.iter().find_map(|p| p.1.first());
@@ -2164,10 +2165,13 @@ impl<'a> Painter<'a> {
                 let back = start.concat(&Turn::RightLeft.back());
                 self.list.push_transform(back);
             }
-            for (x, runs) in &parts {
+            for (x, runs, source) in &parts {
                 let mut x = *x;
                 for i in 0..runs.len() {
                     let r = &runs[if f.rtl { runs.len() - 1 - i } else { i }];
+                    if r.upright == upright {
+                        self.list.clusters(r, source);
+                    }
                     if r.upright != upright {
                         any = true;
                     } else if upright {
@@ -2225,6 +2229,7 @@ impl<'a> Painter<'a> {
                 };
                 let before = char_at(i.checked_sub(1).and_then(|i| bytes.get(i)), true);
                 let after = char_at(bytes.get(i + 1), false);
+                self.list.word_space();
                 pen += self.texts.gap(info, before, after, self.fonts) + extra;
                 if font.is_none() && d.is_some() {
                     let r = self.texts.shape(info, false, " ", self.fonts);
@@ -2272,6 +2277,7 @@ impl<'a> Painter<'a> {
                     );
                     from = pen;
                 }
+                self.list.clusters(r, word);
                 solid ^= ends;
                 font = Some(new);
                 // Its own variables, which can stay in registers.
@@ -2317,6 +2323,7 @@ impl<'a> Painter<'a> {
             x = at.x;
             self.list.set_text_stroke(width);
             for r in runs.iter() {
+                self.list.clusters(r, text);
                 self.list
                     .shaped_run(r, Point::new(x, snap(at.y)), ink, None);
                 x += r.advance;
