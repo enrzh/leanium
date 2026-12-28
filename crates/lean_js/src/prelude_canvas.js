@@ -1044,7 +1044,14 @@
     // Canvases without an element whose pictures an element shows. Script may have them in a worker, with a pipe between, see
     // prelude_work.js: a frame goes there as [width, height, pixels], and an answer comes when it was shown. The next
     // waits for that, so a page that is not seen has nobody draw.
-    const links = new Map();
+    const links = new WeakMap(), activeLinks = new Set(), elements = new Map();
+    const unlink = (link) => {
+      if (!link || !activeLinks.delete(link)) return;
+      const canvas = link.canvas.deref();
+      if (canvas !== undefined) links.delete(canvas);
+      work().closePipe(link.pipe);
+      if (link.busy) onFree?.();
+    };
     let isOffscreen, partsOf, leave;
     let onFree = null;
     const sendFrame = (canvas, link) => {
@@ -1053,7 +1060,7 @@
       const { pipe } = link;
       const { width, height } = canvas;
       if (pipe.id === 0) {
-        if (pipe.other === null || !pipe.other.show(c.id, width, height, null)) links.delete(canvas);
+        if (pipe.other === null || !pipe.other.show(c.id, width, height, null)) unlink(link);
         return;
       }
       if (link.busy) {
@@ -1065,11 +1072,13 @@
       work().send(pipe, [width, height, data], data === null ? [] : [data.buffer]);
     };
     const linkTo = (canvas, pipe) => {
-      const link = { pipe, busy: false, late: false };
+      const link = { pipe, canvas: new PrivateRef(canvas), busy: false, late: false };
+      activeLinks.add(link);
       links.set(canvas, link);
       pipe.hear = (message) => {
         link.busy = false;
-        if (message === null) links.delete(canvas);
+        const canvas = link.canvas.deref();
+        if (message === null || canvas === undefined) unlink(link);
         else if (link.late) {
           link.late = false;
           sendFrame(canvas, link);
@@ -1088,10 +1097,12 @@
       c.away = true;
       const { 0: near, 1: far } = work().twoPipes();
       // The pipe must not keep the element.
-      const weak = new WeakRef(element);
+      const weak = new PrivateRef(element);
+      elements.set(near, weak);
       near.show = (id, w, h, data) => {
         const shown = weak.deref();
         if (shown === undefined) {
+          elements.delete(near);
           work().closePipe(near);
           return false;
         }
@@ -1105,7 +1116,11 @@
         return true;
       };
       near.hear = (message) => {
-        if (message === null || !near.show(0, ...each(message.data))) return;
+        if (message === null) {
+          elements.delete(near);
+          return work().closePipe(near);
+        }
+        if (!near.show(0, ...each(message.data))) return;
         nextFrame(() => work().send(near, 0, []));
       };
       work().startPipe(near);
@@ -1140,6 +1155,7 @@
           return [canvas.#width, canvas.#height, links.get(canvas)?.pipe ?? null];
         };
         leave = (canvas) => {
+          activeLinks.delete(links.get(canvas));
           links.delete(canvas);
           canvas.#gone = true;
           canvas.#width = canvas.#height = 0;
@@ -1229,17 +1245,26 @@
         const canvas = new OffscreenCanvas(width, height);
         return pipe === null ? canvas : linkTo(canvas, pipe);
       },
+      sweep() {
+        for (const { 0: pipe, 1: weak } of each(elements)) {
+          if (weak.deref() !== undefined) continue;
+          elements.delete(pipe);
+          work().closePipe(pipe);
+        }
+        for (const link of each(activeLinks)) if (link.canvas.deref() === undefined) unlink(link);
+      },
       // At the end of a task: elements get what was drawn for them.
       sendFrames() {
-        if (links.size === 0) return;
-        for (const { 0: canvas, 1: link } of each([...each(links)])) {
+        for (const link of each(activeLinks)) {
+          const canvas = link.canvas.deref();
+          if (canvas === undefined) continue;
           const c = contexts.get(canvas);
           if (c !== undefined && lent.canvasFresh(c.id)) sendFrame(canvas, link);
         }
       },
       // Whether a frame is on its way. `then` is called when none is any more.
       isBusy(then) {
-        for (const { 1: link } of each(links)) {
+        for (const link of each(activeLinks)) {
           if (link.busy) {
             onFree = () => {
               onFree = null;

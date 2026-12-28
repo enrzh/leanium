@@ -334,6 +334,7 @@
     return Own;
   };
   const { 0: Map, 1: Set, 2: WeakMap, 3: WeakSet } = listMap([PageMap, PageSet, window.WeakMap, window.WeakSet], keepOwn);
+  const PrivateRef = keepOwn(window.WeakRef);
   // V8 leaves the internal name empty for functions with computed keys.
   // Remember the name at creation, before a page can replace it with a getter.
   const computedNames = new WeakMap();

@@ -829,6 +829,20 @@ pub trait JsHost {
         Err("there are no service workers here".to_owned())
     }
 
+    /// Like [`JsHost::service`] for a message moving buffers or ports.
+    /// Call [`crate::ServiceTransfer::accept`] only once the message has a destination.
+    ///
+    /// # Errors
+    ///
+    /// Reject before accepting if the destination cannot take the message.
+    fn service_transfer(
+        &mut self,
+        _: crate::ServiceNote,
+        _: crate::ServiceTransfer<'_>,
+    ) -> Result<String, String> {
+        Err("the host cannot transfer service messages".into())
+    }
+
     /// The files in an `<input type=file>` that the user has chosen there.
     /// Empty if there are none, also after the user has taken them back or has
     /// reset the form. `None` if the host does not know better than script:

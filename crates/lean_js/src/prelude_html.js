@@ -451,9 +451,12 @@
     if (!(e instanceof HTMLElement) || apply(localNameOf, e, []) !== 'input') return;
     const { type } = e;
     if (type === 'checkbox') keep(e, 'checked', ownAttr(e, 'checked') === null);
-    else if (type === 'radio') {
-      keep(e, 'checked', false);
-      for (const other of each(radioGroup(e))) keep(other, 'checked', false);
+  };
+  // The shell calls this before changing any checked attributes.
+  internals.beforeRadio = (e) => {
+    keep(e, 'checked', ownAttr(e, 'checked') !== null);
+    for (const other of each(radioGroup(e))) {
+      if (ownAttr(other, 'checked') !== null) keep(other, 'checked', true);
     }
   };
   // What a form with `method=dialog` does instead of sending something. Whether it is one.

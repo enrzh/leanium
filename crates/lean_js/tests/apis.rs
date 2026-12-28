@@ -417,6 +417,8 @@ fn controls_by_name() {
         ("f.a.value + ('a' in f) + ('zz' in f) + f.zz", "1truefalseundefined"),
         ("f.r.length + f.r.value + (f.r instanceof RadioNodeList) + f.elements.r.value", "2ytruey"),
         ("f.r.value = 'x'; f.r.value + f.r[0].checked", "xtrue"),
+        ("[f.r[0].defaultChecked, f.r[1].defaultChecked].join()", "false,true"),
+        ("f.reset(); f.r.value", "y"),
         ("f.pic.localName", "img"),
         // What a form has by itself stays.
         ("typeof f.action", "string"),

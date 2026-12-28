@@ -188,10 +188,7 @@
           seen.set(t, c);
           listPush(out.specials, [c, 'MediaSourceHandle', ports.length]);
           listPush(ports, new MessagePort(only, handle.pipe));
-          listPush(after, () => {
-            if (!handle.pipe || handle.pipe.closed || handle.assigned || handle.used) throw cloneError('the MediaSourceHandle was already transferred');
-            listPush(handles, handle);
-          });
+          listPush(handles, handle);
         } else if (canvasParts?.isBitmap(t)) {
           const c = {};
           const { 0: width, 1: height, 2: data } = canvasParts.bitmapParts(t);
@@ -209,8 +206,12 @@
         } else throw cloneError('a value in the list cannot be transferred');
       }
       const plain = [copier(OUT, seen, out)(value), out.specials];
-      listEach(after, (f) => f());
+      // Copying can run getters that transfer a handle themselves.
+      for (const handle of each(handles)) {
+        if (!handle.pipe || handle.pipe.closed || handle.assigned || handle.used) throw cloneError('the MediaSourceHandle was already transferred');
+      }
       const commit = () => {
+        listEach(after, (f) => f());
         for (const handle of each(handles)) internals.detachSource(handle);
       };
       return { plain, buffers: out.buffers, ports, restricted: handles.length !== 0, commit };
@@ -352,7 +353,11 @@
       if (pipe.id !== 0) {
         rare(6).closePort(pipe.id);
         remote.delete(pipe.id);
-      } else if (pipe.other !== null && !pipe.other.closed) native.task(fireClose, pipe.other);
+      } else if (pipe.other !== null && !pipe.other.closed) {
+        // Internal canvas listeners only unlink their peer. They need no task slot.
+        if (pipe.other.hear !== null) fireClose(pipe.other);
+        else native.task(fireClose, pipe.other);
+      }
     };
     const fireClose = (pipe) => {
       if (pipe.closed) return;

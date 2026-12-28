@@ -395,6 +395,14 @@ impl PageSession<'_> {
                     }
                 }
                 ControlState::Checked(on) => {
+                    if self.bridge.is_some()
+                        && self
+                            .engine
+                            .doc(|d| forms::input_type(d, node).as_deref() == Some("radio"))
+                    {
+                        self.point_at(node);
+                        self.call("beforeRadio()");
+                    }
                     self.remember(node);
                     self.set_attr(node, "checked", on.then_some(""));
                 }

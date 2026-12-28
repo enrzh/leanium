@@ -1324,6 +1324,17 @@ impl JsHost for WorkerHost {
     fn broadcast_group(&mut self) -> Option<BroadcastGroup> {
         self.group.clone()
     }
+    fn service_transfer(
+        &mut self,
+        mut note: service::ServiceNote,
+        transfer: service::ServiceTransfer<'_>,
+    ) -> Result<String, String> {
+        if !self.inside.service {
+            return Err("there are no service or shared workers here".to_owned());
+        }
+        note.parcel = Some(transfer.accept());
+        self.service(note)
+    }
     fn service(&mut self, note: service::ServiceNote) -> Result<String, String> {
         if !self.inside.service {
             return Err("there are no service or shared workers here".to_owned());

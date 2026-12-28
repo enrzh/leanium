@@ -288,6 +288,10 @@
     () => values.fetchParts?.onArrived(),
     (id, list) => internals.onLayout?.(id, list),
     (image) => {
+      if (image === null) {
+        internals.tracks?.sweep();
+        return canvasParts?.sweep();
+      }
       if (image !== undefined) return canvasParts?.leaves(image);
       canvasParts?.flush();
       webglParts?.flush();

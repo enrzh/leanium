@@ -98,6 +98,7 @@ pub(crate) enum AudioMail {
     Process(Box<worklet::Quantum>),
     News(u32, News),
     Decoded(u32, Option<Pcm>),
+    RenderFailed(u32),
 }
 
 /// What script reads of a node.
@@ -115,10 +116,26 @@ struct Look {
     seen: Arc<Mutex<Seen>>,
     /// The last spectrum, and when it was made.
     levels: Vec<f32>,
+    room: Option<Held>,
     turn: u64,
 }
 
+impl Look {
+    fn resize(&mut self, count: usize, held: &Arc<AtomicUsize>) -> Option<()> {
+        if count > self.levels.capacity() {
+            let room = Held::take(held, count * 4)?;
+            let mut levels = Vec::with_capacity(count);
+            levels.extend_from_slice(&self.levels);
+            self.levels = levels;
+            self.room = Some(room);
+        }
+        self.levels.resize(count, 0.0);
+        Some(())
+    }
+}
+
 struct Context {
+    object: v8::Weak<v8::Object>,
     /// The host's way to freeze it must not keep it.
     words: Arc<Sender<Word>>,
     /// Until it runs for the first time.
@@ -166,9 +183,27 @@ impl Context {
                 mail.push(Mail::Audio(AudioMail::News(id, news)));
             }
         });
-        let builder = std::thread::Builder::new().name("web-audio".into()).stack_size(512 << 10);
-        builder.spawn(lean_sys::same_job(move || thread::run(&words, engine, &clock, &host, &ear))).is_ok()
+        spawn("web-audio", move || {
+            thread::run(&words, engine, &clock, &host, &ear)
+        })
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> bool {
+    #[cfg(test)]
+    if FAIL_START.get() {
+        return false;
+    }
+    std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(512 << 10)
+        .spawn(lean_sys::same_job(run))
+        .is_ok()
 }
 
 type Job = (u32, Vec<u8>, f64, Held);
@@ -200,6 +235,7 @@ impl Audio {
     /// Tells the engines what script has lost.
     pub fn sweep(&mut self) {
         self.buffers.retain(|_, (_, object)| object.as_ref().is_none_or(|o| !o.is_empty()));
+        self.contexts.retain(|_, c| c.frames == 0 || c.waits.is_none() || !c.object.is_empty());
         for context in self.contexts.values_mut() {
             let mut lost = Vec::new();
             context.nodes.retain(|id, node| {
@@ -233,6 +269,9 @@ impl Audio {
             let Some(context) = self.contexts.get_mut(&id) else { continue };
             if context.begin(id, &self.host, mail) && context.words.send(Word::Render(context.frames, room)).is_ok() {
                 self.rendering += 1;
+            } else {
+                self.contexts.remove(&id);
+                mail.push(Mail::Audio(AudioMail::RenderFailed(id)));
             }
         }
     }
@@ -269,7 +308,15 @@ impl Audio {
             let Some(mail) = mail.upgrade() else { return };
             mail.push(Mail::Audio(AudioMail::Decoded(number, pcm)));
         };
-        std::thread::Builder::new().name("audio-files".into()).stack_size(512 << 10).spawn(lean_sys::same_job(run)).is_ok()
+        if spawn("audio-files", run) {
+            return true;
+        }
+        // Only this runtime enqueues, and this job found the queue idle.
+        lock(&self.jobs, &mut |jobs| {
+            jobs.waiting.pop_back();
+            jobs.is_busy = false;
+        });
+        false
     }
 }
 
@@ -346,9 +393,13 @@ fn context<T>(scope: &v8::Isolate, id: u32, f: impl FnOnce(&mut Context) -> Opti
     with(ffi::shared(scope), |audio| f(audio.contexts.get_mut(&id)?))
 }
 
-/// `audioOpen(rate, channels, frames)`: the number of a new context, 0 if there are too
+/// `audioOpen(rate, channels, frames, object)`: the number of a new context, 0 if there are too
 /// many. With `frames` it only computes those.
 fn open(scope: Scope, args: Args, mut rv: Ret) {
+    let Ok(object) = v8::Local::<v8::Object>::try_from(args.get(3)) else {
+        return;
+    };
+    let object = v8::Weak::new(scope, object);
     let (rate, frames) = (number(scope, &args, 0), number(scope, &args, 2) as u64);
     let channels = (whole(scope, &args, 1) as usize).clamp(1, MAX_CHANNELS);
     let fits = (3000.0..=384_000.0).contains(&rate) && frames.saturating_mul(channels as u64) <= MAX_SAMPLES;
@@ -367,7 +418,19 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
             let to = Arc::downgrade(&words_in);
             audio.host.opened(Box::new(move |on| to.upgrade().is_some_and(|to| to.send(Word::Freeze(on)).is_ok())));
         }
-        let context = Context { words: words_in, waits: Some((words, engine)), begun: Arc::default(), held: audio.held.clone(), clock: Arc::default(), rate, channels, frames, nodes: HashMap::new(), last: 0 };
+        let context = Context {
+            object,
+            words: words_in,
+            waits: Some((words, engine)),
+            begun: Arc::default(),
+            held: audio.held.clone(),
+            clock: Arc::default(),
+            rate,
+            channels,
+            frames,
+            nodes: HashMap::new(),
+            last: 0,
+        };
         audio.contexts.insert(id, context);
         id
     });
@@ -484,7 +547,10 @@ fn act(scope: Scope, args: Args, mut rv: Ret) {
             // Nothing is heard before the user has done something in the document.
             let now = shared.now();
             let may = n[0] == 0.0 || shared.state.borrow().live.activation(now).0;
-            let done = may && with(shared, |audio| {
+            if !may {
+                return rv.set_bool(false);
+            }
+            let done = with(shared, |audio| {
                 let Audio { contexts, host, .. } = audio;
                 let on = n[0] != 0.0;
                 contexts.get_mut(&id).is_some_and(|c| {
@@ -492,7 +558,11 @@ fn act(scope: Scope, args: Args, mut rv: Ret) {
                     (!on && c.waits.is_some()) || ((!on || c.begin(id, host, &shared.mail)) && c.words.send(Word::Run(on)).is_ok())
                 })
             });
-            return rv.set_bool(done);
+            if !done {
+                with(shared, |audio| drop(audio.contexts.remove(&id)));
+                return rv.set_null();
+            }
+            return rv.set_bool(true);
         }
         7 => return with(shared, |audio| drop(audio.contexts.remove(&id))),
         8 => {
@@ -533,10 +603,11 @@ fn act(scope: Scope, args: Args, mut rv: Ret) {
             }));
             Order::Tap(node, tap)
         }
-        _ => {
+        14 => {
             let list: Vec<v8::Local<v8::Value>> = biquad(n[0] as u32, n[1], n[2], n[3]).iter().map(|v| v8::Number::new(scope, *v).into()).collect();
             return rv.set(v8::Array::new_with_elements(scope, &list).into());
         }
+        _ => return,
     };
     context(scope, id, |c| Some(c.order(order)));
 }
@@ -632,6 +703,7 @@ fn look(scope: Scope, args: Args, mut rv: Ret) {
         if what == 0 {
             return Some(last);
         }
+        look.resize(size / 2, &context.held)?;
         for (i, v) in last.iter_mut().enumerate() {
             // The window of Blackman.
             let x = std::f32::consts::TAU * i as f32 / size as f32;
@@ -639,7 +711,6 @@ fn look(scope: Scope, args: Args, mut rv: Ret) {
         }
         let mut im = vec![0.0; size];
         Fft::new(size).run(&mut last, &mut im, false);
-        look.levels.resize(size / 2, 0.0);
         for (level, (re, im)) in look.levels.iter_mut().zip(last.iter().zip(&im)) {
             let new = smoothing * *level + (1.0 - smoothing) * re.hypot(*im) / size as f32;
             *level = if new.is_finite() { new } else { 0.0 };
@@ -707,6 +778,7 @@ pub(crate) fn deliver(scope: &mut v8::PinScope, mail: AudioMail) {
             drop(room);
             (id, vec![v8::Integer::new(scope, 1).into(), v8::Array::new_with_elements(scope, &list).into()])
         }
+        AudioMail::RenderFailed(id) => (id, vec![v8::Integer::new(scope, 5).into()]),
         AudioMail::Decoded(id, None) => (id, vec![v8::Integer::new(scope, 3).into()]),
         AudioMail::Decoded(id, Some(pcm)) => {
             let sizes = [2, pcm.channels.len() as u32, pcm.channels.first().map_or(0, Vec::len) as u32];
@@ -727,4 +799,66 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add_native(s, natives, "audioBuffer", buffer);
     add_native(s, natives, "audioLook", look);
     add_native(s, natives, "audioDecode", decode);
+}
+
+#[test]
+fn failed_thread_starts_reject_jobs_and_free_the_queue() {
+    let doc = lean_dom::parse_html(b"<p>", None);
+    let mut js = crate::JsRuntime::new(
+        Default::default(),
+        Box::new(crate::ConsoleHost),
+        doc,
+        "https://example.com/",
+    )
+    .unwrap();
+    FAIL_START.set(true);
+    let result = js.eval("var errors = [], c = new OfflineAudioContext(1, 128, 8000);
+        c.startRendering().catch(e => errors.push(e.name));
+        for (let i = 0; i < 2; i++) c.decodeAudioData(new ArrayBuffer(8)).catch(e => errors.push(e.name))", "");
+    FAIL_START.set(false);
+    result.unwrap();
+    js.run_until_idle(std::time::Duration::from_secs(1));
+    assert_eq!(
+        js.eval("errors.sort().join()", "").unwrap().to_string(),
+        "EncodingError,EncodingError,OperationError"
+    );
+    with(js.shared(), |audio| {
+        assert!(audio.contexts.is_empty());
+        assert_eq!(audio.files.load(Ordering::Relaxed), 0);
+        assert_eq!(audio.held.load(Ordering::Relaxed), 0);
+        let jobs = audio.jobs.lock().unwrap();
+        assert!(!jobs.is_busy && jobs.waiting.is_empty());
+    });
+}
+
+#[test]
+fn live_start_failure_rejects_all_resumes_and_releases_the_context() {
+    let doc = lean_dom::parse_html(b"<p>", None);
+    let mut js = crate::JsRuntime::new(
+        Default::default(),
+        Box::new(crate::ConsoleHost),
+        doc,
+        "https://example.com/",
+    )
+    .unwrap();
+    js.eval(
+        "var errors = [], c = new AudioContext();
+        c.resume().catch(e => errors.push(e.name));
+        c.resume().catch(e => errors.push(e.name))",
+        "",
+    )
+    .unwrap();
+    FAIL_START.set(true);
+    js.user_activated();
+    let result = js.eval("c.resume().catch(e => errors.push(e.name))", "");
+    FAIL_START.set(false);
+    result.unwrap();
+    js.run_until_idle(std::time::Duration::from_secs(1));
+    assert_eq!(
+        js.eval("[c.state, c.currentTime, ...errors].join()", "")
+            .unwrap()
+            .to_string(),
+        "closed,0,OperationError,OperationError,OperationError"
+    );
+    with(js.shared(), |audio| assert!(audio.contexts.is_empty()));
 }

@@ -90,6 +90,20 @@ impl FarGuest {
         &self.post
     }
 
+    pub(crate) fn transfer(
+        &self,
+        mut note: ServiceNote,
+        transfer: lean_js::ServiceTransfer<'_>,
+    ) -> Result<String, String> {
+        if line().is_none() || !super::notes::fits(&note, &transfer) {
+            return Err("the browser cannot take this service message".into());
+        }
+        note.parcel = Some(transfer.accept());
+        // The size and port limits were checked before taking ownership.
+        let _ = say(self.document, note, &self.room);
+        Ok(String::new())
+    }
+
     /// What script of the document wants, as `Guest::told` in the browser. What there is
     /// to say to that comes later, but for the one that controls the document.
     pub fn told(&self, note: ServiceNote) -> Result<String, String> {

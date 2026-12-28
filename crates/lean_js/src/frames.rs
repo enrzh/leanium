@@ -1320,14 +1320,15 @@ fn post(scope: Scope, args: Args, _rv: Ret) {
     let Some(wanted) = to_text(scope, args.get(4)) else {
         return;
     };
-    // Reserve room before pack takes ownership of transferred endpoints.
+    // Reject a full queue before taking ownership of transferred endpoints.
     if target.as_ref().is_some_and(|t| t.queues.borrow().tasks.len() >= t.limits.timers) {
         return throw_dom(scope, "QuotaExceededError", "too many tasks are waiting");
     }
-    let Some(packet) = messages::pack(scope, args.get(1), args.get(2), args.get(3), args.get(5).is_true()) else {
+    let Some(prepared) = messages::prepare(scope, args.get(1), args.get(2), args.get(3), args.get(5).is_true()) else {
         return;
     };
     let Some(target) = target else {
+        let packet = prepared.finish();
         let origin = home.origin().text().to_owned();
         let target = if wanted == "/" { origin.clone() } else { wanted };
         // An opaque origin, or one that is none, is equal to no other.
@@ -1350,10 +1351,11 @@ fn post(scope: Scope, args: Args, _rv: Ret) {
         _ => wanted == origin.text() && wanted != "null",
     };
     if !fits || !target.is_realised() {
+        drop(prepared.finish());
         return;
     }
-    let message = Posted {
-        packet,
+    let message = || Posted {
+        packet: prepared.finish(),
         origin: home.origin().text().to_owned(),
         source: Some(home.place.id),
     };

@@ -823,7 +823,7 @@ pub(crate) fn send(
     ports: v8::Local<v8::Value>,
     restricted: bool,
 ) -> Option<()> {
-    let packet = pack(scope, value, buffers, ports, restricted)?;
+    let packet = prepare(scope, value, buffers, ports, restricted)?.finish();
     let shared = ffi::shared(scope);
     match shared.ports.borrow().open.get(&port) {
         Some(end) => end.send(packet),
@@ -832,14 +832,14 @@ pub(crate) fn send(
     Some(())
 }
 
-/// Serialises a message and takes what is transferred with it.
-pub(crate) fn pack(
+/// Reserves the sender's budget without taking anything from script.
+pub(crate) fn prepare<'s>(
     scope: &mut v8::PinScope,
     value: v8::Local<v8::Value>,
-    buffers: v8::Local<v8::Value>,
+    buffers: v8::Local<'s, v8::Value>,
     ports: v8::Local<v8::Value>,
     restricted: bool,
-) -> Option<Packet> {
+) -> Option<Prepared<'s>> {
     let shared = ffi::shared(scope);
     let buffers = buffers_in(scope, buffers)?;
     let mut ids = Vec::new();
@@ -860,7 +860,7 @@ pub(crate) fn pack(
     let waiting = count.waiting.fetch_add(1, Ordering::Relaxed);
     let total = count.bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
     // From here on, dropping it takes back what was counted.
-    let mut packet = Packet {
+    let packet = Packet {
         data,
         buffers: Vec::new(),
         ports: Vec::new(),
@@ -872,18 +872,47 @@ pub(crate) fn pack(
         crate::bindings::throw_dom(scope, "QuotaExceededError", message);
         return None;
     }
-    packet.buffers = buffers.into_iter().map(MovedStore::take).collect();
-    let table = &mut *shared.ports.borrow_mut();
-    for id in ids {
-        if let Some(end) = table.open.remove(&id) {
-            end.leave();
-            packet.ports.push(end);
-        }
-    }
-    Some(packet)
+    Some(Prepared {
+        shared,
+        packet,
+        buffers,
+        ids,
+    })
 }
 
-/// Undoes [`pack`], in the runtime that receives it: the value and the numbers
+pub(crate) struct Prepared<'s> {
+    shared: &'s crate::state::Shared,
+    packet: Packet,
+    buffers: Buffers<'s>,
+    ids: Vec<u32>,
+}
+
+impl Prepared<'_> {
+    pub fn lengths(&self) -> (usize, usize, usize) {
+        let bytes = self.buffers.iter().fold(self.packet.data.len(), |n, b| n.saturating_add(b.byte_length()));
+        (bytes, self.buffers.len(), self.ids.len())
+    }
+
+    pub fn finish(self) -> Packet {
+        let Self {
+            shared,
+            mut packet,
+            buffers,
+            ids,
+        } = self;
+        packet.buffers = buffers.into_iter().map(MovedStore::take).collect();
+        let table = &mut *shared.ports.borrow_mut();
+        for id in ids {
+            if let Some(end) = table.open.remove(&id) {
+                end.leave();
+                packet.ports.push(end);
+            }
+        }
+        packet
+    }
+}
+
+/// Undoes [`Prepared::finish`], in the runtime that receives it: the value and the numbers
 /// of the ports.
 pub(crate) fn unpack<'s>(
     scope: &mut v8::PinScope<'s, '_>,

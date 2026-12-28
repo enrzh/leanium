@@ -490,7 +490,7 @@
       getFrequencyResponse(frequencies, loud, phase) {
         const { rate } = need(nodes, this).context;
         const frequency = this.frequency.value * 2 ** (this.detune.value / 1200) / rate;
-        const f = lent.audioDo(12, 0, 0, listIndexOf(filters, this.type), frequency, this.Q.value, this.gain.value);
+        const f = lent.audioDo(14, 0, 0, listIndexOf(filters, this.type), frequency, this.Q.value, this.gain.value);
         respond([f[0], f[1], f[2]], [1, f[3], f[4]], rate, frequencies, loud, phase);
       },
     });
@@ -629,7 +629,7 @@
     // ----- contexts -----
 
     const later = (c, state, settled) => native.task(() => {
-      if (c.over && state !== 'closed') return;
+      if (c.over && state !== 'closed') return settled?.();
       const is = c.state !== state;
       c.state = state;
       settled?.();
@@ -637,14 +637,27 @@
     });
     // Lets it run if script wants it to and the user has done something.
     const run = (c) => {
-      if (c.offline || c.over || c.runs || c.paused || !lent.audioDo(6, c.id, 0, 1)) return;
+      if (c.offline || c.over || c.runs || c.paused) return;
+      const started = lent.audioDo(6, c.id, 0, 1);
+      if (started === false) return;
+      if (started === null) {
+        c.last ??= 0;
+        c.over = true;
+        open.delete(c.id);
+        worklets.close(c);
+        for (const pending of each(listSplice(c.waiting, 0))) {
+          pending.reject(new DOMException('the audio renderer could not start', 'OperationError'));
+        }
+        later(c, 'closed');
+        return;
+      }
       c.runs = true;
       later(c, 'running', () => {
-        for (const f of each(listSplice(c.waiting, 0))) f();
+        for (const pending of each(listSplice(c.waiting, 0))) pending.resolve();
       });
     };
     const prepare = (object, rate, channels, frames) => {
-      const id = lent.audioOpen(rate, channels, frames);
+      const id = lent.audioOpen(rate, channels, frames, object);
       if (id === 0) fail('NotSupportedError', 'there are too many contexts, or none like this');
       const c = {
         object, id, rate, state: 'suspended', offline: frames > 0, frames, runs: false, paused: false, over: false,
@@ -735,11 +748,11 @@
         const c = live(this);
         c.paused = false;
         if (c.runs && c.state === 'running') return;
-        const { promise, resolve } = Promise.withResolvers();
-        listPush(c.waiting, resolve);
+        const pending = Promise.withResolvers();
+        listPush(c.waiting, pending);
         run(c);
         // One that is about to run tells these as well.
-        await promise;
+        await pending.promise;
       }
       async suspend() {
         const c = live(this);
@@ -755,6 +768,9 @@
         c.last = lent.audioDo(9, c.id);
         c.over = true;
         worklets.close(c);
+        for (const pending of each(listSplice(c.waiting, 0))) {
+          pending.reject(new DOMException('the context is closed', 'InvalidStateError'));
+        }
         lent.audioDo(7, c.id);
         open.delete(c.id);
         const { promise, resolve } = Promise.withResolvers();
@@ -791,17 +807,20 @@
 
     // See `deliver` in audio/mod.rs.
     internals.audioNews = (id, what, a, b) => {
-      if (what === 4) {
+      if (what === 4 || what === 5) {
         const c = open.get(id);
-        if (!c) return;
+        if (c === undefined) return;
         open.delete(id);
         c.over = true;
         worklets.close(c);
-        for (const pair of each(c.scope.nodes)) {
-          const node = pair[1].deref();
-          if (node) dispatch(node, new Event('processorerror'), true);
+        if (what === 4 && c.scope) {
+          for (const pair of each(c.scope.nodes)) {
+            const node = pair[1].deref();
+            if (node) dispatch(node, new Event('processorerror'), true);
+          }
         }
-        later(c, 'closed', () => c.done.reject(new DOMException('audio worklet failed', 'OperationError')));
+        const reason = what === 4 ? 'audio worklet failed' : 'cannot start rendering';
+        later(c, 'closed', () => c.done.reject(new DOMException(reason, 'OperationError')));
         return;
       }
       if (what >= 2) {

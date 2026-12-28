@@ -924,6 +924,10 @@ impl PageSession<'_> {
     /// buttons of a group.
     fn toggle(&mut self, node: NodeId) -> Vec<(NodeId, bool)> {
         let radio = self.engine.doc(|d| forms::input_type(d, node).as_deref() == Some("radio"));
+        if radio && self.bridge.is_some() {
+            self.point_at(node);
+            self.call("beforeRadio()");
+        }
         let group = if radio { self.engine.doc(|d| forms::radio_group(d, node)) } else { vec![node] };
         let before: Vec<(NodeId, bool)> =
             self.engine.doc(|d| group.iter().map(|&n| (n, d.attr(n, a::CHECKED).is_some())).collect());
@@ -1252,7 +1256,15 @@ impl PageSession<'_> {
             if !nodes.contains(&node) {
                 continue;
             }
-            self.set_attr(node, "checked", checked.then_some(""));
+            // The record also marks edits for session restore. For radios the bridge
+            // has already reset the group, including changes made before the first click.
+            if self.bridge.is_none()
+                || !self
+                    .engine
+                    .doc(|d| forms::input_type(d, node).as_deref() == Some("radio"))
+            {
+                self.set_attr(node, "checked", checked.then_some(""));
+            }
             self.set_attr(node, "selected", selected.then_some(""));
         }
         self.sync_edit();

@@ -53,9 +53,9 @@ pub enum FileDeed {
     Remove,
     /// To the path in `more`.
     Move,
-    /// Bytes and time of a file.
+    /// Size, time and version of a file, separated by spaces.
     Stat,
-    /// Bytes from `at` on, not more than `count`.
+    /// Bytes from `at` on, not more than `count`. Version from Stat in `more`.
     Load,
     /// A handle that writes to the file itself; with 1 as `at` one that writes to an empty copy,
     /// with 2 to one of what is there.
@@ -120,7 +120,6 @@ pub(crate) enum FileSaid {
     Handle(u32),
     Size(u64),
     Names(Vec<(String, u64)>),
-    Stat(u64, u64),
     Bytes(Vec<u8>),
 }
 
@@ -174,6 +173,7 @@ struct Entry {
     size: u64,
     /// When it was changed, in milliseconds.
     time: u64,
+    revision: u64,
     /// Chunks that there are.
     chunks: u64,
 }
@@ -186,12 +186,18 @@ impl Entry {
             size: u64_at(bytes, 9),
             time: u64_at(bytes, 17),
             chunks: u64_at(bytes, 25),
+            revision: u64_at(bytes, 33),
         }
     }
 
     fn write(&self) -> Vec<u8> {
-        let numbers = [self.id, self.size, self.time, self.chunks].map(u64::to_be_bytes);
+        let numbers =
+            [self.id, self.size, self.time, self.chunks, self.revision].map(u64::to_be_bytes);
         [&[u8::from(self.is_folder)][..], &numbers.concat()].concat()
+    }
+
+    fn version(&self) -> String {
+        format!("{}:{}", self.id, self.revision)
     }
 
     /// What its bytes count.
@@ -215,10 +221,29 @@ struct Handle {
     /// What it writes to.
     file: Entry,
     is_copy: bool,
+    abandoned: bool,
     changed: bool,
     /// What the store knows that it counts.
     counted: u64,
     chunks: BTreeMap<u64, Chunk>,
+}
+
+impl Handle {
+    fn pending(&self) -> Entry {
+        let new = self
+            .chunks
+            .values()
+            .filter(|c| c.changed && !c.stored)
+            .count() as u64;
+        Entry {
+            chunks: self.file.chunks.saturating_add(new),
+            ..self.file
+        }
+    }
+
+    fn reserved(&self) -> u64 {
+        self.pending().counts().saturating_sub(self.counted)
+    }
 }
 
 pub(crate) struct OwnFiles {
@@ -255,12 +280,27 @@ impl OwnFiles {
 
     /// What all counts.
     pub fn total(&self) -> u64 {
-        self.total
+        self.total.saturating_add(self.reserved())
+    }
+
+    /// Whether a departed writer still has data to save.
+    pub fn needs_retry(&self) -> bool {
+        self.handles.values().any(|h| h.abandoned)
+    }
+
+    fn reserved(&self) -> u64 {
+        self.handles.values().map(Handle::reserved).sum()
     }
 
     /// Does what is asked. `left` bytes may come in addition, and a new handle gets this number.
     pub fn ask(&mut self, ask: FileAsk, left: u64, number: u32) -> Result<FileSaid, Fail> {
-        self.left = left;
+        // Include dirty bytes in the budget. A save removes its handle while
+        // committing, so only that handle can spend its reservation.
+        self.left = left.saturating_add(self.reserved());
+        if let Some((&id, _)) = self.handles.iter().find(|(_, h)| h.abandoned) {
+            self.drop_handle(id);
+            self.left = left.saturating_add(self.reserved());
+        }
         let FileAsk { deed, handle, at, count, path, more } = ask;
         let said = match deed {
             FileDeed::Find => return self.find(&path, at == 1, count == 1).map(|()| FileSaid::Nothing),
@@ -269,9 +309,11 @@ impl OwnFiles {
             FileDeed::Move => self.rename(&path, std::str::from_utf8(&more).map_err(|_| missing())?)?,
             FileDeed::Stat => {
                 let file = self.file(&path)?.1;
-                return Ok(FileSaid::Stat(file.size, file.time));
+                return Ok(FileSaid::Bytes(
+                    format!("{} {} {}", file.size, file.time, file.version()).into_bytes(),
+                ));
             }
-            FileDeed::Load => return self.load(&path, at, count).map(FileSaid::Bytes),
+            FileDeed::Load => return self.load(&path, at, count, &more).map(FileSaid::Bytes),
             FileDeed::Open => return self.open(&path, at, number).map(|()| FileSaid::Handle(number)),
             FileDeed::Read => return self.read_at(handle, at, count).map(FileSaid::Bytes),
             FileDeed::Write => self.write_at(handle, at, &more)?,
@@ -291,7 +333,7 @@ impl OwnFiles {
 
     /// Makes changes after which all counts so much more and so much less.
     fn commit(&mut self, mut changes: Changes, more: u64, less: u64, durable: bool) -> Result<(), Fail> {
-        if more > less && more - less > self.left {
+        if more > less && more - less > self.left.saturating_sub(self.reserved()) {
             return Err(Fail::Full);
         }
         let total = self.total.saturating_add(more).saturating_sub(less);
@@ -368,7 +410,7 @@ impl OwnFiles {
             return Err(missing());
         }
         let (id, number) = self.next_id();
-        let entry = Entry { is_folder, id, size: 0, time: now(), chunks: 0 };
+        let entry = Entry { is_folder, id, size: 0, time: now(), revision: 0, chunks: 0 };
         self.commit(vec![number, StoreChange::Put(place, entry.write())], ENTRY + name.len() as u64, 0, false)
     }
 
@@ -459,8 +501,12 @@ impl OwnFiles {
     }
 
     /// Bytes of a file that nobody has to have open.
-    fn load(&mut self, path: &str, at: u64, count: u32) -> Result<Vec<u8>, Fail> {
-        let file = self.file(path)?.1;
+    fn load(&mut self, path: &str, at: u64, count: u32, version: &[u8]) -> Result<Vec<u8>, Fail> {
+        let changed = || Fail::Named("NotReadableError", "the file changed while reading");
+        let file = self.file(path).map_err(|_| changed())?.1;
+        if file.version().as_bytes() != version {
+            return Err(changed());
+        }
         let store = &mut self.store;
         gather(file.size, at, count, |number, take| {
             take(&store.get(&chunk_key(file.id, number))?.unwrap_or_default());
@@ -476,7 +522,15 @@ impl OwnFiles {
         if self.handles.values().any(taken) {
             return Err(in_use());
         }
-        let mut handle = Handle { place, file: entry, is_copy: how != 0, changed: false, counted: entry.counts(), chunks: BTreeMap::new() };
+        let mut handle = Handle {
+            place,
+            file: entry,
+            is_copy: how != 0,
+            abandoned: false,
+            changed: false,
+            counted: entry.counts(),
+            chunks: BTreeMap::new(),
+        };
         if how != 0 {
             let (id, last) = self.next_id();
             handle.file = Entry { id, size: 0, chunks: 0, ..entry };
@@ -533,6 +587,7 @@ impl OwnFiles {
         }
         if handle.changed {
             file.time = now();
+            file.revision = file.revision.checked_add(1).ok_or(Fail::Full)?;
         }
         changes.push(if handle.is_copy {
             StoreChange::Put(key(b't', file.id, b""), file.counts().to_be_bytes().to_vec())
@@ -591,10 +646,30 @@ impl OwnFiles {
     fn write_at(&mut self, number: u32, at: u64, bytes: &[u8]) -> Result<(), Fail> {
         let handle = self.handles.get(&number).ok_or_else(closed)?;
         let end = at.checked_add(bytes.len() as u64).filter(|end| *end <= MAX_FILE).ok_or(Fail::Full)?;
-        // What waits in memory counts, too: a write is where script expects that there is no room.
-        let new = handle.chunks.values().filter(|c| c.changed && !c.stored).count() as u64;
-        let waiting = Entry { chunks: handle.file.chunks + new, ..handle.file }.counts().saturating_sub(handle.counted);
-        if waiting.saturating_add(bytes.len() as u64) > self.left {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut after = handle.pending();
+        let before = after.counts().max(handle.counted);
+        after.size = after.size.max(end);
+        for index in at / CHUNK..=(end - 1) / CHUNK {
+            let present = match handle.chunks.get(&index) {
+                Some(chunk) => chunk.changed || chunk.stored,
+                None => {
+                    let key = chunk_key(after.id, index);
+                    let mut end = key.clone();
+                    end.push(0);
+                    let mut found = false;
+                    self.store.scan(&key, &end, false, true, &mut |_, _| {
+                        found = true;
+                        false
+                    })?;
+                    found
+                }
+            };
+            after.chunks = after.chunks.saturating_add(u64::from(!present));
+        }
+        if after.counts().saturating_sub(before) > self.left.saturating_sub(self.reserved()) {
             return Err(Fail::Full);
         }
         let (mut at, mut rest) = (at, bytes);
@@ -625,8 +700,18 @@ impl OwnFiles {
         if size > MAX_FILE {
             return Err(Fail::Full);
         }
+        let free = self.left.saturating_sub(self.reserved());
         let handle = self.handles.get_mut(&number).ok_or_else(closed)?;
         if size >= handle.file.size {
+            let before = handle.pending();
+            let after = Entry { size, ..before };
+            if after
+                .counts()
+                .saturating_sub(before.counts().max(handle.counted))
+                > free
+            {
+                return Err(Fail::Full);
+            }
             handle.changed |= size > handle.file.size;
             handle.file.size = size;
             return Ok(());
@@ -634,13 +719,9 @@ impl OwnFiles {
         // What is left of the last one, so that there are zeros if it grows again.
         let keep = (size % CHUNK) as usize;
         if keep > 0 {
-            let chunk = self.chunk(number, size / CHUNK)?;
-            if chunk.data.len() > keep {
-                chunk.data.truncate(keep);
-                chunk.changed = true;
-            }
+            self.chunk(number, size / CHUNK)?;
         }
-        let Some(handle) = self.handles.get_mut(&number) else { return Err(closed()) };
+        let handle = self.handles.get_mut(&number).ok_or_else(closed)?;
         let first = size.div_ceil(CHUNK);
         let (from, to) = chunks_from(handle.file.id, first);
         let mut gone = 0;
@@ -648,23 +729,45 @@ impl OwnFiles {
             gone += 1;
             true
         })?;
-        let _ = handle.chunks.split_off(&first);
+        // Keep the removed bytes until the range deletion has committed.
+        let old = (handle.file, handle.changed);
+        let mut removed = handle.chunks.split_off(&first);
+        let partial = handle
+            .chunks
+            .get_mut(&(size / CHUNK))
+            .filter(|chunk| keep > 0 && chunk.data.len() > keep)
+            .map(|chunk| {
+                let tail = (chunk.data.split_off(keep), chunk.changed);
+                chunk.changed = true;
+                tail
+            });
         handle.file.size = size;
         handle.changed = true;
         if gone == 0 {
             return Ok(());
         }
         handle.file.chunks = handle.file.chunks.saturating_sub(gone);
-        self.save(number, vec![StoreChange::DeleteRange(from, to)], false)
+        let result = self.save(number, vec![StoreChange::DeleteRange(from, to)], false);
+        if result.is_err() {
+            let handle = self.handles.get_mut(&number).ok_or_else(closed)?;
+            (handle.file, handle.changed) = old;
+            handle.chunks.append(&mut removed);
+            if let Some((mut bytes, changed)) = partial {
+                let chunk = handle.chunks.get_mut(&(size / CHUNK)).ok_or_else(closed)?;
+                chunk.data.append(&mut bytes);
+                chunk.changed = changed;
+            }
+        }
+        result
     }
 
     fn close(&mut self, number: u32) -> Result<(), Fail> {
-        let saved = self.save(number, Vec::new(), false);
+        self.save(number, Vec::new(), false)?;
         let Some(handle) = self.handles.remove(&number) else { return Ok(()) };
         if !handle.is_copy {
-            return saved;
+            return Ok(());
         }
-        let done = saved.and_then(|()| self.put_in_place(&handle));
+        let done = self.put_in_place(&handle);
         if done.is_err() {
             self.forget(&handle);
         }
@@ -695,7 +798,13 @@ impl OwnFiles {
     /// Whoever had it is gone, or does not want what it has written to a copy.
     pub fn drop_handle(&mut self, number: u32) {
         if self.handles.get(&number).is_some_and(|h| !h.is_copy) {
-            let _ = self.save(number, Vec::new(), false);
+            self.left = self.reserved();
+            if self.save(number, Vec::new(), false).is_err() {
+                if let Some(handle) = self.handles.get_mut(&number) {
+                    handle.abandoned = true;
+                }
+                return;
+            }
         }
         if let Some(handle) = self.handles.remove(&number).filter(|h| h.is_copy) {
             self.forget(&handle);

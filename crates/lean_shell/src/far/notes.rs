@@ -97,6 +97,26 @@ pub(crate) fn is_brief(note: &ServiceNote) -> bool {
     note.texts.iter().map(String::len).sum::<usize>() <= MAX_TEXTS
 }
 
+/// Size of write_note before the sender gives up its buffers and ports.
+pub(super) fn fits(note: &ServiceNote, transfer: &lean_js::ServiceTransfer<'_>) -> bool {
+    fits_lengths(note, transfer.lengths())
+}
+
+fn fits_lengths(note: &ServiceNote, (data, buffers, ports): (usize, usize, usize)) -> bool {
+    if buffers > MAX_LIST || ports > MAX_PORTS || note.texts.len() > MAX_LIST {
+        return false;
+    }
+    // Six u32 fields (including list lengths), two option flags.
+    let mut bytes = 26 + note.what.len() + (buffers + ports) * 4;
+    for text in &note.texts {
+        bytes = bytes.saturating_add(4 + text.len());
+    }
+    if let Some(body) = &note.body {
+        bytes = bytes.saturating_add(4 + body.len());
+    }
+    bytes.saturating_add(data) <= MAX_NOTE
+}
+
 /// A note as bytes, `None` if it is longer than the other side takes. The second is to be
 /// dropped once they are sent.
 pub(crate) fn pack(note: ServiceNote, room: &ParcelRoom) -> Option<(Vec<u8>, Given)> {
@@ -141,6 +161,20 @@ mod tests {
         assert!(parcel(60 << 20).is_none());
         drop(long);
         assert!(parcel(60 << 20).is_some());
+    }
+
+    #[test]
+    fn transfer_limit_includes_the_envelope() {
+        let room = ParcelRoom::default();
+        let note = || ServiceNote {
+            body: Some(vec![1, 2]),
+            parcel: room.parcel(vec![3], vec![vec![4, 5]], &[1]),
+            ..ServiceNote::new("post", 0, vec!["7".into()])
+        };
+        let (bytes, _) = pack(note(), &room).unwrap();
+        let limit = MAX_NOTE - bytes.len() + 3;
+        assert!(fits_lengths(&note(), (limit, 1, 1)));
+        assert!(!fits_lengths(&note(), (limit + 1, 1, 1)));
     }
 
     #[test]

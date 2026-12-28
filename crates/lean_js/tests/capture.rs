@@ -373,3 +373,24 @@ fn recorder_canvas_and_audio_destination_need_no_device() {
     ]);
     assert_eq!(room.said(), "frame 64x40 stop 1 stop 2");
 }
+
+#[test]
+fn a_live_track_does_not_keep_discarded_streams() {
+    let (mut js, _) = open();
+    run(
+        &mut js,
+        "var track = document.createElement('canvas').captureStream(0).getTracks()[0];
+        var kept = new MediaStream([track]), weak = new WeakRef(new MediaStream([track]));
+        kept.oninactive = () => note('ended'); 0",
+    );
+    rest(&mut js);
+    js.collect_garbage();
+    js.collect_garbage();
+    assert_eq!(
+        run(&mut js, "weak.deref() === undefined && kept.active"),
+        "true"
+    );
+    run(&mut js, "track.stop(); kept.removeTrack(track)");
+    rest(&mut js);
+    assert_eq!(run(&mut js, "take()"), "ended");
+}
