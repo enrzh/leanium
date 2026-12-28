@@ -84,3 +84,57 @@ fn attribute_caches_repopulate_after_pressure() {
         );
     }
 }
+
+#[test]
+fn xhr_headers_handler_can_stop_completion() {
+    let (mut js, _) = page("<body>");
+    run(
+        &mut js,
+        "var url = URL.createObjectURL(new Blob(['old'])), loads = 0;
+         var requests = ['abort', 'open'].map(action => {
+           const x = new XMLHttpRequest();
+           x.onload = () => loads++;
+           x.onreadystatechange = () => {
+             if (x.readyState === 2) {
+               if (action === 'abort') x.abort();
+               else x.open('GET', url);
+             }
+           };
+           x.open('GET', url); x.send();
+           return x;
+         });",
+    );
+    js.run_until_idle(Duration::from_secs(5));
+    assert_eq!(
+        run(
+            &mut js,
+            "[loads, ...requests.map(x => x.readyState + x.responseText)].join(',')"
+        ),
+        "0,0,1"
+    );
+}
+
+#[test]
+fn xhr_reentrant_decoding_cannot_seed_either_cache() {
+    let (mut js, _) = page("<body>");
+    assert_eq!(
+        run(
+            &mut js,
+            "var url = URL.createObjectURL(new Blob(['<a/>'], {type:'text/xml'}));
+             ['responseText', 'responseXML'].map(key => {
+               const x = new XMLHttpRequest();
+               const send = () => { x.open('GET', url, false); x.send(); };
+               send();
+               const decode = TextDecoder.prototype.decode;
+               TextDecoder.prototype.decode = function() {
+                 TextDecoder.prototype.decode = decode;
+                 send();
+                 return '<stale/>';
+               };
+               void x[key];
+               return x.responseText + x.responseXML.documentElement.tagName;
+             }).join(',')"
+        ),
+        "<a/>a,<a/>a"
+    );
+}

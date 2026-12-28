@@ -109,9 +109,8 @@ pub(crate) fn import_request(url: &str) -> Option<SubresourceRequest> {
 /// Absolute URLs of the `@import`s that apply, parsing only if the text has one.
 pub(crate) fn imports_of(css: &str, base: Option<&Url>, quirks: bool, cx: &StyleContext) -> Vec<String> {
     let import = |s: &str| {
-        s.as_bytes()
-            .get(..6)
-            .is_some_and(|p| p.eq_ignore_ascii_case(b"import"))
+        let prefix = &s.as_bytes()[..s.len().min(6)];
+        prefix.eq_ignore_ascii_case(b"import") || prefix.contains(&b'\\')
     };
     if !css.split('@').skip(1).any(import) {
         return Vec::new();
@@ -486,6 +485,17 @@ mod tests {
             urls,
             vec!["https://a.test/x/a.css", "https://a.test/x/f.css"]
         );
+    }
+
+    #[test]
+    fn escaped_import_keywords_reach_the_parser() {
+        let base = Url::parse("https://a.test/").unwrap();
+        for css in [r"@\69mport 'theme.css';", r"@impor\74 'theme.css';"] {
+            assert_eq!(
+                imports_of(css, Some(&base), false, &cx()),
+                ["https://a.test/theme.css"]
+            );
+        }
     }
 
     #[test]

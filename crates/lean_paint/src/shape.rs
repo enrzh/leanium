@@ -179,11 +179,12 @@ impl FontContext {
         }
         let size = clean_size(size_px);
         let inner = &mut *self.inner.borrow_mut();
-        let stack = inner.stack(request);
-        if options.orientation == Orientation::Combined {
-            return combine(inner, stack, text, size, options);
-        }
-        shape_text(inner, stack, text, size, options, Narrow::No)
+        inner.with_stack(request, |inner, stack| {
+            if options.orientation == Orientation::Combined {
+                return combine(inner, stack, text, size, options);
+            }
+            shape_text(inner, stack, text, size, options, Narrow::No)
+        })
     }
 }
 
@@ -506,6 +507,7 @@ fn shape_item(
         true => middle_of(inner.line_extent(font_id, css_size)),
         false => 0.0,
     };
+    let codepoints = buffer.len();
     let shaped = harfrust::shape(&ShaperFont::new(&font), &mut buffer, shape_options);
 
     let line = font.metrics().scaled_f32(size).h_line();
@@ -549,7 +551,7 @@ fn shape_item(
     // Keep scratch for ordinary runs. A single huge line should not set
     // the allocation for the rest of the page, even if shaping contracted it.
     const MAX_REUSED: usize = 8192;
-    if item.range.len() <= MAX_REUSED && buffer.len() <= MAX_REUSED {
+    if codepoints <= MAX_REUSED && buffer.len() <= MAX_REUSED {
         inner.buffer = Some(buffer);
     }
     Some(ShapedRun {
@@ -749,6 +751,8 @@ mod tests {
         if fonts.shape("a", &request, 16.0).is_empty() {
             return;
         }
+        assert!(fonts.inner.borrow().buffer.is_some());
+        assert!(!fonts.shape(&"中".repeat(3000), &request, 16.0).is_empty());
         assert!(fonts.inner.borrow().buffer.is_some());
         assert!(!fonts.shape(&"a".repeat(16384), &request, 16.0).is_empty());
         assert!(fonts.inner.borrow().buffer.is_none());

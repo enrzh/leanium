@@ -181,6 +181,7 @@ fn compile_cached<'s, T>(
     }
     let key = CodeCacheKey::new(text, module);
     let answer = shared.host.borrow_mut().code_cache(&key);
+    let bytes_in_v8 = source.length() * if source.is_onebyte() { 1 } else { 2 };
     match answer {
         CodeCache::Skip => return plain(),
         CodeCache::Wanted => {}
@@ -198,24 +199,42 @@ fn compile_cached<'s, T>(
                 if compiled.is_none() {
                     return None;
                 }
-                remember(shared, key, text.len(), compiled.as_ref().map(unbound));
+                remember(
+                    scope,
+                    shared,
+                    key,
+                    bytes_in_v8,
+                    compiled.as_ref().map(unbound),
+                );
                 return compiled;
             }
             shared.caches.borrow_mut().stats.rejected += 1;
         }
     }
     let compiled = plain();
-    remember(shared, key, text.len(), compiled.as_ref().map(unbound));
+    remember(
+        scope,
+        shared,
+        key,
+        bytes_in_v8,
+        compiled.as_ref().map(unbound),
+    );
     compiled
 }
 
 fn remember(
+    scope: &v8::PinScope,
     shared: &crate::state::Shared,
     key: CodeCacheKey,
     bytes: usize,
     compiled: Option<Compiled>,
 ) {
     let Some(compiled) = compiled else { return };
+    // A source too large ever to queue can still provide top-level bytecode.
+    if bytes > MAX_WAITING_SOURCE {
+        store_one(scope, shared, key, compiled);
+        return;
+    }
     let caches = &mut *shared.caches.borrow_mut();
     if caches.waiting.len() < MAX_WAITING && bytes <= MAX_WAITING_SOURCE - caches.waiting_source {
         caches.waiting_source += bytes;
@@ -265,22 +284,31 @@ pub(crate) fn store(scope: &mut v8::PinScope, go_on: impl Fn() -> bool) -> bool 
             return false;
         };
         v8::scope!(let scope, scope);
-        let data = match &compiled {
-            Compiled::Script(s) => v8::Local::new(scope, s).create_code_cache(),
-            Compiled::Module(m) => v8::Local::new(scope, m).create_code_cache(),
-        };
-        let Some(data) = data.filter(|d| !d.is_empty()) else {
-            continue;
-        };
-        let bytes = wrap(&key, &data);
-        {
-            let stats = &mut shared.caches.borrow_mut().stats;
-            stats.stored += 1;
-            stats.stored_bytes += bytes.len();
-        }
-        shared.host.borrow_mut().store_code_cache(&key, bytes);
+        store_one(scope, shared, key, compiled);
     }
     !shared.caches.borrow().waiting.is_empty()
+}
+
+fn store_one(
+    scope: &v8::PinScope,
+    shared: &crate::state::Shared,
+    key: CodeCacheKey,
+    compiled: Compiled,
+) {
+    let data = match &compiled {
+        Compiled::Script(s) => v8::Local::new(scope, s).create_code_cache(),
+        Compiled::Module(m) => v8::Local::new(scope, m).create_code_cache(),
+    };
+    let Some(data) = data.filter(|d| !d.is_empty()) else {
+        return;
+    };
+    let bytes = wrap(&key, &data);
+    {
+        let stats = &mut shared.caches.borrow_mut().stats;
+        stats.stored += 1;
+        stats.stored_bytes += bytes.len();
+    }
+    shared.host.borrow_mut().store_code_cache(&key, bytes);
 }
 
 impl CodeCaches {

@@ -397,6 +397,7 @@ pub struct Document {
     held: Option<(NodeId, NodeId)>,
     held_count: u32,
     live: usize,
+    reused: Option<Vec<NodeId>>,
     /// Low-numbered tag atoms ever created, including detached trees.
     tags: u64,
     /// Slot 0 is unused.
@@ -480,6 +481,7 @@ impl Document {
             nodes: PageVec::from(&[DEAD, root][..]),
             free: None,
             live: 1,
+            reused: None,
             tags: 0,
             elements: PageVec::from(&[ElementData::default()][..]),
             free_elements: PageVec::new(),
@@ -865,6 +867,9 @@ impl Document {
         self.live += 1;
         if let Some(id) = self.free {
             self.free = self.node(id).next;
+            if let Some(ids) = &mut self.reused {
+                ids.push(id);
+            }
             *self.node_mut(id) = node;
             return id;
         }
@@ -891,6 +896,16 @@ impl Document {
     /// How many ids are [kept](Document::hold_ids).
     pub fn held_count(&self) -> usize {
         self.held_count as usize
+    }
+
+    /// Start recording allocations from vacant slots for one parser step.
+    pub fn record_reuse(&mut self) {
+        self.reused = Some(Vec::new());
+    }
+
+    /// Stop recording and return just the slots reused since recording began.
+    pub fn take_reused(&mut self) -> Vec<NodeId> {
+        self.reused.take().unwrap_or_default()
     }
 
     /// Vacant slots in allocation order. Held ids cannot be reused yet.

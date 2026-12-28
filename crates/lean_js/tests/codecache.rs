@@ -168,3 +168,42 @@ fn pending_scripts_share_a_source_budget_and_release_it() {
     assert_eq!(js.code_cache_stats().stored, 3);
     assert_eq!(js.eval("a + b + c + d", "").unwrap().to_string(), "168");
 }
+
+#[test]
+fn pending_budget_counts_wide_v8_strings() {
+    let host = Host::default();
+    let mut js = JsRuntime::new(
+        JsConfig::default(),
+        Box::new(host),
+        lean_dom::Document::new(),
+        "https://a.b/",
+    )
+    .unwrap();
+    let padding = " ".repeat(3 << 20);
+    for name in ["a", "b"] {
+        js.eval(&format!("var {name} = 42; /*中{padding}*/"), "wide.js")
+            .unwrap();
+    }
+    assert_eq!(js.code_cache_stats().stored, 0);
+    assert!(!js.store_code_caches(Duration::from_secs(9)));
+    assert_eq!(js.code_cache_stats().stored, 1);
+}
+
+#[test]
+fn oversized_source_is_cached_immediately_and_reused() {
+    let host = Host::default();
+    let source = format!("var big = 42; /*{}*/", " ".repeat(8 << 20));
+    for visit in 0..2 {
+        let mut js = JsRuntime::new(
+            JsConfig::default(),
+            Box::new(host.clone()),
+            lean_dom::Document::new(),
+            "https://a.b/",
+        )
+        .unwrap();
+        js.eval(&source, "big.js").unwrap();
+        assert_eq!(js.code_cache_stats().hits, visit);
+        assert_eq!(js.code_cache_stats().stored, 1 - visit);
+        assert!(!js.store_code_caches(Duration::ZERO));
+    }
+}

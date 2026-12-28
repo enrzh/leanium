@@ -90,7 +90,6 @@ pub(crate) struct Feed {
 /// What a document is like before the parser goes on.
 struct Before {
     capacity: usize,
-    vacant: Vec<NodeId>,
     /// The nodes on the way to the last one, with parent and attributes.
     path: Vec<(NodeId, Option<NodeId>, usize)>,
     /// Those of them that are texts, with their lengths.
@@ -98,17 +97,28 @@ struct Before {
 }
 
 impl Before {
-    fn new(doc: &Document, scripted: bool) -> Before {
+    fn new(doc: &mut Document, scripted: bool) -> Before {
         let capacity = doc.node_capacity();
         // The parser frees nothing, so there are gaps only if script has.
-        let vacant = if scripted {
-            doc.reusable_ids().collect()
-        } else {
+        if scripted {
+            doc.record_reuse();
+        }
+        let path = if scripted {
             Vec::new()
+        } else {
+            way(doc)
+                .map(|n| (n, doc.parent(n), doc.attrs(n).len()))
+                .collect()
         };
-        let path = if scripted { Vec::new() } else { way(doc).map(|n| (n, doc.parent(n), doc.attrs(n).len())).collect() };
-        let texts = path.iter().filter_map(|p: &(NodeId, _, _)| Some((p.0, doc.text(p.0)?.len()))).collect();
-        Before { capacity, vacant, path, texts }
+        let texts = path
+            .iter()
+            .filter_map(|p: &(NodeId, _, _)| Some((p.0, doc.text(p.0)?.len())))
+            .collect();
+        Before {
+            capacity,
+            path,
+            texts,
+        }
     }
 }
 
@@ -385,7 +395,9 @@ impl Tail {
     fn look(&mut self, doc: &mut Document, security: &mut Arc<PageSecurity>, before: Before) {
         let mut new: Vec<NodeId> = self.open.take().into_iter().collect();
         let again = new.len();
-        new.extend(before.vacant.iter().copied().filter(|n| doc.is_alive(*n)));
+        if self.scripted {
+            new.extend(doc.take_reused().into_iter().filter(|n| doc.is_alive(*n)));
+        }
         // The free list is in allocation order. Keep the old arena order for
         // policy checks and discovery, sorting only slots actually reused.
         new[again..].sort_unstable();

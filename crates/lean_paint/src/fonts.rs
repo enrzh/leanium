@@ -316,6 +316,8 @@ pub(crate) struct Loaded {
 
 /// A resolved request.
 pub(crate) struct Stack {
+    used: u64,
+    bytes: usize,
     request: Arc<FontRequest>,
     pub lang: Option<harfrust::Language>,
     fonts: Vec<FontId>,
@@ -354,7 +356,7 @@ static NEXT_FACE: AtomicU32 = AtomicU32::new(0);
 
 /// Fallback results kept per stack before starting over.
 const MAX_CACHED_CHARS: usize = 4096;
-/// Resolved requests kept before starting over.
+/// Maximum number of cached resolved requests.
 const MAX_STACKS: usize = 512;
 /// Shared request data and resolved faces. Character maps have their own limit.
 const STACK_BYTES: usize = 512 << 10;
@@ -567,8 +569,9 @@ impl FontContext {
     /// one in its list.
     pub fn primary_font(&self, request: &FontRequest, size_px: f32) -> Option<FontId> {
         let inner = &mut *self.inner.borrow_mut();
-        let stack = inner.stack(request);
-        inner.primary(stack).map(|id| inner.sized(id, size_px))
+        inner.with_stack(request, |inner, stack| {
+            inner.primary(stack).map(|id| inner.sized(id, size_px))
+        })
     }
 
     /// Metrics of [`primary_font`](Self::primary_font), for the line strut
@@ -730,10 +733,16 @@ impl Inner {
         self.stack_bytes = 0;
     }
 
-    /// Index of the resolved form of a request.
-    pub fn stack(&mut self, request: &FontRequest) -> usize {
-        if let Some(i) = self.stack_index.get(request) {
-            return *i;
+    /// Keep a temporary stack alive only for the operation using it.
+    pub fn with_stack<R>(
+        &mut self,
+        request: &FontRequest,
+        use_stack: impl FnOnce(&mut Self, usize) -> R,
+    ) -> R {
+        self.clock = self.clock.saturating_add(1);
+        if let Some(&i) = self.stack_index.get(request) {
+            self.stacks[i].used = self.clock;
+            return use_stack(self, i);
         }
         let mut fonts = Vec::new();
         for family in &request.families {
@@ -766,14 +775,29 @@ impl Inner {
                 true
             }
         });
-        // The active stack must fit even for one exceptionally long family list.
         let bytes = stack_bytes(request, fonts.capacity());
-        if self.stacks.len() >= MAX_STACKS || self.stack_bytes.saturating_add(bytes) > STACK_BYTES {
-            self.clear_stacks();
+        // Two entries larger than half the budget cannot coexist. Let the
+        // incumbent survive alternating requests instead of missing on both.
+        let temporary = bytes > STACK_BYTES
+            || (bytes > STACK_BYTES / 2 && self.stacks.iter().any(|s| s.bytes > STACK_BYTES / 2));
+        if !temporary {
+            while self.stacks.len() >= MAX_STACKS || bytes > STACK_BYTES - self.stack_bytes {
+                let Some((i, _)) = self.stacks.iter().enumerate().min_by_key(|(_, s)| s.used)
+                else {
+                    break;
+                };
+                let old = self.stacks.swap_remove(i);
+                self.stack_bytes -= old.bytes;
+                self.stack_index.remove(&old.request);
+                if let Some(moved) = self.stacks.get(i) {
+                    self.stack_index.insert(moved.request.clone(), i);
+                }
+            }
         }
-        self.stack_bytes = self.stack_bytes.saturating_add(bytes);
         let request = Arc::new(request.clone());
         self.stacks.push(Stack {
+            used: self.clock,
+            bytes,
             lang: request.lang.as_deref().and_then(harfrust::Language::new),
             request: request.clone(),
             fonts,
@@ -781,8 +805,15 @@ impl Inner {
             ascii: None,
         });
         let i = self.stacks.len() - 1;
-        self.stack_index.insert(request, i);
-        i
+        if temporary {
+            let result = use_stack(self, i);
+            self.stacks.pop();
+            result
+        } else {
+            self.stack_bytes += bytes;
+            self.stack_index.insert(request, i);
+            use_stack(self, i)
+        }
     }
 
     fn push_generic(&mut self, g: GenericFamily, request: &FontRequest, out: &mut Vec<FontId>) {
@@ -1351,14 +1382,39 @@ fn stack_keys_share_the_request_and_long_names_limit_the_cache() {
     let context = FontContext::without_system_fonts(FontBudget::default());
     let inner = &mut *context.inner.borrow_mut();
     let mut request = FontRequest::new([FontFamily::Named("x".repeat(STACK_BYTES / 2))]);
-    let first = inner.stack(&request);
+    let first = inner.with_stack(&request, |_, i| i);
     let (key, _) = inner.stack_index.get_key_value(&request).unwrap();
     assert!(Arc::ptr_eq(key, &inner.stacks[first].request));
-    assert_eq!(inner.stack(&request), first);
+    let saved = Arc::clone(key);
+    assert_eq!(inner.with_stack(&request, |_, i| i), first);
     request.weight += 1;
-    inner.stack(&request);
+    inner.with_stack(&request, |inner, i| {
+        assert_eq!(*inner.stacks[i].request, request)
+    });
+    request.families = vec![FontFamily::Named("x".repeat(STACK_BYTES))];
+    inner.with_stack(&request, |inner, i| {
+        assert_eq!(*inner.stacks[i].request, request)
+    });
     assert_eq!(inner.stacks.len(), 1);
+    assert!(Arc::ptr_eq(&saved, &inner.stacks[first].request));
     assert!(inner.stack_bytes <= STACK_BYTES);
     inner.clear_stacks();
     assert_eq!(inner.stack_bytes, 0);
+}
+
+#[test]
+fn stack_eviction_preserves_recent_requests_and_indices() {
+    let context = FontContext::without_system_fonts(FontBudget::default());
+    let inner = &mut *context.inner.borrow_mut();
+    let request = |name: &str| FontRequest::new([FontFamily::Named(name.repeat(STACK_BYTES / 3))]);
+    let (a, b, c) = (request("a"), request("b"), request("c"));
+    for r in [&b, &a, &a, &c] {
+        inner.with_stack(r, |_, _| ());
+    }
+    assert_eq!(inner.stacks.len(), 2);
+    assert!(!inner.stack_index.contains_key(&b));
+    for r in [&a, &c] {
+        assert_eq!(inner.stacks[inner.stack_index[r]].request.as_ref(), r);
+    }
+    assert!(inner.stack_bytes <= STACK_BYTES);
 }
