@@ -156,7 +156,7 @@ impl Pdf {
             fonts,
             images,
             scale,
-            Rect::new(0., 0., width * scale, height * scale).round_out(),
+            Rect::new(0., 0., width * scale, height * scale),
         )?;
         s.push_str("Q\n");
         if s.contains("NaN") || s.contains("inf") {
