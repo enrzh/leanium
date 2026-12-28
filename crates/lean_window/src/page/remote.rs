@@ -24,8 +24,8 @@
 //! What a frame asks of the user goes by the record of its own document: dialogs,
 //! what it saves, forms with files. A document in the page with an origin like no
 //! other (`srcdoc` in a sandbox, `data:`) has none, so it gets no dialogs, saves
-//! nothing and loads nothing. In a frame, a form with files cannot be sent to
-//! that frame, and an answer that is a file is not saved.
+//! nothing and loads nothing. Forms sent into a frame include files up to
+//! MAX_FORM for the whole body. An answer that is a file is not saved.
 //!
 //! Frames of the site of the page live in its process. One of another site gets a
 //! process of its own, one for each site and page: neither its bytes nor its
@@ -34,12 +34,9 @@
 //! process than the page, so script of the two cannot reach into each other's
 //! document. What a far frame does not do yet:
 //!
-//! * have scrollbars and controls of players while the page turns or scales it: the window
-//!   draws these, and only upright;
-//! * show what the page has painted behind it: where its document paints nothing, there
-//!   is the color of the page. The page would have to paint and send a third picture of
-//!   each row, without the frame;
-//! * be printed with its own style sheets for paper: it looks as on the screen, see
+//! * show arbitrary backgrounds through nested frames, fixed layers or on paper.
+//!   Ordinary rows send a backdrop for direct far frames;
+//! * use its own print styles: as in one process, it looks as on the screen, see
 //!   `remote/far/print.rs`;
 //! * lead other frames of the page than itself elsewhere;
 //! * find all of its history again: of each stay in another process there is the last
@@ -55,10 +52,10 @@
 //! | `FindLink`             | asked of the page process, once at a time   |
 //! | `Part`, `Freeze`       | asked of the page process, see `remote/rest.rs` |
 //! | `Relieve`              | passed on                                   |
-//! | `Crash`                | ends the browser, as for a local page       |
+//! | `Crash`                | gives up just this page process for tests   |
 //! | rows that are wanted   | painted in the page process                 |
 //!
-//! Sent to the window: `Loaded`, `Layout`, `Parting`, `Frozen`, `Memory` (what the
+//! Sent to the window: `Lost`, `Loaded`, `Layout`, `Parting`, `Frozen`, `Memory` (what the
 //! system says of its processes, not what they say themselves), `LinkRect`. A
 //! file to save is taken care of before this.
 //!
@@ -241,7 +238,9 @@ pub(super) fn start_program(program: &PageProgram, instance: u32, wanted: impl F
     // Behind its fence it cannot look itself. Script may know it in any case.
     let zone = lean_sys::time_zone();
     let zone: Vec<_> = zone.iter().map(|name| ("TZ", name.as_str())).collect();
+    let starting = program.processes.start();
     let (helper, socket) = Helper::start_with(&path, &args, &zone, Some(errors.as_fd())).map_err(told)?;
+    let helper = starting.register(helper);
     // Else the pipe would not end with the process.
     drop(errors);
     let thread = std::thread::Builder::new().name("page errors".into()).stack_size(64 << 10);
@@ -254,7 +253,7 @@ pub(super) fn start_program(program: &PageProgram, instance: u32, wanted: impl F
 
 struct Process {
     /// Killed when this is dropped, see `bye` for what comes before.
-    helper: Helper,
+    helper: super::processes::Registered,
     port: Port,
     /// How long [`Process::send`] waits for it to read.
     patience: Duration,
@@ -653,6 +652,7 @@ impl Process {
                 let is_current = self.order.answered()?;
                 return match picture.pixels {
                     Pixels::Plain => Ok(is_current.then_some(Answer::Pixels(picture.bytes))),
+                    Pixels::Layered if row.is_some() => Ok(is_current.then_some(Answer::Layered(picture.bytes))),
                     _ => Err("pixels that were not agreed on".into()),
                 };
             }
@@ -679,6 +679,7 @@ fn send_with(port: &Port, about: u64, message: Down, file: Option<OwnedFd>) -> R
 /// What a page process says to the question for a picture.
 enum Answer {
     Pixels(Vec<u8>),
+    Layered(Vec<u8>),
     /// It looks as it did.
     Same,
 }
@@ -691,6 +692,8 @@ struct Painted {
     look: u64,
     /// Frames of other sites are seen through it.
     holes: bool,
+    /// The packed pixels include a second plane for the backdrop.
+    layered: bool,
     /// Its pixels, if it has such holes. Not all are kept.
     raw: Option<packed::Packed>,
     /// What was put below it last, and the color below that.
@@ -734,6 +737,7 @@ struct Remote<'a> {
     passed: u64,
     echoed: u64,
     idle: bool,
+    probe: patience::Probe,
     /// What was sent: keys, turns of the wheel, and whether the answer to a
     /// copy, a script or a search is still open.
     keys: VecDeque<(u64, Key, Mods)>,
@@ -803,8 +807,9 @@ impl Remote<'_> {
         }
         let known = self.rows.0.get(&row).filter(|p| scene.knows(row) && (!p.holes || p.raw.is_some()));
         let (known, holes) = (known.map(|p| p.look), known.is_some_and(|p| p.holes));
-        let rgba = match self.process.row(row, width, height, known)? {
-            Some(Answer::Pixels(rgba)) => rgba,
+        let (rgba, layered) = match self.process.row(row, width, height, known)? {
+            Some(Answer::Pixels(rgba)) => (rgba, false),
+            Some(Answer::Layered(rgba)) => (rgba, true),
             // What is below may be another picture.
             Some(Answer::Same) if holes => {
                 if !self.is_below(scene, row) || !scene.keep(row, None) {
@@ -816,8 +821,8 @@ impl Remote<'_> {
             None => return Ok(false),
         };
         let looks = scene::looks(&rgba, width);
-        let painted = Painted { look: scene::look(&looks), holes: false, raw: None, below: None };
-        if rgba.chunks_exact(4).all(|p| p[3] == 255) {
+        let painted = Painted { look: scene::look(&looks), holes: false, layered, raw: None, below: None };
+        if !layered && rgba.chunks_exact(4).all(|p| p[3] == 255) {
             self.rows.0.insert(row, painted);
             self.put(scene, row, rgba, looks)?;
         } else {
@@ -906,8 +911,11 @@ impl Remote<'_> {
 
     /// Takes in what the page process says.
     fn hear(&mut self, about: u64, message: Up, post: &Post) -> Result<(), String> {
-        self.rest.changed();
+        if !matches!(message, Up::Alive) {
+            self.rest.changed();
+        }
         match message {
+            Up::Alive => self.probe.answered(Instant::now()),
             Up::Laid(laid) => {
                 self.process.order.begin();
                 let event = self.show_layout(&laid, Duration::ZERO)?;
@@ -956,7 +964,7 @@ impl Remote<'_> {
                 self.far.print(*sheets, may);
             }
             Up::Far(word) => self.far.from_page(about, word),
-            Up::Rest(reply) => self.rested(reply, post),
+            Up::Rest(reply) => self.rested(about, reply, post),
             Up::Icon(icon) => post.send(PageEvent::Icon(icon.map(|i| i.into_pixels().into()))),
             // The browser takes it if somebody reads the page.
             Up::Access(tree) => post.send(PageEvent::Update(self.passed, Update::Access(Arc::new(tree)))),
@@ -1193,14 +1201,26 @@ impl Remote<'_> {
         Ok(())
     }
 
+    fn check_page(&mut self) -> Result<Instant, String> {
+        let p = &self.process;
+        let user = p.asking.load(Ordering::Acquire) > 0;
+        let server = p.loading.held() > 0 || p.arriving.waits_for_server();
+        let (send, next) = self
+            .probe
+            .check(Instant::now(), self.rest.is_seen(), user, server)?;
+        if send {
+            p.send(0, Down::Probe)?;
+        }
+        Ok(next)
+    }
+
     fn quiet(&self) -> bool {
         self.idle && self.passed == self.echoed && self.process.loading.held() == 0 && self.process.turns.is_empty() && !self.process.arriving.is_going() && self.far.is_quiet()
     }
 }
 
-/// Shows the document in a process of its own, until the page is dropped. An
-/// error means that nothing has been shown yet; the page is then never shown in
-/// this process instead.
+/// Shows the document in its own process. Startup can fail even after the
+/// first layout has been posted. The caller reports that loss to the window.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn show(
     shared: &Shared,
@@ -1279,6 +1299,7 @@ pub(super) fn show(
         layout: 0,
         passed: 0,
         echoed: 0,
+        probe: patience::Probe::new(Instant::now()),
         idle: false,
         keys: VecDeque::new(),
         wheels: VecDeque::new(),
@@ -1346,7 +1367,17 @@ pub(super) fn show(
         if let Some(r) = remote.as_mut() {
             r.attend(post);
             r.send_saved(post);
+            if let Err(why) = r.check_rest() {
+                fail(&mut remote, why);
+            }
         }
+        let probe = match remote.as_mut().map(Remote::check_page).transpose() {
+            Ok(next) => next,
+            Err(why) => {
+                fail(&mut remote, why);
+                None
+            }
+        };
         let waits = remote.as_ref().and_then(|r| r.far.waits());
         let report = remote.as_mut().and_then(|r| r.report(post));
         let rest = remote.as_mut().and_then(|r| r.rest_pictures(Instant::now()));
@@ -1372,7 +1403,7 @@ pub(super) fn show(
             let has_next = if held.is_some() { ahead.is_some() } else { !s.requests.is_empty() };
             if !has_next && s.wanted.1.is_empty() && s.sharp.1.is_empty() && !s.news {
                 s.quiet = remote.as_ref().is_none_or(|r| r.quiet());
-                s = match held.into_iter().chain(report).chain(rest).chain(prints).chain(turns).chain(drags).min() {
+                s = match held.into_iter().chain(report).chain(rest).chain(prints).chain(turns).chain(drags).chain(probe).min() {
                     Some(until) => mailbox.wake.wait_timeout(s, until.saturating_duration_since(now)).unwrap_or_else(|e| e.into_inner()).0,
                     None => mailbox.wake.wait(s).unwrap_or_else(|e| e.into_inner()),
                 };
@@ -1442,12 +1473,12 @@ pub(super) fn show(
                         post.send(PageEvent::LinkRect(None));
                     }
                 }
-                // Of a page whose process is gone nothing goes on, and nothing is lost.
-                Request::Part => match remote.as_mut().map(Remote::part) {
-                    Some(Ok(())) => {}
-                    Some(Err(why)) => fail(&mut remote, why),
-                    None => post.send(PageEvent::Parting(None, Vec::new())),
-                },
+                // A failed process cannot authorize discarding the crash page.
+                Request::Part => {
+                    if let Some(Err(why)) = remote.as_mut().map(|r| r.part(number)) {
+                        fail(&mut remote, why);
+                    }
+                }
                 Request::Freeze(force) => match remote.as_ref().map(|r| r.freeze(force)) {
                     Some(Ok(())) => {}
                     Some(Err(why)) => fail(&mut remote, why),

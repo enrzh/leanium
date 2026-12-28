@@ -33,7 +33,7 @@ impl Resting {
                 Some(Reply::Frozen(self.frozen))
             }
             Order::Part => {
-                let hold = session.hold().map(Hold::from);
+                let hold = session.discard_hold().map(Hold::from);
                 let entered = session.form_values().into_iter().chain(self.forms.iter().cloned());
                 Some(parting(hold, entered.map(Field::from).collect()))
             }

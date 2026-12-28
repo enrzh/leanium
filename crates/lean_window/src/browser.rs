@@ -29,7 +29,7 @@ use crate::history::{Entry, History};
 use crate::hosts;
 use crate::input::{Key, Mods};
 use crate::keep::Recovery;
-use crate::lifecycle::{Holding, Picture, Rest, Return, TabState, FEW, HELD, SOONER, STEP, SWEEP, SWEEPS, TEND, TEND_TOLD};
+use crate::lifecycle::{discard_after, Holding, Picture, Rest, Return, TabState, HELD, STEP, SWEEP, SWEEPS, TEND, TEND_TOLD};
 use crate::moving::{Moving, Sight};
 use crate::page::{only_last_navigations, PageId, Inbox, LayoutInfo, PageEvent, PageHandle, PageMemory, Shared, Waker};
 use crate::raster::{self, Job, Raster};
@@ -63,6 +63,7 @@ mod access;
 mod asks;
 mod blink;
 mod blocker;
+mod budget;
 mod capture;
 mod copy;
 mod dev;
@@ -451,13 +452,15 @@ struct Tab {
     /// When that is loaded again.
     wake: Wake,
     /// Whether the process of its page has ended.
-    stops: lost::Stops,
+    stopped: bool,
     /// What it looked like when it was left.
     picture: Option<Picture>,
     /// The same for other pages of its history.
     sights: swipe::Sights,
     frozen: bool,
-    /// When it was last shown.
+    /// The discard request for this time in the background.
+    parting: Option<u64>,
+    /// When last left, or when first loaded in the background.
     used: Option<Instant>,
     /// It was asked for memory and has not given any; until then it is left alone.
     held: Option<Instant>,
@@ -580,6 +583,24 @@ impl Tab {
     /// Whether it may be asked to give up memory.
     fn is_spare(&self, now: Instant) -> bool {
         self.shown.is_some() && self.loading.is_none() && self.held.is_none_or(|t| now >= t)
+    }
+
+    fn record_entry(&mut self, kind: Kind, entry: Entry) {
+        // Opening the current address again does not add an entry.
+        let same = self.history.current().is_some_and(|e| e.url == entry.url);
+        match kind {
+            Kind::New if !same => self.history.push(entry),
+            Kind::New | Kind::Replace | Kind::Reload => match self.history.current_mut() {
+                Some(e) => *e = entry,
+                None => self.history.push(entry),
+            },
+            Kind::Traverse(i) => {
+                self.history.go_to(i);
+                if let Some(e) = self.history.current_mut() {
+                    *e = entry;
+                }
+            }
+        }
     }
 
     /// Notes the scroll offset in the history before leaving the page.
@@ -1042,7 +1063,6 @@ pub struct Browser {
     resized: (Option<Instant>, Vec<(Viewport, Instant)>),
     /// Times until it was, in ms.
     resizes: Vec<f32>,
-    pressure: OsPressure,
     /// Tells of changes, unless the system cannot.
     watch: Option<PressureWatch>,
     /// It has done so.
@@ -1122,12 +1142,6 @@ impl Browser {
     /// `panes`.
     fn raw(house: Rc<House>, window: u64, is_part: bool) -> Browser {
         let (shared, waker, options) = (house.shared.clone(), house.waker(), house.options().clone());
-        let pressure = OsPressure::new(OsPressureConfig {
-            moderate_footprint: options.memory_budget.map(|b| b / 100 * 85),
-            critical_footprint: options.memory_budget,
-            use_system_signal: options.system_pressure,
-            ..OsPressureConfig::default()
-        });
         let alarmed = Arc::new(AtomicBool::new(false));
         let watch = (options.system_pressure && !is_part).then(|| {
             let (news, wake) = (alarmed.clone(), waker.clone());
@@ -1242,7 +1256,6 @@ impl Browser {
             returns: Vec::new(),
             resized: (None, Vec::new()),
             resizes: Vec::new(),
-            pressure,
             watch: watch.and_then(Result::ok),
             alarmed,
             tend_at: Instant::now() + TEND,
@@ -1276,7 +1289,7 @@ impl Browser {
         let state = |i: usize, t: &Tab| match (t.wake, t.waits()) {
             (Wake::Guilty, true) => "guilty",
             (_, true) if t.url().is_empty() => "lost",
-            (_, true) if t.stops == lost::Stops::Stays => "stopped",
+            (_, true) if t.stopped => "stopped",
             (_, true) => "asks",
             _ if i == self.active => "active",
             _ => t.state().name(),
@@ -1574,10 +1587,10 @@ impl Browser {
         self.raster.usage()
     }
 
-    /// How many pages are in processes of their own, and what these hold.
+    /// Page, frame and worker helpers across all windows, including starts
+    /// and shutdowns, and their combined reported footprint in bytes.
     pub fn page_processes(&self) -> (usize, usize) {
-        let all = self.tabs.iter().map(|t| t.memory.processes).filter(|bytes| *bytes > 0);
-        all.fold((0, 0), |(count, sum), bytes| (count + 1, sum.saturating_add(bytes)))
+        self.shared.page_program.processes.totals()
     }
 
     /// Memory of each tab.
@@ -1622,7 +1635,7 @@ impl Browser {
             let Some(s) = t.shown.as_ref().filter(|_| t.loading.is_none()) else { continue };
             match to {
                 TabState::Frozen if !t.frozen => s.page.freeze(true),
-                TabState::Discarded if !s.posted => s.page.part(),
+                TabState::Discarded if !s.posted => t.parting = Some(s.page.part()),
                 _ => {}
             }
         }
@@ -1755,6 +1768,7 @@ impl Browser {
         if let Some(t) = self.tabs.get_mut(self.active) {
             self.entered = t.used.map(|_| Entered { from: t.state(), at: now, first: None });
             t.frozen = false;
+            t.parting = None;
             t.unseen = None;
             if let Some(s) = &mut t.shown {
                 s.page.set_visible(true);
@@ -1874,7 +1888,11 @@ impl Browser {
         let back = kind == Kind::Reload && to.cache_mode == CacheMode::ForceCache;
         let forms = t.rest.as_ref().filter(|r| back && r.url == to.url).map(|r| r.forms.clone());
         t.later = None;
-        t.wake = Wake::Shown;
+        t.parting = None;
+        // A cancelled load must leave a crashed tab waiting for the user.
+        if !t.stopped {
+            t.wake = Wake::Shown;
+        }
         // Replacing `loading` drops the handle of the old load, which cancels it.
         t.loading = Some(Loading {
             url: to.url.clone(),
@@ -2582,8 +2600,8 @@ impl Browser {
         // Nobody tells of a budget that is used up.
         let told = self.watch.is_some() && self.options.memory_budget.is_none();
         self.tend_at = now + if told { TEND_TOLD.min(self.options.discard_after.max(TEND)) } else { TEND };
-        let (count, others) = self.page_processes();
-        let after = if count > FEW { SOONER.min(self.options.discard_after) } else { self.options.discard_after };
+        let (count, level) = self.house.budget.borrow_mut().poll(self, now);
+        let after = discard_after(self.options.discard_after, count);
         for t in &mut self.tabs {
             t.holding.set_picture(t.picture.as_ref().map_or(0, Picture::bytes) + t.sights.bytes());
         }
@@ -2593,9 +2611,6 @@ impl Browser {
                 discard(t, now);
             }
         }
-        // The budget is for all windows, and each gives what it has.
-        let others = self.house.outside(self.window, others);
-        let level = self.pressure.poll_with(others as u64);
         if level == PressureLevel::None {
             self.trimmed = false;
         } else if self.relieve(level, now) {
@@ -2624,6 +2639,7 @@ impl Browser {
         let critical = level == PressureLevel::Critical;
         if !std::mem::replace(&mut self.trimmed, true) {
             let pressure = if critical { MemoryPressure::Critical } else { MemoryPressure::Moderate };
+            self.reclaim_tab(critical, now, false);
             lean_shell::relieve(pressure, Some(&self.shared.client), None);
             // Hidden pages have dropped their caches when they were left.
             if let Some(s) = self.shown() {
@@ -2642,19 +2658,11 @@ impl Browser {
             let bytes = t.picture.as_ref().map_or(0, Picture::bytes);
             t.holding.set_picture(bytes);
         }
-        if let Some(t) = heaviest(&mut self.tabs, active, now, |t| !t.frozen) {
-            t.held = Some(now + HELD);
-            if let Some(s) = &t.shown {
-                s.page.freeze(critical);
-            }
+        if self.reclaim_tab(critical, now, true) {
             return true;
         }
         if !critical {
             return false;
-        }
-        if let Some(t) = heaviest(&mut self.tabs, active, now, |t| t.shown.as_ref().is_some_and(|s| !s.posted)) {
-            discard(t, now);
-            return true;
         }
         for (i, t) in self.tabs.iter_mut().enumerate() {
             if i != active {
@@ -2783,7 +2791,8 @@ impl Browser {
                     t.held = None;
                 }
             }
-            PageEvent::Parting(hold, forms) if !active && t.loading.is_none() => {
+            PageEvent::Parting(number, hold, forms) if !active && !from_loading && t.loading.is_none() && t.parting == Some(number) => {
+                t.parting = None;
                 if hold.is_none() {
                     t.save_scroll();
                     if let Some(s) = t.shown.take() {
@@ -3120,7 +3129,6 @@ impl Browser {
             page,
             initiator,
             kind,
-            wanted,
             info: Some(mut info),
             scroll,
             target,
@@ -3142,21 +3150,7 @@ impl Browser {
             state: 0,
             initiator,
         };
-        // Opening the current address again does not add an entry.
-        let same = t.history.current().is_some_and(|e| e.url == entry.url);
-        match kind {
-            Kind::New if !same => t.history.push(entry),
-            Kind::New | Kind::Replace | Kind::Reload => match t.history.current_mut() {
-                Some(e) => *e = entry,
-                None => t.history.push(entry),
-            },
-            Kind::Traverse(i) => {
-                t.history.go_to(i);
-                if let Some(e) = t.history.current_mut() {
-                    *e = entry;
-                }
-            }
-        }
+        t.record_entry(kind, entry);
         for (url, state, push) in moves {
             info.url.clone_from(&url);
             let Some(now) = t.history.current().cloned() else { break };
@@ -3167,11 +3161,13 @@ impl Browser {
                 *e = entry;
             }
         }
+        if !active {
+            // A tab opened behind another may never have been selected.
+            t.used.get_or_insert(now);
+        }
         t.rest = None;
         t.wake = Wake::Shown;
-        if !matches!(kind, Kind::Reload | Kind::Replace) && !matches!(wanted, Wanted::No) {
-            t.stops = lost::Stops::None;
-        }
+        t.stopped = false;
         t.frozen = false;
         t.set_memory(PageMemory::default());
         let asked = info.viewport;
@@ -3557,7 +3553,13 @@ impl Browser {
     fn press(&mut self, button: u8, mods: Mods, now: Instant) {
         if self.tab().is_some_and(Tab::waits) {
             if button == 0 {
-                self.wake(now);
+                if let Some(notice) = self.crash_notice() {
+                    if notice.hit(self.pointer) {
+                        self.reload(false, now);
+                    }
+                } else {
+                    self.wake(now);
+                }
             }
             return;
         }
@@ -4042,7 +4044,13 @@ impl Browser {
         if !again && self.extension_key(key, bare, mods, now) {
             return true;
         }
-        if self.finds() {
+        if *key == Key::Tab
+            && mods == Mods::default()
+            && self.in_field()
+            && self.tab().is_some_and(Tab::crashed)
+        {
+            self.focus_reload();
+        } else if self.finds() {
             self.find_key(key, mods, now);
         } else if self.focused {
             self.edit_key(key, mods, now);
@@ -4050,6 +4058,13 @@ impl Browser {
             self.dialog_key(key, mods, again);
         } else if self.dev_has_keys() {
             self.dev_key(key, mods);
+        } else if self.tab().is_some_and(Tab::crashed) {
+            if !again
+                && mods == Mods::default()
+                && (*key == Key::Enter || matches!(key, Key::Text(s) if s == " "))
+            {
+                self.reload(false, now);
+            }
         } else if !self.vault_key(key, mods, again, now) {
             self.page_key(key, mods, now);
         }
@@ -4618,12 +4633,15 @@ impl Browser {
                 self.showing = Showing::Picture;
             } else if t.shown.is_none() {
                 self.showing = Showing::Nothing;
-                if t.waits() {
+                if t.waits() && !t.stopped {
                     let (pixels, size) = self.toolbar.panel(&[t.note().into()], self.scale);
                     let at = |room: i32, of: u32| (room - of as i32) / 2;
                     above.push(Above::new((area.x + at(area.w, size.0), area.y + at(area.h, size.1)), pixels, size.0));
                 }
             }
+        }
+        if let Some(notice) = self.crash_notice() {
+            above.push(notice.draw(&self.toolbar, scale, !self.in_field()));
         }
         if let (Some((r, rows)), Some(s)) = (self.popup_rect(), self.shown()) {
             if let Some(p) = &s.live.popup {
@@ -4939,14 +4957,6 @@ fn compose(f: &mut Frame, area: PxRect, tiles: &Tiles, info: &LayoutInfo, seen: 
     gaps
 }
 
-/// Of the tabs that may be asked to give up memory and for which `fits` is
-/// true, the one that holds the most for the longest time: its bytes times the
-/// time since it was used.
-fn heaviest(tabs: &mut [Tab], active: usize, now: Instant, fits: impl Fn(&Tab) -> bool) -> Option<&mut Tab> {
-    let spare = tabs.iter_mut().enumerate().filter(|(i, t)| *i != active && t.is_spare(now) && fits(t));
-    spare.max_by_key(|(_, t)| weight(t.holding.account().usage().total(), t.used.map(|u| now.saturating_duration_since(u)))).map(|(_, t)| t)
-}
-
 /// How much it helps, and how little it hurts, to have a tab give up its memory.
 fn weight(bytes: u64, idle: Option<Duration>) -> u128 {
     // Small tabs go by age alone.
@@ -4957,7 +4967,7 @@ fn weight(bytes: u64, idle: Option<Duration>) -> u128 {
 fn discard(t: &mut Tab, now: Instant) {
     t.held = Some(now + HELD);
     if let Some(s) = t.shown.as_ref().filter(|s| !s.posted) {
-        s.page.part();
+        t.parting = Some(s.page.part());
     }
 }
 
@@ -5043,7 +5053,7 @@ fn ring_on(s: &Shown) -> u32 {
 /// The rectangles of a scrollbar in premultiplied colours: rows at the round
 /// ends, whose first and last pixel cover less, and one between them. The
 /// places of `bar` are relative to `origin`.
-fn bar_rects(bar: &Bar, now: Instant, origin: (i32, i32), scale: f32, mut rect: impl FnMut(PxRect, u32)) {
+pub(crate) fn bar_rects(bar: &Bar, now: Instant, origin: (i32, i32), scale: f32, mut rect: impl FnMut(PxRect, u32)) {
     let Some(thumb) = bar.shape.thumb() else { return };
     let px = |v: f32| (v * scale).clamp(-1e8, 1e8).round() as i32;
     let (left, top) = (px(bar.clip.x), px(bar.clip.y));
@@ -5066,7 +5076,7 @@ fn bar_rects(bar: &Bar, now: Instant, origin: (i32, i32), scale: f32, mut rect: 
         let radius = (x1 - x0).min(y1 - y0) / 2;
         for i in 0..radius {
             let up = radius as f32 - i as f32 - 0.5;
-            let inset = radius as f32 - ((radius * radius) as f32 - up * up).max(0.0).sqrt();
+            let inset = radius as f32 - ((radius as f32).powi(2) - up * up).max(0.0).sqrt();
             let whole = inset.ceil() as i32;
             for y in [y0 + i, y1 - 1 - i] {
                 let part = whole as f32 - inset;

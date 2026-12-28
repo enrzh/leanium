@@ -63,6 +63,8 @@ pub(crate) struct Embedding {
     by: PageSecurity,
     pub framing: Arc<Framing>,
     grants: Grants,
+    /// Whether this request replaces the current frame history entry.
+    pub replace: bool,
 }
 
 impl Embedding {
@@ -112,7 +114,7 @@ impl Embedding {
             let flags: Vec<&str> = flags.split_ascii_whitespace().filter(known).collect();
             framing.sandbox.extend(Policy::parse(&format!("sandbox {}", flags.join(" ")), false, false));
         }
-        Embedding { by: by.clone(), framing: Arc::new(framing), grants: Grants::default() }
+        Embedding { by: by.clone(), framing: Arc::new(framing), grants: Grants::default(), replace: false }
     }
 
     /// With what the frame says about filling the screen, and about what else its `allow` can
@@ -159,7 +161,7 @@ impl Embedding {
         shown.rights.enclose(&shown.origin, (&self.by.rights, &self.by.origin), &self.grants);
         by.rights.allow_as(&shown.rights);
         // That was all there is to ask, see `enclose`.
-        Embedding { by, framing: self.framing, grants: Grants::open() }
+        Embedding { by, framing: self.framing, grants: Grants::open(), replace: self.replace }
     }
 
     /// The same frame in these sandboxes too.

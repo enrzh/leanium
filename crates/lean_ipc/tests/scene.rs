@@ -108,6 +108,17 @@ fn pictures_have_the_size_that_was_asked_for() {
 }
 
 #[test]
+fn the_backdrop_is_a_second_plane_within_the_same_limit() {
+    let head = |size| Head { size, pixels: Pixels::Layered };
+    let mut row = Painting::new((2, 1));
+    assert!(row.head(&head((2, 1))).unwrap().is_none());
+    assert!(row.piece(&[1; 8]).is_err());
+    assert_eq!(row.piece(&[1; 16]).unwrap().unwrap().bytes.len(), 16);
+    let large = (2048, 2048);
+    assert!(Painting::new(large).head(&head(large)).is_err());
+}
+
+#[test]
 fn numbers_are_given_once() {
     let numbers = Numbers::of_browser(7);
     let base = 7 << 32;

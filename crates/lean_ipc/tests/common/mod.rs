@@ -54,6 +54,7 @@ pub fn from_helper() -> Vec<FromHelper<News>> {
         News::Change(bare),
         News::Head(Head { size: (256, 10), pixels: Pixels::Solid([1, 2, 3, 4]) }),
         News::Head(Head { size: (256, 10), pixels: Pixels::Plain }),
+        News::Head(Head { size: (256, 10), pixels: Pixels::Layered }),
         News::Head(Head { size: (256, 10), pixels: Pixels::Lz4(9) }),
         News::Piece(vec![1, 2, 3]),
         News::Nothing,

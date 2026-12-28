@@ -296,7 +296,8 @@ struct Entry {
 
 impl State {
     /// The frame is to show something else than what it shows, or was about to.
-    fn lead(&mut self, target: Target) {
+    fn lead(&mut self, mut target: Target) {
+        target.embedding.replace = target.step == Step::Same;
         self.going = Some(Going { target, sent: false });
         self.settled = false;
     }
@@ -514,6 +515,7 @@ impl Birth {
             rolled: None,
             weighed: false,
             held: false,
+            posted: target.to.post.is_some(),
             seat,
             frame_at: Instant::now(),
         };
@@ -623,6 +625,7 @@ struct Page {
     rolled: Option<(Instant, bool)>,
     weighed: bool,
     held: bool,
+    posted: bool,
     seat: Seat,
     /// When the next picture is due.
     frame_at: Instant,
@@ -765,7 +768,8 @@ impl Page {
             wheel: listens.blocking_wheel,
             laid: self.session.is_laid(),
             editing: listens.editing,
-            held: self.held,
+            held: self.posted || (self.held && !self.session.is_frozen()),
+            frozen: self.session.is_frozen(),
             ..self.status
         };
         self.mail.set_status(self.status);
@@ -808,7 +812,10 @@ impl Page {
                 }
                 self.session.command(Command::Visible(on), now);
             }
-            Order::Freeze => self.session.command(Command::Freeze, now),
+            Order::Freeze => {
+                self.session.command(Command::Freeze, now);
+                self.held = !self.session.is_frozen();
+            }
             Order::Relieve(pressure) => {
                 crate::relieve(pressure, None, Some(&mut self.session));
             }
@@ -1096,7 +1103,7 @@ impl Page {
         let same = old.filter(|p| !drawn && self.painted.area == area && white.is_some() == p.white.is_some() && list.changed_area(&p.list).is_none());
         let still = same.is_some() && !moved;
         let at = Point::new(window.x - area.x, window.y - area.y);
-        let picture = same.unwrap_or_else(|| Picture { list: Arc::new(list), assets, at, white });
+        let picture = same.unwrap_or_else(|| Picture { list: Arc::new(list), assets, at, white, placeholder: false });
         let picture = Picture { at, ..picture };
         if !still {
             self.mail.show(picture.clone());
@@ -1112,6 +1119,15 @@ mod tests {
     fn target(step: Step) -> Target {
         let page = PageSecurity::new(&lean_style::Url::parse("http://a.test/").unwrap(), &[], None);
         Target { to: Navigation::to("http://a.test/"), inline: None, maker: None, step, embedding: crate::security::Embedding::new(&page, None) }
+    }
+
+    #[test]
+    fn only_a_replacement_tells_the_broker_to_replace() {
+        let mut state = State::default();
+        for step in [Step::Same, Step::New, Step::To(1)] {
+            state.lead(target(step));
+            assert_eq!(state.going.as_ref().unwrap().target.embedding.replace, step == Step::Same);
+        }
     }
 
     /// A place in the history is that of an entry, not of a number of steps.

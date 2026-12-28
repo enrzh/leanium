@@ -329,6 +329,8 @@ pub enum Pixels {
     Solid([u8; 4]),
     /// As they are.
     Plain,
+    /// A plain row followed by an equally sized RGBA backdrop for holes.
+    Layered,
     /// Packed with LZ4, into so many bytes. Fewer than plain, or it would not
     /// have been done.
     Lz4(u32),
@@ -402,6 +404,7 @@ impl Message for News {
                     Pixels::Solid(v) => (0, u32::from_le_bytes(v)),
                     Pixels::Plain => (1, 0),
                     Pixels::Lz4(n) => (2, n),
+                    Pixels::Layered => (3, 0),
                 };
                 to.u8(how);
                 to.u32(value);
@@ -431,6 +434,7 @@ impl Message for News {
                     (0, v) => Pixels::Solid(v.to_le_bytes()),
                     (1, 0) => Pixels::Plain,
                     (2, n) => Pixels::Lz4(n),
+                    (3, 0) => Pixels::Layered,
                     _ => return Err(Fault::Value("pixels")),
                 };
                 Ok(News::Head(Head { size, pixels }))
@@ -674,9 +678,15 @@ impl Painting {
         let length = match head.pixels {
             Pixels::Solid(_) => 0,
             Pixels::Plain => plain,
+            Pixels::Layered => {
+                check(plain <= MAX_PICTURE / 2, "size with backdrop")?;
+                plain * 2
+            }
             Pixels::Lz4(n) => n as usize,
         };
-        check(length <= plain && (length > 0 || matches!(head.pixels, Pixels::Solid(_))), "length of a picture")?;
+        if matches!(head.pixels, Pixels::Lz4(_)) {
+            check((1..=plain).contains(&length), "length of a picture")?;
+        }
         self.head = Some((head.pixels, length));
         Ok(self.done())
     }

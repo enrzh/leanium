@@ -18,14 +18,14 @@
 //!
 //! A page in a process of its own goes the same way, see `page/remote/rest.rs`;
 //! discarding it ends the process. What the processes hold counts for the budget, and
-//! when there are more than a few, frozen ones are discarded after ten minutes.
+//! with more than a few, the idle time before discard falls from ten minutes to one.
 //!
 //! A page that is loading or waits for the network, plays something, is about
 //! to be left, or has text in a field that the user has typed is neither
 //! frozen nor discarded; see [`lean_shell::session::Hold`]. A page that is the
 //! answer to a form that was posted is never discarded, as it cannot be loaded
 //! again. One that holds or waits for a lock of `navigator.locks` is not frozen,
-//! as other tabs may wait for that, unless memory is very short.
+//! as other tabs may wait for that.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -50,9 +50,25 @@ pub(crate) const STEP: Duration = Duration::from_millis(250);
 pub(crate) const HELD: Duration = Duration::from_secs(60);
 /// With more pages in processes of their own than this, one that is frozen is discarded
 /// after a shorter time: however little it holds, its process costs some megabytes.
-pub(crate) const FEW: usize = 3;
-/// That time.
-pub(crate) const SOONER: Duration = Duration::from_secs(600);
+const FEW: usize = 3;
+
+/// Keep the ten-minute grace period for four helpers. As the number grows,
+/// share that time between them, down to one normal maintenance interval.
+pub(crate) fn discard_after(configured: Duration, count: usize) -> Duration {
+    if count <= FEW {
+        return configured;
+    }
+    let seconds = 600 * (FEW + 1) / count;
+    configured.min(Duration::from_secs(seconds as u64).max(TEND_TOLD))
+}
+
+#[test]
+fn more_helpers_shorten_the_grace_period_without_extending_a_user_limit() {
+    let after = |n| discard_after(Duration::from_secs(3600), n).as_secs();
+    assert_eq!([after(3), after(4), after(5), after(20), after(50)], [3600, 600, 480, 120, 60]);
+    assert_eq!(discard_after(Duration::from_secs(10), 50), Duration::from_secs(10));
+}
+
 /// A picture that needs more bytes than this is not kept.
 const MAX_PICTURE: usize = 2 << 20;
 /// Rows of a picture that are compressed together.

@@ -26,7 +26,7 @@ const MAX_WORDS: usize = 4000;
 struct Inbox {
     words: VecDeque<Word>,
     /// A document that is for this process after all, and the end where its bytes are read.
-    home: Option<(Got, Supplied)>,
+    home: Option<(Got, Supplied, bool)>,
     mail: Arc<Mailbox>,
 }
 
@@ -56,10 +56,10 @@ pub(crate) fn hear(number: u32, word: Word) -> Option<Word> {
     let mail = {
         let mut all = all();
         let Some(inbox) = all.get_mut(&number) else { return Some(word) };
-        if let Word::Home(got) = word {
+        if let Word::Home(got, replace) = word {
             let (from, to) = supply(MAX_DOCUMENT);
             homes().insert(number, from);
-            inbox.home = Some((*got, to));
+            inbox.home = Some((*got, to, replace));
         } else if inbox.words.len() < MAX_WORDS || !matches!(word, Word::Letter(_)) {
             inbox.words.push_back(word);
         }
@@ -132,7 +132,7 @@ impl Line {
         all().get_mut(&self.number)?.words.pop_front()
     }
 
-    fn home(&self) -> Option<(Got, Supplied)> {
+    fn home(&self) -> Option<(Got, Supplied, bool)> {
         let home = all().get_mut(&self.number)?.home.take();
         self.is_home.set(self.is_home.get() || home.is_some());
         home
@@ -164,7 +164,7 @@ fn boxes(size: Viewport) -> Picture {
         Arc::new(list)
     };
     let (list, white) = (filled(Color::rgb(0, 0, 0)), filled(Color::rgb(255, 255, 255)));
-    Picture { list, assets: RasterAssets::default(), at: Point::new(0.0, 0.0), white: Some(white) }
+    Picture { list, assets: RasterAssets::default(), at: Point::new(0.0, 0.0), white: Some(white), placeholder: true }
 }
 
 /// Documents as the browser is told of them.
@@ -308,11 +308,12 @@ impl Birth {
                     _ => {}
                 }
             }
-            if let Some((got, body)) = line.home() {
+            if let Some((got, body, replace)) = line.home() {
                 let to = Navigation::to(got.final_url.clone());
                 match Arrived::of_frame_supply(&self.client, got, body, self.options.clone(), &target.embedding) {
                     Ok(arrived) => {
-                        let target = Target { to, inline: None, maker: None, step: Step::New, embedding: target.embedding.clone() };
+                        let step = if replace { Step::Same } else { Step::New };
+                        let target = Target { to, inline: None, maker: None, step, embedding: target.embedding.clone() };
                         state.begin(&target);
                         self.keep(state);
                         break Some(Next::Page(target, Box::new(arrived)));

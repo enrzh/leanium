@@ -155,7 +155,7 @@ fn a_tab_stops_ends_and_comes_back() {
     t.retire(TabState::Frozen);
     t.retire(TabState::Discarded);
     // The process has gone with the page.
-    assert_eq!(t.b.page_processes().0, 1);
+    t.until("the end of the discarded process", |b| b.page_processes().0 == 1);
     t.show(0);
     assert_eq!(t.eval("n"), "1");
     // What the user has chosen is there again.
@@ -193,6 +193,9 @@ fn a_tab_that_holds_a_lock_goes_on() {
     t.eval("var free; navigator.locks.request('x', () => new Promise((ok) => free = ok)); setTimeout(() => free(), 3000); 0");
     t.says("typeof free", "function");
     t.open(&format!("{at}/other"), true);
+    // Forced retirement must not strand the other tab either.
+    t.b.retire(TabState::Frozen);
+    t.b.retire(TabState::Discarded);
     // Both times after which others stop are over.
     let start = Instant::now();
     while start.elapsed() < Duration::from_millis(1000) {
@@ -221,4 +224,33 @@ fn a_tab_stops_by_itself() {
     assert_eq!(t.eval("n"), "1");
     t.show(1);
     t.until("again", |b| b.tab_memory()[0].state == TabState::Frozen);
+}
+
+#[test]
+fn a_cancelled_start_is_counted_until_its_helper_exits() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut t = Bench::new(LONG);
+    t.b.navigate(&format!("http://{}/", listener.local_addr().unwrap()), Instant::now());
+    // The TCP connection can open but no document headers will arrive.
+    t.until("a helper before the first document", |b| b.page_processes().0 == 1);
+    assert!(t.b.loading());
+    let at = serve();
+    t.open(&format!("{at}/other"), false);
+    drop(listener);
+    t.until("only the replacement remains", |b| b.page_processes().0 == 1 && b.title() == "other");
+    t.open("about:newtab", false);
+    t.until("the last helper is gone", |b| b.page_processes().0 == 0);
+}
+
+#[test]
+fn a_never_selected_tab_ages_from_its_first_load() {
+    let at = serve();
+    let mut t = Bench::new(Duration::from_millis(200));
+    t.open(&at, false);
+    t.b.open_tab(&format!("{at}/other"), true, Instant::now());
+    t.until("frozen behind the first tab", |b| b.tab_memory()[1].state == TabState::Frozen);
+    t.b.update(Instant::now() + LONG + Duration::from_secs(60));
+    t.until("discarded without being shown", |b| b.tab_memory()[1].state == TabState::Discarded);
+    t.show(1);
+    assert_eq!(t.b.title(), "other");
 }

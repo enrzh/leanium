@@ -20,12 +20,15 @@ pub(super) struct Packed {
 impl Packed {
     /// `rgba` has four bytes for each.
     pub fn new(rgba: &[u8]) -> Packed {
-        let all: Vec<u32> = rgba.as_chunks::<4>().0.iter().map(|p| u32::from_ne_bytes(*p)).collect();
+        // A row may include a second plane. Read both directly, without
+        // allocating an unpacked copy of the whole row.
+        let all = rgba.as_chunks::<4>().0;
         let mut parts = Vec::new();
-        let mut put = |same: bool, pixels: &[u32]| {
+        let mut put = |same: bool, pixels: &[[u8; 4]]| {
             for part in pixels.chunks(MOST) {
                 parts.push((part.len() as u32) << 1 | u32::from(same));
-                parts.extend_from_slice(if same { &part[..1] } else { part });
+                let values = if same { &part[..1] } else { part };
+                parts.extend(values.iter().copied().map(u32::from_ne_bytes));
             }
         };
         let mut rest = 0;
@@ -67,6 +70,16 @@ impl Packed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runs_can_cross_the_backdrop_boundary() {
+        let front = [[1, 2, 3, 255].repeat(3), [0; 4].repeat(MOST - 1)].concat();
+        let back = [[0; 4].repeat(MOST), [3, 2, 1, 255].repeat(2)].concat();
+        let row = [front, back].concat();
+        let packed = Packed::new(&row);
+        assert!(packed.bytes() < 80);
+        assert_eq!(packed.open(), row);
+    }
 
     #[test]
     fn pixels_come_back_as_they_were() {

@@ -568,6 +568,10 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
                 page.paint_sharp(part)?;
                 continue;
             }
+            Some((number, Down::Probe)) => {
+                send(port, number, Up::Alive)?;
+                continue;
+            }
             Some((_, Down::Shown)) => page.awaiting = false,
             Some((number, Down::Resize(to))) => {
                 page.window = to;
@@ -612,12 +616,12 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
                 // It is done only now.
                 page.answered = None;
             }
-            Some((_, Down::Rest(order))) => {
+            Some((number, Down::Rest(order))) => {
                 if let Order::Relieve { critical } = order {
                     page.brush.let_go(critical);
                 }
                 if let Some(reply) = page.resting.hear(&mut page.session, order) {
-                    send(port, 0, Up::Rest(reply))?;
+                    send(port, number, Up::Rest(reply))?;
                 }
                 // Its figures are looked at after this.
                 page.answered = None;
@@ -881,7 +885,7 @@ impl Page<'_, '_> {
     /// Paints something that does not scroll and sends it.
     fn paint_pad(&self, index: u32) -> Result<(), String> {
         let painted = self.pads.paint(self.brush.take(), index);
-        send_picture(self.port, PADS + u64::from(index), painted)
+        send_picture(self.port, PADS + u64::from(index), painted, Pixels::Plain)
     }
 
     /// Paints a part of what is seen magnified and sends it. Nothing of it is kept.
@@ -892,7 +896,7 @@ impl Page<'_, '_> {
             Some(laid) => self.paint_magnified(laid, region, part.scale),
             None => None,
         };
-        send_picture(self.port, SHARPS, painted.map(|pixels| (part.size, pixels)))
+        send_picture(self.port, SHARPS, painted.map(|pixels| (part.size, pixels)), Pixels::Plain)
     }
 
     /// Paints a part of the page, which is at `region` if that is painted at `scale`.
@@ -966,6 +970,15 @@ fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, (la
         has_holes = has_far;
         session.paint(|result, fonts, images| {
             let mut list = pads.without(result, fonts, &view);
+            let backdrop = if has_far {
+                let mut behind = list.clone();
+                session.frame_backdrop(&mut behind).then(|| {
+                    let assets = RasterAssets::new(&behind, fonts, images);
+                    (behind, assets)
+                })
+            } else {
+                None
+            };
             let white = has_far.then(|| {
                 let mut list = pads.without(result, fonts, &view);
                 session.nest_frames_on_white(&mut list);
@@ -974,7 +987,7 @@ fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, (la
             });
             session.nest_frames(&mut list);
             let assets = RasterAssets::new(&list, fonts, images);
-            (list, assets, white)
+            (list, assets, white, backdrop)
         })
     });
     // One with holes for far frames differs only there from what is painted with white, so it
@@ -991,11 +1004,20 @@ fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, (la
         Some(pixmap.data().to_vec())
     };
     let mut drawn = None;
-    let pixels = recorded.flatten().and_then(|(list, assets, white)| {
+    let mut how = Pixels::Plain;
+    let pixels = recorded.flatten().and_then(|(list, assets, white, backdrop)| {
         let mut pixels = render(&list, &assets)?;
         if let Some((list, assets)) = white {
             // The browser has the rest of the picture.
             cover(&mut pixels, &render(&list, &assets)?);
+        }
+        if let Some((list, assets)) = backdrop.filter(|_| pixels.chunks_exact(4).any(|p| p[3] < 255)) {
+            if let Some(mut behind) = render(&list, &assets) {
+                if lean_window::far_page::backdrop(&pixels, &mut behind, [r, g, b]) {
+                    how = Pixels::Layered;
+                    pixels.append(&mut behind);
+                }
+            }
         }
         drawn = Some(list);
         Some(pixels)
@@ -1007,12 +1029,12 @@ fn paint(session: &PageSession<'_>, rasterizer: &Rasterizer, window: Window, (la
     if known.is_some() && known == look {
         return send(port, about, Up::Picture(News::Same));
     }
-    send_picture(port, about, pixels.map(|pixels| ((width, height), pixels)))
+    send_picture(port, about, pixels.map(|pixels| ((width, height), pixels)), how)
 }
 
-fn send_picture(port: &Port, about: u64, picture: Option<((u32, u32), Vec<u8>)>) -> Result<(), String> {
+fn send_picture(port: &Port, about: u64, picture: Option<((u32, u32), Vec<u8>)>, how: Pixels) -> Result<(), String> {
     let Some((size, pixels)) = picture else { return send(port, about, Up::Picture(News::Nothing)) };
-    send(port, about, Up::Picture(News::Head(Head { size, pixels: Pixels::Plain })))?;
+    send(port, about, Up::Picture(News::Head(Head { size, pixels: how })))?;
     for piece in pixels.chunks(MAX_PIECE) {
         send(port, about, Up::Picture(News::Piece(piece.to_vec())))?;
     }

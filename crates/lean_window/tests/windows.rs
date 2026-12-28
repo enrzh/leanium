@@ -470,3 +470,53 @@ fn only_pins_return_on_an_ordinary_start() {
     assert_eq!(t.all[0].tab_count(), (5, 4));
     assert_eq!(t.all[0].url(), format!("{site}/4"));
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn restored_windows_start_only_the_tabs_that_are_shown() {
+    use lean_window::recover::{Saved, SavedTab, SavedWindow, Wake};
+    use lean_window::TabState;
+
+    let (url, asked) = serve();
+    let window = |count: usize| SavedWindow {
+        tabs: (0..count).map(|i| SavedTab {
+            url: format!("{url}/{count}/{i}"),
+            pinned: i == 0,
+            wake: if i == 1 { Wake::Asked } else { Wake::Shown },
+            ..SavedTab::default()
+        }).collect(),
+        active: count - 1,
+        place: None,
+    };
+    let saved = Saved::join(vec![window(5), window(20), window(50)]);
+    let mut t = Bench::new(Options {
+        saved,
+        page_processes: true,
+        page_program: Some(env!("CARGO_BIN_EXE_leanium-page").into()),
+        ..Options::default()
+    });
+    let house = t.all[0].house();
+    while let Some(wish) = house.next_waiting() {
+        t.open_window(wish);
+    }
+    t.settle();
+    assert_eq!(t.all.len(), 3);
+    for b in &t.all {
+        assert_eq!(b.page_processes().0, 3);
+        assert!(b.tab_memory().iter().rev().skip(1).all(|tab| tab.state == TabState::Discarded));
+    }
+    let requests = || asked.lock().unwrap().iter().filter(|s| s.starts_with("/50/") || s.starts_with("/20/") || s.starts_with("/5/")).count();
+    assert_eq!(requests(), 3);
+    t.all[0].select_tab(1, Instant::now());
+    t.step();
+    assert_eq!(requests(), 3);
+    t.all[0].select_tab(0, Instant::now());
+    t.settle();
+    assert_eq!(requests(), 4);
+    let private = t.open_window(Wish::fresh(true));
+    t.all[private].navigate(&url, Instant::now());
+    t.settle();
+    assert!(t.all.iter().all(|b| b.page_processes().0 == 5));
+    t.close(private);
+    t.until("private helper reaped", |all| all[0].page_processes().0 == 4);
+}

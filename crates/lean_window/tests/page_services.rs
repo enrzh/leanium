@@ -75,14 +75,14 @@ struct Bench {
 
 impl Bench {
     /// Opens the first page.
-    fn open() -> Bench {
+    fn open(page_processes: bool) -> Bench {
         let asked = Asked::default();
         let at = serve(asked.clone());
         let (tx, wake) = channel();
         let waker = Arc::new(move || {
             let _ = tx.send(());
         });
-        let options = Options { page_processes: true, page_program: Some(env!("CARGO_BIN_EXE_leanium-page").into()), ..Options::default() };
+        let options = Options { page_processes, page_processes_given: true, page_program: Some(env!("CARGO_BIN_EXE_leanium-page").into()), ..Options::default() };
         let mut t = Bench { b: Browser::new(options, (400, 300), 1.0, waker), wake, at, asked };
         t.go("/");
         t
@@ -90,7 +90,11 @@ impl Bench {
 
     /// The same with a worker that controls it.
     fn served() -> Bench {
-        let mut t = Bench::open();
+        Self::registered(true)
+    }
+
+    fn registered(page_processes: bool) -> Bench {
+        let mut t = Bench::open(page_processes);
         t.run("navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.controller ?? new Promise((ok) => navigator.serviceWorker.oncontrollerchange = ok)).then(() => 'served')", "served");
         t
     }
@@ -138,6 +142,7 @@ fn a_worker_answers_for_pages_in_other_processes() {
     let mut t = Bench::served();
     t.run("fetch('/made', { method: 'POST', body: 'words' }).then(async (r) => await r.text() + ' ' + r.headers.get('x-from'))", "made of words worker");
     assert_eq!(t.times("/made"), 0);
+    t.until("the page and its service worker", |t| t.b.page_processes().0 == 2);
     // Out of the cache, which the page sees as well.
     let before = t.times("/kept");
     t.run("fetch('/kept').then((r) => r.text())", "kept");
@@ -160,7 +165,13 @@ fn a_worker_answers_for_pages_in_other_processes() {
 
 #[test]
 fn messages_go_both_ways() {
-    let mut t = Bench::served();
+    for separate in [false, true] {
+        check_messages(separate);
+    }
+}
+
+fn check_messages(separate: bool) {
+    let mut t = Bench::registered(separate);
     let at = t.at.clone();
     let ask = "new Promise((ok) => { navigator.serviceWorker.onmessage = (e) => ok(e.data);
         const buffer = new Uint8Array([1, 2, 3, 4]).buffer;
@@ -194,7 +205,7 @@ fn ports_lead_to_the_worker_and_back() {
 
 #[test]
 fn the_browser_judges_what_a_page_wants() {
-    let mut t = Bench::open();
+    let mut t = Bench::open(true);
     let other = t.at.replace("127.0.0.1", "localhost");
     t.run(&format!("navigator.serviceWorker.register('{other}/sw.js')"), "SecurityError");
     assert_eq!(t.times("/sw.js"), 0);

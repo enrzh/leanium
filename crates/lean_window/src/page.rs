@@ -57,6 +57,7 @@ use crate::trouble::{self, Failed, Trouble};
 mod ahead;
 mod flows;
 mod help;
+mod processes;
 mod remote;
 mod service;
 mod sockets;
@@ -151,6 +152,7 @@ impl Shared {
 /// The program for pages in processes of their own, and what all of them are told.
 #[derive(Clone, Debug, Default)]
 pub struct PageProgram {
+    pub(crate) processes: processes::Processes,
     /// Where it is, if not next to this one.
     pub path: Option<std::path::PathBuf>,
     /// The languages that requests name, for `navigator.languages`. The browser makes the
@@ -227,9 +229,9 @@ pub enum PageEvent {
     Memory(PageMemory),
     /// The page was frozen, or there was a reason not to when it was asked to.
     Frozen(bool),
-    /// Answer to [`PageHandle::part`]: what keeps the page from being dropped,
+    /// Request number of [`PageHandle::part`], what keeps the page from being dropped,
     /// and what the user has entered.
-    Parting(Option<Hold>, Vec<FormValue>),
+    Parting(u64, Option<Hold>, Vec<FormValue>),
 }
 
 /// A part of a page that is painted at another scale, for a page in a process of its own.
@@ -348,8 +350,8 @@ impl PageHandle {
             lean_sys::release_free_memory();
         });
         if thread.is_err() {
-            // Out of threads: nothing will arrive. Report an empty page.
-            failed.send(PageEvent::Loaded);
+            // No layout will arrive. Leave the tab usable.
+            failed.send(PageEvent::Lost);
         }
         PageHandle { id, mailbox, cancel, dialogs, address }
     }
@@ -423,9 +425,9 @@ impl PageHandle {
         self.request(Request::Crash);
     }
 
-    /// Asks what would be lost if the page were dropped.
-    pub fn part(&self) {
-        self.request(Request::Part);
+    /// Asks what would be lost if the page were dropped and returns the request number.
+    pub fn part(&self) -> u64 {
+        self.request(Request::Part)
     }
 
     /// Asks a hidden page to stop and to keep only what it cannot make again.
@@ -616,7 +618,10 @@ fn run(
     let ahead = ((shared.page_processes || own) && remote::wants(&to.url))
         .then(|| ahead::Ahead::start(shared.page_program.clone(), post.id as u32, mailbox.clone(), shared.pages.clone()))
         .flatten();
-    let Some((mut arrived, mut failed)) = fetch(shared, to, storage.clone(), viewport, dialogs, &post) else { return };
+    let Some((mut arrived, failed)) = fetch(shared, to, storage.clone(), viewport, dialogs, &post)
+    else {
+        return;
+    };
     // The page that explains an error is shown here, and stays.
     let ahead = ahead.filter(|_| !failed);
     if cancel.is_cancelled() {
@@ -633,16 +638,20 @@ fn run(
     // A page that script has made goes where that of its maker would.
     let address = if to.url.starts_with("blob:") { arrived.judge().url().to_owned() } else { to.url.clone() };
     if (shared.page_processes || own) && !failed && remote::wants(&address) {
-        match remote::show(shared, arrived, to, viewport, visible, forms.clone(), mailbox, cancel, dialogs, &post, fonts, storage.clone(), ahead) {
-            Ok(()) => return,
-            Err(why) => {
-                // Never in this process instead. The page that says so is the
-                // browser's own.
-                let error = explained(shared, to, &why, &post);
-                let Some((page, _)) = fetch(shared, &error, storage, viewport, dialogs, &post) else { return };
-                (arrived, failed) = (page, true);
+        let result = remote::show(
+            shared, arrived, to, viewport, visible, forms, mailbox, cancel, dialogs, &post, fonts,
+            storage, ahead,
+        );
+        if let Err(why) = result {
+            if !cancel.is_cancelled() && !mailbox.lock().quit {
+                eprintln!(
+                    "leanium-window: the process of page {} is given up: {why}",
+                    post.id
+                );
+                post.send(PageEvent::Lost);
             }
         }
+        return;
     }
     post.send(PageEvent::Tally(arrived.judge().tally()));
     post.send(PageEvent::Loaded);
@@ -1109,9 +1118,13 @@ impl Worker<'_, '_> {
                 self.report_now();
             }
             Request::Part => {
-                let hold = self.session.hold();
+                let frozen = self.session.is_frozen();
+                let hold = self.session.discard_hold();
+                if !frozen && self.session.is_frozen() {
+                    self.froze();
+                }
                 let forms = self.session.form_values();
-                self.post.send(PageEvent::Parting(hold, forms));
+                self.post.send(PageEvent::Parting(number, hold, forms));
             }
             Request::FindLink(text) => {
                 self.session.refresh();

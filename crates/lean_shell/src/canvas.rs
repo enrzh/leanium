@@ -178,6 +178,25 @@ impl Canvases {
         }
     }
 
+    /// Leaves out direct far frames so the browser can see what is behind them.
+    pub fn backdrop(&self, list: &mut DisplayList) -> bool {
+        let empty = std::sync::Arc::new(DisplayList::new());
+        let mut found = false;
+        for (surface, p) in &self.frames {
+            if let Some(image) = self.store.image(*surface) {
+                let picture = if p.placeholder { &empty } else { &p.list };
+                let replaced = list.replace_image(image, picture, &p.assets, p.at);
+                // A local child with holes has no transparent pass of its own.
+                // Keep the page-color fallback instead of painting black in them.
+                if replaced && !p.placeholder && p.white.is_some() {
+                    return false;
+                }
+                found |= replaced && p.placeholder;
+            }
+        }
+        found
+    }
+
     /// The images of the frames that look different since the last call.
     pub fn take_framed(&mut self) -> Vec<ImageId> {
         std::mem::take(&mut self.framed)
@@ -560,6 +579,27 @@ pub(crate) type SharedCanvases = Rc<RefCell<Canvases>>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_direct_placeholder_gets_a_backdrop() {
+        let mut frames = Canvases::new(Rc::new(ImageStore::new(0)));
+        let node = lean_dom::parse_html(b"<iframe>", None).root();
+        for placeholder in [false, true] {
+            let picture = crate::frames::Picture {
+                list: Default::default(),
+                white: Some(Default::default()),
+                at: paint::Point::new(0.0, 0.0),
+                assets: Default::default(),
+                placeholder,
+            };
+            frames.show_frame(node, 1, picture);
+            let mut list = DisplayList::new();
+            assert!(!frames.backdrop(&mut list));
+            let image = frames.store.image(1).unwrap();
+            list.image(image, paint::Rect::new(0.0, 0.0, 20.0, 20.0), None, paint::Sampling::Pixelated);
+            assert_eq!(frames.backdrop(&mut list), placeholder);
+        }
+    }
 
     #[test]
     fn filters_are_css() {

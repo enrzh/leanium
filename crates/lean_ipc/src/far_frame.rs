@@ -189,6 +189,8 @@ pub struct State {
     pub settled: bool,
     /// Something may still change soon.
     pub busy: bool,
+    /// The frame stopped without losing edits, media or pending work.
+    pub frozen: bool,
     /// A text field has the focus.
     pub editing: bool,
     /// The wheel may be for something in it.
@@ -304,7 +306,8 @@ pub enum Word {
     Taken,
     /// Its pictures have so many pixels for one of the screen, along each side: it is scaled
     /// on the page.
-    Detail(f32),
+    /// If turned or scaled it also paints the controls into the picture.
+    Detail(f32, bool),
     /// The page is printed, for the time with this number: one picture more, with so many
     /// pixels for a CSS pixel.
     Paper(u32, f32),
@@ -331,7 +334,8 @@ pub enum Word {
     /// It has a document of this origin now.
     Origin(Option<String>),
     /// It has a document of the site of the page now, which follows as after [`Word::Open`].
-    Home(Box<Got>),
+    /// The flag says whether to replace the current history entry.
+    Home(Box<Got>, bool),
 
     // All that can wait.
     /// The page, about no frame: it is laid out for paper.
@@ -488,7 +492,7 @@ impl State {
     fn write(self, to: &mut Writer) {
         to.u32(self.document);
         to.u32(self.loads);
-        for on in [self.settled, self.busy, self.editing, self.wheel] {
+        for on in [self.settled, self.busy, self.frozen, self.editing, self.wheel] {
             to.bool(on);
         }
         for v in [self.scroll.0, self.scroll.1, self.most.0, self.most.1] {
@@ -502,6 +506,7 @@ impl State {
             loads: from.u32()?,
             settled: from.bool()?,
             busy: from.bool()?,
+            frozen: from.bool()?,
             editing: from.bool()?,
             wheel: from.bool()?,
             scroll: (from.f32()?, from.f32()?),
@@ -545,7 +550,7 @@ impl Word {
     /// Whether it goes in the lane of what can wait. The order is only kept among
     /// those of one lane.
     pub(crate) fn is_bulk(&self) -> bool {
-        matches!(self, Word::Picture(..) | Word::Home(_) | Word::Bytes(_) | Word::All(_) | Word::Sheets(_) | Word::Printed(..) | Word::Pixels(_) | Word::Letter(_))
+        matches!(self, Word::Picture(..) | Word::Home(..) | Word::Bytes(_) | Word::All(_) | Word::Sheets(_) | Word::Printed(..) | Word::Pixels(_) | Word::Letter(_))
     }
 
     /// For the urgent ones: the longest is input, a list or a form.
@@ -650,9 +655,10 @@ impl Word {
                 to.u8(27);
                 to.u64(*turn);
             }
-            Word::Detail(times) => {
+            Word::Detail(times, controls) => {
                 to.u8(28);
                 to.f32(*times);
+                to.bool(*controls);
             }
             Word::Paper(job, scale) => {
                 to.u8(29);
@@ -683,8 +689,9 @@ impl Word {
                 to.u32(*width);
                 to.u32(*height);
             }
-            Word::Home(got) => {
+            Word::Home(got, replace) => {
                 to.u8(1);
+                to.bool(*replace);
                 got.write(to);
             }
             Word::Bytes(bytes) => {
@@ -739,7 +746,7 @@ impl Word {
             }
             26 => Word::Screen(Screen::read(from)?),
             27 => Word::Take(from.u64()?),
-            28 => Word::Detail(from.f32()?),
+            28 => Word::Detail(from.f32()?, from.bool()?),
             29 => Word::Paper(from.u32()?, from.f32()?),
             30 => Word::Sheet(from.option(|from| Ok((from.u32()?, from.u32()?)))?),
             31 => Word::Relieve(from.bool()?),
@@ -754,7 +761,10 @@ impl Word {
                 let (width, height) = read_size(from)?;
                 Word::Picture(width, height)
             }
-            1 => Word::Home(Box::new(Got::read(from)?)),
+            1 => {
+                let replace = from.bool()?;
+                Word::Home(Box::new(Got::read(from)?), replace)
+            }
             2 => Word::Bytes(from.bytes(MAX_CHUNK, "document")?.to_vec()),
             3 => Word::Pixels(from.bytes(MAX_CHUNK, "picture")?.to_vec()),
             4 => Word::Letter(Box::new(Letter::read(from)?)),
@@ -772,3 +782,11 @@ impl Word {
 
 // Pasted text is the longest input.
 const _: () = assert!(Act::MAX <= Tell::MAX && MAX_PASTE < Tell::MAX);
+
+#[test]
+fn frozen_frame_state_round_trips() {
+    let state = State { frozen: true, wheel: true, ..State::default() };
+    let mut out = Writer::default();
+    state.write(&mut out);
+    assert_eq!(State::read(&mut Reader::new(&out.finish())).unwrap(), state);
+}

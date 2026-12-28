@@ -316,3 +316,26 @@ fn a_media_key_wakes_the_page() {
         assert_eq!(eval(s, "document.visibilityState"), "hidden");
     });
 }
+
+#[test]
+fn a_lock_prevents_forced_freeze_and_discard() {
+    use std::io::{Read, Write};
+
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", server.local_addr().unwrap());
+    let page = "<!doctype html><script>navigator.locks.request('held', () => new Promise(() => {}))</script>";
+    let serve = std::thread::spawn(move || {
+        let (mut c, _) = server.accept().unwrap();
+        let _ = c.read(&mut [0; 4096]);
+        write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len()).unwrap();
+    });
+    let client = Arc::new(Client::new(Default::default()));
+    let mut arrived = Arrived::fetch(&client, &Navigation::to(url), SessionOptions::default()).unwrap();
+    let mut s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+    serve.join().unwrap();
+    settle(&mut s);
+    assert!(s.pending(Duration::ZERO).locks > 0);
+    assert_eq!(s.hold(), Some(Hold::Fetching));
+    assert!(!freezes(&mut s));
+    assert_eq!(s.discard_hold(), Some(Hold::Fetching));
+}
