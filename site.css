@@ -122,3 +122,98 @@ a:focus-visible,input:focus-visible + label { outline:3px solid var(--accent); o
   html { scroll-behavior:auto }
   .button:hover,.button:active { transform:none }
 }
+
+.leanium { --signal:#005ecb; --grey:#626268; font-variant-numeric:tabular-nums }
+@media(prefers-color-scheme:dark) {
+  .leanium { --signal:#76baff; --grey:#acacb2 }
+}
+.lead,.caption { text-align:center }
+.lead { padding-top:clamp(24px,3vw,44px) }
+.lead h1 { max-width:none; font-size:clamp(2rem,5.6vw,4.6rem); letter-spacing:-.055em }
+.lead p,.caption { margin:12px auto; max-width:76ch }
+.lead .basis,.caption { font-size:.95rem }
+.lead .actions { justify-content:center; gap:8px; margin:18px auto 28px }
+.pair { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:clamp(20px,3vw,42px) }
+.renders { max-width:960px; margin:auto }
+.renders h2 { font-size:1.3rem; margin-bottom:10px }
+.renders a { display:block }
+.renders img { border:1px solid var(--line); border-radius:12px }
+.renders figcaption { display:flex; flex-wrap:wrap; justify-content:space-between; gap:0 12px }
+.leanium figcaption strong { font-size:clamp(1.45rem,3.2vw,2.65rem); line-height:1.2; letter-spacing:-.045em; color:var(--ink); display:block }
+.lane { display:grid; grid-template-columns:4.7em minmax(0,1fr) 7em; align-items:center; gap:8px; margin-top:6px }
+.lane svg,.renders svg { width:100%; height:1em; fill:var(--grey); background:var(--surface) }
+.renders svg { margin-top:8px }
+.lane.leanium svg,.renders .leanium svg { fill:var(--signal) }
+.lane b,td { text-align:right; white-space:nowrap }
+.race { margin:32px 0 52px }
+.race h3,.length { margin-top:26px }
+.race h3 { margin-bottom:14px }
+#features input,#features label { display:none }
+@media(prefers-reduced-motion:no-preference) {
+  #features input { display:block; position:absolute; width:1px; height:1px; opacity:0 }
+  #race-a:not(:checked) ~ label[for="race-a"],
+  #race-a:checked ~ label[for="race-b"] { display:inline-flex; cursor:pointer }
+  #features input:focus-visible ~ label { outline:3px solid var(--accent); outline-offset:3px }
+
+  /* Each selection starts a new animation. Outside playback the SVG keeps its measured width. */
+  .race rect { animation-timing-function:linear; animation-fill-mode:none }
+  @keyframes finish-a { from { transform:scaleX(0) } to { transform:scaleX(1) } }
+  @keyframes finish-b { from { transform:scaleX(0) } to { transform:scaleX(1) } }
+  #race-a:checked ~ .race rect { animation-name:finish-a }
+  #race-b:checked ~ .race rect { animation-name:finish-b }
+  @supports (timeline-trigger:--race view() cover 0% cover 100%) and (animation-trigger:--race play) {
+    @keyframes finish-auto { from { transform:scaleX(0) } to { transform:scaleX(1) } }
+    .race { timeline-trigger:--race view() cover 0% cover 100% }
+    #race-a:not(:checked) ~ #race-b:not(:checked) ~ .race rect {
+      animation-name:finish-auto; animation-trigger:--race play
+    }
+  }
+}
+table { border-collapse:collapse; width:100%; max-width:44rem }
+th,td { padding:10px 0 10px 6px; border-bottom:1px solid var(--line); text-align:right }
+th:first-child { text-align:left; padding-left:0 }
+.stats { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:20px; margin:36px 0 }
+.stats div { max-width:25ch; line-height:1.3 }
+.stats strong { display:block; font-size:clamp(4rem,8vw,7.5rem); letter-spacing:-.065em; line-height:1.1 }
+.sites { margin-top:32px }
+.site { display:grid; grid-template-columns:16em minmax(0,1fr) 4em; gap:1em; align-items:center; padding:6px 0; border-top:1px solid var(--line); font-size:.9rem }
+.site .lane { font-size:.85rem; margin:0; line-height:1.25 }
+.site svg { height:8px }
+.site>b { text-align:right; font-size:1.1em }
+summary { cursor:pointer; padding:16px 0; text-decoration:underline }
+summary:focus-visible { outline:3px solid var(--accent); outline-offset:3px }
+@media(min-width:761px) {
+  @supports selector(details::details-content) {
+    .sites summary { display:none }
+    .sites details::details-content { content-visibility:visible; display:block }
+  }
+}
+.capacity figcaption { font-size:1.2rem }
+.tiles { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); grid-auto-rows:minmax(0,1fr) }
+.tiles img,.single img { width:100%; height:100%; min-height:0; object-fit:cover; outline:1px solid var(--grey); outline-offset:-1px }
+.single,.tiles { overflow:hidden }
+.single img { object-position:top }
+#method p { font-size:1rem }
+@media(max-width:760px) {
+  .pair { grid-template-columns:minmax(0,1fr); gap:26px }
+  .site { grid-template-columns:minmax(0,1fr) auto; gap:6px; padding:12px 0 }
+  .site>div { grid-row:2; grid-column:1/-1 }
+  .site .lane { line-height:1.65 }
+  .stats { grid-template-columns:1fr }
+  .stats div { display:grid; grid-template-columns:6.5rem 1fr; align-items:center; max-width:none }
+  .stats strong { font-size:2.9rem }
+  .lane,table { font-size:.85rem }
+  .leanium .score { font-size:3.6rem }
+  .lead .button { font-size:.9rem; padding:8px 10px }
+}
+@media(forced-colors:active) {
+  .lane svg,.lane.leanium svg,.renders svg,.renders .leanium svg { fill:CanvasText }
+}
+.tiles { aspect-ratio: 7680 / 2700 }
+.single { aspect-ratio: 3013632.0000000005 / 1079730 }
+.race-0 .leanium rect { animation-duration:382ms }
+.race-0 .chrome rect { animation-duration:4464ms }
+.race-1 .leanium rect { animation-duration:198ms }
+.race-1 .chrome rect { animation-duration:4543ms }
+.race-2 .leanium rect { animation-duration:957ms }
+.race-2 .chrome rect { animation-duration:4929ms }

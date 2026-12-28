@@ -27,25 +27,366 @@
   <a class="button primary" href="https://github.com/enrzh/leanium">Quelltext</a>
 </div></header>
 <main id="main" class="shell">
-  <div class="intro"><h1>Ein Fundament für Browser</h1><p>Leanium ist eine eigenständige Browser-Engine in Rust, die JavaScript mit V8 ausführt.</p>
-    <div class="actions"><a class="button primary" href="#features">Speicherbedarf</a>
-    <a class="button" href="#build">Selbst bauen</a></div>
-    <fieldset class="switch"><legend>Die Startseite von Day bei 1280 × 900 Pixeln</legend>
-    <input type="radio" name="view" id="v0" checked><label for="v0">Leanium</label><input type="radio" name="view" id="v1"><label for="v1">Chrome 158</label><input type="radio" name="view" id="v2"><label for="v2">Beide</label>
-    <div class="views"><figure><img src="../render-leanium.jpg" width="1280" height="900" alt="Day mit Kalender und iPhone, gezeichnet von Leanium"><figcaption>Leanium</figcaption></figure><figure><img src="../render-chrome.jpg" width="1280" height="900" alt="Day mit Kalender und iPhone, gezeichnet von Chrome 158"><figcaption>Chrome 158</figcaption></figure></div>
-  </fieldset></div>
-    <section id="features"><h2>Speicherspitzen am 28.12.2026</h2><div class="cards"><article><h3>Wikipedia mit Skripten</h3><div class="bar"><span>Leanium</span><meter aria-hidden="true" min="0" max="400" value="21.7"></meter><b>21,7&nbsp;MB</b></div><div class="bar"><span>Chrome 158</span><meter aria-hidden="true" min="0" max="400" value="398"></meter><b>398&nbsp;MB</b></div></article><article><h3>Hacker News</h3><div class="bar"><span>Leanium</span><meter aria-hidden="true" min="0" max="400" value="10.9"></meter><b>10,9&nbsp;MB</b></div><div class="bar"><span>Chrome 158</span><meter aria-hidden="true" min="0" max="400" value="323"></meter><b>323&nbsp;MB</b></div></article></div><p class="note">Mac mit Apple Silicon, jeweils eine Seite, fünf Läufe. Der Vergleich ist nur bedingt fair. Leanium lief ohne Fenster, bei Chrome 158 wurden alle Prozesse zusammengezählt.</p></section>
-    <section><h2>Von HTML zum Bild</h2>
-      <ol class="pipeline"><li><strong>HTML</strong><code>lean_dom</code>HTML lesen</li><li><strong>DOM</strong><code>lean_dom</code>Baum aufbauen</li><li><strong>Stil</strong><code>lean_style</code>CSS anwenden</li><li><strong>Layout</strong><code>lean_layout</code>Größen berechnen</li><li><strong>Zeichnen</strong><code>lean_paint</code>Pixel zeichnen</li></ol>
-      <p>Ein Beispiel ist diese Überschrift. Aus dem HTML entsteht ein Knoten im Dokumentbaum. Der Stil bestimmt die Schriftgröße. Das Layout legt fest, wo die Zeile umbricht. Zum Schluss erscheinen die Buchstaben im Bild.</p>
-      <a href="https://github.com/enrzh/leanium/blob/1e565b02/ARCHITECTURE.md">Architektur nachlesen</a></section>
-    <section><h2>Stand der Entwicklung</h2>
-      <div class="cards"><article><h3>Was geht</h3><p>Leanium kann Webseiten ohne Fenster als Bild speichern und auf dem Mac MP3 und H.264 in MP4 abspielen. Der PDF-Export erzeugt bis zu 40 A4-Seiten.</p></article><article><h3>Was noch fehlt</h3><p>Leanium speichert Text im PDF als Bild. Direktes Drucken und die Wiedergabe von WebM und AV1 sind noch nicht möglich.</p></article></div>
-      <a href="https://github.com/enrzh/leanium/blob/1e565b02/MILESTONES.md">Meilensteine vom 25. Dezember 2026</a></section>
-    <section class="split"><strong class="score">95,1 %</strong><div><h2>Tests für Webstandards</h2><p>In 22 ausgewählten Bereichen der Web Platform Tests bestand Leanium 230.766 von 242.742 Teilprüfungen (95,1 %). Nicht ausführbare Tests zählen nicht mit. Das Ergebnis gilt nur für diese Auswahl.</p></div></section>
-    <section><h2>Was Leanium nicht ist</h2><p>Leanium 0.0.1 ist eine frühe Engine für macOS und kein fertiger Browser. Die Engine selbst hat keine Oberfläche. Das separate Programm leanium-window öffnet ein Testfenster. Eine fertige Schnittstelle zum Einbetten fehlt noch. Für den Alltag oder sensible Seiten eignet sich Leanium noch nicht.</p></section>
-    <section id="build"><h2>Unter macOS bauen</h2><p>Im Projektordner lädt Cargo beim ersten Build V8 herunter. Für den Quelltext stehen die Lizenzen MIT und Apache-2.0 zur Wahl.</p><pre><code>cargo build --release -p lean_shell -p lean_window -p lean_decode</code></pre>
-    <div class="actions"><a class="button primary" href="https://github.com/enrzh/leanium">Quelltext</a><a href="https://github.com/enrzh/leanium/commits/">Änderungen mitlesen</a></div></section>
+  
+  <div class="lead">
+    <h1>Dieselbe Seite.<br>Ein Dreißigstel des Speichers.</h1>
+    <p>Leanium ist eine eigenständige Browser-Engine in Rust, die JavaScript mit V8 ausführt.</p>
+    <p class="basis">Vergleich mit Chrome auf 47 echten Webseiten, Skripte in beiden aktiv · Median 30,1×</p>
+    <div class="actions"><a class="button primary" href="#features">Zu den Messwerten</a><a class="button" href="https://github.com/enrzh/leanium">Quelltext</a></div>
+  </div>
+  <div class="pair renders"><figure><h2>Leanium</h2><a href="../render-leanium.jpg"><img src="../render-leanium.jpg" width="1280" height="900" alt="Startseite von Day, gezeichnet von Leanium"></a>
+      <figcaption class="leanium"><strong>21,8 MB</strong> <strong>38 ms</strong>
+        <svg aria-hidden="true" viewBox="0 0 399.9 1" preserveAspectRatio="none"><rect width="21.8" height="1"/></svg></figcaption></figure><figure><h2>Chrome 158</h2><a href="../render-chrome.jpg"><img src="../render-chrome.jpg" width="1280" height="900" alt="Startseite von Day, gezeichnet von Chrome 158"></a>
+      <figcaption class="chrome"><strong>399,9 MB</strong> <strong>446 ms</strong>
+        <svg aria-hidden="true" viewBox="0 0 399.9 1" preserveAspectRatio="none"><rect width="399.9" height="1"/></svg></figcaption></figure></div>
+  <p class="caption">Startseite von Day · Speicherspitze und Zeit vom Start bis zur Bilddatei</p>
+
+  <section id="features"><h2>Vom Programmstart bis zum fertigen Bild</h2>
+    <p>Beide starteten neu. Im Wettlauf läuft die Zeit 10-mal langsamer ab.</p>
+    <input type="radio" name="race" id="race-a" aria-label="Wettlauf starten">
+    <input type="radio" name="race" id="race-b" aria-label="Wettlauf starten">
+    <label class="button primary" for="race-a">Wettlauf starten</label>
+    <label class="button primary" for="race-b">Wettlauf starten</label>
+    <div class="race"><div class="race-0"><h3>Day</h3><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 492.9 1" preserveAspectRatio="none"><rect width="38.2" height="1"/></svg>
+        <b>38,2 ms</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 492.9 1" preserveAspectRatio="none"><rect width="446.4" height="1"/></svg>
+        <b>446,4 ms</b></div></div><div class="race-1"><h3>Hacker News</h3><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 492.9 1" preserveAspectRatio="none"><rect width="19.8" height="1"/></svg>
+        <b>19,8 ms</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 492.9 1" preserveAspectRatio="none"><rect width="454.3" height="1"/></svg>
+        <b>454,3 ms</b></div></div><div class="race-2"><h3>Wikipedia mit Skripten</h3><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 492.9 1" preserveAspectRatio="none"><rect width="95.7" height="1"/></svg>
+        <b>95,7 ms</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 492.9 1" preserveAspectRatio="none"><rect width="492.9" height="1"/></svg>
+        <b>492,9 ms</b></div></div></div>
+    <h3>Und wenn Chrome schon offen war?</h3>
+    <p>Leanium war auch mit Programmstart früher fertig. In diesem Test enthielten nur die Chrome-Zeiten das Schreiben der PNG-Datei.</p>
+    <table><thead><tr><th>Seite</th><th>Leanium</th><th>Chrome</th></tr></thead><tbody>
+    <tr><th scope="row">Day</th><td>36,8 ms</td><td>108,2 ms</td></tr><tr><th scope="row">Hacker News</th><td>17,8 ms</td><td>99,8 ms</td></tr><tr><th scope="row">Wikipedia mit Skripten</th><td>93,8 ms</td><td>153,7 ms</td></tr>
+    </tbody></table>
+  </section>
+
+  <section id="sample"><h2>47 echte Webseiten</h2>
+    <div class="stats">
+      <div><strong>30×</strong>weniger Speicher als Chrome im Median</div>
+      <div><strong>8×</strong>weniger Speicher als Chrome selbst im schwächsten Fall</div>
+      <div><strong>0</strong>Abstürze oder Hänger bei 188 Ladevorgängen</div>
+    </div>
+    <p>Für jede Seite teilten wir den Speicherbedarf von Chrome durch den von Leanium. Am kleinsten war der Abstand bei Excalidraw (8,1×).</p>
+    <p>Skripte liefen in beiden Engines. Bei Leanium zählte der Höchstwert. Bei Chrome konnte die einzelne Probe nach dem Laden eine höhere Spitze verpassen.</p>
+    <div class="sites"><div class="site" data-site="rustdoc-vec">
+    <strong>Rust · Vec</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="16.9" height="1"/></svg>
+        <b>16,9 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="727" height="1"/></svg>
+        <b>727,0 MB</b></div></div><b>43,0×</b></div><div class="site" data-site="mdn-table">
+    <strong>MDN · table</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="12.4" height="1"/></svg>
+        <b>12,4 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="504.1" height="1"/></svg>
+        <b>504,1 MB</b></div></div><b>40,7×</b></div><div class="site" data-site="mdn-flex">
+    <strong>MDN · flex</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="12.4" height="1"/></svg>
+        <b>12,4 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="497.9" height="1"/></svg>
+        <b>497,9 MB</b></div></div><b>40,2×</b></div><div class="site" data-site="catb-faq">
+    <strong>How To Ask Questions The Smart Way</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="10.7" height="1"/></svg>
+        <b>10,7 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="429.4" height="1"/></svg>
+        <b>429,4 MB</b></div></div><b>40,1×</b></div><div class="site" data-site="w3c-spec">
+    <strong>W3C · CSS Flexbox</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="18.1" height="1"/></svg>
+        <b>18,1 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="696.7" height="1"/></svg>
+        <b>696,7 MB</b></div></div><b>38,5×</b></div><div class="site" data-site="blog-pg">
+    <strong>Paul Graham · Great Work</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="11.2" height="1"/></svg>
+        <b>11,2 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="422" height="1"/></svg>
+        <b>422,0 MB</b></div></div><b>37,7×</b></div><div class="site" data-site="wiki-en">
+    <strong>Wikipedia EN · Rust</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="15.4" height="1"/></svg>
+        <b>15,4 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="559.2" height="1"/></svg>
+        <b>559,2 MB</b></div></div><b>36,3×</b></div><div class="site" data-site="gnu-essay">
+    <strong>GNU · Free Software</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="12.4" height="1"/></svg>
+        <b>12,4 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="449.5" height="1"/></svg>
+        <b>449,5 MB</b></div></div><b>36,2×</b></div><div class="site" data-site="python-docs">
+    <strong>Python · JSON</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="13.4" height="1"/></svg>
+        <b>13,4 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="484.4" height="1"/></svg>
+        <b>484,4 MB</b></div></div><b>36,1×</b></div><div class="site" data-site="blog-danluu">
+    <strong>Dan Luu</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="10.8" height="1"/></svg>
+        <b>10,8 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="390.4" height="1"/></svg>
+        <b>390,4 MB</b></div></div><b>36,1×</b></div>
+      <details><summary>Weitere 37 Seiten</summary><div class="site" data-site="firefox">
+    <strong>Mozilla Firefox</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="15.9" height="1"/></svg>
+        <b>15,9 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="567.2" height="1"/></svg>
+        <b>567,2 MB</b></div></div><b>35,7×</b></div><div class="site" data-site="wiki-ja-cjk">
+    <strong>Wikipedia JA · Webbrowser</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="14" height="1"/></svg>
+        <b>14,0 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="495.6" height="1"/></svg>
+        <b>495,6 MB</b></div></div><b>35,4×</b></div><div class="site" data-site="wiki-de">
+    <strong>Wikipedia DE · Webbrowser</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="14.2" height="1"/></svg>
+        <b>14,2 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="477.4" height="1"/></svg>
+        <b>477,4 MB</b></div></div><b>33,6×</b></div><div class="site" data-site="man-openbsd">
+    <strong>OpenBSD · ls</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="11" height="1"/></svg>
+        <b>11,0 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="366.2" height="1"/></svg>
+        <b>366,2 MB</b></div></div><b>33,3×</b></div><div class="site" data-site="cnn-lite">
+    <strong>CNN Lite</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="11.2" height="1"/></svg>
+        <b>11,2 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="370" height="1"/></svg>
+        <b>370,0 MB</b></div></div><b>33,0×</b></div><div class="site" data-site="lib-rs">
+    <strong>lib.rs · Serde</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="10.9" height="1"/></svg>
+        <b>10,9 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="350.7" height="1"/></svg>
+        <b>350,7 MB</b></div></div><b>32,2×</b></div><div class="site" data-site="rust-lang">
+    <strong>Rust</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="12.5" height="1"/></svg>
+        <b>12,5 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="400.4" height="1"/></svg>
+        <b>400,4 MB</b></div></div><b>32,0×</b></div><div class="site" data-site="hackernews">
+    <strong>Hacker News</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="10.8" height="1"/></svg>
+        <b>10,8 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="345" height="1"/></svg>
+        <b>345,0 MB</b></div></div><b>31,9×</b></div><div class="site" data-site="ddg-html">
+    <strong>DuckDuckGo · Suche</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="11" height="1"/></svg>
+        <b>11,0 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="350.1" height="1"/></svg>
+        <b>350,1 MB</b></div></div><b>31,8×</b></div><div class="site" data-site="wiki-search">
+    <strong>Wikipedia EN · Suche</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="13" height="1"/></svg>
+        <b>13,0 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="413.5" height="1"/></svg>
+        <b>413,5 MB</b></div></div><b>31,8×</b></div><div class="site" data-site="wiki-ar-rtl">
+    <strong>Wikipedia AR · Webbrowser</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="14.2" height="1"/></svg>
+        <b>14,2 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="445.6" height="1"/></svg>
+        <b>445,6 MB</b></div></div><b>31,4×</b></div><div class="site" data-site="berkshire">
+    <strong>Berkshire Hathaway</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="10.7" height="1"/></svg>
+        <b>10,7 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="328.7" height="1"/></svg>
+        <b>328,7 MB</b></div></div><b>30,7×</b></div><div class="site" data-site="cern-www">
+    <strong>CERN · World Wide Web</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="10.3" height="1"/></svg>
+        <b>10,3 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="312" height="1"/></svg>
+        <b>312,0 MB</b></div></div><b>30,3×</b></div><div class="site" data-site="todomvc-react">
+    <strong>TodoMVC · React</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="10.8" height="1"/></svg>
+        <b>10,8 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="326" height="1"/></svg>
+        <b>326,0 MB</b></div></div><b>30,2×</b></div><div class="site" data-site="man7-ls">
+    <strong>Linux · ls</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="14.7" height="1"/></svg>
+        <b>14,7 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="428.4" height="1"/></svg>
+        <b>428,4 MB</b></div></div><b>29,1×</b></div><div class="site" data-site="rust-book">
+    <strong>Rust · Installation</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="13.3" height="1"/></svg>
+        <b>13,3 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="386.6" height="1"/></svg>
+        <b>386,6 MB</b></div></div><b>29,1×</b></div><div class="site" data-site="crates-io">
+    <strong>crates.io · Serde</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="11.2" height="1"/></svg>
+        <b>11,2 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="317.1" height="1"/></svg>
+        <b>317,1 MB</b></div></div><b>28,3×</b></div><div class="site" data-site="pg-home">
+    <strong>Paul Graham</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="11.3" height="1"/></svg>
+        <b>11,3 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="319.8" height="1"/></svg>
+        <b>319,8 MB</b></div></div><b>28,3×</b></div><div class="site" data-site="lobsters">
+    <strong>Lobsters</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="12.5" height="1"/></svg>
+        <b>12,5 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="346.5" height="1"/></svg>
+        <b>346,5 MB</b></div></div><b>27,7×</b></div><div class="site" data-site="wikipedia-portal">
+    <strong>Wikipedia</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="15" height="1"/></svg>
+        <b>15,0 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="414" height="1"/></svg>
+        <b>414,0 MB</b></div></div><b>27,6×</b></div><div class="site" data-site="x-com">
+    <strong>X</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="12.6" height="1"/></svg>
+        <b>12,6 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="326.5" height="1"/></svg>
+        <b>326,5 MB</b></div></div><b>25,9×</b></div><div class="site" data-site="tailwind">
+    <strong>Tailwind CSS</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="20.4" height="1"/></svg>
+        <b>20,4 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="526.3" height="1"/></svg>
+        <b>526,3 MB</b></div></div><b>25,8×</b></div><div class="site" data-site="guardian">
+    <strong>The Guardian</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="18.8" height="1"/></svg>
+        <b>18,8 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="462.7" height="1"/></svg>
+        <b>462,7 MB</b></div></div><b>24,6×</b></div><div class="site" data-site="bbc-news">
+    <strong>BBC News</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="19.3" height="1"/></svg>
+        <b>19,3 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="459.7" height="1"/></svg>
+        <b>459,7 MB</b></div></div><b>23,8×</b></div><div class="site" data-site="bing">
+    <strong>Bing · Suche</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="15.6" height="1"/></svg>
+        <b>15,6 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="352.6" height="1"/></svg>
+        <b>352,6 MB</b></div></div><b>22,6×</b></div><div class="site" data-site="github-repo">
+    <strong>GitHub · Rust</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="26.7" height="1"/></svg>
+        <b>26,7 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="572.9" height="1"/></svg>
+        <b>572,9 MB</b></div></div><b>21,5×</b></div><div class="site" data-site="spiegel">
+    <strong>Der Spiegel</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="26.7" height="1"/></svg>
+        <b>26,7 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="518.8" height="1"/></svg>
+        <b>518,8 MB</b></div></div><b>19,4×</b></div><div class="site" data-site="notion">
+    <strong>Notion</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="29" height="1"/></svg>
+        <b>29,0 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="562.8" height="1"/></svg>
+        <b>562,8 MB</b></div></div><b>19,4×</b></div><div class="site" data-site="docsrs-serde">
+    <strong>docs.rs · Serde</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="20.9" height="1"/></svg>
+        <b>20,9 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="378" height="1"/></svg>
+        <b>378,0 MB</b></div></div><b>18,1×</b></div><div class="site" data-site="dw-news">
+    <strong>Deutsche Welle</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="20.4" height="1"/></svg>
+        <b>20,4 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="353.6" height="1"/></svg>
+        <b>353,6 MB</b></div></div><b>17,3×</b></div><div class="site" data-site="stripe">
+    <strong>Stripe</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="33.3" height="1"/></svg>
+        <b>33,3 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="566.4" height="1"/></svg>
+        <b>566,4 MB</b></div></div><b>17,0×</b></div><div class="site" data-site="github-search">
+    <strong>GitHub · Suche</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="26" height="1"/></svg>
+        <b>26,0 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="416.9" height="1"/></svg>
+        <b>416,9 MB</b></div></div><b>16,0×</b></div><div class="site" data-site="pypi">
+    <strong>PyPI · Requests</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="30.9" height="1"/></svg>
+        <b>30,9 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="482.8" height="1"/></svg>
+        <b>482,8 MB</b></div></div><b>15,6×</b></div><div class="site" data-site="apple">
+    <strong>Apple</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="32.8" height="1"/></svg>
+        <b>32,8 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="498.8" height="1"/></svg>
+        <b>498,8 MB</b></div></div><b>15,2×</b></div><div class="site" data-site="spotify-web">
+    <strong>Spotify</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="33.6" height="1"/></svg>
+        <b>33,6 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="474.6" height="1"/></svg>
+        <b>474,6 MB</b></div></div><b>14,1×</b></div><div class="site" data-site="aljazeera">
+    <strong>Al Jazeera</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="40.5" height="1"/></svg>
+        <b>40,5 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="479.5" height="1"/></svg>
+        <b>479,5 MB</b></div></div><b>11,8×</b></div><div class="site" data-site="excalidraw">
+    <strong>Excalidraw</strong><div><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="39.3" height="1"/></svg>
+        <b>39,3 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 727 1" preserveAspectRatio="none"><rect width="318.2" height="1"/></svg>
+        <b>318,2 MB</b></div></div><b>8,1×</b></div></details>
+    </div>
+  </section>
+
+  <section id="capacity"><h2>Was passt in den Speicher einer Chrome-Seite?</h2>
+    <div class="pair capacity">
+      <figure><figcaption>1 Seite in Chrome<strong>399,9 MB</strong></figcaption><div class="single"><img src="../render-chrome.jpg" width="1280" height="900" alt="" loading="lazy"></div></figure>
+      <figure><figcaption>18 Seiten in Leanium<strong>392,4 MB</strong></figcaption><div class="tiles"><img src="../render-leanium.jpg" width="1280" height="900" alt="" loading="lazy"><img src="../render-leanium.jpg" width="1280" height="900" alt="" loading="lazy"><img src="../render-leanium.jpg" width="1280" height="900" alt="" loading="lazy"><img src="../render-leanium.jpg" width="1280" height="900" alt="" loading="lazy"><img src="../render-leanium.jpg" width="1280" height="900" alt="" loading="lazy"><img src="../render-leanium.jpg" width="1280" height="900" alt="" loading="lazy"><img src="../render-leanium.jpg" width="1280" height="900" alt="" loading="lazy"><img src="../render-leanium.jpg" width="1280" height="900" alt="" loading="lazy"><img src="../render-leanium.jpg" width="1280" height="900" alt="" loading="lazy"><img src="../render-leanium.jpg" width="1280" height="900" alt="" loading="lazy"><img src="../render-leanium.jpg" width="1280" height="900" alt="" loading="lazy"><img src="../render-leanium.jpg" width="1280" height="900" alt="" loading="lazy"><img src="../render-leanium.jpg" width="1280" height="900" alt="" loading="lazy"><img src="../render-leanium.jpg" width="1280" height="900" alt="" loading="lazy"><img src="../render-leanium.jpg" width="1280" height="900" alt="" loading="lazy"><img src="../render-leanium.jpg" width="1280" height="900" alt="" loading="lazy"><img src="../render-leanium.jpg" width="1280" height="900" alt="" loading="lazy"><img src="../render-leanium.jpg" width="1280" height="900" alt="" loading="lazy"></div></figure>
+    </div>
+    <p>18 × 21,8 MB = 392,4 MB. Die Flächen zeigen den Speicherbedarf, umgerechnet aus Einzelmessungen von Day. Wir haben keine 18 Tabs gleichzeitig geöffnet.</p>
+  </section>
+
+  <section id="long"><h2>Wenn Seiten riesig werden</h2>
+    <p>Für 100.000 Absätze brauchte Leanium 59,2 MB. Der kleinste Chrome-Wert unter den 47 echten Seiten lag bei 312,0 MB (CERN · World Wide Web).</p>
+    <div class="pair"><div><h3>Speicherspitze</h3>
+      <div class="length"><strong>12.500 Absätze</strong><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 1089.8 1" preserveAspectRatio="none"><rect width="14" height="1"/></svg>
+        <b>14,0 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 1089.8 1" preserveAspectRatio="none"><rect width="406" height="1"/></svg>
+        <b>406,0 MB</b></div></div><div class="length"><strong>25.000 Absätze</strong><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 1089.8 1" preserveAspectRatio="none"><rect width="18.1" height="1"/></svg>
+        <b>18,1 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 1089.8 1" preserveAspectRatio="none"><rect width="483" height="1"/></svg>
+        <b>483,0 MB</b></div></div><div class="length"><strong>50.000 Absätze</strong><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 1089.8 1" preserveAspectRatio="none"><rect width="31.6" height="1"/></svg>
+        <b>31,6 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 1089.8 1" preserveAspectRatio="none"><rect width="791.1" height="1"/></svg>
+        <b>791,1 MB</b></div></div><div class="length"><strong>100.000 Absätze</strong><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 1089.8 1" preserveAspectRatio="none"><rect width="59.2" height="1"/></svg>
+        <b>59,2 MB</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 1089.8 1" preserveAspectRatio="none"><rect width="1089.8" height="1"/></svg>
+        <b>1.089,8 MB</b></div></div></div><div><h3>Zeit bis zur Bilddatei</h3>
+      <div class="length"><strong>12.500 Absätze</strong><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 1265.4 1" preserveAspectRatio="none"><rect width="27" height="1"/></svg>
+        <b>27,0 ms</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 1265.4 1" preserveAspectRatio="none"><rect width="479.3" height="1"/></svg>
+        <b>479,3 ms</b></div></div><div class="length"><strong>25.000 Absätze</strong><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 1265.4 1" preserveAspectRatio="none"><rect width="40.9" height="1"/></svg>
+        <b>40,9 ms</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 1265.4 1" preserveAspectRatio="none"><rect width="548.6" height="1"/></svg>
+        <b>548,6 ms</b></div></div><div class="length"><strong>50.000 Absätze</strong><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 1265.4 1" preserveAspectRatio="none"><rect width="70.3" height="1"/></svg>
+        <b>70,3 ms</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 1265.4 1" preserveAspectRatio="none"><rect width="644.5" height="1"/></svg>
+        <b>644,5 ms</b></div></div><div class="length"><strong>100.000 Absätze</strong><div class="lane leanium"><span>Leanium</span>
+        <svg aria-hidden="true" viewBox="0 0 1265.4 1" preserveAspectRatio="none"><rect width="131.1" height="1"/></svg>
+        <b>131,1 ms</b></div><div class="lane chrome"><span>Chrome</span>
+        <svg aria-hidden="true" viewBox="0 0 1265.4 1" preserveAspectRatio="none"><rect width="1265.4" height="1"/></svg>
+        <b>1.265,4 ms</b></div></div></div></div>
+  </section>
+
+  <section id="method"><h2>Fair gemessen</h2>
+    <p>2026-12-28 · Apple M6, 16 GB, macOS 27.2.1<br>Leanium 1e565b02 · Google Chrome for Testing 158.0.8127.88, headless</p>
+    <div class="pair"><div>
+      <p>Beide liefen ohne Fenster und luden gespeicherte Kopien ohne Netz. Der Bildausschnitt für die 47 Seiten war 1280 × 720 Pixel groß. Wir verglichen Leaniums Höchstwert über die gesamte Laufzeit mit einer Probe aller Chrome-Prozesse nach dem Laden. Das begünstigte Chrome.</p>
+      <p>Für die separaten Messreihen nahmen wir den Median aus 7 Läufen für Day und je 5 für die übrigen Fälle. Beim Speicher zählte auf beiden Seiten der Spitzenwert aller Prozesse zusammen.</p>
+    </div><div>
+      <p>Chrome trennt Websites in eigene Prozesse, schottet sie stark ab und bietet viel mehr Funktionen. Das kostet Speicher. Allein Chromes Seitenprozesse für Day brauchten 163,9 MB gegenüber 21,8 MB für Leanium.</p>
+      <p>Beide nutzen V8. Die reine JavaScript-Leistung haben wir nicht verglichen.</p>
+    </div></div>
+    <div class="actions"><a href="https://github.com/enrzh/leanium/tree/1e565b02/tools/bench">Messwerkzeuge</a><a href="../leanium-measurements.json" download>Rohwerte (JSON)</a></div>
+  </section>
+
+  <section><div class="pair">
+    <div><h2>Webstandards</h2><strong class="score">95,1 %</strong>
+    <p>Diesen Anteil der ausführbaren Teilprüfungen bestand Leanium in einer Auswahl der Web Platform Tests.</p></div>
+    <div><h3>Was geht und was fehlt</h3>
+    <p>Leanium speichert Bilder und PDFs und spielt unter macOS MP3 und H.264 ab. Text im PDF bleibt ein Bild. Direktes Drucken, WebM und AV1 fehlen.</p>
+    <h3>Was Leanium nicht ist</h3><p>Leanium ist eine frühe Engine für macOS und kein fertiger Browser. Die Engine selbst hat keine Oberfläche. Das separate Programm leanium-window öffnet ein Testfenster. Eine fertige Schnittstelle zum Einbetten fehlt noch. Für den Alltag oder sensible Seiten eignet sich Leanium noch nicht.</p></div></div>
+  </section>
+  <section id="build"><h2>Unter macOS bauen</h2>
+    <p>Im Projektordner ausführen. Beim ersten Build lädt Cargo V8 herunter.</p>
+    <pre><code>cargo build --release -p lean_shell -p lean_window -p lean_decode</code></pre>
+    <p>Als Lizenz stehen MIT und Apache-2.0 zur Wahl.</p>
+    <a href="https://github.com/enrzh/leanium">Quelltext</a>
+  </section>
 
 </main>
 <nav class="shell more"><strong>Mehr von aiity</strong>

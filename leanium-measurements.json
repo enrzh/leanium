@@ -1,0 +1,409 @@
+{
+ "date": "2026-12-28",
+ "machine": "Apple M6, 16 GB, macOS 27.2.1",
+ "leanium": "1e565b02",
+ "chrome": "Google Chrome for Testing 158.0.8127.88, headless",
+ "pages47": {
+  "note": "scripts on in both; Leanium: lifetime peak footprint; Chrome: one sample of all its processes after load (a lower bound of its peak); 1280x720; saved copies on this machine",
+  "median_factor": 30.1,
+  "min_factor": 8.1,
+  "max_factor": 43.0,
+  "leanium_median_mb": 14.2,
+  "chrome_median_mb": 428.4,
+  "crashes_or_hangs": 0,
+  "loads": 188,
+  "rows": [
+   {
+    "name": "rustdoc-vec",
+    "url": "https://doc.rust-lang.org/std/vec/struct.Vec.html",
+    "leanium_mb": 16.9,
+    "chrome_mb": 727.0,
+    "factor": 43.0
+   },
+   {
+    "name": "mdn-table",
+    "url": "https://developer.mozilla.org/en-US/docs/Web/HTML/Element/table",
+    "leanium_mb": 12.4,
+    "chrome_mb": 504.1,
+    "factor": 40.7
+   },
+   {
+    "name": "mdn-flex",
+    "url": "https://developer.mozilla.org/en-US/docs/Web/CSS/flex",
+    "leanium_mb": 12.4,
+    "chrome_mb": 497.9,
+    "factor": 40.2
+   },
+   {
+    "name": "catb-faq",
+    "url": "http://www.catb.org/~esr/faqs/smart-questions.html",
+    "leanium_mb": 10.7,
+    "chrome_mb": 429.4,
+    "factor": 40.1
+   },
+   {
+    "name": "w3c-spec",
+    "url": "https://www.w3.org/TR/css-flexbox-1/",
+    "leanium_mb": 18.1,
+    "chrome_mb": 696.7,
+    "factor": 38.5
+   },
+   {
+    "name": "blog-pg",
+    "url": "https://paulgraham.com/greatwork.html",
+    "leanium_mb": 11.2,
+    "chrome_mb": 422.0,
+    "factor": 37.7
+   },
+   {
+    "name": "wiki-en",
+    "url": "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+    "leanium_mb": 15.4,
+    "chrome_mb": 559.2,
+    "factor": 36.3
+   },
+   {
+    "name": "gnu-essay",
+    "url": "https://www.gnu.org/philosophy/free-sw.html",
+    "leanium_mb": 12.4,
+    "chrome_mb": 449.5,
+    "factor": 36.2
+   },
+   {
+    "name": "python-docs",
+    "url": "https://docs.python.org/3/library/json.html",
+    "leanium_mb": 13.4,
+    "chrome_mb": 484.4,
+    "factor": 36.1
+   },
+   {
+    "name": "blog-danluu",
+    "url": "https://danluu.com/",
+    "leanium_mb": 10.8,
+    "chrome_mb": 390.4,
+    "factor": 36.1
+   },
+   {
+    "name": "firefox",
+    "url": "https://www.mozilla.org/en-US/firefox/new/",
+    "leanium_mb": 15.9,
+    "chrome_mb": 567.2,
+    "factor": 35.7
+   },
+   {
+    "name": "wiki-ja-cjk",
+    "url": "https://ja.wikipedia.org/wiki/%E3%82%A6%E3%82%A7%E3%83%96%E3%83%96%E3%83%A9%E3%82%A6%E3%82%B6",
+    "leanium_mb": 14.0,
+    "chrome_mb": 495.6,
+    "factor": 35.4
+   },
+   {
+    "name": "wiki-de",
+    "url": "https://de.wikipedia.org/wiki/Webbrowser",
+    "leanium_mb": 14.2,
+    "chrome_mb": 477.4,
+    "factor": 33.6
+   },
+   {
+    "name": "man-openbsd",
+    "url": "https://man.openbsd.org/ls.1",
+    "leanium_mb": 11.0,
+    "chrome_mb": 366.2,
+    "factor": 33.3
+   },
+   {
+    "name": "cnn-lite",
+    "url": "https://lite.cnn.com/",
+    "leanium_mb": 11.2,
+    "chrome_mb": 370.0,
+    "factor": 33.0
+   },
+   {
+    "name": "lib-rs",
+    "url": "https://lib.rs/crates/serde",
+    "leanium_mb": 10.9,
+    "chrome_mb": 350.7,
+    "factor": 32.2
+   },
+   {
+    "name": "rust-lang",
+    "url": "https://www.rust-lang.org/",
+    "leanium_mb": 12.5,
+    "chrome_mb": 400.4,
+    "factor": 32.0
+   },
+   {
+    "name": "hackernews",
+    "url": "https://news.ycombinator.com/",
+    "leanium_mb": 10.8,
+    "chrome_mb": 345.0,
+    "factor": 31.9
+   },
+   {
+    "name": "ddg-html",
+    "url": "https://html.duckduckgo.com/html/?q=rust+browser+engine",
+    "leanium_mb": 11.0,
+    "chrome_mb": 350.1,
+    "factor": 31.8
+   },
+   {
+    "name": "wiki-search",
+    "url": "https://en.wikipedia.org/w/index.php?search=browser+engine&ns0=1&fulltext=1",
+    "leanium_mb": 13.0,
+    "chrome_mb": 413.5,
+    "factor": 31.8
+   },
+   {
+    "name": "wiki-ar-rtl",
+    "url": "https://ar.wikipedia.org/wiki/%D9%85%D8%AA%D8%B5%D9%81%D8%AD_%D9%88%D9%8A%D8%A8",
+    "leanium_mb": 14.2,
+    "chrome_mb": 445.6,
+    "factor": 31.4
+   },
+   {
+    "name": "berkshire",
+    "url": "https://www.berkshirehathaway.com/",
+    "leanium_mb": 10.7,
+    "chrome_mb": 328.7,
+    "factor": 30.7
+   },
+   {
+    "name": "cern-www",
+    "url": "http://info.cern.ch/hypertext/WWW/TheProject.html",
+    "leanium_mb": 10.3,
+    "chrome_mb": 312.0,
+    "factor": 30.3
+   },
+   {
+    "name": "todomvc-react",
+    "url": "https://todomvc.com/examples/react/dist/",
+    "leanium_mb": 10.8,
+    "chrome_mb": 326.0,
+    "factor": 30.2
+   },
+   {
+    "name": "man7-ls",
+    "url": "https://man7.org/linux/man-pages/man1/ls.1.html",
+    "leanium_mb": 14.7,
+    "chrome_mb": 428.4,
+    "factor": 29.1
+   },
+   {
+    "name": "rust-book",
+    "url": "https://doc.rust-lang.org/book/ch01-01-installation.html",
+    "leanium_mb": 13.3,
+    "chrome_mb": 386.6,
+    "factor": 29.1
+   },
+   {
+    "name": "crates-io",
+    "url": "https://crates.io/crates/serde",
+    "leanium_mb": 11.2,
+    "chrome_mb": 317.1,
+    "factor": 28.3
+   },
+   {
+    "name": "pg-home",
+    "url": "https://paulgraham.com/",
+    "leanium_mb": 11.3,
+    "chrome_mb": 319.8,
+    "factor": 28.3
+   },
+   {
+    "name": "lobsters",
+    "url": "https://lobste.rs/",
+    "leanium_mb": 12.5,
+    "chrome_mb": 346.5,
+    "factor": 27.7
+   },
+   {
+    "name": "wikipedia-portal",
+    "url": "https://www.wikipedia.org/",
+    "leanium_mb": 15.0,
+    "chrome_mb": 414.0,
+    "factor": 27.6
+   },
+   {
+    "name": "x-com",
+    "url": "https://x.com/",
+    "leanium_mb": 12.6,
+    "chrome_mb": 326.5,
+    "factor": 25.9
+   },
+   {
+    "name": "tailwind",
+    "url": "https://tailwindcss.com/",
+    "leanium_mb": 20.4,
+    "chrome_mb": 526.3,
+    "factor": 25.8
+   },
+   {
+    "name": "guardian",
+    "url": "https://www.theguardian.com/international",
+    "leanium_mb": 18.8,
+    "chrome_mb": 462.7,
+    "factor": 24.6
+   },
+   {
+    "name": "bbc-news",
+    "url": "https://www.bbc.com/news",
+    "leanium_mb": 19.3,
+    "chrome_mb": 459.7,
+    "factor": 23.8
+   },
+   {
+    "name": "bing",
+    "url": "https://www.bing.com/search?q=rust+browser+engine",
+    "leanium_mb": 15.6,
+    "chrome_mb": 352.6,
+    "factor": 22.6
+   },
+   {
+    "name": "github-repo",
+    "url": "https://github.com/rust-lang/rust",
+    "leanium_mb": 26.7,
+    "chrome_mb": 572.9,
+    "factor": 21.5
+   },
+   {
+    "name": "spiegel",
+    "url": "https://www.spiegel.de/",
+    "leanium_mb": 26.7,
+    "chrome_mb": 518.8,
+    "factor": 19.4
+   },
+   {
+    "name": "notion",
+    "url": "https://www.notion.so/",
+    "leanium_mb": 29.0,
+    "chrome_mb": 562.8,
+    "factor": 19.4
+   },
+   {
+    "name": "docsrs-serde",
+    "url": "https://docs.rs/serde/latest/serde/",
+    "leanium_mb": 20.9,
+    "chrome_mb": 378.0,
+    "factor": 18.1
+   },
+   {
+    "name": "dw-news",
+    "url": "https://www.dw.com/en/top-stories/s-9097",
+    "leanium_mb": 20.4,
+    "chrome_mb": 353.6,
+    "factor": 17.3
+   },
+   {
+    "name": "stripe",
+    "url": "https://stripe.com/",
+    "leanium_mb": 33.3,
+    "chrome_mb": 566.4,
+    "factor": 17.0
+   },
+   {
+    "name": "github-search",
+    "url": "https://github.com/search?q=browser+engine+rust&type=repositories",
+    "leanium_mb": 26.0,
+    "chrome_mb": 416.9,
+    "factor": 16.0
+   },
+   {
+    "name": "pypi",
+    "url": "https://pypi.org/project/requests/",
+    "leanium_mb": 30.9,
+    "chrome_mb": 482.8,
+    "factor": 15.6
+   },
+   {
+    "name": "apple",
+    "url": "https://www.apple.com/",
+    "leanium_mb": 32.8,
+    "chrome_mb": 498.8,
+    "factor": 15.2
+   },
+   {
+    "name": "spotify-web",
+    "url": "https://open.spotify.com/",
+    "leanium_mb": 33.6,
+    "chrome_mb": 474.6,
+    "factor": 14.1
+   },
+   {
+    "name": "aljazeera",
+    "url": "https://www.aljazeera.com/",
+    "leanium_mb": 40.5,
+    "chrome_mb": 479.5,
+    "factor": 11.8
+   },
+   {
+    "name": "excalidraw",
+    "url": "https://excalidraw.com/",
+    "leanium_mb": 39.3,
+    "chrome_mb": 318.2,
+    "factor": 8.1
+   }
+  ]
+ },
+ "bench": {
+  "note": "median; day 7 runs, others 5 runs; both peak memory of all processes. fresh = program start to finished picture file. chrome_open = Chrome already running, only opening the page until the picture (its time includes making the PNG); Leanium still includes its own program start, without making the PNG",
+  "day": {
+   "leanium_mb": 21.8,
+   "chrome_mb": 399.9,
+   "leanium_fresh_ms": 38.2,
+   "chrome_fresh_ms": 446.4,
+   "leanium_vs_open_ms": 36.8,
+   "chrome_open_ms": 108.2
+  },
+  "hackernews": {
+   "leanium_mb": 10.9,
+   "chrome_mb": 323.1,
+   "leanium_fresh_ms": 19.8,
+   "chrome_fresh_ms": 454.3,
+   "leanium_vs_open_ms": 17.8,
+   "chrome_open_ms": 99.8
+  },
+  "wikipedia_with_scripts": {
+   "leanium_mb": 21.7,
+   "chrome_mb": 397.7,
+   "leanium_fresh_ms": 95.7,
+   "chrome_fresh_ms": 492.9,
+   "leanium_vs_open_ms": 93.8,
+   "chrome_open_ms": 153.7
+  },
+  "long_page_paragraphs": [
+   {
+    "paragraphs": 12500,
+    "leanium_mb": 14.0,
+    "chrome_mb": 406.0,
+    "leanium_fresh_ms": 27.0,
+    "chrome_fresh_ms": 479.3
+   },
+   {
+    "paragraphs": 25000,
+    "leanium_mb": 18.1,
+    "chrome_mb": 483.0,
+    "leanium_fresh_ms": 40.9,
+    "chrome_fresh_ms": 548.6
+   },
+   {
+    "paragraphs": 50000,
+    "leanium_mb": 31.6,
+    "chrome_mb": 791.1,
+    "leanium_fresh_ms": 70.3,
+    "chrome_fresh_ms": 644.5
+   },
+   {
+    "paragraphs": 100000,
+    "leanium_mb": 59.2,
+    "chrome_mb": 1089.8,
+    "leanium_fresh_ms": 131.1,
+    "chrome_fresh_ms": 1265.4
+   }
+  ],
+  "chrome_page_processes_only_mb": {
+   "day": 163.9,
+   "wikipedia_with_scripts": 160.2,
+   "hackernews": 116.9
+  }
+ }
+}
