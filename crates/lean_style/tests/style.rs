@@ -6145,3 +6145,31 @@ fn legacy_box_values_are_independent_longhands() {
     assert!(!supports_property("-webkit-box-pack", "space-between"));
     assert!(!supports_property("-webkit-box-flex", "-1"));
 }
+
+#[test]
+fn disclosure_and_control_defaults() {
+    let p = Page::new("<details><summary id=a>A</summary><summary id=b>B</summary></details><dialog></dialog><textarea wrap=off></textarea><select style='appearance:base-select'></select>");
+    assert_eq!(p.style("a").layout.display, Display::ListItem);
+    assert_eq!(p.style("b").layout.display, Display::None);
+    assert_eq!(p.style("dialog").layout.display, Display::None);
+    assert_eq!(p.style("textarea").text.white_space, WhiteSpace::Pre);
+    assert_eq!(p.style("textarea").extra().resize, Resize::Both);
+    assert_eq!(p.style("select").rare.appearance, Appearance::BaseSelect);
+}
+
+#[test]
+fn initial_letter_values() {
+    for (value, css) in [
+        ("2.5 2", "2.5 2"),
+        ("2", "2"),
+        ("1 0", "normal"),
+        ("0.5", "normal"),
+    ] {
+        let style = inline(&format!("initial-letter:{value}"));
+        assert_eq!(
+            property_value(&style, "initial-letter").as_deref(),
+            Some(css)
+        );
+    }
+    assert!(supports_property("text-emphasis", "dot red"));
+}

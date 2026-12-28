@@ -38,6 +38,7 @@ pub(super) use drag::Drags;
 mod editable;
 mod entries;
 mod held;
+mod picker;
 mod pull;
 mod sight;
 use sight::lines;
@@ -171,6 +172,7 @@ pub(super) struct Input {
     /// it as long as nothing has the focus.
     pressed_in: Vec<NodeId>,
     popup: Option<NodeId>,
+    picker: Option<picker::Choices>,
     /// The control that waits for files, and the number of the question.
     choosing: Option<(u64, NodeId)>,
     /// The same for a frame.
@@ -647,6 +649,8 @@ impl PageSession<'_> {
             let select = to.filter(|&n| self.engine.doc(|d| d.tag(n) == Some(a::SELECT)));
             if let Some(select) = select.filter(|s| had_popup != Some(*s)) {
                 self.open_popup(select);
+            } else if let Some(node) = to.filter(|s| had_popup != Some(*s)) {
+                self.open_picker(node, Some(point.0));
             }
             if slides {
                 self.slide_on();
@@ -1244,6 +1248,7 @@ impl PageSession<'_> {
             let list = all.iter().map(|&o| (forms::option_label(d, o), !forms::is_disabled(d, o))).collect();
             (list, selected)
         });
+        self.input.picker = None;
         self.input.popup = Some(select);
         self.updates.push(Update::Popup(Some(Popup { rect, fixed, options, selected })));
     }
@@ -1254,6 +1259,12 @@ impl PageSession<'_> {
         }
         let Some(select) = self.input.popup.take() else { return };
         self.updates.push(Update::Popup(None));
+        if let Some(choices) = self.input.picker.take() {
+            if let Some(i) = option {
+                self.pick(select, choices, i);
+            }
+            return;
+        }
         match option {
             Some(i) if self.engine.doc(|d| d.tag(select) == Some(a::INPUT)) => self.take_suggestion(select, i),
             Some(i) => self.choose_option(select, i),
@@ -1266,13 +1277,22 @@ impl PageSession<'_> {
             return;
         }
         let all = self.engine.doc(|d| forms::options(d, select));
-        let Some(&option) = all.get(index) else { return };
-        if self.engine.doc(|d| forms::is_disabled(d, option) || forms::chosen(d, select) == Some(option)) {
+        let Some(&option) = all.get(index) else {
+            return;
+        };
+        let multiple = self.engine.doc(|d| d.attr(select, a::MULTIPLE).is_some());
+        if self.engine.doc(|d| {
+            forms::is_disabled(d, select)
+                || forms::is_disabled(d, option)
+                || !multiple && forms::chosen(d, select) == Some(option)
+        }) {
             return;
         }
-        for &o in &all {
+        for &o in all.iter().filter(|&&o| !multiple || o == option) {
             self.remember(o);
-            self.set_attr(o, "selected", (o == option).then_some(""));
+            let on =
+                o == option && (!multiple || self.engine.doc(|d| d.attr(o, a::SELECTED).is_none()));
+            self.set_attr(o, "selected", on.then_some(""));
         }
         self.fire_plain(select, "input", true);
         self.fire_plain(select, "change", true);
@@ -1367,6 +1387,7 @@ impl PageSession<'_> {
         self.input.seeks_caret = !self.input.by_key || kind == Some(TextKind::Area);
         if self.input.popup.is_some() && self.input.popup != to {
             self.input.popup = None;
+            self.input.picker = None;
             self.updates.push(Update::Popup(None));
         }
         self.update_listens();
@@ -1536,6 +1557,14 @@ impl PageSession<'_> {
 
     /// What the browser does with a key. Returns whether it did anything.
     fn key_default(&mut self, key: &Key, mods: Mods, paste: Option<String>) -> bool {
+        if let Some(node) = self.input.focus {
+            if (*key == Key::Down && mods.alt
+                || matches!(key, Key::Text(s) if s == " ") && self.input.edit.is_none())
+                && self.open_picker(node, None)
+            {
+                return true;
+            }
+        }
         if *key == Key::Escape && self.input.popup.is_none() {
             if self.stir(|js| js.close_request()) == Some(true) {
                 return true;

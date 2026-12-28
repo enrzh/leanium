@@ -28,6 +28,8 @@ mod imp {
     use std::ffi::c_void;
     use std::ptr::{null, NonNull};
 
+    pub(super) mod hyphen;
+
     type Ref = *const c_void;
 
     #[repr(C)]
@@ -189,4 +191,15 @@ mod tests {
         assert!(japanese.contains("Hiragino"), "{japanese:?}");
         assert!(fallback_font("", None).is_some());
     }
+}
+
+/// Append the byte offsets of dictionary breaks in a single short word.
+/// Unsupported languages and systems without a dictionary add no points.
+pub fn hyphenate(word: &str, language: &str, out: &mut Vec<u32>) {
+    #[cfg(target_os = "macos")]
+    if (4..=128).contains(&word.len()) && matches!(language, "en_US" | "en_GB" | "de_DE") {
+        imp::hyphen::points(word, language, out);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (word, language, out);
 }

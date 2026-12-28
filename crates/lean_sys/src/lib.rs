@@ -112,7 +112,7 @@ pub use crash::{close_inherited, current_job, keep_crashes_quiet, same_job, tell
 pub use escape::{watch_escape, EscapeWatch};
 pub use exchange::exchange;
 pub use fence::{confine_call, confine_decoder, confine_gpu, confine_page, Decodes};
-pub use fonts::{fallback_font, font_families};
+pub use fonts::{fallback_font, font_families, hyphenate};
 pub use frozen::{Arena, Freeze, Frozen, FrozenArenas, ThawError};
 pub use idle::user_idle;
 pub use handles::{receive_with_handles, send_with_handles, widen_socket, MAX_HANDLES};

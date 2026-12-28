@@ -545,14 +545,12 @@ fn is_shape(text: &str) -> bool {
 /// paints yet. A page that asks first gets to know, so that it can do without.
 const AWAITED: &[&str] = &[
     "corner-shape",
-    "font-palette",
     "font-size-adjust",
     "hanging-punctuation",
     "mask-border",
     "offset",
     "shape-image-threshold",
     "text-decoration-inset",
-    "text-emphasis",
     "view-transition-name",
 ];
 

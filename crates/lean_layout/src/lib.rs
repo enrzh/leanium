@@ -40,6 +40,7 @@ mod build;
 mod chosen;
 mod clamp;
 mod columns;
+mod controls;
 mod counters;
 mod engine;
 mod field;

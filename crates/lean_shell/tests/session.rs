@@ -2894,3 +2894,32 @@ fn what_is_typed_into_a_textarea_is_text_of_the_page() {
         assert!(!p.shows("zz"));
     });
 }
+
+#[test]
+fn color_and_date_choices_change_the_field() {
+    with("<input id=c type=color><input id=d type=date value=2024-02-01><script>let changed=[];document.onchange=e=>changed.push(e.target.value)</script>", |p| {
+        p.click_on("#c");
+        p.send(Command::Choose(Some(2)));
+        assert_eq!(p.eval("c.value"), "#ff0000");
+        let (x,y) = p.at("#d");
+        let half = p.eval("d.getBoundingClientRect().width/2").parse::<f32>().unwrap();
+        p.click(x+half-9.0,y);
+        p.send(Command::Choose(Some(28)));
+        assert_eq!(p.eval("changed.join()"), "#ff0000,2024-02-29");
+    });
+}
+
+#[test]
+fn multiple_selection_toggles_only_one_option() {
+    with(
+        "<select id=s multiple><option selected>One<option>Two</select><script>0</script>",
+        |p| {
+            p.click_on("#s");
+            p.send(Command::Choose(Some(1)));
+            assert_eq!(p.eval("s.selectedOptions.length"), "2");
+            p.click_on("#s");
+            p.send(Command::Choose(Some(0)));
+            assert_eq!(p.eval("s.value"), "Two");
+        },
+    );
+}

@@ -33,7 +33,7 @@ impl LayoutResult {
         let t = &self.tree;
         let b = t.boxes.get(id as usize).filter(|b| b.kind == Kind::Control)?;
         let area = match t.controls.get(b.aux as usize)?.kind {
-            ControlKind::Text => false,
+            ControlKind::Text | ControlKind::Date => false,
             ControlKind::TextArea => true,
             _ => return None,
         };
@@ -125,7 +125,10 @@ impl LayoutResult {
     pub(crate) fn field_cut(&self, id: u32, x: f32, y: f32) -> Option<Rect> {
         self.field_room(id)?;
         let b = self.tree.b(id);
-        if self.tree.controls.get(b.aux as usize)?.kind != ControlKind::Text {
+        if !matches!(
+            self.tree.controls.get(b.aux as usize)?.kind,
+            ControlKind::Text | ControlKind::Date
+        ) {
             return None;
         }
         let k = self.tree.b(b.first);

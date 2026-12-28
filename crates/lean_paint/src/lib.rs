@@ -71,6 +71,7 @@ mod avif;
 mod canvas;
 mod canvas2d;
 mod clip_path;
+mod palette;
 mod path_box;
 mod color;
 mod decode;

@@ -68,6 +68,10 @@ fn later_properties_win() {
     };
     let f = |tag: &[u8; 4], value| FontFeature { tag: *tag, value };
     assert!(features("color:red").is_empty());
+    assert_eq!(
+        *features("text-rendering:optimizeSpeed;font-feature-settings:\"liga\""),
+        [f(b"clig", 0), f(b"kern", 0), f(b"liga", 1), f(b"vkrn", 0)]
+    );
     assert!(features("caret-color:red").is_empty());
     assert_eq!(
         *features("font-variant-numeric:tabular-nums slashed-zero;font-feature-settings:\"ss01\" 2,\"zero\" 0"),

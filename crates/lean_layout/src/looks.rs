@@ -97,7 +97,12 @@ fn all_features(fine: &FineStyle, caps: &[u8], spaced: bool) -> Box<[FontFeature
             }
         }
     };
-    if fine.font_kerning == FontKerning::None {
+    // Rendering hints only supply defaults. Explicit feature settings still win.
+    let fast = fine.text_rendering == lean_style::TextRendering::OptimizeSpeed;
+    if fast {
+        add(&[("", b"liga-clig-")], &|_| true);
+    }
+    if fine.font_kerning == FontKerning::None || fast && fine.font_kerning == FontKerning::Auto {
         add(&[("", b"kern-vkrn-")], &|_| true);
     }
     let ligatures = fine.font_variant_ligatures;

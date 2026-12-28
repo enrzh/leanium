@@ -731,6 +731,8 @@ longhands! {
         "touch-action" touch_action: TouchAction = TouchAction::NONE, TouchAction, x::touch_action;
         /// Whether scrolling may hold on to this.
         "overflow-anchor" overflow_anchor: OverflowAnchor = OverflowAnchor::Auto, OverflowAnchor, p::overflow_anchor;
+        /// Size and sink of a dropped or raised first letter.
+        "initial-letter" initial_letter: InitialLetter = InitialLetter(0.0, None), InitialLetter, x::initial_letter;
         /// Whether form controls are as large as their text.
         "field-sizing" field_sizing: FieldSizing = FieldSizing::Fixed, FieldSizing, p::field_sizing;
         /// The distance of the viewer in px, for what is inside.

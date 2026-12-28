@@ -486,7 +486,7 @@ keywords! {
         Auto = "auto", None = "none", Textfield = "textfield", MenulistButton = "menulist-button",
         Button = "button", Checkbox = "checkbox", Listbox = "listbox", Menulist = "menulist",
         Meter = "meter", ProgressBar = "progress-bar", Radio = "radio", Searchfield = "searchfield",
-        Textarea = "textarea",
+        Textarea = "textarea", BaseSelect = "base-select",
     }
     /// `image-rendering`.
     ImageRendering {

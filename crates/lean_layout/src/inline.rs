@@ -5,6 +5,8 @@
 //! width of any range costs one subtraction. Lines are then filled greedily
 //! between break opportunities.
 
+mod dictionary;
+
 use lean_paint::visual_order;
 use lean_style::{
     BaselineSource, BorderStyle, BoxDecorationBreak, Clear, Color, ComputedStyle, Continue,
@@ -185,6 +187,7 @@ pub struct Scratch {
     paragraphs: Vec<(u32, bool)>,
     /// The text has soft hyphens.
     soft: bool,
+    automatic: Vec<u32>,
     /// There may be tabs in the text.
     tabs: bool,
     /// Spaces at the end of a line may take room.
@@ -209,6 +212,7 @@ impl Scratch {
         self.extras.clear();
         self.clones.clear();
         self.breaks.clear();
+        self.automatic.clear();
         self.sums.clear();
         self.entries.clear();
         self.open.clear();
@@ -230,6 +234,8 @@ impl Scratch {
         std::mem::swap(&mut self.atoms, &mut o.atoms);
         std::mem::swap(&mut self.extras, &mut o.extras);
         std::mem::swap(&mut self.clones, &mut o.clones);
+        std::mem::swap(&mut self.soft, &mut o.soft);
+        std::mem::swap(&mut self.automatic, &mut o.automatic);
         std::mem::swap(&mut self.breaks, &mut o.breaks);
         std::mem::swap(&mut self.sums, &mut o.sums);
         std::mem::swap(&mut self.tall, &mut o.tall);
@@ -491,7 +497,10 @@ impl Engine<'_> {
     /// the line ends there, and the width of the hyphen.
     fn hyphen(&mut self, s: &Scratch, base: u32, q: u32) -> f32 {
         let text = &self.t.text.as_bytes()[base as usize..];
-        if !s.soft || q < 2 || text.get(q as usize - 2..q as usize) != Some(SHY.as_bytes()) {
+        if !s.soft
+            || (s.automatic.binary_search(&q).is_err()
+                && (q < 2 || text.get(q as usize - 2..q as usize) != Some(SHY.as_bytes())))
+        {
             return 0.0;
         }
         let i = s.items.partition_point(|k| k.off < q);
@@ -552,6 +561,7 @@ impl Engine<'_> {
         // The outermost box passed since the last content.
         let mut around = id;
         let mut any_break = false;
+        let mut budget = 2048;
         let mut at = b.first;
         // Quirks mode: pictures in cells without a width stay with their text
         // when the cell looks for its smallest width.
@@ -684,6 +694,17 @@ impl Engine<'_> {
                         item.len = k.aux;
                         // One item per direction.
                         let end = off + k.aux;
+                        if st.text.hyphens == Hyphens::Auto
+                            && !item.nowrap
+                            && st.text.word_break != WordBreak::BreakAll
+                            && item.break_any != Some(true)
+                        {
+                            if let Some(part) =
+                                self.t.text.get(base + off as usize..base + end as usize)
+                            {
+                                dictionary::collect(part, off, st, &mut s.automatic, &mut budget);
+                            }
+                        }
                         let style = self.style_on(at, lead);
                         while off < end {
                             let l = level(off);
@@ -795,6 +816,14 @@ impl Engine<'_> {
                 items.next();
             }
             let Some(k) = items.peek() else { return };
+            if !forced
+                && s.soft
+                && i >= 2
+                && text.get(i as usize - 2..i as usize) == Some(SHY)
+                && self.st(k.id).text.hyphens == Hyphens::None
+            {
+                return;
+            }
             let blocked = if k.off + size(k) > i {
                 k.nowrap
             } else {
@@ -859,6 +888,12 @@ impl Engine<'_> {
                 s.breaks.sort_unstable_by_key(|b| (b.0, !b.1));
                 s.breaks.dedup_by_key(|b| b.0);
             }
+        }
+        if !s.automatic.is_empty() {
+            s.soft = true;
+            s.breaks.extend(s.automatic.iter().map(|&at| (at, false)));
+            s.breaks.sort_unstable_by_key(|b| (b.0, !b.1));
+            s.breaks.dedup_by_key(|b| b.0);
         }
         if any_break {
             for k in s.items.iter().filter(|k| k.is == Is::Text && !k.nowrap) {
@@ -1616,7 +1651,9 @@ impl Engine<'_> {
                     // No hyphen if the rest of the word fits, too.
                     let mut k = i + 1;
                     let mut end = q;
-                    while end == q || self.hyphen(s, base, end) > 0.0 {
+                    // A long sequence of discretionary breaks must not
+                    // rescan the entire remaining word at every break.
+                    while k - i <= 32 && (end == q || self.hyphen(s, base, end) > 0.0) {
                         end = s.breaks.get(k).map_or(len, |b| b.0);
                         k += 1;
                         if end == len {
@@ -1955,7 +1992,10 @@ impl Engine<'_> {
         };
         let (mut low, mut high) = (cw / n as f32 / 2.0, cw);
         while high - low > 1.0 {
-            let middle = (low + high) / 2.0;
+            let middle = low + (high - low) / 2.0;
+            if !(low < middle && middle < high) {
+                break;
+            }
             match lines(n, middle) {
                 Some(_) => high = middle,
                 None => low = middle,
@@ -1995,7 +2035,10 @@ impl Engine<'_> {
         }
         let end = self.trimmed(base, start, len, s);
         let (first, word) = before?;
-        let short = s.width(start, end) < cw / 3.0 && word > first;
+        // A single word can be stranded even if it is fairly wide.
+        let single =
+            s.breaks.partition_point(|b| b.0 <= start) == s.breaks.partition_point(|b| b.0 < end);
+        let short = (single || s.width(start, end) < cw / 3.0) && word > first;
         let fits = s.width(word, end) <= cw && s.width(first, word) > cw / 2.0;
         (short && fits).then_some(word)
     }

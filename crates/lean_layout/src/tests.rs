@@ -4049,3 +4049,5 @@ fn solid_faces_project_for_paint_and_hits() {
     assert!(bounds.width > 100.0 && bounds.width <= 1e7);
     assert!(bounds.height > 100.0 && bounds.height <= 1e7);
 }
+
+mod fields;
