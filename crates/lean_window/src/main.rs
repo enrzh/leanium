@@ -429,6 +429,10 @@ fn presented(drawn: &mut Option<Instant>) {
     drawn.get_or_insert_with(Instant::now);
 }
 
+fn profile_ready(incognito: bool, mode: Option<ProfileMode>) -> bool {
+    incognito || mode == Some(ProfileMode::ReadWrite)
+}
+
 fn probation_over(drawn: Option<Instant>, now: Instant) -> bool {
     drawn.is_some_and(|first| now.saturating_duration_since(first) >= PROBATION)
 }
@@ -1565,7 +1569,13 @@ fn main() -> ExitCode {
     let mut args = args;
     // Before anything is opened: it may go on as another version. It is held until the end.
     let plain = args.script.is_none() && !args.clear_data && !args.clear_passwords;
-    let mut stay = updates::begin(plain, &args.again);
+    let mut stay = match updates::begin(plain, &args.again) {
+        Ok(stay) => stay,
+        Err(e) => {
+            eprintln!("leanium-window: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let trial = stay.as_mut().and_then(Stay::trial);
     if trial.is_some() {
         // If it crashes now, the old version comes back, and not this one.
@@ -1583,6 +1593,11 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // A fallback window cannot confirm the update, even on a clean exit.
+    if trial.is_some() && !profile_ready(args.incognito, args.options.profile.as_ref().map(Profile::mode)) {
+        eprintln!("leanium-window: the update could not open a writable profile");
+        return ExitCode::FAILURE;
+    }
     // Someone who starts it twice, or two versions of it, would lose what the
     // second one should have kept.
     #[cfg(target_os = "macos")]
@@ -1697,6 +1712,15 @@ mod tests {
         assert!(!super::probation_over(drawn, first));
         super::presented(&mut drawn);
         assert_eq!(drawn, Some(first));
+    }
+
+    #[test]
+    fn a_regular_trial_needs_a_writable_profile() {
+        use super::{profile_ready, ProfileMode};
+        assert!(!profile_ready(false, None));
+        assert!(!profile_ready(false, Some(ProfileMode::ReadOnly)));
+        assert!(profile_ready(false, Some(ProfileMode::ReadWrite)));
+        assert!(profile_ready(true, None));
     }
 
     #[test]

@@ -125,7 +125,8 @@ impl Look<'_> {
         list.check(self.now, self.seen).map_err(|e| e.to_string())?;
         *made = list.made;
         self.withdraw(&list);
-        let refused = self.app.and_then(crate::place::Room::find).and_then(|r| r.refused());
+        let existing = self.app.and_then(crate::place::Room::find);
+        let refused = |v| existing.as_ref().is_some_and(|r| r.refuses(v));
         let Some(entry) = list.newest(self.system, self.os, self.running, refused) else { return Ok(Found::Newest) };
         let to = entry.version;
         let Some(app) = self.app else { return Ok(Found::Blocked(to, "This Leanium is no app that could be changed".into())) };
@@ -139,6 +140,9 @@ impl Look<'_> {
             Ok(None) => return Err("Another window is fetching the update".into()),
             Err(e) => return Ok(Found::Blocked(to, crate::place::Obstacle::from(e).to_string())),
         };
+        if room.refuses(to) {
+            return Ok(Found::Newest);
+        }
         if let Err(why) = App::try_room(&room) {
             return Ok(Found::Blocked(to, why.to_string()));
         }

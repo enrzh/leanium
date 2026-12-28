@@ -4,10 +4,13 @@
 //! example `cookies`, `hsts`, `cache-entry`) is bound in as associated data, so a file cannot be
 //! swapped for another kind. A sealed file is `b"LNS1" | nonce | ciphertext | tag`.
 //!
-//! The key is the caller's: nothing is read from or written to a keychain. A wrong key, a
-//! plaintext file or a damaged file all fail to open and are treated like any other damaged file
-//! (empty state; the file is replaced on the next write).
+//! The key is the caller's. Verify it before any repair or write, including cache recovery.
 
+use std::fs;
+use std::io::{self, Read};
+use std::path::Path;
+
+use super::{fsutil, Profile, COOKIES_FILE, HSTS_FILE, PROTOS_FILE, SMALL_FILE_MAX};
 use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit, OsRng, Payload};
 use chacha20poly1305::{AeadCore, ChaCha20Poly1305, Key, Nonce, Tag};
 use lean_mem::PageVec;
@@ -70,6 +73,76 @@ impl Seal {
         data.truncate(n);
         Some(data)
     }
+}
+
+const CHECK: &str = "key-check";
+
+// A legacy profile can contain files written before and after a lost key.
+// Check each sealed record before trusting one key for the whole profile.
+fn evidence(dir: &Path, mut check: impl FnMut(&str) -> io::Result<()>) -> io::Result<bool> {
+    if dir.join(CHECK).try_exists()? {
+        check(CHECK)?;
+        return Ok(true);
+    }
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        other => other?,
+    };
+    let mut found = false;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let record = name.starts_with("own-") || matches!(name.as_ref(), COOKIES_FILE | HSTS_FILE | PROTOS_FILE);
+        if name == CHECK || name.starts_with("secret-") || (record && sealed(&entry.path())?) {
+            check(&name)?;
+            found = true;
+        }
+    }
+    if !found && sealed(&dir.join("cache/index"))? {
+        check("cache/index")?;
+        found = true;
+    }
+    if !found && dir.join("encrypted").try_exists()? {
+        return Err(io::Error::other("no file to verify the profile key"));
+    }
+    Ok(found)
+}
+
+fn sealed(path: &Path) -> io::Result<bool> {
+    let file = match fs::File::open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        other => other?,
+    };
+    let mut head = Vec::new();
+    file.take(4).read_to_end(&mut head)?;
+    Ok(head.as_slice() == MAGIC)
+}
+
+impl Profile {
+    /// Checks for encryption before choosing whether to migrate a plaintext profile.
+    pub fn requires_key(dir: &Path) -> io::Result<bool> {
+        evidence(dir, |_| Ok(()))
+    }
+}
+
+pub(super) fn verify(dir: &Path, key: Option<&Seal>, secrets: Option<&Seal>) -> io::Result<bool> {
+    let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "missing or incorrect profile key");
+    let mut checked = false;
+    evidence(dir, |name| {
+        let seal = if name.starts_with("secret-") { secrets } else { key }.ok_or_else(denied)?;
+        let role = if name == "cache/index" { "index" } else { name.split('.').next().unwrap_or(name) };
+        let limit = if name == CHECK { OVERHEAD as u64 } else { SMALL_FILE_MAX };
+        let data = fsutil::read_capped(&dir.join(name), limit).ok_or_else(denied)?;
+        seal.open(role, &data).ok_or_else(denied)?;
+        checked |= name == CHECK;
+        Ok(())
+    })?;
+    Ok(checked)
+}
+
+pub(super) fn remember(dir: &Path, key: &Seal) -> io::Result<()> {
+    fsutil::atomic_write(&dir.join(CHECK), &key.seal(CHECK, b""), true)
 }
 
 #[cfg(test)]

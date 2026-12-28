@@ -1286,21 +1286,13 @@ fn a_keyed_profile_keeps_nothing_readable_and_reopens_with_the_key_only() {
         assert_eq!(f.response.body, text_body(2000));
         assert_eq!(srv.hits(), hits);
     }
-    // The wrong key, and no key: the contents read as empty, nothing panics, and the profile
-    // works (and is replaced) afterwards.
-    for k in [Some([43u8; 32]), None] {
-        let copy = t.path().join("copy");
-        let _ = fs::remove_dir_all(&copy);
-        copy_dir(&dir, &copy);
-        let p = match k {
-            Some(k) => Profile::open_with_key(&copy, fast(), k).unwrap(),
-            None => reopen(&copy, fast()).unwrap(),
-        };
-        assert_eq!(p.disk_entries(), 0);
-        assert_eq!(p.cookie_jar().len(), 0);
-        let c = client_with(&srv, &p, 1 << 20);
-        assert_eq!(c.fetch_detailed(&Request::get(srv.url("/a"))).unwrap().cache, CacheOutcome::Network);
-    }
+    let before = fs::read(dir.join("cookies")).unwrap();
+    assert!(Profile::open_with_key(&dir, fast(), [43; 32]).is_err());
+    assert!(Profile::open_with(&dir, fast()).is_err());
+    assert_eq!(fs::read(dir.join("cookies")).unwrap(), before);
+    let p = Profile::open_with_key(&dir, fast(), key).unwrap();
+    assert_eq!(p.disk_entries(), 1);
+    assert_eq!(p.cookie_jar().cookies_for(&site()).as_deref(), Some("sid=PERSISTENT"));
 }
 
 #[test]

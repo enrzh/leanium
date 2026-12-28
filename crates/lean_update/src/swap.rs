@@ -60,7 +60,9 @@ impl Guard {
     ///
     /// Those of the system. Without a guard there is no swap.
     pub fn start(app: &App, args: &[OsString]) -> io::Result<Guard> {
-        watcher(app.program(), GUARD, args).map(|c| Guard(Some(c)))
+        let step = Room::find(app).and_then(|r| r.step()).ok_or(io::ErrorKind::InvalidData)?;
+        let generation = step.generation();
+        watcher(app.program(), GUARD, Some(generation), args).map(|c| Guard(Some(c)))
     }
 
     /// Nobody watches, for tests.
@@ -77,9 +79,9 @@ impl Guard {
     }
 }
 
-fn watcher(window: &Path, what: &str, args: &[OsString]) -> io::Result<Child> {
+fn watcher(window: &Path, what: &str, generation: Option<String>, args: &[OsString]) -> io::Result<Child> {
     let mut command = Command::new(window.with_file_name("leanium-watch"));
-    command.arg(what).arg(std::process::id().to_string()).arg(window).args(args);
+    command.arg(what).arg(std::process::id().to_string()).arg(window).args(generation).args(args);
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
 }
 
@@ -89,7 +91,7 @@ fn watcher(window: &Path, what: &str, args: &[OsString]) -> io::Result<Child> {
 ///
 /// Those of the system.
 pub fn start_after_this(window: &Path, args: &[OsString]) -> io::Result<()> {
-    watcher(window, AFTER, args).map(drop)
+    watcher(window, AFTER, None, args).map(drop)
 }
 
 /// This window may go on. As long as it is there, the app stays as it is.
@@ -108,13 +110,18 @@ impl Stay {
 
 /// A new version that has yet to run well.
 #[derive(Debug)]
-pub struct Trial(Room);
+pub struct Trial(Room, Step);
+
+fn current(room: &Room, expected: Step) -> Option<Step> {
+    room.step().filter(|s| s.app == expected.app && s.to == expected.to && room.state() == Some(State::Trying(expected.to)))
+}
 
 impl Trial {
     /// It is ended in order, by the user or by the system, before it is known how it does. To be
     /// called first of all: the system may not wait for the rest.
     pub fn ends(&self) {
-        if let Some(step) = self.0.step() {
+        let Ok(_lock) = self.0.wait_lock() else { return };
+        if let Some(step) = current(&self.0, self.1) {
             let _ = self.0.put_step(Step { starts: step.starts.saturating_sub(1), ended: true, ..step });
         }
     }
@@ -122,8 +129,8 @@ impl Trial {
     /// It does. The old version goes.
     pub fn well(self) {
         // Without the step nobody goes back; only then the old app may go.
-        if self.0.end_step().is_ok() {
-            let _ = self.0.forgive();
+        let Ok(_lock) = self.0.wait_lock() else { return };
+        if current(&self.0, self.1).is_some() && !self.0.refuses(self.1.to) && self.0.end_step().is_ok() {
             let _ = self.0.drop_other();
         }
     }
@@ -136,38 +143,42 @@ pub struct Again {
     app: App,
     /// The apps were exchanged for that, and nobody else gets in as long as this is there.
     swapped: Option<File>,
+    running: Version,
+    // Keep the room locked through exec, also if it fails.
+    change: Option<(File, Room, Step)>,
 }
 
 impl Again {
-    /// Becomes the window of the app that is there now. Comes back only if that fails: then the
-    /// old app is there again, and goes on.
-    pub fn become_it(self, args: &[OsString]) -> Stay {
+    /// Becomes the installed window. On failure only a matching, locked app can continue.
+    pub fn become_it(self, args: &[OsString]) -> Option<Stay> {
         use std::os::unix::process::CommandExt;
         let why = Command::new(&self.window).arg(EXCHANGED).args(args).exec();
         self.failed(&why)
     }
 
-    fn failed(self, why: &io::Error) -> Stay {
+    fn failed(self, why: &io::Error) -> Option<Stay> {
         eprintln!("leanium-window: the new version does not start: {why}");
-        if let Some(room) = Room::find(&self.app).filter(|_| self.swapped.is_some()) {
-            let _ = go_back(&room);
+        if let Some((_lock, room, step)) = self.change {
+            let _ = go_back(&room, step);
         }
         drop(self.swapped);
-        Stay { _lock: hold(&self.app), trial: None }
+        let lock = hold(&self.app)?;
+        (self.app.is_at(&lock) && version_of(self.app.path()) == Some(self.running)).then_some(Stay { _lock: Some(lock), trial: None })
     }
 }
 
 /// What a window does that starts.
 #[derive(Debug)]
 pub enum Start {
+    /// This process cannot safely use the installed helpers.
+    Stop,
     /// It goes on.
     Go(Stay),
     /// It has to leave that to another one.
     Leave(Again),
 }
 
-/// Holds the app as it is, once a swap that is under way is over. Only if something else has the
-/// lock for longer than any swap takes, the window starts all the same.
+/// Holds the app as it is, once a swap that is under way is over.
 fn hold(app: &App) -> Option<File> {
     let file = File::open(app.sign()).ok()?;
     let until = Instant::now() + HOLDS;
@@ -187,58 +198,57 @@ fn alone(app: &App) -> Option<File> {
     app.is_at(&file).then_some(file)
 }
 
+// Never wait behind a download. Under both locks, read the generation anew.
+fn change(app: &App, running: Version, how: &How) -> Option<Again> {
+    let room = Room::find(app)?;
+    let file = alone(app)?;
+    let lock = room.lock().ok()??;
+    let step = room.step().filter(|_| version_of(app.path()) == Some(running))?;
+    match room.state() {
+        Some(State::Ready(to)) if to > running => {
+            if let Err(e) = swap(app, &room, to, how) {
+                eprintln!("leanium-window: no update: {e}");
+                return None;
+            }
+        }
+        Some(State::Trying(to)) if to == running && (step.starts >= MOST_STARTS || room.refuses(to)) => go_back(&room, step).ok()?,
+        None if room.rolled_back(step) => {
+            let _ = room.finish_rollback(step);
+            return None;
+        }
+        _ => return None,
+    }
+    Some(Again { window: app.program().to_owned(), app: app.clone(), running, swapped: Some(file), change: Some((lock, room, step)) })
+}
+
 /// To be called by every window before it opens anything. `program` is its own, `again` says that
 /// it was started with [`EXCHANGED`]. Without `how` it only takes part in the locks.
 pub fn begin(program: &Path, running: Version, again: bool, how: Option<&How>) -> Start {
-    let Some(app) = App::of(program) else { return Start::Go(Stay::default()) };
-    if let (Some(how), Some(room)) = (how, Room::find(&app)) {
-        match room.state() {
-            Some(State::Ready(to)) if to > running => {
-                if let Some(file) = alone(&app) {
-                    // Another one may have done it meanwhile.
-                    if room.state() == Some(State::Ready(to)) && version_of(app.path()) == Some(running) {
-                        match swap(&app, &room, to, how) {
-                            Ok(()) => return Start::Leave(Again { window: app.program().to_owned(), app, swapped: Some(file) }),
-                            Err(e) => eprintln!("leanium-window: no update: {e}"),
-                        }
-                    }
-                }
-            }
-            Some(State::Trying(to)) if to == running => {
-                let step = room.step().filter(|s| s.starts >= MOST_STARTS);
-                if let Some(file) = step.and_then(|_| alone(&app)) {
-                    if go_back(&room).is_ok() {
-                        // There is nobody left who could go back from there.
-                        return Start::Leave(Again { window: app.program().to_owned(), app, swapped: Some(file) });
-                    }
-                }
-            }
-            _ => {}
-        }
+    let Some(app) = App::of(program) else { return if again { Start::Stop } else { Start::Go(Stay::default()) } };
+    if let Some(other) = how.and_then(|how| change(&app, running, how)) {
+        return Start::Leave(other);
     }
-    let has_changed = || version_of(app.path()).is_some_and(|v| v != running);
-    let Some(lock) = hold(&app) else {
-        if has_changed() && !again {
-            return Start::Leave(Again { window: app.program().to_owned(), app, swapped: None });
+    let lock = hold(&app);
+    let installed = version_of(app.path());
+    if lock.as_ref().is_some_and(|f| !app.is_at(f)) || installed != Some(running) {
+        if again {
+            return Start::Stop;
         }
-        return Start::Go(Stay::default());
-    };
-    // It may have waited while the apps were exchanged, or be the program of the one that is not
-    // there any more. Its pages would be of another version.
-    let is_other = !app.is_at(&lock) || has_changed();
-    if is_other && !again {
-        return Start::Leave(Again { window: app.program().to_owned(), app, swapped: None });
+        return Start::Leave(Again { window: app.program().to_owned(), app, running, swapped: None, change: None });
     }
+    let Some(lock) = lock else { return Start::Stop };
     let mut trial = None;
-    if let Some(room) = Room::find(&app).filter(|r| how.is_some() && r.state() == Some(State::Trying(running))) {
-        if let Some(step) = room.step() {
-            let _ = room.put_step(Step { starts: step.starts.saturating_add(1), ended: false, ..step });
-            // The guard of the first time has left. Without one, the starts are counted.
-            if let Some(how) = how.filter(|_| step.ended) {
+    if let (Some(how), Some(room)) = (how, Room::find(&app).filter(|r| r.state() == Some(State::Trying(running)))) {
+        let Ok(_change) = room.wait_lock() else { return Start::Stop };
+        if let Some(step) = room.step().filter(|_| room.state() == Some(State::Trying(running))) {
+            if room.refuses(running) || room.put_step(Step { starts: step.starts.saturating_add(1), ended: false, ..step }).is_err() {
+                return Start::Stop;
+            }
+            if step.ended {
                 let _ = (how.guard)(&app);
             }
+            trial = Some(Trial(room, step));
         }
-        trial = Some(Trial(room));
     }
     Start::Go(Stay { _lock: Some(lock), trial })
 }
@@ -258,22 +268,27 @@ fn swap(app: &App, room: &Room, to: Version, how: &How) -> Result<(), String> {
 }
 
 /// Puts the old app back. Nobody else runs the new one.
-fn go_back(room: &Room) -> io::Result<()> {
-    let Some(State::Trying(to)) = room.state() else { return Ok(()) };
-    // First, so that it is not taken for one that waits for its swap.
-    room.refuse(to)?;
+fn go_back(room: &Room, expected: Step) -> io::Result<()> {
+    rollback(room, expected, Room::refuse)
+}
+
+fn rollback(room: &Room, expected: Step, record: fn(&Room, Version) -> io::Result<()>) -> io::Result<()> {
+    let step = current(room, expected).ok_or(io::ErrorKind::InvalidData)?;
+    // A refusal is useful across a power cut, but must never veto the exchange.
+    let _ = record(room, step.to);
+    crate::place::cut();
     room.exchange()?;
-    room.end_step()?;
-    room.drop_other()
+    let _ = room.finish_rollback(step);
+    Ok(())
 }
 
 /// The work of the guard: waits until the new version runs well or `lives` says that it has ended.
 /// Returns whether the old one is there again.
-fn watch(room: &Room, app: &App, lives: impl Fn() -> bool, nap: impl Fn(u32)) -> bool {
+fn watch_generation(room: &Room, app: &App, expected: Step, lives: impl Fn() -> bool, nap: impl Fn(u32)) -> bool {
     for i in 0.. {
         // First the one, then the other: it may do its last step and end.
         let ended = !lives();
-        let Some(step) = room.step() else { return false };
+        let Some(step) = room.step().filter(|s| s.app == expected.app && s.to == expected.to) else { return false };
         if ended {
             if step.ended {
                 return false;
@@ -284,7 +299,8 @@ fn watch(room: &Room, app: &App, lives: impl Fn() -> bool, nap: impl Fn(u32)) ->
     }
     // If somebody has started it again meanwhile, it counts its starts.
     let Some(_alone) = alone(app) else { return false };
-    matches!(room.state(), Some(State::Trying(_))) && go_back(room).is_ok()
+    let Ok(_lock) = room.wait_lock() else { return false };
+    current(room, expected).is_some_and(|s| !s.ended) && go_back(room, expected).is_ok()
 }
 
 /// What `leanium-watch` does if it was started by this crate. `None` if the first argument, `what`,
@@ -303,7 +319,9 @@ pub fn help(what: &OsStr, mut args: impl Iterator<Item = OsString>) -> Option<Re
         if guards {
             let app = App::of(&window).ok_or("no app")?;
             let room = Room::find(&app).ok_or("no update")?;
-            if !watch(&room, &app, lives, nap) {
+            let generation = args.next().ok_or("no generation")?;
+            let Some(step) = room.step() else { return Ok(()) };
+            if generation != OsString::from(step.generation()) || !watch_generation(&room, &app, step, lives, nap) {
                 return Ok(());
             }
         } else {
@@ -324,6 +342,10 @@ mod tests {
 
     const OLD: Version = Version([0, 0, 1]);
     const NEW: Version = Version([0, 0, 2]);
+
+    fn watch(room: &Room, app: &App, lives: impl Fn() -> bool, nap: impl Fn(u32)) -> bool {
+        watch_generation(room, app, room.step().unwrap(), lives, nap)
+    }
 
     fn good(_: &Path, _: Version) -> Result<(), String> {
         Ok(())
@@ -395,6 +417,7 @@ mod tests {
             std::thread::scope(|s| {
                 let one = || match start(&app, OLD) {
                     // It becomes the other one, which is of the version that is there.
+                    Start::Stop => panic!("a first start should retry"),
                     Start::Leave(again) => {
                         swaps.fetch_add(u32::from(again.swapped.is_some()), std::sync::atomic::Ordering::Relaxed);
                         drop(again);
@@ -442,8 +465,10 @@ mod tests {
         // It was begun before the swap, and gets to the lock after it.
         room.exchange().unwrap();
         assert!(matches!(begin(app.program(), OLD, false, Some(&how())), Start::Leave(Again { swapped: None, .. })));
+        let Start::Leave(retry) = start(&app, OLD) else { panic!() };
+        assert!(retry.failed(&io::ErrorKind::NotFound.into()).is_none());
         // But not for ever.
-        assert!(matches!(begin(app.program(), OLD, true, Some(&how())), Start::Go(_)));
+        assert!(matches!(begin(app.program(), OLD, true, Some(&how())), Start::Stop));
     }
 
     #[test]
@@ -477,7 +502,8 @@ mod tests {
         let looks = Cell::new(0);
         let lives = || looks.replace(looks.get() + 1) < 3;
         assert!(watch(&room, &app, lives, |_| {}));
-        assert_eq!((programs_of(app.path()), room.state(), room.refused(), room.other().exists()), (OLD, None, Some(NEW), false));
+        assert_eq!((programs_of(app.path()), room.state(), room.refuses(NEW), room.other().exists()), (OLD, None, true, false));
+        assert_eq!(std::fs::read_to_string(room.dir().join("refused")).unwrap(), "0.0.2\n");
         assert_eq!(run(&app).0, OLD);
 
         // One that runs well is left alone, also if it ends right after that.
@@ -488,7 +514,7 @@ mod tests {
             false
         };
         assert!(!watch(&room, &app, lives, |_| {}));
-        assert_eq!((programs_of(app.path()), room.refused()), (NEW, None));
+        assert_eq!((programs_of(app.path()), room.refuses(NEW)), (NEW, false));
 
         // And so is one that somebody has started again.
         let (_dir, app, room) = installed("swap-again");
@@ -496,6 +522,77 @@ mod tests {
         let _other = run(&app);
         assert!(!watch(&room, &app, || false, |_| {}));
         assert_eq!(programs_of(app.path()), NEW);
+    }
+
+    #[test]
+    fn rollback_survives_a_failed_refusal_and_interrupted_cleanup() {
+        let (_dir, app, room) = installed("swap-full");
+        drop(start(&app, OLD));
+        let step = room.step().unwrap();
+        std::fs::create_dir(room.dir().join("refused.new")).unwrap();
+        rollback(&room, step, |_, _| Err(io::ErrorKind::StorageFull.into())).unwrap();
+        assert_eq!(programs_of(app.path()), OLD);
+        assert!(room.refuses(NEW) && room.step().is_none() && !room.other().exists());
+
+        let (_dir, app, room) = installed("swap-unfinished");
+        drop(run(&app));
+        room.exchange().unwrap(); // cut before the fallback rename
+        assert!(room.state().is_none() && room.refuses(NEW));
+        assert_eq!(run(&app).0, OLD);
+        assert!(room.refuses(NEW) && room.step().is_none() && !room.other().exists());
+    }
+
+    #[test]
+    fn parallel_trials_count_both_and_cannot_recreate_a_finished_step() {
+        let (_dir, app, room) = installed("swap-parallel");
+        drop(start(&app, OLD));
+        let (mut first, mut second) = std::thread::scope(|scope| {
+            let one = scope.spawn(|| run(&app).1);
+            let two = scope.spawn(|| run(&app).1);
+            (one.join().unwrap(), two.join().unwrap())
+        });
+        assert_eq!(room.step().unwrap().starts, 2);
+        first.trial().unwrap().well();
+        second.trial().unwrap().ends();
+        assert!(room.step().is_none() && !room.other().exists());
+    }
+
+    #[test]
+    fn stale_trials_and_guards_leave_a_replacement_generation_alone() {
+        let (dir, app, room) = installed("swap-stale");
+        let trial = run(&app).1.trial().unwrap();
+        let old = room.step().unwrap();
+        std::fs::rename(app.path(), dir.join("away")).unwrap();
+        make_app(app.path(), NEW);
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(app.path()).unwrap();
+        let next = Step { app: (m.dev(), m.ino()), ..old };
+        room.put_step(next).unwrap();
+        trial.ends();
+        trial.well();
+        assert!(!watch_generation(&room, &app, old, || false, |_| {}));
+        assert_eq!(room.step(), Some(next));
+        assert_eq!(programs_of(&room.other()), OLD);
+    }
+
+    #[test]
+    fn an_intermediate_success_keeps_every_higher_refusal() {
+        let (_dir, app, room) = installed("swap-history");
+        let (a, b) = (Version([0, 0, 4]), Version([0, 0, 3]));
+        std::fs::write(room.dir().join("refused"), "0.0.5\n").unwrap();
+        for version in [a, b] {
+            room.clear().unwrap();
+            make_app(&room.other(), version);
+            room.is_ready(version).unwrap();
+            drop(start(&app, OLD));
+            assert!(watch(&room, &app, || false, |_| {}));
+        }
+        room.clear().unwrap();
+        make_app(&room.other(), NEW);
+        room.is_ready(NEW).unwrap();
+        run(&app).1.trial().unwrap().well();
+        let room = Room::find(&app).unwrap();
+        assert!(room.refuses(a) && room.refuses(b) && room.refuses(Version([0, 0, 5])));
     }
 
     #[test]
@@ -515,20 +612,20 @@ mod tests {
             stay.trial().unwrap().ends();
             drop(stay);
             assert!(!watch(&room, &app, || false, |_| {}));
-            assert_eq!((programs_of(app.path()), room.state(), room.refused()), (NEW, Some(State::Trying(NEW)), None));
+            assert_eq!((programs_of(app.path()), room.state(), room.refuses(NEW)), (NEW, Some(State::Trying(NEW)), false));
             assert!(room.other().exists(), "nobody knows yet whether it is any good");
         }
         // It is on trial still: now it crashes.
         drop(begin(app.program(), NEW, false, Some(&how)));
         assert!(watch(&room, &app, || false, |_| {}));
-        assert_eq!((programs_of(app.path()), room.refused()), (OLD, Some(NEW)));
+        assert_eq!((programs_of(app.path()), room.refuses(NEW)), (OLD, true));
 
         // And here it does well after all.
         let (_dir, app, room) = installed("swap-ends-well");
         drop(start(&app, OLD));
         run(&app).1.trial().unwrap().ends();
         run(&app).1.trial().unwrap().well();
-        assert_eq!((run(&app).0, room.state(), room.refused(), room.other().exists()), (NEW, None, None, false));
+        assert_eq!((run(&app).0, room.state(), room.refuses(NEW), room.other().exists()), (NEW, None, false, false));
     }
 
     #[test]
@@ -540,7 +637,7 @@ mod tests {
             assert_eq!(room.step().unwrap().starts, i);
         }
         let (running, mut stay) = run(&app);
-        assert!(running == OLD && stay.trial().is_none() && room.refused() == Some(NEW));
+        assert!(running == OLD && stay.trial().is_none() && room.refuses(NEW));
     }
 
     #[test]
@@ -548,9 +645,9 @@ mod tests {
         let (_dir, app, room) = installed("swap-exec");
         let Start::Leave(again) = start(&app, OLD) else { panic!() };
         // It is no program at all, so this comes back.
-        let mut stay = again.become_it(&[]);
+        let mut stay = again.become_it(&[]).unwrap();
         assert!(stay._lock.is_some() && stay.trial().is_none());
-        assert_eq!((programs_of(app.path()), room.refused()), (OLD, Some(NEW)));
+        assert_eq!((programs_of(app.path()), room.refuses(NEW)), (OLD, true));
     }
 
     #[test]
@@ -594,9 +691,9 @@ mod tests {
                 Some(trial) => {
                     assert_eq!(running, NEW, "{at}");
                     trial.well();
-                    assert_eq!(room.refused(), None, "{at}");
+                    assert_eq!(room.refuses(NEW), false, "{at}");
                 }
-                None => assert_eq!((running, room.refused(), room.state()), (OLD, Some(NEW), None), "{at}"),
+                None => assert_eq!((running, room.refuses(NEW), room.state()), (OLD, true, None), "{at}"),
             }
             if done {
                 break;

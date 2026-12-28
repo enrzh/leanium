@@ -2,6 +2,7 @@
 //! No message from a page or worker can mint a click.
 
 use super::*;
+use crate::security::{Initiator, ReferrerPolicy};
 
 /// A request for the browser. Existing documents are named by service client ID.
 #[derive(Debug, PartialEq)]
@@ -9,9 +10,9 @@ pub enum WindowAction {
     /// Bring this document to the front.
     Focus(String),
     /// Navigate only if the tab still shows this document.
-    Navigate(String, String),
+    Navigate(String, String, Initiator),
     /// Open a new top-level document.
-    Open(String),
+    Open(String, Initiator),
 }
 
 /// Browser hooks for persistent notifications and their window clients.
@@ -152,13 +153,16 @@ impl Hub {
             let Some(url) = url else {
                 return fail("TypeError");
             };
+            // The first URL is same-origin, but redirects can leave the site.
+            let mut by = worker.page.as_initiator();
+            by.referrer_policy = ReferrerPolicy::NoReferrer;
             if what == "open" {
-                WindowAction::Open(url.to_string())
+                WindowAction::Open(url.to_string(), by)
             } else {
                 if seat.and_then(|s| s.controller) != Some(worker.version) {
                     return fail("TypeError");
                 }
-                WindowAction::Navigate(first.into(), url.to_string())
+                WindowAction::Navigate(first.into(), url.to_string(), by)
             }
         };
         let Some(windows) = state.windows.clone() else {

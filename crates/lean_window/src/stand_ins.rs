@@ -75,7 +75,9 @@ pub fn open(dir: &Path, users: Option<&Path>) -> Result<Profile, String> {
     if !is_new && !mark.is_file() {
         return Err(format!("{} was not made with --stand-ins", at.display()));
     }
-    fs::create_dir_all(&at).and_then(|()| fs::write(&mark, "")).map_err(|e| format!("cannot write {}: {e}", mark.display()))?;
+    if is_new {
+        fs::create_dir_all(&at).and_then(|()| fs::File::create_new(&mark)).map_err(|e| format!("cannot write {}: {e}", mark.display()))?;
+    }
     lean_shell::open_profile(&at, Some(KEY)).map_err(|e| format!("cannot open the profile {}: {e}", at.display()))
 }
 
@@ -141,6 +143,11 @@ mod tests {
         assert_eq!(fs::read_dir(&others).unwrap().count(), 1, "it is left alone");
         assert!(open(&dir.join("own/../users"), Some(&users)).is_err());
         assert!(!users.exists());
+        let sealed = dir.join("sealed");
+        drop(lean_shell::open_profile(&sealed, Some([4; 32])).unwrap());
+        fs::write(sealed.join(MARK), "kept").unwrap();
+        assert!(open(&sealed, None).is_err());
+        assert_eq!(fs::read(sealed.join(MARK)).unwrap(), b"kept");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -78,22 +78,32 @@ pub fn open(dir: &Path, keys: &dyn Keys) -> Result<Profile, String> {
     let failed = |e: ProfileError| format!("cannot open the profile {}: {e}", dir.display());
     fs::create_dir_all(dir.parent().unwrap_or(dir)).map_err(text)?;
     // Two windows that start at once must not make two keys.
-    let alone = File::create(dir.with_extension("lock")).map_err(text)?;
+    let alone = File::options().write(true).create(true).truncate(false).open(dir.with_extension("lock")).map_err(text)?;
     alone.lock().map_err(text)?;
 
     let next = dir.with_extension("new");
-    if !dir.exists() && next.join(MARK).exists() {
-        // The last move was cut short.
+    let gone = dir.with_extension("old");
+    if !dir.try_exists().map_err(text)? && next.join(MARK).try_exists().map_err(text)? {
+        // The last move was cut short. Leave even the name alone without the key.
+        let key = keys.get()?.ok_or("the key for the encrypted profile is missing")?;
+        let recovered = open_profile(&next, Some(key)).map_err(failed)?;
+        if recovered.mode() != ProfileMode::ReadWrite {
+            return Err("the profile being recovered is in use".into());
+        }
+        drop(recovered);
         fs::rename(&next, dir).map_err(text)?;
     }
-    let marked = dir.join(MARK).exists();
-    let old = if marked || has_secrets(dir) || !dir.join("layout").exists() { None } else { Some(open_profile(dir, None).map_err(failed)?) };
+    let marked = dir.join(MARK).try_exists().map_err(text)?;
+    let encrypted = marked || Profile::requires_key(dir).map_err(text)?;
+    let old = if encrypted || !dir.join("layout").try_exists().map_err(text)? { None } else { Some(open_profile(dir, None).map_err(failed)?) };
     if old.as_ref().is_some_and(|p| p.mode() == ProfileMode::ReadOnly) {
         // Someone works with it.
         return old.ok_or_else(String::new);
     }
+    let pending = old.is_some() && Profile::requires_key(&next).map_err(text)?;
     let key = match keys.get()? {
         Some(key) => key,
+        None if encrypted || pending => return Err("the key for the encrypted profile is missing".into()),
         None => {
             let key = new_key().ok_or("there are no random numbers")?;
             keys.set(&key)?;
@@ -102,11 +112,20 @@ pub fn open(dir: &Path, keys: &dyn Keys) -> Result<Profile, String> {
     };
     let Some(old) = old else {
         let profile = open_profile(dir, Some(key)).map_err(failed)?;
-        if !marked {
+        if !marked && profile.mode() == ProfileMode::ReadWrite {
             File::create(dir.join(MARK)).map_err(text)?;
         }
         return Ok(profile);
     };
+    if pending {
+        let partial = open_profile(&next, Some(key)).map_err(failed)?;
+        if partial.mode() != ProfileMode::ReadWrite {
+            return Err("the profile being migrated is in use".into());
+        }
+    }
+    if Profile::requires_key(&gone).map_err(text)? {
+        return Err("an encrypted backup blocks profile migration".into());
+    }
     remove(&next).map_err(text)?;
     let new = open_profile(&next, Some(key)).map_err(failed)?;
     let (jar, now) = (new.cookie_jar(), SystemTime::now());
@@ -118,20 +137,11 @@ pub fn open(dir: &Path, keys: &dyn Keys) -> Result<Profile, String> {
     new.flush_durable();
     drop((new, jar, old));
     File::create(next.join(MARK)).and_then(|f| f.sync_all()).map_err(text)?;
-    let gone = dir.with_extension("old");
     remove(&gone).map_err(text)?;
     fs::rename(dir, &gone).map_err(text)?;
     fs::rename(&next, dir).map_err(text)?;
     remove(&gone).map_err(text)?;
     open_profile(dir, Some(key)).map_err(failed)
-}
-
-/// Whether something is there that only an encrypted profile has. Then it is one, also if a
-/// copy or a restored backup has lost the [`MARK`]: taken for an old one, it would be deleted
-/// with all passwords.
-fn has_secrets(dir: &Path) -> bool {
-    let all = fs::read_dir(dir).into_iter().flatten().flatten();
-    all.into_iter().any(|f| f.file_name().to_string_lossy().starts_with("secret-"))
 }
 
 fn remove(dir: &PathBuf) -> io::Result<()> {
@@ -234,6 +244,9 @@ mod tests {
         assert_eq!(cookies(&open(&at, &keys).unwrap()), kept);
         // Between the two names.
         fs::rename(&at, at.with_extension("new")).unwrap();
+        let missing = Pocket::default();
+        assert!(open(&at, &missing).is_err());
+        assert!(missing.0.borrow().is_none() && !at.exists() && at.with_extension("new").exists());
         assert_eq!(cookies(&open(&at, &keys).unwrap()), kept);
     }
 
@@ -245,6 +258,27 @@ mod tests {
         assert!(p.is_encrypted() && at.join(MARK).exists());
         set(&p, "a=1; Max-Age=1000");
         drop(p);
+        assert_eq!(cookies(&open(&at, &keys).unwrap()).len(), 1);
+    }
+
+    #[test]
+    fn missing_and_wrong_keys_leave_even_legacy_cookies_intact() {
+        let d = dir("missing");
+        let (at, keys) = (d.0.join("Default"), Pocket::default());
+        let p = open(&at, &keys).unwrap();
+        set(&p, "a=1; Max-Age=1000");
+        drop(p);
+        let before = fs::read(at.join("cookies")).unwrap();
+        let empty = Pocket::default();
+        for remove in [None, Some("key-check"), Some(MARK)] {
+            if let Some(name) = remove {
+                fs::remove_file(at.join(name)).unwrap();
+            }
+            assert!(open(&at, &empty).is_err());
+            assert!(empty.0.borrow().is_none());
+            assert!(open(&at, &Pocket(RefCell::new(Some([7; 32])), false)).is_err());
+            assert_eq!(fs::read(at.join("cookies")).unwrap(), before);
+        }
         assert_eq!(cookies(&open(&at, &keys).unwrap()).len(), 1);
     }
 

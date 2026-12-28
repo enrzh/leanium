@@ -343,6 +343,8 @@ enum Kind {
 /// What a page has told about itself.
 #[derive(Default)]
 struct Live {
+    /// After a prompt or a manual stop this document needs a click to ask again.
+    capture_asked: bool,
     notifications: notification::Inbox,
     sound_host: std::sync::OnceLock<Option<String>>,
     local_mute: bool,

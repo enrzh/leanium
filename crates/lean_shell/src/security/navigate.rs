@@ -92,12 +92,35 @@ pub struct FormRules {
 }
 
 impl Initiator {
+    /// Keep a link's restrictions across profiles. An opaque URL cannot
+    /// become a referrer even if a redirect changes the referrer policy.
+    pub fn private_link(&self) -> Option<Initiator> {
+        Some(Initiator {
+            sandbox: self.sandbox.clone(),
+            may_save: self.may_save,
+            ..Initiator::again(Url::parse("data:,").ok()?, self.space)
+        })
+    }
+
     /// For loading `url` again because the user wants to: as if typed, but
     /// still on no more private a network than the page in `space` that led
     /// there.
     pub fn again(url: Url, space: AddressSpace) -> Initiator {
         Initiator { url, origin: Origin::opaque(), referrer_policy: ReferrerPolicy::NoReferrer, space, form: None, sandbox: Confinement::default(), may_save: true, rewritten: false, document: None, made: None }
     }
+}
+
+#[test]
+fn private_links_keep_the_popup_sandbox() {
+    let mut by = Initiator::again(Url::parse("https://a.test/").unwrap(), AddressSpace::Public);
+    by.sandbox = Confinement::from_words(&["allow-popups".into()]);
+    by.may_save = false;
+    let private = by.private_link().unwrap();
+    assert!(private.sandbox.sandboxes("allow-scripts"));
+    assert!(!private.may_save);
+    assert!(ReferrerPolicy::UnsafeUrl
+        .referer(&private.url, &by.url)
+        .is_none());
 }
 
 /// A part of a document from the network.

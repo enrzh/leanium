@@ -292,13 +292,9 @@ fn encrypted_profile_keeps_names_and_bytes_out_of_the_files() {
     assert_eq!(p.blob_get("code-ns", "https://partition.example", "key-name-42").unwrap(), body);
     assert_eq!(p.blob_usage(None).blobs, 1);
     drop(p);
-    // A wrong key and a missing key read nothing and do not crash.
-    let p = reopen(&t.0, Some([1u8; 32]));
-    assert!(p.blob_get("code-ns", "https://partition.example", "key-name-42").is_none());
-    drop(p);
-    let p = reopen(&t.0, None);
-    assert!(p.blob_get("code-ns", "https://partition.example", "key-name-42").is_none());
-    assert!(!p.is_encrypted());
+    assert!(Profile::open_with_key(&t.0, ProfileOptions::default(), [1; 32]).is_err());
+    assert!(Profile::open(&t.0).is_err());
+    assert_eq!(reopen(&t.0, Some(key)).blob_get("code-ns", "https://partition.example", "key-name-42").unwrap(), body);
     // A plaintext blob is not read by a keyed profile either.
     let t2 = Tmp::new("enc2");
     {

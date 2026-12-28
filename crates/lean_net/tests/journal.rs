@@ -252,9 +252,8 @@ fn an_encrypted_journal_hides_urls_and_does_not_open_with_the_wrong_key() {
         let p = open(&t.0, Some(key));
         assert_eq!(p.disk_entries(), 20);
     }
-    // A wrong key reads nothing and does not crash; the files are not served.
-    let p = open(&t.0, Some([4u8; 32]));
-    assert_eq!(hits(&client(&p), &srv, 0..20), 0);
+    assert!(Profile::open_with_key(&t.0, opts(), [4; 32]).is_err());
+    assert_eq!(hits(&client(&open(&t.0, Some(key))), &srv, 0..20), 20);
 }
 
 #[test]

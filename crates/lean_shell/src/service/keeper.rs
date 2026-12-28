@@ -168,7 +168,7 @@ pub(super) struct Running {
     pub version: u32,
     pub place: Place,
     worker: Engine,
-    page: PageSecurity,
+    pub(super) page: PageSecurity,
     net: Weak<Client>,
     scripts: Arc<Scripts>,
     /// Until it is installed, it may import what it has not imported before.

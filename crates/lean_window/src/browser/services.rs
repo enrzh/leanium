@@ -141,9 +141,10 @@ impl Browser {
             let take = |(until, job): &mut (Instant, Job)| {
                 *until <= now
                     || match job {
-                        Job::Action(WindowAction::Focus(id) | WindowAction::Navigate(id, _), _) => {
-                            self.service_tab(id).is_some()
-                        }
+                        Job::Action(
+                            WindowAction::Focus(id) | WindowAction::Navigate(id, ..),
+                            _,
+                        ) => self.service_tab(id).is_some(),
                         _ => front,
                     }
             };
@@ -166,16 +167,20 @@ impl Browser {
                         reply.finish(Some(&id));
                     }
                 }
-                Job::Action(WindowAction::Navigate(id, url), reply) => {
+                Job::Action(WindowAction::Navigate(id, url, by), reply) => {
                     if let Some(index) = self.service_tab(&id).filter(|&i| {
                         self.tabs[i].loading.is_none() && self.tabs[i].leaving.is_none()
                     }) {
-                        self.load_for_service(index, Navigation::to(url), Kind::New, now, reply);
+                        let mut to = Navigation::to(url);
+                        to.initiator = Some(by);
+                        self.load_for_service(index, to, Kind::New, now, reply);
                     }
                 }
-                Job::Action(WindowAction::Open(url), reply) => {
+                Job::Action(WindowAction::Open(url, by), reply) => {
                     if self.tabs.len() < 4096 {
-                        self.open_tab(&url, false, now);
+                        let mut to = Navigation::to(url);
+                        to.initiator = Some(by);
+                        self.open_navigation(to, false, now);
                         self.service_focus = true;
                         if let Some(load) = self
                             .tabs
@@ -299,7 +304,22 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
-        let id = request(&mut b, WindowAction::Open(format!("{origin}/first")));
+        let script = lean_shell::parse_input_url(&format!("{origin}/sw.js")).unwrap();
+        let by = lean_shell::security::PageSecurity::new(
+            &script,
+            &[],
+            Some(lean_net::AddressSpace::Loopback),
+        )
+        .as_initiator();
+        let check_source = |b: &Browser| {
+            let entry = b.tab().unwrap().history.current().unwrap();
+            assert_eq!(entry.initiator.as_ref(), Some(&by));
+        };
+        let id = request(
+            &mut b,
+            WindowAction::Open(format!("{origin}/first"), by.clone()),
+        );
+        check_source(&b);
         assert!(b.take_service_focus());
         b.open_tab("about:newtab", false, Instant::now());
         assert_eq!(request(&mut b, WindowAction::Focus(id.clone())), id);
@@ -307,8 +327,9 @@ mod tests {
         assert_eq!(b.url(), format!("{origin}/first"));
         let next = request(
             &mut b,
-            WindowAction::Navigate(id.clone(), format!("{origin}/next")),
+            WindowAction::Navigate(id.clone(), format!("{origin}/next"), by.clone()),
         );
+        check_source(&b);
         assert_ne!(id, next);
         assert_eq!(b.url(), format!("{origin}/next"));
         server.join().unwrap();
