@@ -1208,6 +1208,12 @@ impl Worker<'_, '_> {
             if waits {
                 self.later.push((command, update));
             } else {
+                // A sticky backdrop or a covered fixed box lives in the rows.
+                // Send those rows first so the window adopts the script's
+                // offset together with the picture for that step.
+                if matches!(update, Update::ScrollTo(..)) && self.moved() {
+                    self.restick();
+                }
                 self.post.send(PageEvent::Update(command, update));
             }
         }
