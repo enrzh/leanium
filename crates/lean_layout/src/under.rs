@@ -72,6 +72,40 @@ fn overlap(a: &Rect, b: &Rect) -> bool {
     a.x + by < b.right() && b.x + by < a.right() && a.y + by < b.bottom() && b.y + by < a.bottom()
 }
 
+fn covered(drawn: &[(Option<u32>, Rect)], out: &mut HashSet<u32>, mut budget: usize) -> bool {
+    // From the last one: what is above a box counts if it is painted with the page.
+    let mut above: Vec<Rect> = Vec::new();
+    let mut end = drawn.len();
+    while end > 0 {
+        let pin = drawn[end - 1].0;
+        let start = drawn[..end]
+            .iter()
+            .rposition(|d| d.0 != pin)
+            .map_or(0, |i| i + 1);
+        let part = &drawn[start..end];
+        let below = match pin {
+            None => true,
+            Some(id) => {
+                if !out.contains(&id) {
+                    let cost = part.len().saturating_mul(above.len());
+                    let Some(left) = budget.checked_sub(cost) else { return false };
+                    budget = left;
+                }
+                out.contains(&id)
+                    || part
+                        .iter()
+                        .any(|(_, r)| above.iter().any(|a| overlap(a, r)))
+            }
+        };
+        if below {
+            above.extend(part.iter().map(|d| d.1));
+            out.extend(pin);
+        }
+        end = start;
+    }
+    true
+}
+
 impl LayoutResult {
     fn has_fixed(&self) -> bool {
         !self.tree.layers.is_empty() && self.styles.iter().any(|s| s.layout.position == Position::Fixed)
@@ -90,27 +124,12 @@ impl LayoutResult {
         p.marks_pins = true;
         p.draw();
         let list = std::mem::take(&mut p.list);
-        drop(p);
+
         let mut drawn: Vec<(Option<u32>, Rect)> = Vec::new();
         each_drawn(&list, &mut Ink::new(fonts), |_, _| true, |_, pin, r| drawn.push((pin, r)));
-        // From the last one: what is above a box counts if it is painted with the page.
-        let mut above: Vec<Rect> = Vec::new();
-        let mut end = drawn.len();
-        while end > 0 {
-            let pin = drawn[end - 1].0;
-            let start = drawn[..end].iter().rposition(|d| d.0 != pin).map_or(0, |i| i + 1);
-            let part = &drawn[start..end];
-            let below = match pin {
-                None => true,
-                Some(id) => {
-                    out.contains(&id) || part.iter().any(|(_, r)| above.iter().any(|a| overlap(a, r)))
-                }
-            };
-            if below {
-                above.extend(part.iter().map(|d| d.1));
-                out.extend(pin);
-            }
-            end = start;
+        if !covered(&drawn, &mut out, 1 << 20) {
+            // Keep the entire stacking order in the page on expensive scenes.
+            out.extend(p.t.layers.iter().filter(|l| p.pinned(l.id)).map(|l| l.id));
         }
         out
     }
@@ -171,6 +190,14 @@ mod tests {
 
     use super::*;
     use crate::tests::{fonts, page};
+
+    #[test]
+    fn disjoint_pins_exhaust_the_comparison_budget() {
+        let mut drawn = vec![(Some(1), Rect::new(0.0, 0.0, 1.0, 1.0)); 10];
+        drawn.extend([(None, Rect::new(5.0, 5.0, 1.0, 1.0)); 10]);
+        assert!(!covered(&drawn, &mut HashSet::new(), 99));
+        assert!(covered(&drawn, &mut HashSet::new(), 100));
+    }
 
     const RED: Color = Color::rgb(255, 0, 0);
 

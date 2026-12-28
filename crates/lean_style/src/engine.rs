@@ -1021,6 +1021,8 @@ pub(crate) struct Styler {
     /// What [`Styler::shift`] made, by the style before and the parent's
     /// styles; for one restyle.
     pub shifted: FastMap<(u32, u32, u32), u32>,
+    /// Entries charged to fallback copies during this restyle.
+    pub shift_entries: usize,
     pub containers: Containers,
     pub questions: Questions,
     cache_bytes: usize,
@@ -1100,6 +1102,7 @@ impl Styler {
             variables: RefCell::default(),
             kept: Kept::default(),
             entered: FastMap::default(),
+            shift_entries: 0,
             shifted: FastMap::default(),
             containers: Containers::default(),
             questions: Questions::default(),
@@ -1195,11 +1198,11 @@ impl Styler {
             let block = self.blocks.len() as u32;
             let mut used = false;
             for selector in rule.selectors.slice() {
-                let pseudo = match (selector.pseudo_element().copied(), self.apart) {
+                let pseudo = match (selector.pseudo_element(), self.apart.as_ref()) {
                     (Some(p), Some(apart)) if p == apart => Some(PseudoElement::Other),
                     (_, Some(_)) => continue,
                     (Some(p), None) if !p.is_kept() => continue,
-                    (p, None) => p,
+                    (p, None) => p.cloned(),
                 };
                 used |= add(Rule {
                     selector: selector.clone(),
@@ -1881,7 +1884,13 @@ impl Styler {
         if own.text.container != old_scope {
             return None;
         }
-        let custom = CustomProperties::on_top_of(own.custom.as_ref(), set(from), set(to), names)?;
+        let custom = CustomProperties::on_top_of(
+            own.custom.as_ref(),
+            set(from),
+            set(to),
+            names,
+            &mut self.shift_entries,
+        )?;
         let mut new = (**own).clone();
         new.custom = custom;
         let scope = self.styles[to as usize].text.container;

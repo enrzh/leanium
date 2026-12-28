@@ -989,6 +989,7 @@ impl StyleMap {
         let mut complete = true;
         let mut differences = Differences::default();
         styler.shifted.clear();
+        styler.shift_entries = 0;
         styler.places.clear();
 
         let mut open: Vec<Frame> = Vec::new();

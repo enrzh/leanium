@@ -1804,6 +1804,31 @@ fn radial_and_conic_gradients() {
 }
 
 #[test]
+fn gradients_interpolate_the_elements_current_color() {
+    for stops in ["in oklab, currentColor, blue", "currentColor, 20%, blue"] {
+        let gradient = |color: &str, stops: &str| {
+            let s = inline(&format!(
+                "background:linear-gradient({stops});color:{color}"
+            ));
+            let Some(BackgroundImage::LinearGradient(g)) = s.visual.background_image.first() else {
+                panic!()
+            };
+            if stops.contains("currentColor") {
+                assert!(s.rare.uses_current);
+            }
+            g.stops[0].blend.as_ref().unwrap().colors.clone()
+        };
+        let red = gradient("red", stops);
+        assert_eq!(red.len(), 15);
+        assert_eq!(
+            red,
+            gradient("black", &stops.replace("currentColor", "red"))
+        );
+        assert_ne!(red, gradient("green", stops));
+    }
+}
+
+#[test]
 fn gradients_name_the_space_and_the_middle() {
     let layer = |v: &str| {
         let s = inline(&format!("background-image: {v}"));
@@ -6020,6 +6045,31 @@ fn only_controls_with_text_have_a_placeholder() {
     }
     assert!(map.placeholder(&doc, node("li")).is_none());
     assert_eq!(color(map.marker(node("li"))).as_deref(), Some("rgb(255, 0, 0)"));
+}
+
+#[test]
+fn nested_highlights_resolve_variables_at_their_origin() {
+    let doc = parse_html(
+        b"<!doctype html><style>
+        div { --ink: red } div::highlight(note) { color: var(--ink) }
+        p::highlight(note) { background: lime }
+        b { --ink: blue } i { --ink: green }
+        </style><div><p><b>x</b><i>y</i></p></div>",
+        Some("utf-8"),
+    );
+    let cx = StyleContext::new(800.0, 600.0);
+    let sheets = collect_sheets(&doc, &cx);
+    let map = compute_styles(&doc, &cx);
+    let ids: Vec<_> = doc
+        .descendants(doc.root())
+        .filter(|&n| matches!(doc.tag_name(n), Some("b" | "i")))
+        .collect();
+    let found = map.highlights(&doc, &cx, &sheets, &ids, "note");
+    assert_eq!(found.len(), 2);
+    let first = found[0].as_ref().unwrap();
+    assert_eq!(first.text.color, RED);
+    assert_eq!(first.background_color(), Rgba::rgb(0, 255, 0));
+    assert!(std::rc::Rc::ptr_eq(first, found[1].as_ref().unwrap()));
 }
 
 #[test]

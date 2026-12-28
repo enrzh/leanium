@@ -102,7 +102,9 @@ pub struct Painter<'a> {
     /// Instead of recording, look for what is at a point.
     pub probe: Option<Probe>,
     /// This is a first line with styles of its own.
-    lead: bool,
+    pub(crate) lead: bool,
+    /// Already shaped clusters for the current highlight clip.
+    pub(crate) marked_runs: Option<Vec<(f32, lean_paint::ShapedRun)>>,
     /// The style of the highlight that the text is painted in.
     pub(crate) chosen: Option<&'a ComputedStyle>,
     /// Others that lie there, too: only their lines are seen.
@@ -211,6 +213,7 @@ pub fn painter<'a>(
         ride: None,
         probe: point.map(Probe::new),
         lead: false,
+        marked_runs: None,
         chosen: None,
         below: Vec::new(),
         fonts,
@@ -1931,6 +1934,10 @@ impl<'a> Painter<'a> {
 
     /// Draws what stands after some text at the end of its line.
     fn after(&mut self, info: u32, f: &Frag, (start, end): (f32, f32), y: f32, ink: Color) {
+        // The two outside clips already paint these.
+        if self.marked_runs.is_some() {
+            return;
+        }
         if f.hyphen {
             let text = self.st(f.id).fine().hyphenate_character.clone();
             self.runs(info, text.as_deref().unwrap_or("-"), f, end, y, ink, None);
@@ -1988,6 +1995,19 @@ impl<'a> Painter<'a> {
         c: Color,
         d: Option<Decoration>,
     ) -> f32 {
+        if let Some(runs) = &self.marked_runs {
+            for (offset, run) in runs {
+                if run.upright {
+                    let back = Affine::translate(x, y).concat(&Turn::RightLeft.back());
+                    self.list.push_transform(back);
+                    self.list.shaped_run(run, Point::new(0.0, *offset), c, None);
+                    self.list.pop_transform();
+                } else {
+                    self.list.shaped_run(run, Point::new(x + offset, y), c, d);
+                }
+            }
+            return x + f.w;
+        }
         let letters = self.texts.letters(info);
         if letters > Letters::Mixed || letters == Letters::Mixed && !text.is_ascii() {
             return self.standing(info, text, f, Point::new(x, y), c, d);

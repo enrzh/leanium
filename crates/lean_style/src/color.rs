@@ -1233,13 +1233,14 @@ impl Road {
     }
 }
 
-/// A colour with all that is known of it; `None` is `currentcolor`.
+/// Keep the stop as specified, but resolve currentcolor for gradient interpolation.
+/// `known` records the dependency so a color change rebuilds the intermediate stops.
 pub(crate) fn with_exact(input: &mut Parser, cx: &Cx) -> Res<(Color, Option<Exact>)> {
     let start = input.state();
     let c = color(input, cx)?;
     let end = input.state();
     input.reset(&start);
-    let known = exact(input, cx, 0)?;
+    let known = Some(known(input, cx, 0)?);
     input.reset(&end);
     Ok((c, known))
 }

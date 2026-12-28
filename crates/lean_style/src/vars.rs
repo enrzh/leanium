@@ -374,8 +374,23 @@ impl CustomProperties {
         from: Option<&Rc<Self>>,
         to: Option<&Rc<Self>>,
         different: &Names,
+        spent: &mut usize,
     ) -> Option<Option<Rc<Self>>> {
-        Self::in_place_of(this, from, to, different).or_else(|| Self::with_changes(this?, from, to))
+        Self::in_place_of(this, from, to, different).or_else(|| {
+            let this = this?;
+            // Charge before copying, including the parent chain if extend would flatten it.
+            const MAX_ENTRIES: usize = 1 << 16;
+            let flatten = (this.depth + 1 >= MAX_CHAIN).then_some(this);
+            for set in [from, to, flatten] {
+                for part in std::iter::successors(set, |c| c.parent.as_ref()) {
+                    *spent = spent.saturating_add(part.own.len());
+                    if *spent > MAX_ENTRIES {
+                        return None;
+                    }
+                }
+            }
+            Self::with_changes(this, from, to)
+        })
     }
 
     /// Equal sets are shared, so this may be the one of an element with other
@@ -1517,4 +1532,17 @@ fn branch(input: &mut Parser, values: &mut dyn Values) -> Res<String> {
         let _ = input.next();
     }
     Err(ParseError::custom(()))
+}
+
+#[test]
+fn conflicting_changes_share_one_copy_budget() {
+    let set = |value: &str| CustomProperties::extend(None, vec![("--x".into(), Some(value.into()))], Vec::new());
+    let (own, new) = (set("local"), set("new"));
+    let mut names = Names::default();
+    names.add("--x");
+    let mut spent = (1 << 16) - 1;
+    let mut shift =
+        || CustomProperties::on_top_of(Some(&own), None, Some(&new), &names, &mut spent);
+    assert!(shift().is_some());
+    assert!(shift().is_none());
 }
