@@ -28,7 +28,7 @@ fn set(e: &Arc<Extension>) -> Set {
     h.set_extensions(vec![e.clone()], now, |_| Some("{}".into()));
     let tab = |id, page, url: &str, active| Tab { id, window: 1, pages: [page, 0], url: url.into(), active, ..Tab::default() };
     h.set_tabs(1, true, vec![tab(5, 50, "https://a.test/x", true), tab(6, 60, "https://b.test/", false)], now);
-    assert!(matches!(&h.take_orders(|_| true)[..], [Order::Start(x, url)] if x == X && url.ends_with("/_background")));
+    assert!(matches!(&h.take_orders(|_| true)[..], [Order::Scripts(_, scripts), Order::Start(x, url)] if scripts.is_empty() && x == X && url.ends_with("/_background")));
     h.begun(X, 99, now);
     let mut s = Set { h, now };
     s.back(r#"{"do":"listen","name":"runtime.onMessage"}"#);
@@ -49,7 +49,7 @@ impl Set {
         self.say(50, "https://a.test/x", words);
     }
     fn sent(&mut self) -> Vec<(PageId, String)> {
-        self.h.take_orders(|_| true).into_iter().filter_map(|o| if let Order::Send(p, t) = o { Some((p, t)) } else { None }).collect()
+        self.h.take_orders(|_| true).into_iter().filter_map(|o| if let Order::Send(p, t) | Order::Inject(p, _, _, t) = o { Some((p, t)) } else { None }).collect()
     }
 }
 
@@ -414,8 +414,25 @@ fn more_rights_are_only_what_the_user_gives() {
     assert!(s.h.extensions[0].may_see("https://a.b.test/") && !s.h.extensions[0].may_see("https://c.b.test/"));
     // It gives back what it was given, and nothing else.
     assert!(ask(&mut s, "remove", r#"{"permissions":["storage"]}"#).1.contains("required"));
-    let said = ask(&mut s, "remove", r#"{"permissions":["tabs"]}"#).1;
-    assert!(said.contains("onRemoved") && said.contains("Give(") && !s.h.extensions[0].has("tabs"), "{said}");
+    for saved in [false, true] {
+        let said = ask(&mut s, "remove", r#"{"permissions":["tabs"]}"#).1;
+        assert!(said.contains("Give(") && !said.contains("Send(") && s.h.extensions[0].has("tabs"), "{said}");
+        let n = s.h.last;
+        if saved {
+            let mut changed = (*s.h.extensions[0]).clone();
+            changed.set_granted(&["https://a.b.test/*".into()]);
+            s.h.set_extensions(vec![Arc::new(changed)], s.now, |_| None);
+            s.h.removed_rights(n, Ok(()));
+            let sent = s.sent();
+            assert!(sent.iter().any(|(p, t)| *p == 99 && t.contains("onRemoved")));
+            assert!(sent.last().is_some_and(|(p, t)| *p == 70 && t.contains(r#""value":true"#)));
+            assert!(!s.h.extensions[0].has("tabs"));
+        } else {
+            s.h.removed_rights(n, Err("read-only".into()));
+            assert!(matches!(&s.sent()[..], [(70, error)] if error.contains("read-only")));
+            assert!(s.h.extensions[0].has("tabs"));
+        }
+    }
 }
 
 #[test]
@@ -736,11 +753,161 @@ fn scripts_that_were_added_are_there_the_next_time() {
         let mut h = Host::new(false);
         h.set_extensions(vec![e.clone()], s.now, |_| Some(text.to_owned()));
         let given = h.take_orders(|_| true).into_iter().find_map(|o| if let Order::Scripts(_, all) = o { Some(all) } else { None });
-        (h.states[X].added.iter().map(|a| a.0.clone()).collect::<Vec<_>>(), given.map(|g| (g.len(), g[0].frames)))
+        (h.states[X].added.iter().map(|a| a.0.clone()).collect::<Vec<_>>(), given.map(|g| (g.len(), g.first().is_some_and(|s| s.frames))))
     };
     assert_eq!(begin(&kept, &e), (vec!["one".to_owned()], Some((1, true))));
     // Not for another version, nor without the right, nor if a file is not there any more.
-    assert_eq!(begin(&kept.replace(r#""version":"1""#, r#""version":"0""#), &e), (vec![], None));
-    assert_eq!(begin(&kept, &extension("noright", "")), (vec![], None));
-    assert_eq!(begin(&kept.replace("b.js", "c.js"), &e), (vec![], None));
+    assert_eq!(begin(&kept.replace(r#""version":"1""#, r#""version":"0""#), &e), (vec![], Some((0, false))));
+    assert_eq!(begin(&kept, &extension("noright", "")), (vec![], Some((0, false))));
+    assert_eq!(begin(&kept.replace("b.js", "c.js"), &e), (vec![], Some((0, false))));
+}
+
+#[test]
+fn injection_needs_the_displayed_document() {
+    let e = extension("displayed", ALL);
+    let mut s = set(&e);
+    let tab = s.h.tabs[1].clone();
+    s.h.lend(&e, &tab);
+    s.h.tabs[1].pages = [0, 60];
+    let call = r#"{"do":"call","n":1,"name":"scripting.executeScript","args":[{"target":{"tabId":6},"code":"1"}]}"#;
+    s.back(call);
+    assert!(matches!(&s.sent()[..], [(99, why)] if why.contains("not there yet")));
+    s.h.tabs[1].pages = [60, 61];
+    s.back(call);
+    let orders = s.h.take_orders(|_| true);
+    assert_eq!(orders.len(), 2);
+    for order in orders {
+        let Order::Inject(60, url, n, _) = order else { panic!() };
+        assert_eq!(url, tab.url);
+        s.h.injection_lost(n, 60);
+    }
+    assert!(matches!(&s.sent()[..], [(99, why)] if why.contains("document changed")));
+}
+
+#[test]
+fn repeated_storage_keys_count_once_and_large_reads_fail() {
+    let e = extension("duplicates", ALL);
+    let mut s = set(&e);
+    let area = &mut s.h.states.get_mut(X).unwrap().areas[0];
+    for key in ["a", "b"] {
+        area.insert(key.into(), (Json::Text("x".repeat(MAX_TEXT / 2)), MAX_TEXT / 2 + 3, 1));
+    }
+    let keys = Json::List(vec![text("a"); 1000]);
+    let read = s.h.storage(&e, true, "local", "get", keys.clone(), s.now).unwrap();
+    assert_eq!(read.members().len(), 1);
+    assert_eq!(s.h.storage(&e, true, "local", "getBytesInUse", keys, s.now).unwrap(), Json::Number((MAX_TEXT / 2 + 3) as f64));
+    assert!(s.h.storage(&e, true, "local", "get", Json::Null, s.now).is_err());
+}
+
+#[test]
+fn repeated_files_and_localized_css_share_the_world_limit() {
+    let e = extension("worldlimit", r#","content_scripts":[{"matches":["https://a.test/*"],"js":["b.js","b.js"],"css":["a.css"]}]"#);
+    std::fs::write(e.dir.join("b.js"), "x".repeat(800)).unwrap();
+    std::fs::write(e.dir.join("a.css"), "__MSG_@@extension_id__".repeat(30)).unwrap();
+    let page = |room| e.for_page("https://a.test/", false, super::super::manifest::Place::Page, &[], room);
+    assert!(page(4096).is_some());
+    assert!(page(2500).is_none());
+    std::fs::write(e.dir.join("a.css"), "__MSG_@@extension_id__".repeat(150)).unwrap();
+    assert!(page(4096).is_none());
+}
+
+#[test]
+fn first_post_waits_for_a_sleeping_background() {
+    let mut s = set(&extension("firstpost", ALL));
+    s.back(r#"{"do":"listen","name":"runtime.onConnect"}"#);
+    s.now += IDLE;
+    s.h.tick(s.now);
+    s.sent();
+    s.page(r#"{"do":"connect","port":"1:1"}"#);
+    s.page(r#"{"do":"post","port":"1:1","value":7}"#);
+    s.page(r#"{"do":"close","port":"1:1"}"#);
+    assert!(matches!(&s.h.take_orders(|_| true)[..], [Order::Start(..)]));
+    s.h.begun(X, 100, s.now);
+    s.say(100, &format!("https://{X}.extension.invalid/_background"), r#"{"do":"ready"}"#);
+    assert!(matches!(&s.sent()[..], [(100, a), (100, b), (100, c)] if c.contains("close") && a.contains("connect") && b.contains("post") && b.contains("\"value\":7")));
+}
+
+#[test]
+fn undeliverable_messages_do_not_fill_pending_replies() {
+    let e = extension("timeout", ALL);
+    let mut s = set(&e);
+    let from = (50, 1.0);
+    assert!(s.h.message(&e, from, text("sender"), None, Json::Text("x".repeat(MAX_TEXT - 1)), s.now).is_err());
+    assert!(s.h.asked.is_empty());
+    s.h.states.get_mut(X).unwrap().back = Back::Asked(s.now);
+    s.h.states.get_mut(X).unwrap().waits = vec![String::new(); MOST];
+    assert!(s.h.message(&e, from, Json::Null, None, Json::Null, s.now).is_err());
+    assert!(s.h.asked.is_empty());
+    let state = s.h.states.get_mut(X).unwrap();
+    state.back = Back::Awake(99, s.now);
+    state.waits.clear();
+    assert!(s.h.message(&e, from, text("sender"), None, Json::Null, s.now).is_ok());
+    s.sent();
+    s.h.tick(s.now + Duration::from_secs(61));
+    assert!(s.h.asked.is_empty());
+    assert!(s.sent().iter().any(|(page, t)| *page == 50 && t.contains("timed out")));
+}
+
+#[test]
+fn own_panes_can_reach_the_window_gesture_check() {
+    for is_beside in [false, true] {
+        let mut s = set(&extension("panerights", r#","optional_permissions":["tabs"]"#));
+        let url = format!("https://{X}.extension.invalid/p.html");
+        s.h.set_panes(1, vec![Pane { window: 1, page: 70, extension: X.into(), url: url.clone(), is_beside }]);
+        s.say(70, &url, r#"{"do":"call","n":1,"name":"permissions.request","args":[{"permissions":["tabs"]}]}"#);
+        assert!(matches!(&s.h.take_orders(|_| true)[..], [Order::Ask { page: 70, .. }]));
+    }
+}
+
+#[test]
+fn empty_translations_still_charge_each_css_read() {
+    let e = extension("empty-css", r#","default_locale":"en","content_scripts":[{"matches":["https://a.test/*"],"css":["a.css","a.css"]}]"#);
+    let locale = e.dir.join("_locales/en");
+    std::fs::create_dir_all(&locale).unwrap();
+    std::fs::write(locale.join("messages.json"), r#"{"Empty":{"message":""}}"#).unwrap();
+    let e = Extension::read(X.into(), &e.dir, &[]).unwrap();
+    std::fs::write(e.dir.join("a.css"), "__MSG_eMPTY__".repeat(200)).unwrap();
+    assert!(e.answer("/a.css").unwrap().1.is_empty());
+    let page = |room| e.for_page("https://a.test/", false, super::super::manifest::Place::Page, &[], room);
+    assert!(page(4096).is_none());
+    assert!(page(8192).is_some());
+}
+
+#[test]
+fn dynamic_and_session_rules_share_one_expansion_limit() {
+    let e = extension("shared-filter", r#","permissions":["declarativeNetRequest"]"#);
+    let mut s = set(&e);
+    let domains = vec![r#""a.test""#; 900].join(",");
+    let rule = format!(r#"{{"id":1,"action":{{"type":"block"}},"condition":{{"requestDomains":[{domains}],"initiatorDomains":[{domains}]}}}}"#);
+    let add = format!(r#"{{"addRules":[{rule}]}}"#);
+    let dynamic = "declarativeNetRequest.updateDynamicRules";
+    assert!(matches!(&s.call(dynamic, &add).0[..], [Order::Rules { .. }]));
+    let (orders, reply) = s.call("declarativeNetRequest.updateSessionRules", &add);
+    assert!(orders.is_empty() && reply.contains("too long"));
+    let more = add.replace(r#""id":1"#, r#""id":2"#);
+    assert!(s.call(dynamic, &more).1.contains("too long"));
+    let replace = more.replacen('{', r#"{"removeRuleIds":[1],"#, 1);
+    assert!(matches!(&s.call(dynamic, &replace).0[..], [Order::Rules { rules, .. }] if rules.len() == 1));
+}
+
+#[test]
+fn a_missing_manifest_script_does_not_strand_late_injections() {
+    let e = extension("missing-world", r#","permissions":["scripting"],"host_permissions":["https://a.test/*"],"content_scripts":[{"matches":["https://a.test/*"],"js":["missing.js"]}]"#);
+    assert!(e.is_for("https://a.test/x"));
+    assert!(e.for_page("https://a.test/x", false, super::super::manifest::Place::Page, &[], MAX_TEXT).is_none());
+    let mut s = set(&e);
+    let args = r#"{"target":{"tabId":5},"code":"1","css":"p{}"}"#;
+    let (orders, _) = s.call("scripting.executeScript", args);
+    assert!(matches!(&orders[..], [Order::Inject(50, _, _, init), Order::Inject(50, ..)] if init.starts_with(r#"{"worlds":"#)));
+    s.page(r#"{"do":"world"}"#);
+    for name in ["scripting.insertCSS", "scripting.removeCSS"] {
+        assert!(matches!(&s.call(name, args).0[..], [Order::Inject(50, ..)]));
+    }
+    s.h.hear_in(50, &said(2, "https://a.test/frame", ""), s.now, 1e12);
+    let frame = r#"{"target":{"tabId":5,"frameIds":[2]},"code":"1"}"#;
+    assert!(s.call("scripting.executeScript", frame).1.contains("not loaded"));
+    assert_eq!(s.h.asked.len(), 3);
+    s.h.tick(s.now + Duration::from_secs(61));
+    assert!(s.h.asked.is_empty());
+    assert_eq!(s.sent().iter().filter(|(_, t)| t.contains("timed out")).count(), 3);
 }

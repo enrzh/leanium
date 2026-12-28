@@ -42,6 +42,8 @@ const MOST: usize = 500;
 pub enum Order {
     /// This is for a page.
     Send(PageId, String),
+    /// Main-document injection, bound to the displayed page and its approved address.
+    Inject(PageId, String, u64, String),
     /// The page in the background of an extension is to begin at this address.
     Start(String, String),
     /// The same for the document out of sight, see [`Host::begun_beside`].
@@ -76,8 +78,8 @@ pub enum Order {
     /// The user is asked on this page whether an extension may have these rights, too. The number
     /// is for [`Host::answered`].
     Ask { page: PageId, extension: String, wants: Vec<String>, ask: u64 },
-    /// An extension has given rights back. It keeps these besides those of its manifest.
-    Give(String, Vec<String>),
+    /// Save the removal of these optional rights before replying to the caller.
+    Give(String, Vec<String>, u64),
 }
 
 /// A tab as extensions see it.
@@ -197,6 +199,7 @@ struct State {
 }
 
 struct Asked {
+    deadline: Option<Instant>,
     extension: String,
     /// Who waits, and the number there. `None` if nobody does.
     from: Option<(PageId, f64)>,
@@ -243,7 +246,7 @@ type Called = Result<Came, String>;
 pub struct Host {
     extensions: Vec<Arc<Extension>>,
     states: BTreeMap<String, State>,
-    /// What the pages listen to, by extension.
+    /// Worlds by document and extension, including those with no listeners yet.
     heeds: BTreeMap<(PageId, String), BTreeSet<String>>,
     tabs: Vec<Tab>,
     /// Their pages that are in none.
@@ -297,6 +300,7 @@ impl Host {
             }
             self.heeds.retain(|(_, x), _| *x != gone.id);
             self.ports.retain(|_, p| p.extension != gone.id);
+            self.orders.retain(|o| !matches!(o, Order::Scripts(id, _) if id == &gone.id));
             self.asked.retain(|_, a| a.extension != gone.id);
         }
         let before = std::mem::replace(&mut self.extensions, all);
@@ -328,6 +332,7 @@ impl Host {
             if let Some(scripts) = kept.as_ref().and_then(|k| k.get("scripts")) {
                 self.restore_scripts(&e, scripts);
             }
+            self.tell_added(&e);
             // It runs once, so that it is known what it listens to.
             self.tell_back(&e, event(&e.id, "runtime.onStartup", Vec::new(), None), now);
             if is_new {
@@ -364,7 +369,7 @@ impl Host {
     pub fn window_of(&self, order: &Order) -> Option<u64> {
         let find = |f: &dyn Fn(&Tab) -> bool| self.tabs.iter().find(|t| f(t)).map(|t| t.window);
         match order {
-            Order::Send(page, _) | Order::Ask { page, .. } => find(&|t| t.pages.contains(&top(*page))).or_else(|| self.pane(*page).map(|p| p.window)),
+            Order::Send(page, _) | Order::Inject(page, ..) | Order::Ask { page, .. } => find(&|t| t.pages.contains(&top(*page))).or_else(|| self.pane(*page).map(|p| p.window)),
             Order::Dismiss(page) => self.pane(*page).map(|p| p.window),
             Order::Popup { tab, .. } => find(&|t| t.id == *tab),
             Order::Panel { window, .. } => Some(*window),
@@ -635,6 +640,10 @@ impl Host {
         let name = m.get("name").and_then(Json::text).unwrap_or_default();
         let n = m.get("n").and_then(Json::number);
         match m.get("do").and_then(Json::text).unwrap_or_default() {
+            "world" if !own => {
+                // Even a world without listeners is ready for injection.
+                self.heeds.entry((page, e.id.clone())).or_default();
+            }
             "ready" if is_back => {
                 let Some(s) = self.states.get_mut(&e.id) else { return };
                 s.back = Back::Awake(page, now);
@@ -695,7 +704,7 @@ impl Host {
                 let value = m.get("value").cloned().unwrap_or(Json::Null);
                 let words = object(vec![("do", text("post")), ("x", text(&e.id)), ("port", text(id)), ("value", value)]).write();
                 for page in to {
-                    if self.is_back(page) {
+                    if page == 0 || self.is_back(page) {
                         self.tell_back(&e, words.clone(), now);
                     } else {
                         self.send(page, words.clone());
@@ -723,7 +732,13 @@ impl Host {
         let words = object(vec![("do", text("close")), ("x", text(&port.extension)), ("port", text(id))]).write();
         let others = if port.from == page { port.to } else { vec![port.from] };
         for other in others {
-            self.send(other, words.clone());
+            if other == 0 || self.is_back(other) {
+                if let Some(e) = self.extensions.iter().find(|e| e.id == port.extension).cloned() {
+                    self.tell_back(&e, words.clone(), Instant::now());
+                }
+            } else {
+                self.send(other, words.clone());
+            }
         }
     }
 
@@ -813,8 +828,8 @@ impl Host {
         if self.asked.len() >= MOST {
             return Err("too many messages wait for an answer".into());
         }
-        self.last += 1;
-        self.asked.insert(self.last, Asked { extension: extension.to_owned(), from, left, is_script, results: Vec::new() });
+        self.last = self.last.checked_add(1).ok_or("no more message numbers")?;
+        self.asked.insert(self.last, Asked { deadline: None, extension: extension.to_owned(), from, left, is_script, results: Vec::new() });
         Ok(self.last)
     }
 
@@ -828,8 +843,20 @@ impl Host {
         }
         let mut left = pages.clone();
         left.extend(back.map(|b| b.unwrap_or(0)));
+        // Include the sender and request number before reserving a pending reply.
+        let number = self.last.checked_add(1).ok_or("no more message numbers")?;
+        let words = event(&e.id, name, vec![value, sender], Some(number));
+        if words.len() > MAX_TEXT {
+            return Err("the message is too long".into());
+        }
+        let full = back.is_some() && self.states.get(&e.id).is_none_or(|s| !matches!(s.back, Back::Awake(..)) && s.waits.len() >= MOST);
+        if full || self.orders.len() + pages.len() + usize::from(back.is_some()) > 10 * MOST {
+            return Err("too many messages are waiting".into());
+        }
         let n = self.ask(&e.id, Some(from), left, false)?;
-        let words = event(&e.id, name, vec![value, sender], Some(n));
+        if let Some(asked) = self.asked.get_mut(&n) {
+            asked.deadline = Some(now + Duration::from_secs(60));
+        }
         for page in pages {
             self.send(page, words.clone());
         }
@@ -962,7 +989,7 @@ impl Host {
             _ if name.starts_with("notifications.") && e.has("notifications") => self.notices(e, name, &arg(0), &arg(1), now),
             _ if name.starts_with("declarativeNetRequest.") && e.has("declarativeNetRequest") => self.net_rules(e, name, &arg(0), now),
             _ if name.starts_with("idle.") && e.has("idle") => self.idle(e, name, &arg(0)),
-            _ if name.starts_with("permissions.") => self.rights(e, from, tab, name, &arg(0), now),
+            _ if name.starts_with("permissions.") => self.rights(e, from, tab, name, &arg(0)),
             _ if name.starts_with("scripting.") && e.has("scripting") => self.scripting(e, from, name, &arg(0), now),
             _ if name.starts_with("webNavigation.") && e.has("webNavigation") => self.ways(e, name, &arg(0)).map(Came::Now),
             _ if name.starts_with("alarms.") && e.has("alarms") => self.alarm(e, name, &arg(0), &arg(1), now, ms).map(Came::Now),
@@ -1050,25 +1077,43 @@ impl Host {
         }
         let there = &mut state.areas[at];
         // Names, and what counts without a value.
-        let names: Option<Vec<(String, Option<Json>)>> = match arg.clone() {
-            Json::Text(one) => Some(vec![(one, None)]),
-            Json::List(all) => Some(all.iter().filter_map(|n| Some((n.text()?.to_owned(), None))).collect()),
-            Json::Object(all) => Some(all.into_iter().map(|(n, v)| (n, Some(v))).collect()),
+        let names: Option<BTreeMap<&str, Option<&Json>>> = match &arg {
+            Json::Text(one) => Some(BTreeMap::from([(one.as_str(), None)])),
+            Json::List(all) => Some(all.iter().filter_map(|n| Some((n.text()?, None))).collect()),
+            Json::Object(all) => Some(all.iter().map(|(n, v)| (n.as_str(), Some(v))).collect()),
             _ => None,
         };
         let mut changes = Vec::new();
         match what {
             "get" => {
-                let found = match names {
-                    None => there.iter().map(|(n, v)| (n.clone(), v.0.clone())).collect(),
-                    Some(names) => names.into_iter().filter_map(|(n, or)| there.get(&n).map(|v| v.0.clone()).or(or).map(|v| (n, v))).collect(),
+                let mut left = MAX_TEXT - 2;
+                let mut found = Vec::new();
+                let mut add = |n: &str, value: &Json| -> Result<(), String> {
+                    let bytes = super::json::quoted_len(n) + value.written_len() + 2;
+                    left = left.checked_sub(bytes).ok_or("the answer is too long")?;
+                    found.push((n.to_owned(), value.clone()));
+                    Ok(())
                 };
+                match names {
+                    None => {
+                        for (n, v) in there.iter() {
+                            add(n, &v.0)?;
+                        }
+                    }
+                    Some(names) => {
+                        for (n, or) in names {
+                            if let Some(v) = there.get(n).map(|v| &v.0).or(or) {
+                                add(n, v)?;
+                            }
+                        }
+                    }
+                }
                 return Ok(Json::Object(found));
             }
             "getBytesInUse" => {
                 let bytes: usize = match names {
                     None => there.values().map(|v| v.1).sum(),
-                    Some(names) => names.iter().filter_map(|(n, _)| there.get(n)).map(|v| v.1).sum(),
+                    Some(names) => names.into_keys().filter_map(|n| there.get(n)).map(|v| v.1).sum(),
                 };
                 return Ok(Json::Number(bytes as f64));
             }
@@ -1096,8 +1141,8 @@ impl Host {
             }
             "remove" => {
                 for (name, _) in names.unwrap_or_default() {
-                    if let Some((old, ..)) = there.remove(&name) {
-                        changes.push((name, Some(old), None));
+                    if let Some((old, ..)) = there.remove(name) {
+                        changes.push((name.to_owned(), Some(old), None));
                     }
                 }
             }
@@ -1306,6 +1351,12 @@ impl Host {
     pub fn tick(&mut self, now: Instant) {
         self.look_for_user(now);
         self.logins.tick(now);
+        let expired: Vec<_> = self.asked.iter().filter_map(|(&n, a)| a.deadline.filter(|at| *at <= now).map(|_| n)).collect();
+        for n in expired {
+            if let Some(Asked { extension, from: Some(from), .. }) = self.asked.remove(&n) {
+                self.reply(&extension, from, Err("the message timed out".into()));
+            }
+        }
         let late: Vec<String> = self.states.iter().filter(|(_, s)| s.beside.until().is_some_and(|at| at <= now)).map(|(id, _)| id.clone()).collect();
         late.iter().for_each(|id| self.end_beside(id, "the document did not come"));
         for e in self.extensions.clone() {
@@ -1351,7 +1402,7 @@ impl Host {
             };
             s.alarms.iter().map(|a| a.at).chain(back).chain(s.unwritten).chain(s.beside.until()).min()
         };
-        self.states.values().filter_map(of).chain(self.looks_at()).min()
+        self.states.values().filter_map(of).chain(self.looks_at()).chain(self.asked.values().filter_map(|a| a.deadline)).min()
     }
 }
 

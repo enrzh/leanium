@@ -285,12 +285,12 @@ impl Gpu {
         self.image(Source::Window, Some(pixels), size);
     }
 
-    /// Draws what was added and presents it.
+    /// Draws what was added and returns whether the surface presented a frame.
     ///
     /// # Errors
     ///
     /// If the surface is lost.
-    pub fn present(&mut self) -> Result<(), String> {
+    pub fn present(&mut self) -> Result<bool, String> {
         let quads = std::mem::take(&mut self.quads);
         let used: HashSet<Source> = quads.iter().map(|q| q.0).collect();
         let keep = |s: &Source| used.contains(s) || matches!(s, Source::White | Source::Toolbar);
@@ -305,9 +305,9 @@ impl Gpu {
             Current::Success(t) | Current::Suboptimal(t) => t,
             Current::Outdated => {
                 self.surface.configure(&self.device, &self.config);
-                return Ok(());
+                return Ok(false);
             }
-            Current::Timeout | Current::Occluded => return Ok(()),
+            Current::Timeout | Current::Occluded => return Ok(false),
             Current::Lost | Current::Validation => return Err("the surface is lost".into()),
         };
         let view = frame.texture.create_view(&Default::default());
@@ -340,6 +340,6 @@ impl Gpu {
         self.queue.present(frame);
         self.quads = quads;
         self.quads.clear();
-        Ok(())
+        Ok(true)
     }
 }

@@ -8,6 +8,8 @@ use super::json::Json;
 pub const MAX_RULES: usize = 30_000;
 /// The latter.
 pub const MAX_OWN: usize = 5_000;
+/// Expanded filter text per extension, including priority suffixes.
+pub(crate) const MAX_FILTER: usize = 8 << 20;
 /// Domains in one rule.
 const MAX_DOMAINS: usize = 1_000;
 
@@ -54,6 +56,11 @@ impl Rule {
     ///
     /// Says why it cannot be used.
     pub fn parse(rule: &Json) -> Result<Rule, String> {
+        let mut room = MAX_FILTER;
+        Self::parse_with_budget(rule, &mut room)
+    }
+
+    pub(crate) fn parse_with_budget(rule: &Json, room: &mut usize) -> Result<Rule, String> {
         let id = rule.get("id").and_then(Json::number).filter(|n| *n >= 1.0 && n.fract() == 0.0 && *n < 1e15).ok_or("a rule needs an id of 1 or more")? as u64;
         let wrong = |why: &str| format!("Rule with id {id}: {why}");
         let action = rule.get("action").and_then(|a| a.get("type")).and_then(Json::text).unwrap_or_default();
@@ -124,6 +131,9 @@ impl Rule {
             options.push("all".into());
         }
         let options = options.join(",");
+        let overhead = start.len() + options.len() + "$,important\n".len();
+        let size = patterns.iter().fold(0usize, |n, p| n.saturating_add(p.len() + overhead));
+        *room = room.checked_sub(size).ok_or_else(|| wrong("the expanded filter list is too long"))?;
         let lines = patterns.into_iter().map(|p| format!("{start}{p}${options}")).collect();
         let priority = rule.get("priority").and_then(Json::number).unwrap_or(1.0);
         Ok(Rule { id, priority, allows: action != "block", lines })
@@ -184,4 +194,15 @@ mod tests {
             assert!(rule(action, &format!(r#","condition":{when}"#)).is_err(), "{action} {when}");
         }
     }
+}
+
+#[test]
+fn expansion_is_charged_before_building_the_lines() {
+    let rule = Json::parse(r#"{"id":1,"action":{"type":"block"},"condition":{"requestDomains":["a.test","b.test"],"initiatorDomains":["c.test"]}}"#).unwrap();
+    let mut room = 100;
+    assert!(Rule::parse_with_budget(&rule, &mut room).is_ok());
+    assert!(Rule::parse_with_budget(&rule, &mut room).is_err());
+    let domains = vec!["\"long.example\""; 1000].join(",");
+    let big = format!(r#"{{"id":1,"action":{{"type":"block"}},"condition":{{"requestDomains":[{domains}],"initiatorDomains":[{domains}]}}}}"#);
+    assert!(Rule::parse(&Json::parse(&big).unwrap()).is_err());
 }

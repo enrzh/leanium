@@ -425,6 +425,14 @@ const STEP: f64 = 24.0;
 /// A new version that has shown something and goes on for this long is a good one.
 const PROBATION: Duration = Duration::from_secs(10);
 
+fn presented(drawn: &mut Option<Instant>) {
+    drawn.get_or_insert_with(Instant::now);
+}
+
+fn probation_over(drawn: Option<Instant>, now: Instant) -> bool {
+    drawn.is_some_and(|first| now.saturating_duration_since(first) >= PROBATION)
+}
+
 /// The settings of the system are looked at this often at most.
 const ASKING: Duration = Duration::from_secs(1);
 
@@ -942,17 +950,19 @@ impl App {
         );
         #[cfg(feature = "gpu")]
         if let Some(gpu) = &mut o.gpu {
-            o.browser.draw_gpu(gpu, started)?;
+            if o.browser.draw_gpu(gpu, started)? {
+                presented(&mut self.drawn);
+            }
         }
         if let Some(surface) = &mut o.surface {
             if surface.draw(&mut o.browser, &o.window, (w, h), started)? {
+                presented(&mut self.drawn);
                 o.calm_at = Some(started + CALM);
             }
         }
         o.browser.frame_done(started, Instant::now(), o.period);
         // Keep the beat of the display unless this frame was late.
         o.frame_due = (o.frame_due + o.period).max(started + o.period / 2);
-        self.drawn.get_or_insert(started);
         Ok(())
     }
 
@@ -1502,6 +1512,7 @@ impl ApplicationHandler<Wake> for App {
 
     /// On some systems the process ends right after this.
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        let confirmed = self.exit == 0 && probation_over(self.drawn, Instant::now());
         // First of all: who logs out does not wait for the rest, and this is no crash.
         if let Some(trial) = self.trial.as_ref().filter(|_| self.exit == 0) {
             trial.ends();
@@ -1517,8 +1528,8 @@ impl ApplicationHandler<Wake> for App {
         self.windows.iter().for_each(|o| o.window.set_visible(false));
         // The list of tabs knows them in this order.
         self.windows.iter_mut().for_each(|o| o.browser.close());
-        // Who has seen something and ends it is content with the version.
-        if self.exit == 0 && self.drawn.is_some() {
+        // Time spent closing the windows does not count towards probation.
+        if confirmed {
             if let Some(work) = self.runs_well() {
                 let _ = work.join();
             }
@@ -1597,7 +1608,7 @@ fn main() -> ExitCode {
             }
         }
         let client = Client::new(ClientConfig { profile: Some(profile), ..ClientConfig::default() });
-        let done = lean_shell::clear_data(&client, ClearWhat::All, None);
+        let done = lean_shell::clear_data(&client, ClearWhat::All, None).and(lean_window::downloads::forget_saved(client.profile()));
         // They were in the databases.
         let _ = client.profile().remove_own(lean_window::SHELVED);
         client.profile().flush();
@@ -1676,6 +1687,26 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_slow_first_draw_does_not_count_towards_probation() {
+        let started = super::Instant::now() - super::PROBATION;
+        let mut drawn = None;
+        super::presented(&mut drawn);
+        let first = drawn.unwrap();
+        assert!(first.duration_since(started) >= super::PROBATION);
+        assert!(!super::probation_over(drawn, first));
+        super::presented(&mut drawn);
+        assert_eq!(drawn, Some(first));
+    }
+
+    #[test]
+    fn first_frame_does_not_confirm_an_update() {
+        let first = super::Instant::now();
+        assert!(!super::probation_over(None, first));
+        assert!(!super::probation_over(Some(first), first + super::Duration::from_secs(9)));
+        assert!(super::probation_over(Some(first), first + super::PROBATION));
+    }
+
     #[test]
     fn languages_are_selected_before_the_script_is_parsed() {
         assert_eq!(super::window_options().languages, lean_sys::languages());

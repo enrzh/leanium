@@ -97,6 +97,16 @@ impl Json {
         all.iter().filter_map(|t| t.text().map(str::to_owned)).collect()
     }
 
+    /// Bytes after escaping, without allocating a second copy.
+    pub(super) fn written_len(&self) -> usize {
+        match self {
+            Json::Text(t) => quoted_len(t),
+            Json::List(a) => 2 + a.len().saturating_sub(1) + a.iter().map(Json::written_len).sum::<usize>(),
+            Json::Object(a) => 2 + a.len().saturating_sub(1) + a.iter().map(|(k, v)| quoted_len(k) + 1 + v.written_len()).sum::<usize>(),
+            _ => self.write().len(),
+        }
+    }
+
     /// Writes it as text that is safe in a script as well.
     pub fn write(&self) -> String {
         let mut out = String::new();
@@ -135,6 +145,14 @@ impl Json {
             }
         }
     }
+}
+
+pub(super) fn quoted_len(text: &str) -> usize {
+    2 + text.chars().map(|c| match c {
+        '"' | '\\' | '\n' => 2,
+        '<' | '\u{2028}' | '\u{2029}' | '\0'..='\x1f' | '\x7f' => 6,
+        c => c.len_utf8(),
+    }).sum::<usize>()
 }
 
 /// Adds a text with its quotes.
@@ -338,6 +356,7 @@ mod tests {
         let json = Json::parse(&text).unwrap();
         assert_eq!(json.get("b").unwrap().get("c").unwrap().text(), Some("\u{e4}\u{1f600}\n\"\\/"));
         assert_eq!(json.get("a").unwrap().items()[2].number(), Some(1000.0));
+        assert_eq!(json.written_len(), json.write().len());
         assert_eq!(Json::parse(&json.write()), Some(json));
         assert_eq!(Json::Text("</script>\u{2028}".into()).write(), format!("\"{}/script>{}\"", escape("003c"), escape("2028")));
     }

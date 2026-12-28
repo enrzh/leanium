@@ -775,7 +775,7 @@ impl Browser {
                     return true;
                 }
                 2 => {
-                    self.mute_tab(tab, now);
+                    self.press_sound(tab, now);
                     return true;
                 }
                 _ => {}

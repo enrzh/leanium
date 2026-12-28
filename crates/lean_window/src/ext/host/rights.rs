@@ -4,7 +4,6 @@
 //! the user has just used. Whether that is so, the window knows, which also asks the user. What he
 //! allows is kept by `ext::store` and comes back with the next list of extensions.
 
-use std::sync::Arc;
 use std::time::Instant;
 
 use super::*;
@@ -23,7 +22,7 @@ fn told(all: &[String]) -> Json {
 }
 
 impl Host {
-    pub(super) fn rights(&mut self, e: &Extension, from: (PageId, f64), tab: Option<&Tab>, name: &str, info: &Json, now: Instant) -> Called {
+    pub(super) fn rights(&mut self, e: &Extension, from: (PageId, f64), tab: Option<&Tab>, name: &str, info: &Json) -> Called {
         let has = |right: &String| if Pattern::parse(right).is_some() { e.covers(right) } else { e.has(right) };
         let mut all = info.texts("permissions");
         // What is no pattern is no site.
@@ -55,7 +54,8 @@ impl Host {
                     let known = all.iter().all(|r| e.offers(r) || e.manifest.whole.texts("optional_permissions").contains(r));
                     return if known { Ok(Came::Now(Json::Bool(false))) } else { Err("Only permissions specified in the manifest may be requested.".into()) };
                 }
-                if !tab.is_some_and(|t| t.active && t.window == self.window) {
+                let pane = self.pane(from.0).is_some_and(|p| p.page == from.0 && p.extension == e.id && p.window == self.window);
+                if !pane && !tab.is_some_and(|t| t.active && t.window == self.window) {
                     return Err("This function must be called during a user gesture".into());
                 }
                 if self.asking.as_ref().is_some_and(|a| self.asked.contains_key(&a.0)) {
@@ -73,30 +73,23 @@ impl Host {
                 if all.iter().any(|r| has(r) && !e.granted.contains(r)) {
                     return Err("You cannot remove required permissions.".into());
                 }
-                let left: Vec<String> = e.granted.iter().filter(|g| !all.contains(g)).cloned().collect();
-                let changes = left.len() < e.granted.len();
-                if changes {
-                    self.regive(&e.id, &left, now);
-                    self.orders.push_back(Order::Give(e.id.clone(), left));
+                let remove: Vec<_> = e.granted.iter().filter(|g| all.contains(g)).cloned().collect();
+                if remove.is_empty() {
+                    return Ok(Came::Now(Json::Bool(false)));
                 }
-                Ok(Came::Now(Json::Bool(changes)))
+                let ask = self.ask(&e.id, Some(from), Vec::new(), false)?;
+                self.orders.push_back(Order::Give(e.id.clone(), remove, ask));
+                Ok(Came::Later)
             }
             _ => Err(format!("{name} is not there")),
         }
     }
 
-    /// From now on an extension has these rights besides those of its manifest.
-    fn regive(&mut self, id: &str, all: &[String], now: Instant) {
-        let Some(at) = self.extensions.iter().position(|e| e.id == id) else { return };
-        let Some(old) = self.extensions.get(at).cloned() else { return };
-        let mut new = (*old).clone();
-        new.set_granted(all);
-        let new = Arc::new(new);
-        if let Some(place) = self.extensions.get_mut(at) {
-            *place = new.clone();
+    /// The saved list has already been applied on success.
+    pub(crate) fn removed_rights(&mut self, ask: u64, result: Result<(), String>) {
+        if let Some(Asked { extension, from: Some(from), .. }) = self.asked.remove(&ask) {
+            self.reply(&extension, from, result.map(|_| Json::Bool(true)));
         }
-        self.tell_rights(&old, &new, now);
-        self.tell_rules(&new);
     }
 
     /// Tells an extension how its rights have changed.

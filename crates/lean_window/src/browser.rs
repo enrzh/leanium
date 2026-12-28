@@ -3815,7 +3815,7 @@ impl Browser {
     pub fn pointer_pressed(&mut self, mods: Mods, now: Instant) -> bool {
         self.input_at.get_or_insert(now);
         self.finish_name(true);
-        if self.press_menu(now) || self.press_panes(mods, now) {
+        if self.press_menu(now) || self.press_question(now) || self.press_panes(mods, now) {
             return true;
         }
         let (x, y) = self.pointer;
@@ -3827,7 +3827,7 @@ impl Browser {
             self.open_suggestion(row, now);
             return true;
         }
-        if self.press_card(now) || self.press_question(now) || self.press_offer(now) {
+        if self.press_card(now) || self.press_offer(now) {
             return true;
         }
         let zone = self.zone_at(x, y);
@@ -3872,8 +3872,7 @@ impl Browser {
             Some(Zone::Group(i)) if mods.ctrl && cfg!(target_os = "macos") => self.group_menu(i),
             Some(Zone::Group(i)) => self.hold_group(i),
             Some(Zone::Tab(i)) => self.press_tab(i, mods, now),
-            Some(Zone::Sound(i)) if self.tabs.get(i).is_some_and(|t| capture::is_capture(t.sound)) => self.end_capture(i, now),
-            Some(Zone::Sound(i)) => self.mute_tab(i, now),
+            Some(Zone::Sound(i)) => self.press_sound(i, now),
             Some(Zone::CloseTab(i)) => return self.close_tab(i, now),
             Some(Zone::SearchTabs) => self.search_tabs(),
             Some(Zone::NewTab) => self.open_tab("about:newtab", false, now),
@@ -4929,8 +4928,9 @@ impl Browser {
 
     /// Like [`draw`](Self::draw), on the GPU. What is on screen for a moment
     /// only, such as an open list, is composed as before and uploaded.
+    /// Returns whether a frame was presented.
     #[cfg(feature = "gpu")]
-    pub fn draw_gpu(&mut self, gpu: &mut crate::gpu::Gpu, now: Instant) -> Result<(), String> {
+    pub fn draw_gpu(&mut self, gpu: &mut crate::gpu::Gpu, now: Instant) -> Result<bool, String> {
         self.packs = true;
         self.ticked = None;
         let area = self.page_area();
@@ -4975,7 +4975,7 @@ impl Browser {
         if let Some(t) = self.tabs.get_mut(self.active) {
             t.picture = None;
         }
-        let Some(s) = self.tabs.get(self.active).and_then(|t| t.shown.as_ref()) else { return Ok(()) };
+        let Some(s) = self.tabs.get(self.active).and_then(|t| t.shown.as_ref()) else { return Ok(false) };
         let view = view_of(&s.info, s.scroll.offset(), area);
         let (scale, mut gaps) = (zoom::density(s), Gaps::default());
         gpu.rect(area, s.info.background);

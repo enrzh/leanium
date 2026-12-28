@@ -737,6 +737,11 @@ fn the_sign_turns_the_camera_off() {
         t.click(WRITE);
         t.titled("4 sees Made-up camera");
         t.until("the sign", |t| t.b.sounds() == [Sound::Camera]);
+        t.b.read_aloud(true);
+        let button = |b: &Browser| b.reading()?.find("Button", "Turn off camera").map(|v| v.0);
+        t.until("accessible capture button", |t| button(&t.b).is_some());
+        assert!(t.b.reader_wants(button(&t.b).unwrap(), Touch::Press, Instant::now()));
+        t.until("capture ended", |t| t.b.sounds() == [Sound::None]);
     }
 }
 

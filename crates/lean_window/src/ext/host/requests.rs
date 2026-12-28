@@ -4,7 +4,7 @@
 use lean_shell::blocker::{Sight, Step};
 
 use super::*;
-use crate::ext::rules::{Rule, MAX_OWN};
+use crate::ext::rules::{Rule, MAX_FILTER, MAX_OWN};
 
 const EVENTS: [&str; 5] = ["onBeforeRequest", "onBeforeRedirect", "onResponseStarted", "onCompleted", "onErrorOccurred"];
 const SETS: [&str; 2] = ["dynamic", "session"];
@@ -13,7 +13,7 @@ const SETS: [&str; 2] = ["dynamic", "session"];
 #[derive(Default)]
 pub(super) struct Rules {
     /// Those that are kept, and those that end with the browser.
-    own: [Vec<(u64, Json)>; 2],
+    own: [Vec<(u64, Json, usize)>; 2],
     /// The names of files if they are others than the manifest says.
     sets: Option<Vec<String>>,
 }
@@ -23,7 +23,12 @@ impl Rules {
     pub(super) fn read(kept: Option<&Json>) -> Rules {
         let Some(kept) = kept else { return Rules::default() };
         let own = kept.get("own").map(Json::items).unwrap_or_default().iter().take(MAX_OWN);
-        let own = own.filter_map(|r| Some((Rule::parse(r).ok()?.id, r.clone()))).collect();
+        let mut room = MAX_FILTER;
+        let own = own.filter_map(|r| {
+            let before = room;
+            let id = Rule::parse_with_budget(r, &mut room).ok()?.id;
+            Some((id, r.clone(), before - room))
+        }).collect();
         Rules { own: [own, Vec::new()], sets: kept.get("sets").filter(|s| matches!(s, Json::List(_))).map(|_| kept.texts("sets")) }
     }
 
@@ -106,17 +111,21 @@ impl Host {
                 let Some(s) = self.states.get_mut(&e.id) else { return Err("the extension is off".into()) };
                 let gone = numbers("removeRuleIds").unwrap_or_default();
                 // All of it, or nothing.
-                let mut all: Vec<(u64, Json)> = s.rules.own[which].iter().filter(|r| !gone.contains(&r.0)).cloned().collect();
+                let mut all: Vec<_> = s.rules.own[which].iter().filter(|r| !gone.contains(&r.0)).cloned().collect();
+                // The blocker compiles both lists together, before the manifest files.
+                let used = all.iter().chain(&s.rules.own[1 - which]).map(|r| r.2).sum::<usize>();
+                let mut room = MAX_FILTER.saturating_sub(used);
                 let mut there: BTreeSet<u64> = all.iter().map(|r| r.0).collect();
                 for rule in info.get("addRules").map(Json::items).unwrap_or_default() {
-                    let id = Rule::parse(rule)?.id;
+                    let before = room;
+                    let id = Rule::parse_with_budget(rule, &mut room)?.id;
                     if !there.insert(id) {
                         return Err(format!("Rule with id {id} does not have a unique ID."));
                     }
                     if all.len() >= MAX_OWN {
                         return Err(format!("{} rule count exceeded.", SETS[which]));
                     }
-                    all.push((id, rule.clone()));
+                    all.push((id, rule.clone(), before - room));
                 }
                 s.rules.own[which] = all;
                 if which == 0 {
