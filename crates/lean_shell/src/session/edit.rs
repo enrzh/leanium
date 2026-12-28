@@ -268,3 +268,18 @@ mod tests {
         assert_eq!(from_utf16(t, 99), t.len());
     }
 }
+
+impl TextEdit {
+    /// Anchor and caret in Unicode scalars, as used by the accessibility runs.
+    pub fn access_selection(&self) -> [u32; 2] {
+        [self.anchor, self.caret].map(|i| self.text[..i].chars().count() as u32)
+    }
+
+    /// Keep the direction. Ignore positions outside this value.
+    pub fn access_select(&mut self, anchor: u32, caret: u32) {
+        let at = |i| self.text.char_indices().map(|(i, _)| i).chain(Some(self.text.len())).nth(i as usize);
+        if let (Some(a), Some(b)) = (at(anchor), at(caret)) {
+            self.select(a, b);
+        }
+    }
+}

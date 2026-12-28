@@ -38,7 +38,7 @@ const COPIES: u8 = 3;
 const FILES: u8 = 7;
 const SHARE: u8 = 10;
 /// How many it is for, see `hand.rs` in `lean_window`.
-const ASKS: u8 = 20;
+const ASKS: u8 = 22;
 
 fn longest(what: u8) -> usize {
     if what == 19 {
@@ -157,6 +157,8 @@ pub enum Act {
     /// He writes this into the field of this number in place of what is there, or gives a slider
     /// this value.
     Enter { node: u32, text: String },
+    /// A plain-text Service returned a replacement.
+    Service(crate::favor::ServiceText, String),
     /// The words of the edited field are checked, or not: [`Tell::Words`].
     Spell(bool),
     /// The user has chosen this for the word at the caret.
@@ -251,6 +253,7 @@ pub enum Tell {
     /// The page wants something that needs a word of the user. `what`: 0 the text on the
     /// clipboard, 1 to show notifications, 2 to show this one, 3 to put `body` on the
     /// clipboard, which is at most [`MAX_PASTE`] long. 18 and 19 read and write a rich item.
+    /// 20 closes a notification and 21 requests picture-in-picture from the menu.
     Permission { number: u32, what: u8, title: String, body: String },
     /// Address sent by a form.
     Address(Box<Address>),
@@ -433,6 +436,11 @@ impl Act {
                 to.u32(*node);
                 to.text(cut(text, MAX_PASTE));
             }
+            Act::Service(old, text) => {
+                to.u8(93);
+                old.write(to);
+                to.text(cut(text, crate::favor::SERVICE_LIMIT));
+            }
             Act::Spell(on) => {
                 to.u8(42);
                 to.bool(*on);
@@ -550,6 +558,7 @@ impl Act {
             40 => Act::Access(from.bool()?),
             41 => Act::Touch(from.u32()?, Touch::read(from)?),
             75 => Act::Enter { node: from.u32()?, text: text(from, MAX_PASTE)? },
+            93 => Act::Service(crate::favor::ServiceText::read(from)?, text(from, crate::favor::SERVICE_LIMIT)?),
             42 => Act::Spell(from.bool()?),
             83 => Act::Video(
                 from.u32()?,

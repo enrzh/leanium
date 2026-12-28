@@ -123,7 +123,7 @@ fn html_and_aria_say_what_things_are() {
         let tree = p.tree();
         let want = [
             "Page The page", "-Banner", "--Navigation Site", "---List", "----ListItem", "-----Link Home", "------Text Home", "-Main", "--Heading News today",
-            "---Text News", "---Text today", "--Text plain", "--Button Bold", "--Paragraph", "---Text par", "--Alert", "---Text now",
+            "---Text News", "---Emphasis", "----Text today", "--Text plain", "--Button Bold", "--Paragraph", "---Text par", "--Alert", "---Text now",
         ];
         assert_eq!(lines(&tree), want);
         assert_eq!(named(&tree, "News today").level, 2);
@@ -506,5 +506,186 @@ fn a_slider_moves_with_the_pointer_the_keys_and_who_reads() {
         key(p, Key::Down);
         key(p, Key::Down);
         assert_eq!(p.eval("n.value"), "0.1");
+    });
+}
+
+#[test]
+fn offscreen_field_lines_keep_individual_character_widths() {
+    with(
+        "<textarea rows=1 aria-label=Lines>first\nsecond\n1234</textarea>",
+        |p| {
+            p.send(Command::Access(true));
+            let metrics = named(&p.tree(), "Lines").metrics;
+            assert_eq!(metrics.len(), 17);
+            assert!(metrics[13..].iter().all(|m| m[1] > m[0]));
+        },
+    );
+}
+
+#[test]
+fn selection_and_services_use_the_same_field() {
+    with("<textarea id=t aria-label=Brief>Öl 🌍 hello\nWelt</textarea><input id=k type=password value=secret>", |p| {
+        p.send(Command::Access(true));
+        let id = named(&p.tree(), "Brief").id;
+        p.send(Command::Touch(id, Touch::Select(10, 5)));
+        let tree = p.tree();
+        assert_eq!(named(&tree, "Brief").selection, Some([10, 5]));
+        let metrics = named(&tree, "Brief").metrics;
+        assert_eq!(metrics.len(), "Öl 🌍 hello\nWelt".chars().count());
+        assert!(metrics[0][1] > metrics[0][0]);
+        assert!(metrics.last().unwrap()[2] > metrics[0][2]);
+        assert_eq!(p.eval("t.selectionStart + ',' + t.selectionEnd"), "6,11");
+        let old = p.s.overlay().service.unwrap();
+        assert_eq!(old.text, "hello");
+        p.send(Command::Service(old.clone(), "Hallo".into()));
+        assert_eq!(p.eval("t.value"), "Öl 🌍 Hallo\nWelt");
+        p.send(Command::Service(old, "again".into()));
+        assert_eq!(p.eval("t.value"), "Öl 🌍 Hallo\nWelt");
+        p.eval("k.focus(); k.setSelectionRange(0,6); 1");
+        assert!(p.s.overlay().service.is_none());
+        p.eval("k.type='text'; k.focus(); k.setSelectionRange(0,6); 1");
+        assert!(p.s.overlay().service.is_none());
+    });
+}
+
+#[test]
+fn service_rechecks_contenteditable_after_beforeinput() {
+    with("<div contenteditable id=e>abcd</div>", |p| {
+        p.eval("e.focus(); var t=e.firstChild; getSelection().setBaseAndExtent(t,0,t,2); 1");
+        let old = p.s.overlay().service.unwrap();
+        assert_eq!(old.text, "ab");
+        p.eval("e.addEventListener('beforeinput',()=>getSelection().setBaseAndExtent(t,2,t,4),{once:true}); 1");
+        p.send(Command::Service(old.clone(), "XX".into()));
+        assert_eq!(p.eval("e.textContent"), "abcd");
+        p.eval("getSelection().setBaseAndExtent(t,0,t,2);
+            e.addEventListener('beforeinput',()=>{t.data='wxyz'; getSelection().setBaseAndExtent(t,0,t,2)}, {once:true}); 1");
+        p.send(Command::Service(old, "XX".into()));
+        assert_eq!(p.eval("e.textContent"), "wxyz");
+        let current = p.s.overlay().service.unwrap();
+        p.send(Command::Service(current, "XX".into()));
+        assert_eq!(p.eval("e.textContent"), "XXyz");
+    });
+}
+
+#[test]
+fn service_cache_tracks_selection_and_same_length_edits() {
+    with("<div contenteditable id=e>abcd</div>", |p| {
+        p.eval("e.focus(); var t=e.firstChild; getSelection().setBaseAndExtent(t,0,t,2); 1");
+        for _ in 0..2 {
+            assert_eq!(p.s.overlay().service.unwrap().text, "ab");
+        }
+        p.eval("t.data='wxyz'; getSelection().setBaseAndExtent(t,0,t,2); 1");
+        assert_eq!(p.s.overlay().service.unwrap().text, "wx");
+        p.eval("getSelection().setBaseAndExtent(t,2,t,4); 1");
+        assert_eq!(p.s.overlay().service.unwrap().text, "yz");
+    });
+}
+
+#[test]
+fn labels_offer_read_only_service_text() {
+    with("<p>  Hallo   Welt </p>", |p| {
+        p.send(Command::Access(true));
+        let tree = p.tree();
+        let label = tree.nodes.iter().find(|n| n.role == Role::Text && n.name == "Hallo Welt").unwrap();
+        assert_eq!(label.metrics.len(), 10);
+        assert!(label.metrics[0][1] > label.metrics[0][0]);
+        p.send(Command::Touch(label.id, Touch::Select(6, 10)));
+        let selection = p.s.overlay().service.unwrap();
+        assert_eq!(selection.text, "Welt");
+        assert!(selection.field.is_none());
+        p.send(Command::Service(selection, "World".into()));
+        assert_eq!(p.s.overlay().service.unwrap().text, "Welt");
+    });
+}
+
+#[test]
+fn zero_rowspan_ends_at_the_row_group() {
+    with("<table border=1><tbody><tr><td rowspan=0>A<td>B<tr><td>C<tbody><tr><td>D</table>", |p| {
+        p.send(Command::Access(true));
+        let tree = p.tree();
+        let cells: Vec<_> = tree.nodes.iter().filter(|n| n.role == Role::Cell).map(|n| n.grid).collect();
+        assert_eq!(cells, [[1,1,2,1], [1,2,1,1], [2,2,1,1], [3,1,1,1]]);
+    });
+}
+
+#[test]
+fn tables_landmarks_headings_and_live_states() {
+    with("<main><h3>Preise</h3><table><tr><th rowspan=2>Land<th aria-sort=ascending>Price<tr><td>12</table>
+          <div role=treegrid aria-rowcount=50><div role=row aria-rowindex=20><div role=gridcell aria-colindex=4 aria-selected=true>13</div></div></div>
+          <div role=status aria-busy=true>Bitte warten</div><div role=marquee>News</div>
+          <button aria-current=page aria-haspopup=dialog aria-invalid=spelling>Mehr</button></main>", |p| {
+        p.send(Command::Access(true));
+        let tree = p.tree();
+        let role = |role| tree.nodes.iter().find(|n| n.role == role).unwrap();
+        assert_eq!(role(Role::Heading).level, 3);
+        assert_eq!(tree.nodes[role(Role::Heading).parent as usize].role, Role::Main);
+        assert_eq!(role(Role::Table).grid, [2, 2, 0, 0]);
+        assert_eq!(role(Role::Cell).grid, [2, 2, 1, 1]);
+        assert_eq!(named(&tree, "Price").tokens[3], 1);
+        assert_eq!(role(Role::TreeGrid).grid, [50, 4, 0, 0]);
+        assert_eq!(role(Role::GridCell).grid, [20, 4, 1, 1]);
+        assert!(role(Role::GridCell).is(state::SELECTED));
+        assert!(role(Role::Status).is(state::ATOMIC | state::BUSY));
+        assert_eq!(role(Role::Marquee).live, Live::Off);
+        assert_eq!(named(&tree, "Mehr").tokens, [1, 4, 2, 0, 0, 0]);
+    });
+}
+
+#[test]
+fn aria_ownership_preserves_a_tree_and_set_positions() {
+    with(
+        "<div role=option aria-posinset=3 aria-setsize=8 id=out>Wien</div>
+          <div role=listbox aria-label=Orte aria-activedescendant=out aria-owns='out out missing'><div role=option>Berlin</div></div>",
+        |p| {
+            p.send(Command::Access(true));
+            let tree = p.tree();
+            let item = named(&tree, "Wien");
+            let list = &tree.nodes[item.parent as usize];
+            assert_eq!(list.related[0], item.id);
+            assert_eq!((list.role, list.set[1], item.set[0]), (Role::ListBox, 8, 3));
+            assert_eq!(tree.nodes.iter().filter(|n| n.role == Role::Option).count(), 2);
+        },
+    );
+    with("<div role=group id=a aria-label=A aria-owns=b></div><div role=group id=b aria-label=B aria-owns=a></div>", |p| {
+        p.send(Command::Access(true));
+        let tree = p.tree();
+        assert_eq!((named(&tree, "A").parent, named(&tree, "B").parent), (0, 0));
+    });
+}
+
+#[test]
+fn concrete_aria_roles_survive_tree_construction() {
+    // Abstract tokens come first to exercise fallback. Presentation and
+    // none deliberately leave only their children in the tree.
+    let roles = "alert alertdialog application article banner blockquote button caption cell checkbox code columnheader combobox comment
+        complementary contentinfo definition deletion dialog directory document emphasis feed figure form generic grid gridcell group heading
+        img insertion link list listbox listitem log main mark marquee math menu menubar menuitem menuitemcheckbox menuitemradio meter
+        navigation note option paragraph progressbar radio radiogroup region row rowgroup rowheader scrollbar search searchbox separator
+        slider spinbutton status strong subscript suggestion superscript switch tab table tablist tabpanel term textbox time timer toolbar
+        tooltip tree treegrid treeitem";
+    let mut html = String::new();
+    for token in roles.split_whitespace() {
+        html.push_str(&format!("<div role='widget {token}' aria-label='{token}'>Text</div>"));
+    }
+    html.push_str("<div role=none>plain</div><div role=presentation>einfach</div>");
+    with(&html, |p| {
+        p.send(Command::Access(true));
+        let tree = p.tree();
+        for token in roles.split_whitespace() {
+            let expected = match token {
+                "directory" => "list",
+                "generic" => "group",
+                "img" => "image",
+                "progressbar" => "progress",
+                "searchbox" => "searchfield",
+                "textbox" => "textfield",
+                "blockquote" => "quote",
+                _ => token,
+            };
+            assert_eq!(format!("{:?}", named(&tree, token).role).to_ascii_lowercase(), expected, "{token}");
+        }
+        for word in ["plain", "einfach"] {
+            assert!(tree.nodes.iter().any(|n| n.name == word && n.role == Role::Text && n.parent == 0));
+        }
     });
 }

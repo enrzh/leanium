@@ -84,7 +84,7 @@ impl Browser {
         self.outside().map(|q| {
             // Script or a sandbox has made it, so that no address says whose it is.
             let origin = if q.origin == "null" { "This page".to_owned() } else { q.origin.clone() };
-            ui::WishState { origin, wants: format!(" wants to open {}", q.program), short: format!(": open {}?", q.program) }
+            ui::WishState { german: false, origin, wants: format!(" wants to open {}", q.program), short: format!(": open {}?", q.program) }
         })
     }
 

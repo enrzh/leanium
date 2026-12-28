@@ -32,7 +32,7 @@ pub(super) struct Asked {
     question: Question,
     /// The message as it is broken into lines.
     lines: Vec<String>,
-    edit: LineEdit,
+    pub(super) edit: LineEdit,
     /// No more dialogs of this page, says the user.
     stop: bool,
 }
@@ -177,7 +177,7 @@ impl Browser {
         self.tabs.get(self.active).and_then(Tab::asking).map(|a| a.0)
     }
 
-    fn asked_mut(&mut self) -> Option<&mut Asked> {
+    pub(super) fn asked_mut(&mut self) -> Option<&mut Asked> {
         self.tabs.get_mut(self.active).and_then(Tab::asking_mut)
     }
 

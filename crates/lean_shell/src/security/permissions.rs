@@ -41,7 +41,12 @@ impl PageSecurity {
                 (hears || !sound) && (sees || !pictures)
             },
             PermissionAsk::Screen => self.allows_sharing(),
-            PermissionAsk::Notifications | PermissionAsk::Notify { .. } | PermissionAsk::Files(_) | PermissionAsk::Small(_) => true,
+            PermissionAsk::CloseNotice
+            | PermissionAsk::MenuPicture(..)
+            | PermissionAsk::Notifications
+            | PermissionAsk::Notify { .. }
+            | PermissionAsk::Files(_)
+            | PermissionAsk::Small(_) => true,
             PermissionAsk::Pointer(_) | PermissionAsk::Share(_) => true,
         };
         let url = lean_style::Url::parse(&self.origin().to_string()).ok()?;

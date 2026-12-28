@@ -601,6 +601,10 @@ impl PageSession<'_> {
 
     /// The selected text, with a line for every block.
     pub(super) fn selected_text(&self) -> Option<String> {
+        self.selected_up_to(usize::MAX)
+    }
+
+    pub(super) fn selected_up_to(&self, limit: usize) -> Option<String> {
         if self.has_chosen() {
             return self.chosen_text();
         }
@@ -616,7 +620,7 @@ impl PageSession<'_> {
             let mut line = None;
             let mut done = false;
             walk_shown(doc, doc.root(), |n| {
-                if done {
+                if done || out.len() > limit {
                     return false;
                 }
                 let Some(text) = doc.text(n).filter(|_| doc.is_text(n)) else {
@@ -657,6 +661,9 @@ impl PageSession<'_> {
                         matches!(s.text.white_space, lean_style::WhiteSpace::Normal | lean_style::WhiteSpace::Nowrap)
                     });
                     for c in text.get(start..end).unwrap_or("").chars() {
+                        if out.len() > limit {
+                            break;
+                        }
                         if !(folds && c.is_ascii_whitespace()) {
                             end_line(&mut out, std::mem::take(&mut gap));
                             out.push(c);

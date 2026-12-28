@@ -49,25 +49,24 @@ impl std::fmt::Debug for Notifier {
 }
 
 impl Notifier {
-    /// That of the system, by its script tool: the way of an app itself needs a signature
-    /// that stays the same. They are shown as from the script tool, and say nothing when they
-    /// are clicked.
+    /// One identity for the native service. Custom embedders retain their callback.
     pub fn of_system() -> Option<Notifier> {
-        // The first character of each is there so that nothing looks like an option.
-        const SCRIPT: &str = "on run argv
-display notification (text 2 thru -1 of item 3 of argv) with title (text 2 thru -1 of item 2 of argv) subtitle (text 2 thru -1 of item 1 of argv)
-end run";
+        static SYSTEM: std::sync::OnceLock<Notifier> = std::sync::OnceLock::new();
         cfg!(target_os = "macos").then(|| {
-            Notifier(Arc::new(|origin, title, body| {
-                let args = [origin, title, body].map(|t| {
-                    let plain: String = t.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-                    // There has to be something after the first character.
-                    format!(".{}", if plain.is_empty() { " " } else { &plain })
-                });
-                let _ = std::thread::Builder::new().name("notify".into()).spawn(move || {
-                    let _ = std::process::Command::new("/usr/bin/osascript").args(["-e", SCRIPT]).args(args).output();
-                });
-            }))
+            SYSTEM
+                .get_or_init(|| {
+                    Notifier(Arc::new(|origin, title, body| {
+                        #[cfg(target_os = "macos")]
+                        let _ = lean_sys::notify(
+                            [origin.into(), title.into(), body.into()],
+                            &Arc::default(),
+                            Arc::default(),
+                        );
+                        #[cfg(not(target_os = "macos"))]
+                        let _ = (origin, title, body);
+                    }))
+                })
+                .clone()
         })
     }
 }
@@ -244,16 +243,33 @@ impl Browser {
             }
             PermissionAsk::Pointer(element) => return self.heed_pointer(index, from_loading, number, element.is_some(), now),
             PermissionAsk::Share(words) => return self.heed_share(index, from_loading, number, &words, now),
-            PermissionAsk::Small(film) => return self.heed_small(index, from_loading, number, &origin, film.is_some(), now),
+            PermissionAsk::Small(film) => return self.heed_small(index, from_loading, number, &origin, film.is_some(), None, now),
+            PermissionAsk::MenuPicture(_, ticket) => return self.heed_small(index, from_loading, number, &origin, true, Some(ticket), now),
             PermissionAsk::Capture { .. } | PermissionAsk::Screen if from_loading => return self.answer_wish(index, true, number, None),
             PermissionAsk::Capture { sound, pictures } => {
                 return self.heed_capture(index, number, origin, lean_sys::capture::Live { camera: pictures, microphone: sound, screen: false }, now);
             }
             PermissionAsk::Screen => return self.heed_sharing(index, number, origin, now),
             PermissionAsk::StayAwake(on) => return self.stay_awake(index, from_loading, number, on),
+            PermissionAsk::CloseNotice => {
+                if let Some(t) = self.tabs.get_mut(index) {
+                    let live = if from_loading {
+                        t.loading.as_mut().map(|l| &mut l.live)
+                    } else {
+                        t.shown.as_mut().map(|s| &mut s.live)
+                    };
+                    if let Some(live) = live {
+                        live.notifications.close(number);
+                    }
+                }
+                return;
+            }
             PermissionAsk::Notify { title, body } => {
-                let shown = self.notify(&origin, &title, &body, now);
-                return self.answer_wish(index, from_loading, number, shown.then(String::new));
+                let granted = self.store().permissions.of(&origin, Kind::Notifications) == Permission::Granted;
+                if !granted { return self.answer_wish(index, from_loading, number, None); }
+                let answer = self.deliver_notice(&origin, &title, &body, now, Some((index, from_loading, number)));
+                if let Some(answer) = answer { return self.answer_wish(index, from_loading, number, answer); }
+                return;
             }
         };
         // Who asks for the same again while the question is there gets the same answer. Each look
@@ -516,23 +532,28 @@ impl Browser {
         page.send(Command::Permission { number, answer });
     }
 
-    /// Shows a notification if the user has allowed that. Returns whether it is shown.
-    fn notify(&mut self, origin: &str, title: &str, body: &str, now: Instant) -> bool {
-        let granted = self.store().permissions.of(origin, Kind::Notifications) == Permission::Granted;
-        granted && self.show_notice(origin, title, body, now)
-    }
-
     /// The same for whoever may do that anyway. Not without end.
     pub(super) fn show_notice(&mut self, origin: &str, title: &str, body: &str, now: Instant) -> bool {
-        let Some(notifier) = self.options.notifier.clone() else { return false };
+        self.deliver_notice(origin, title, body, now, None).flatten().is_some()
+    }
+
+    // Outer None waits for native completion. Inner None means rejection.
+    fn deliver_notice(&mut self, origin: &str, title: &str, body: &str, now: Instant, target: Option<(usize, bool, u32)>) -> Option<Option<String>> {
+        let Some(notifier) = self.options.notifier.clone() else { return Some(None) };
         self.notices.0.retain(|at| now.saturating_duration_since(*at) < NOTICES_PER);
         if self.notices.0.len() >= NOTICES {
-            return false;
+            return Some(None);
         }
         self.notices.0.push(now);
         let cut = |t: &str| t[..t.floor_char_boundary(MAX_NOTICE)].to_owned();
-        (notifier.0)(origin, &cut(title), &cut(body));
-        true
+        let words = [origin.to_owned(), cut(title), cut(body)];
+        if let Some((index, loading, number)) = target {
+            let t = self.tabs.get_mut(index)?;
+            let live = if loading { &mut t.loading.as_mut()?.live } else { &mut t.shown.as_mut()?.live };
+            return live.notifications.deliver(number, notifier, words);
+        }
+        (notifier.0)(origin, &words[1], &words[2]);
+        Some(Some(String::new()))
     }
 
     /// The question, if it is in sight.
@@ -542,7 +563,12 @@ impl Browser {
 
     /// The same for the bar.
     pub(super) fn wish_state(&self) -> Option<ui::WishState> {
-        self.wish().map(|q| ui::WishState { origin: q.origin.clone(), wants: q.wants(), short: q.wants_short().into() })
+        self.wish().map(|q| {
+            let german = self.german() && q.kind == Kind::Notifications;
+            let (wants, short) =
+                if german { (" möchte Benachrichtigungen anzeigen".to_owned(), ": Benachrichtigungen?") } else { (q.wants(), q.wants_short()) };
+            ui::WishState { origin: q.origin.clone(), wants, short: short.into(), german }
+        })
     }
 
     /// The question about a file or folder once more, below the bar, in as many lines as it needs:
@@ -562,7 +588,7 @@ impl Browser {
 
     /// The question in sight as the user reads it, but for a long origin.
     pub fn permission_question(&self) -> Option<String> {
-        self.wish().map(|q| format!("{}{}", q.origin, q.wants()))
+        self.wish_state().map(|q| format!("{}{}", q.origin, q.wants))
     }
 
     /// Answers the question in sight, and keeps the answer. False if there is none.
@@ -617,6 +643,7 @@ impl Browser {
 
     /// Drops questions of pages that are gone, and those that have waited too long.
     pub(super) fn tend_wishes(&mut self, now: Instant) {
+        self.tend_notifications();
         self.tend_screen();
         self.tend_captures();
         self.tend_searches(now);

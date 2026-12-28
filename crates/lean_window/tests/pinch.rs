@@ -454,3 +454,53 @@ fn two_fingers_go_back() {
         assert!(t.b.url().ends_with("/box"));
     });
 }
+
+#[test]
+fn a_new_gesture_at_the_zoom_edge_can_go_back() {
+    both("edge", |t, at| {
+        t.open(&format!("{at}/box"));
+        t.open(&format!("{at}/next"));
+        t.settle();
+        t.pinch(300.0, 100.0, &[1.0]);
+        t.settle();
+        assert!(t.b.look().left > 0.0);
+        for first in [true, false] {
+            t.slide(0.0, 0.0, Phase::Began);
+            for _ in 0..24 {
+                t.slide(-30.0, 0.0, Phase::Moved);
+            }
+            t.slide(0.0, 0.0, Phase::Ended);
+            t.settle();
+            assert!(t.b.url().ends_with(if first { "/next" } else { "/box" }));
+            assert_eq!(t.b.look().left, 0.0);
+        }
+        t.pinch(300.0, 100.0, &[1.0]);
+        t.settle();
+        t.b.scroll_pixels(600.0, 0.0, Instant::now());
+        assert_eq!(t.b.look().left, 300.0);
+        t.slide(0.0, 0.0, Phase::Began);
+        for _ in 0..12 {
+            t.slide(30.0, 0.0, Phase::Moved);
+        }
+        t.slide(0.0, 0.0, Phase::Ended);
+        t.until("forward from the right edge", |t| t.b.url().ends_with("/next") && t.b.complete());
+    });
+}
+
+#[test]
+fn back_cancels_an_uncommitted_page() {
+    both("cancel", |t, at| {
+        t.open(&format!("{at}/slow"));
+        t.open(&format!("{at}/next"));
+        t.settle();
+        t.b.navigate(&format!("{at}/slow"), Instant::now());
+        t.b.pointer_moved(300.0, HEIGHT + 100.0);
+        t.slide(0.0, 0.0, Phase::Began);
+        for _ in 0..12 {
+            t.slide(-30.0, 0.0, Phase::Moved);
+        }
+        t.slide(0.0, 0.0, Phase::Ended);
+        t.until("navigation cancelled", |t| !t.b.loading());
+        assert!(t.b.url().ends_with("/next"));
+    });
+}

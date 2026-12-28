@@ -26,6 +26,7 @@ mod clear;
 mod files;
 mod marks;
 mod site;
+mod media;
 mod tab;
 
 /// A page that takes longer to say what is there gets no menu any more.
@@ -54,6 +55,8 @@ enum Deed {
     Letter(&'static str),
     /// Takes the last change of a field back, or makes it again.
     Turn(bool),
+    Media(PageId, lean_ipc::stage::Do),
+    Sessions(usize),
     Back,
     Forward,
     Reload,
@@ -477,6 +480,8 @@ impl Browser {
                 self.page_key(&key, mods, now);
                 self.key_up(&key, mods);
             }
+            Deed::Media(page, action) => self.media_choice(page, action, now),
+            Deed::Sessions(start) => self.open_media(start),
             Deed::Back => self.traverse(-1, now),
             Deed::Forward => self.traverse(1, now),
             Deed::Reload => self.reload(false, now),

@@ -121,6 +121,8 @@ impl Probe {
 /// A piece of a line in a form control.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FieldLine {
+    /// Top of the line relative to the field, including scrolling.
+    pub top: f32,
     /// Where its baseline is.
     pub baseline: f32,
     /// How high the line is.
@@ -537,6 +539,28 @@ impl LayoutResult {
         pieces: &[(TextPosition, TextPosition)],
         within: Option<Rect>,
     ) -> Vec<Vec<Rect>> {
+        self.piece_rects(doc, fonts, pieces, within, false, |r, _| r)
+    }
+
+    /// Unscrolled rectangles like text_boxes, with the direction of each shaped fragment.
+    pub fn character_rects(
+        &self,
+        doc: &Document,
+        fonts: &FontContext,
+        pieces: &[(TextPosition, TextPosition)],
+    ) -> Vec<Vec<(Rect, bool)>> {
+        self.piece_rects(doc, fonts, pieces, None, true, |r, rtl| (r, rtl))
+    }
+
+    fn piece_rects<T: Clone>(
+        &self,
+        doc: &Document,
+        fonts: &FontContext,
+        pieces: &[(TextPosition, TextPosition)],
+        within: Option<Rect>,
+        unscrolled: bool,
+        make: impl Fn(Rect, bool) -> T,
+    ) -> Vec<Vec<T>> {
         let mut out = vec![Vec::new(); pieces.len()];
         let index = |p: &TextPosition| p.node.index() as u32;
         // By the node that they start in, and where those end that go on.
@@ -610,7 +634,9 @@ impl LayoutResult {
             let same = |f: &&(u32, Vec<u32>)| self.tree.frame_of(f.0) == block;
             let (now, later) = rest.split_at(rest.iter().take_while(same).count());
             rest = later;
-            self.rects_in(&mut p, doc, block, now, pieces, within, &mut out);
+            self.rects_in(
+                &mut p, doc, block, now, pieces, within, &mut out, unscrolled, &make,
+            );
         }
         out
     }
@@ -636,7 +662,7 @@ impl LayoutResult {
 
     /// Adds the parts of `pieces` that are in some text boxes of one block.
     #[allow(clippy::too_many_arguments)]
-    fn rects_in(
+    fn rects_in<T>(
         &self,
         p: &mut Painter,
         doc: &Document,
@@ -644,7 +670,9 @@ impl LayoutResult {
         texts: &[(u32, Vec<u32>)],
         pieces: &[(TextPosition, TextPosition)],
         within: Option<Rect>,
-        out: &mut [Vec<Rect>],
+        out: &mut [Vec<T>],
+        unscrolled: bool,
+        make: &impl Fn(Rect, bool) -> T,
     ) {
         let t = &self.tree;
         let ifc = t.boxes.get(block as usize);
@@ -652,7 +680,7 @@ impl LayoutResult {
             return;
         };
         // What they are in the text that is shown: start, end, piece.
-        let mut parts: HashMap<u32, Vec<(usize, usize, u32)>> = HashMap::new();
+        let mut parts = HashMap::new();
         for (id, all) in texts {
             let b = t.b(*id);
             let st = &self.styles[b.style as usize];
@@ -682,7 +710,9 @@ impl LayoutResult {
             let mut own: Vec<_> = all.iter().filter_map(own).collect();
             own.sort_unstable();
             if !own.is_empty() {
-                parts.insert(*id, own);
+                // Check once per text box, even when it wraps after every character.
+                let ordered = own.windows(2).all(|w| w[0].1 <= w[1].1);
+                parts.insert(*id, (own, ordered));
             }
         }
         if parts.is_empty() {
@@ -696,13 +726,12 @@ impl LayoutResult {
                 continue;
             }
             for f in t.frags_of(l).iter().filter(|f| f.kind == FragKind::Text) {
-                let Some(own) = parts.get(&f.id) else {
+                let Some((own, ordered)) = parts.get(&f.id) else {
                     continue;
                 };
                 let (a, z) = (f.a as usize, (f.a + f.b) as usize);
                 // Pieces that overlap may end later than those after them.
-                let ordered = own.windows(2).all(|w| w[0].1 <= w[1].1);
-                let skip = match ordered {
+                let skip = match *ordered {
                     true => own.partition_point(|o| o.1 <= a),
                     false => 0,
                 };
@@ -718,7 +747,11 @@ impl LayoutResult {
                     let (x, y) = (side(first), side(end));
                     let (left, right) = (x.min(y), x.max(y));
                     let r = Rect::new(f.x + left, l.y, right - left, l.h);
-                    let r = self.line_on_page(block, r);
+                    let r = if unscrolled {
+                        self.on_page(block, r, false)
+                    } else {
+                        self.line_on_page(block, r)
+                    };
                     let touches = |w: Rect| {
                         r.right() >= w.x
                             && r.x <= w.right()
@@ -726,7 +759,7 @@ impl LayoutResult {
                             && r.y <= w.bottom()
                     };
                     if within.is_none_or(touches) {
-                        out[i as usize].push(r);
+                        out[i as usize].push(make(r, f.rtl));
                     }
                 }
             }
@@ -762,6 +795,16 @@ impl LayoutResult {
     /// Of the lines above and below what is seen there are only the start and the end, and
     /// how high they are: a text can be long.
     pub fn field_lines(&self, fonts: &FontContext, node: NodeId) -> Option<(&str, Vec<FieldLine>)> {
+        self.field_lines_with_limit(fonts, node, 0)
+    }
+
+    /// Include offscreen character edges for values up to the supplied byte limit.
+    pub fn field_lines_with_limit(
+        &self,
+        fonts: &FontContext,
+        node: NodeId,
+        limit: usize,
+    ) -> Option<(&str, Vec<FieldLine>)> {
         let t = &self.tree;
         let own = |b: &BoxRec| {
             b.kind == Kind::Control && b.node as usize == node.index() && b.extra & crate::boxes::DEAD == 0
@@ -779,7 +822,9 @@ impl LayoutResult {
         for l in t.lines.get(ifc.line_start as usize..ifc.line_end as usize)? {
             for f in t.frags_of(l).iter().filter(|f| f.kind == FragKind::Text && f.id == block.first) {
                 let from = (f.a as usize).checked_sub(start)?;
-                let edges = match top + l.y + l.h < 0.0 || top + l.y > control.h {
+                let edges = match stop.saturating_sub(start) > limit
+                    && (top + l.y + l.h < 0.0 || top + l.y > control.h)
+                {
                     true => {
                         let (start, end) = if f.rtl { (f.w, 0.0) } else { (0.0, f.w) };
                         vec![(from, left + f.x + start), (from + f.b as usize, left + f.x + end)]
@@ -789,7 +834,12 @@ impl LayoutResult {
                         edges.map(|(at, x)| (from + at, left + f.x + x)).collect()
                     }
                 };
-                out.push(FieldLine { baseline: top + f.y, height: l.h, edges });
+                out.push(FieldLine {
+                    top: top + l.y,
+                    baseline: top + f.y,
+                    height: l.h,
+                    edges,
+                });
             }
         }
         // Pieces of a line that goes both ways are in the order in which they are seen.

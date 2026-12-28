@@ -1798,6 +1798,16 @@ fn permission(scope: Scope, args: Args, mut rv: Ret) {
             PermissionAsk::Small(Some(film))
         }
         10 => PermissionAsk::Small(None),
+        18 => PermissionAsk::CloseNotice,
+        19 => {
+            let Some(film) = node_arg(scope, args.get(2)) else {
+                return;
+            };
+            let Some(ticket) = args.get(3).uint32_value(scope) else {
+                return;
+            };
+            PermissionAsk::MenuPicture(film, ticket)
+        }
         11 => {
             let Some(text) = to_text(scope, args.get(2)) else { return };
             PermissionAsk::Share(text)

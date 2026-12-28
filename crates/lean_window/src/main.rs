@@ -1095,6 +1095,9 @@ impl Open {
         {
             lean_sys::request_default_browser(false);
         }
+        if o.browser.open_notification(now) {
+            o.come_forward();
+        }
         #[cfg(target_os = "macos")]
         if o.reader.as_mut().is_some_and(|r| !r.serve(&mut o.browser, now)) {
             return Ok((false, None));

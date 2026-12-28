@@ -29,7 +29,11 @@ const say = (what) => { document.title = `${++count} ${what}`; if (parent !== wi
 const read = () => navigator.clipboard.readText().then(say, (e) => say(e.name));
 c.onclick = read;
 n.onclick = () => Notification.requestPermission().then(say);
-s.onclick = () => { const it = new Notification('title', { body: 'text' }); it.onshow = it.onerror = (e) => say(e.type); };
+s.onclick = () => {
+  if (location.pathname === '/other') new Notification('withdrawn').close();
+  const it = new Notification('title', { body: 'text' });
+  it.onshow = it.onerror = (e) => say(e.type);
+};
 const write = (text) => navigator.clipboard.writeText(text).then(() => say('written'), (e) => say(e.name));
 w.onclick = () => write(`of ${location.pathname}`);
 t.onclick = () => setTimeout(write, 6000, 'late');
@@ -548,6 +552,11 @@ fn notifications_are_shown_with_their_origin() {
         t.open(&format!("{at}/other"));
         t.click(SHOW);
         t.titled("1 show");
+        // Closing in the same task never reaches the notifier or spends a delivery.
+        assert_eq!(
+            *t.shown.lock().unwrap(),
+            vec![format!("{at} title text"); 2]
+        );
         // Enough is enough.
         for i in 2..=11 {
             t.click(SHOW);

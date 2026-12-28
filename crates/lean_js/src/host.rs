@@ -1949,6 +1949,10 @@ pub enum PermissionAsk {
     /// To see what the user chooses of his screen, one time. Any answer says that he may be asked for that by the
     /// system.
     Screen,
+    /// Withdraw this document's notification of the given request number.
+    CloseNotice,
+    /// The browser menu chose this video with a one-use ticket.
+    MenuPicture(NodeId, u32),
     /// To show this one now. Any answer says that it is shown.
     Notify {
         /// Its title.
@@ -1970,7 +1974,14 @@ impl PermissionAsk {
     /// Whether it may be asked for although the user has not just done something.
     pub fn is_free(&self) -> bool {
         match self {
-            PermissionAsk::Capture { .. } | PermissionAsk::Notify { .. } | PermissionAsk::StayAwake(_) | PermissionAsk::Place | PermissionAsk::Small(None) | PermissionAsk::Pointer(None) => true,
+            PermissionAsk::CloseNotice
+            | PermissionAsk::MenuPicture(..)
+            | PermissionAsk::Capture { .. }
+            | PermissionAsk::Notify { .. }
+            | PermissionAsk::StayAwake(_)
+            | PermissionAsk::Place
+            | PermissionAsk::Small(None)
+            | PermissionAsk::Pointer(None) => true,
             // Only the dialogs need a click.
             PermissionAsk::Files(text) => !matches!(text.split('\n').next(), Some("open" | "save" | "folder")),
             _ => false,

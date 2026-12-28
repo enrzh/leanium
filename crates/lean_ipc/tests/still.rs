@@ -167,7 +167,10 @@ fn what_is_under_the_pointer() {
     for answer in [None, Some("granted".to_owned()), Some(item)] {
         there_and_back(Down::Act(lean_ipc::act::Act::Permission { number: 7, answer }));
     }
-    let (bytes, _) = frame::encode(7, &Up::Tell(Tell::Permission { number: 7, what: 99, title: String::new(), body: String::new() }), 0).expect("fits");
+    for (what, title) in [(18, ""), (20, ""), (21, "42")] {
+        there_and_back(Up::Tell(Tell::Permission { number: 7, what, title: title.into(), body: String::new() }));
+    }
+    let (bytes, _) = frame::encode(7, &Up::Tell(Tell::Permission { number: 7, what: 22, title: String::new(), body: String::new() }), 0).expect("fits");
     let mut frames = Frames::default();
     frames.push(&bytes, &mut Vec::new());
     assert!(frames.next::<Up>().is_err());
@@ -310,7 +313,7 @@ fn favors_and_deeds_arrive_as_sent() {
     there_and_back(Up::Favor(Favor::List(Some(list))));
     there_and_back(Up::Favor(Favor::List(None)));
     let area = [1.0, 2.0, 3.0, 4.0];
-    let marks = Marks { fixed: true, caret: Some(area), caret_ink: [1, 2, 3, 4], ink: [5, 6, 7], ring: None, selection: vec![area], found: vec![area; 3], found_now: vec![area], composed: Vec::new(), bars: Vec::new(), players: Vec::new() };
+    let marks = Marks { service: Some(lean_ipc::favor::ServiceText { text: "Grüße".into(), field: Some(1), ends: [1,0,1,7] }), fixed: true, caret: Some(area), caret_ink: [1, 2, 3, 4], ink: [5, 6, 7], ring: None, selection: vec![area], found: vec![area; 3], found_now: vec![area], composed: Vec::new(), bars: Vec::new(), players: Vec::new() };
     let bar = ScrollMark { style: lean_ipc::favor::BarStyle { thin: true, sizes: [8, 12], colors: Some([123, 456]), hide_vertical: false, hide_horizontal: true }, area, clip: area, content: 900.0, offset: 12.5, vertical: true, both: false, wide: true, dark: false, fixed: true, held: false, age: 40 };
     let player = PlayerMark { area, fixed: false, playing: true, at: 1.5, duration: 60.0, volume: 0.5 };
     there_and_back(Up::Favor(Favor::Marks(Marks { bars: vec![bar; 2], players: vec![player], ..Marks::default() })));
@@ -550,6 +553,9 @@ fn words_about_far_frames() {
 
 #[test]
 fn what_is_read_aloud_and_checked_arrives() {
+    let selected = lean_ipc::favor::ServiceText { text: "Grüße".into(), field: Some(1), ends: [1, 0, 1, 7] };
+    there_and_back(Down::Act(Act::Service(selected, "Hello".into())));
+    there_and_back(Down::Act(Act::Touch(1, Touch::Select(5, 0))));
     for act in [Act::Access(true), Act::Touch(9, Touch::Press), Act::Touch(9, Touch::Show), Act::Touch(9, Touch::More), Act::Touch(9, Touch::Less), Act::Enter { node: 9, text: "\u{e4}b\n".into() }, Act::Spell(false), Act::Respell("word".into())] {
         there_and_back(Down::Act(act));
     }
@@ -560,7 +566,7 @@ fn what_is_read_aloud_and_checked_arrives() {
     there_and_back(Down::Act(paste("a".into(), "<b>a</b>".into())));
     // Both are as long as one may be.
     there_and_back(Down::Act(paste("a".repeat(MAX_PASTE - 1), "b".into())));
-    let text = Node { id: 2, role: Role::Text, name: "Hello".into(), ..Node::default() };
+    let text = Node { id: 2, role: Role::Text, name: "Hello".into(), metrics: vec![[0., 8., 2., 12.]; 5], ..Node::default() };
     let nodes = vec![Node { id: 1, role: Role::Page, ..Node::default() }, text];
     there_and_back(Up::Access(Tree { nodes, focus: Some(2), cut: false }));
     there_and_back(Up::Tell(Tell::Words(Some(Words { text: "a wrd".into(), ..Words::default() }))));
@@ -721,13 +727,30 @@ fn drags() {
 #[test]
 fn what_plays() {
     use lean_ipc::stage::{Do, Film, Playing, MAX_HEIGHT, MAX_NAME, MAX_WIDTH, NEXT};
-    for d in [Do::Play, Do::Pause, Do::Next, Do::Previous, Do::Seek(1.5), Do::Shown, Do::Toggle] {
+    for d in [
+        Do::Play,
+        Do::Pause,
+        Do::Next,
+        Do::Previous,
+        Do::Seek(1.5),
+        Do::Shown,
+        Do::Toggle,
+        Do::Picture(1234),
+    ] {
         there_and_back(Down::Act(Act::Stage(d)));
     }
-    let playing = Playing { title: "a".into(), artist: "b".into(), album: String::new(), plays: true, at: 1.5, long: 60.0, actions: NEXT };
+    let playing = Playing {
+        title: "a".into(),
+        artist: "b".into(),
+        album: String::new(),
+        plays: true,
+        at: 1.5,
+        long: 60.0,
+        actions: NEXT | lean_ipc::stage::VIDEO | lean_ipc::stage::MENU_ONLY,
+    };
     there_and_back(Up::Tell(Tell::Playing(Some(playing.clone()))));
     there_and_back(Up::Tell(Tell::Playing(None)));
-    assert!(is_refused(&Up::Tell(Tell::Playing(Some(Playing { actions: 4, ..playing.clone() })))));
+    assert!(is_refused(&Up::Tell(Tell::Playing(Some(Playing { actions: 16, ..playing.clone() })))));
     assert!(is_refused(&Up::Tell(Tell::Playing(Some(Playing { at: -1.0, ..playing.clone() })))));
     // A long name is cut, not refused.
     assert!(!is_refused(&Up::Tell(Tell::Playing(Some(Playing { title: "a".repeat(MAX_NAME + 9), ..playing })))));

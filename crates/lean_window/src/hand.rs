@@ -105,6 +105,9 @@ pub fn act(command: &Command) -> Option<Act> {
         Command::Access(on) => Act::Access(*on),
         Command::Touch(node, touch) => Act::Touch(*node, *touch),
         Command::Enter(node, text) if text.len() <= MAX_PASTE => Act::Enter { node: *node, text: text.clone() },
+        Command::Service(old, text) if text.len() <= lean_ipc::favor::SERVICE_LIMIT && old.text.len() <= lean_ipc::favor::SERVICE_LIMIT => {
+            Act::Service(old.clone(), text.clone())
+        }
         Command::Spell(on) => Act::Spell(*on),
         Command::Paste { key, mods, text, html, files } => {
             let (key, mods, text) = (key_out(key), bits(*mods), text.clone());
@@ -168,6 +171,7 @@ pub fn command(act: Act) -> Command {
         Act::Access(on) => Command::Access(on),
         Act::Touch(node, touch) => Command::Touch(node, touch),
         Act::Enter { node, text } => Command::Enter(node, text),
+        Act::Service(old, text) => Command::Service(old, text),
         Act::Spell(on) => Command::Spell(on),
         Act::Video(token, action) => Command::Video(token, action),
         Act::Respell(word) => Command::Respell(word),
@@ -200,6 +204,8 @@ pub(crate) fn asked(what: u8, title: String, body: String) -> PermissionAsk {
         17 => PermissionAsk::Screen,
         18 => PermissionAsk::ReadRich,
         19 => PermissionAsk::WriteRich(body),
+        20 => PermissionAsk::CloseNotice,
+        21 => PermissionAsk::MenuPicture(NodeId::DOCUMENT, title.parse().unwrap_or(0)),
         13..=16 => PermissionAsk::Capture { sound: (what - 13) & 1 != 0, pictures: what >= 15 },
         _ => PermissionAsk::Notify { title, body },
     }
@@ -277,6 +283,8 @@ pub fn tell(update: Update) -> Option<Tell> {
                 PermissionAsk::StayAwake(on) => (if on { 4 } else { 5 }, String::new(), String::new()),
                 PermissionAsk::Capture { sound, pictures } => (13 + u8::from(sound) + 2 * u8::from(pictures), String::new(), String::new()),
                 PermissionAsk::Screen => (17, String::new(), String::new()),
+                PermissionAsk::CloseNotice => (20, String::new(), String::new()),
+                PermissionAsk::MenuPicture(_, ticket) => (21, ticket.to_string(), String::new()),
             };
             Tell::Permission { number: wish.number, what, title, body }
         }
@@ -324,7 +332,13 @@ mod tests {
     #[test]
     fn wishes_to_see_and_hear_come_back_as_they_were() {
         let all = [(true, false), (false, true), (true, true)].map(|(sound, pictures)| PermissionAsk::Capture { sound, pictures });
-        for ask in all.into_iter().chain([PermissionAsk::Screen]) {
+        for ask in all.into_iter().chain([
+            PermissionAsk::Screen,
+            PermissionAsk::ReadRich,
+            PermissionAsk::WriteRich("item".into()),
+            PermissionAsk::CloseNotice,
+            PermissionAsk::MenuPicture(NodeId::DOCUMENT, 42),
+        ]) {
             let wish = WantsPermission { number: 1, origin: String::new(), ask: ask.clone() };
             let Some(Tell::Permission { what, title, body, .. }) = tell(Update::Permission(Box::new(wish))) else { panic!("no word") };
             assert_eq!(asked(what, title, body), ask);

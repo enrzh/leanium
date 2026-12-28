@@ -38,8 +38,21 @@ impl Browser {
     /// Silences the pages of the tabs that the user has silenced, also those that have just come,
     /// and looks which tabs are heard.
     pub(super) fn tend_sounds(&mut self, now: Instant) {
-        let pages = |t: &Tab| t.pages().into_iter().filter(|p| *p != 0);
-        let muted: Vec<PageId> = self.tabs.iter().filter(|t| t.muted).flat_map(pages).collect();
+        let mut muted = Vec::new();
+        {
+            let store = self.shared.store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for t in &mut self.tabs {
+                // Both documents can have a player until the navigation commits.
+                let shown = t.shown.as_ref().is_some_and(|s| s.live.local_mute || store.quiet.shown(&s.info.url, &s.live.sound_host));
+                if let Some(s) = t.shown.as_ref().filter(|_| shown) {
+                    muted.push(s.page.id);
+                }
+                if let Some(l) = t.loading.as_ref().filter(|l| store.quiet.has(l.info.as_ref().map_or(l.url.as_str(), |info| info.url.as_str()))) {
+                    muted.push(l.page.id);
+                }
+                t.muted = if t.shown.is_some() { shown } else { store.quiet.has(t.url()) };
+            }
+        }
         if muted != self.sounds.muted {
             // First the new ones: another window may just have given a tab to this one.
             muted.iter().filter(|p| !self.sounds.muted.contains(p)).for_each(|p| sound::mute(*p, true));
@@ -66,10 +79,16 @@ impl Browser {
         }
     }
 
-    /// Silences a tab, or lets it be heard again.
+    /// Silences the site visible in this tab, or lets it be heard again.
     pub(super) fn mute_tab(&mut self, index: usize, now: Instant) {
-        if let Some(t) = self.tabs.get_mut(index) {
-            t.muted = !t.muted;
+        if let Some(t) = self.tabs.get(index) {
+            let url = t.shown.as_ref().map_or_else(|| t.url(), |s| s.info.url.as_str());
+            if crate::quiet::host(url).is_some() {
+                self.store().quiet.toggle(url, self.shared.client.profile());
+            } else if let Some(s) = self.tabs.get_mut(index).and_then(|t| t.shown.as_mut()) {
+                // A local file or opaque URL has no host to remember.
+                s.live.local_mute = !s.live.local_mute;
+            }
             self.tend_sounds(now);
         }
     }

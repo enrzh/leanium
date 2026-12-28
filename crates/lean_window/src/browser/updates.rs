@@ -34,7 +34,7 @@ impl Browser {
 
     /// The question for the bar.
     pub(super) fn updates_state(&self) -> ui::WishState {
-        ui::WishState { origin: "Leanium".into(), wants: " wants to look for updates once a day".into(), short: ": look for updates?".into() }
+        ui::WishState { german: false, origin: "Leanium".into(), wants: " wants to look for updates once a day".into(), short: ": look for updates?".into() }
     }
 
     /// When it lapses.

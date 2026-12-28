@@ -54,6 +54,8 @@ pub struct List {
 /// What is drawn over the page, as [`List::area`] says where.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Marks {
+    /// Selection available to the system.
+    pub service: Option<ServiceText>,
     /// They do not scroll with the page; not for `found` and `found_now`.
     pub fixed: bool,
     /// The caret.
@@ -549,6 +551,7 @@ pub(crate) fn area_in(from: &mut Reader<'_>) -> Result<Area, Fault> {
 
 impl Marks {
     fn write(&self, to: &mut Writer) {
+        to.option(self.service.as_ref(), |to, s| s.write(to));
         to.bool(self.fixed);
         for area in [&self.caret, &self.ring] {
             to.option(area.as_ref(), area_out);
@@ -575,6 +578,7 @@ impl Marks {
     }
 
     fn read(from: &mut Reader<'_>) -> Result<Marks, Fault> {
+        let service = from.option(ServiceText::read)?;
         let fixed = from.bool()?;
         let (caret, ring) = (from.option(area_in)?, from.option(area_in)?);
         let mut ink = [0; 7];
@@ -610,7 +614,7 @@ impl Marks {
                 volume: from.f32()?.clamp(0.0, 1.0),
             })
         })?;
-        Ok(Marks { fixed, caret, caret_ink: [a, b, c, d], ink: [e, f, g], ring, selection, found, found_now, composed, bars, players })
+        Ok(Marks { service, fixed, caret, caret_ink: [a, b, c, d], ink: [e, f, g], ring, selection, found, found_now, composed, bars, players })
     }
 }
 
@@ -834,4 +838,35 @@ fn words_selected_for_find_are_bounded() {
     assert!(matches!(Deed::read(&mut input), Ok(Deed::FindSelection)));
     assert!(matches!(Favor::read(&mut input), Ok(Favor::FindSelection(s)) if s.len() == MAX_WORDS));
     input.finish().unwrap();
+}
+
+/// Maximum bytes sent to or received from a plain-text Service.
+pub const SERVICE_LIMIT: usize = 64 << 10;
+
+/// Selection for a system text service. A reply is valid only for this same selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceText {
+    /// Selected plain text.
+    pub text: String,
+    /// Editable field or editing host, if any.
+    pub field: Option<u32>,
+    /// Start and end (node, byte offset).
+    pub ends: [u32; 4],
+}
+
+impl ServiceText {
+    pub(crate) fn write(&self, to: &mut Writer) {
+        to.text(crate::act::cut(&self.text, SERVICE_LIMIT));
+        to.option(self.field, Writer::u32);
+        for n in self.ends {
+            to.u32(n);
+        }
+    }
+    pub(crate) fn read(from: &mut Reader<'_>) -> Result<Self, Fault> {
+        Ok(Self {
+            text: from.text(SERVICE_LIMIT, "service selection")?.to_owned(),
+            field: from.option(Reader::u32)?,
+            ends: [from.u32()?, from.u32()?, from.u32()?, from.u32()?],
+        })
+    }
 }

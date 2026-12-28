@@ -111,7 +111,7 @@ fn the_menu_of_a_tab_is_about_that_tab() {
             "Reload",
             "Duplicate",
             "Pin Tab",
-            "Mute Tab",
+            "Mute Site",
             "Close Tab",
             "Close Other Tabs",
             "Close Tabs to the Right",

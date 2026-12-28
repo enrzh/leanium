@@ -23,6 +23,8 @@ use crate::wire::{Fault, Reader, Writer};
 pub const MAX_NODES: usize = 6000;
 /// Most text in all nodes together, in bytes.
 pub const MAX_TEXT: usize = 512 << 10;
+/// Upper bound for character geometry per tree.
+pub const MAX_METRICS: usize = 16384;
 /// Longest single text.
 pub const MAX_LABEL: usize = 8 << 10;
 /// Nodes in each other.
@@ -204,6 +206,37 @@ roles! {
     Document,
     /// Something that treats keys itself.
     Application,
+    /// ARIA feed.
+    Feed,
+    /// ARIA treegrid.
+    TreeGrid,
+    /// ARIA gridcell.
+    GridCell,
+    /// ARIA rowgroup.
+    RowGroup,
+    /// ARIA marquee.
+    Marquee,
+    /// ARIA emphasis.
+    Emphasis,
+    /// ARIA strong.
+    Strong,
+    /// ARIA insertion.
+    Insertion,
+    /// ARIA deletion.
+    Deletion,
+    /// ARIA mark.
+    Mark,
+    /// ARIA time.
+    Time,
+    /// ARIA comment.
+    Comment,
+    /// ARIA suggestion.
+    Suggestion,
+    /// ARIA subscript.
+    Subscript,
+    /// ARIA superscript.
+    Superscript,
+
 }
 
 impl Role {
@@ -256,6 +289,12 @@ pub mod state {
     pub const WRITABLE: u32 = 1 << 19;
     /// Its value goes up and down.
     pub const ADJUSTABLE: u32 = 1 << 20;
+    /// Announce the region together.
+    pub const ATOMIC: u32 = 1 << 21;
+    /// Suppress inherited announcements.
+    pub const SILENT: u32 = 1 << 22;
+    /// Native field with text selection.
+    pub const TEXT: u32 = 1 << 23;
 }
 
 /// Whether changes in something are said aloud.
@@ -269,6 +308,16 @@ pub enum Live {
     /// At once.
     Assertive,
 }
+
+/// Enumerated ARIA attributes. Zero means absent, other values are one-based.
+pub const TOKENS: [(&str, &[&str]); 6] = [
+    ("aria-current", &["page", "step", "location", "date", "time"]),
+    ("aria-haspopup", &["listbox", "tree", "grid", "dialog"]),
+    ("aria-invalid", &["grammar", "spelling"]),
+    ("aria-sort", &["ascending", "descending", "other"]),
+    ("aria-orientation", &["horizontal", "vertical"]),
+    ("aria-autocomplete", &["inline", "list", "both"]),
+];
 
 /// One thing in a [`Tree`].
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -294,6 +343,19 @@ pub struct Node {
     pub hint: String,
     /// What it stands at, and the least and the most there.
     pub range: Option<[f32; 3]>,
+    /// Anchor and caret in Unicode scalars, in the published value.
+    pub selection: Option<[u32; 2]>,
+    /// Per scalar, start x, end x, line top and height relative to the node, in CSS pixels.
+    pub metrics: Vec<[f32; 4]>,
+    /// One-based row, column, row span, column span (counts for a table).
+    pub grid: [u16; 4],
+    /// ARIA state tokens, in the order of the lists in [`TOKENS`].
+    pub tokens: [u8; 6],
+    /// First id referenced by active descendant, controls, details, error message
+    /// and flow-to respectively. Zero is reserved for the document root.
+    pub related: [u32; 5],
+    /// One-based position in set and container size.
+    pub set: [u16; 2],
     /// Where it is (CSS px).
     pub area: Area,
 }
@@ -322,7 +384,7 @@ pub struct Tree {
 
 impl Tree {
     /// Longest body.
-    pub const MAX: usize = MAX_TEXT + MAX_NODES * 64 + 64;
+    pub const MAX: usize = MAX_TEXT + MAX_NODES * 116 + 16 * MAX_METRICS + 64;
 
     /// How many of the nodes there may be, from the first on: up to one that
     /// would make it too much, or that would make it no tree.
@@ -330,6 +392,7 @@ impl Tree {
         let mut seen = HashSet::new();
         let mut levels: Vec<usize> = Vec::new();
         let mut text = 0;
+        let mut metrics = 0;
         for (i, node) in self.nodes.iter().take(MAX_NODES).enumerate() {
             text += node.weight();
             let level = match levels.get(node.parent as usize) {
@@ -338,6 +401,26 @@ impl Tree {
                 None => return i,
             };
             let long = [&node.name, &node.value, &node.hint].iter().any(|t| t.len() > MAX_LABEL);
+            metrics += node.metrics.len();
+            if !node.metrics.is_empty() {
+                let value = if node.role == Role::Text {
+                    &node.name
+                } else {
+                    &node.value
+                };
+                if metrics > MAX_METRICS
+                    || node.role == Role::PasswordField
+                    || node.metrics.len() != value.chars().count()
+                {
+                    return i;
+                }
+            }
+            if let Some([a, b]) = node.selection {
+                let text = if node.role == Role::Text { &node.name } else { &node.value };
+                if node.role == Role::PasswordField || a.max(b) as usize > text.chars().count() {
+                    return i;
+                }
+            }
             if text > MAX_TEXT || level > MAX_LEVELS || long || !seen.insert(node.id) {
                 return i;
             }
@@ -366,7 +449,21 @@ impl Tree {
             to.u8(n.level);
             [&n.name, &n.value, &n.hint].iter().for_each(|t| to.text(t));
             to.option(n.range.as_ref(), |to, r| r.iter().for_each(|v| to.f32(*v)));
+            to.option(n.selection, |to, [a, b]| {
+                to.u32(a);
+                to.u32(b);
+            });
+            for v in n.grid.into_iter().chain(n.set) {
+                to.u16(v);
+            }
+            for v in n.related {
+                to.u32(v);
+            }
+            for v in n.tokens {
+                to.u8(v);
+            }
             area_out(to, &n.area);
+            to.list(&n.metrics, area_out);
         });
         to.option(self.focus, Writer::u32);
         to.bool(self.cut);
@@ -374,6 +471,7 @@ impl Tree {
 
     /// Reads one. What comes out is a tree, whatever has written it.
     pub(crate) fn read(from: &mut Reader<'_>) -> Result<Tree, Fault> {
+        let mut left = MAX_METRICS;
         let nodes = from.list(MAX_NODES, "accessibility tree", |from| {
             let text = |from: &mut Reader<'_>| from.text(MAX_LABEL, "label").map(str::to_owned);
             Ok(Node {
@@ -392,7 +490,20 @@ impl Tree {
                 value: text(from)?,
                 hint: text(from)?,
                 range: from.option(|from| Ok([from.f32()?, from.f32()?, from.f32()?]))?,
+                selection: from.option(|from| Ok([from.u32()?, from.u32()?]))?,
+                grid: [from.u16()?, from.u16()?, from.u16()?, from.u16()?],
+                set: [from.u16()?, from.u16()?],
+                related: [from.u32()?, from.u32()?, from.u32()?, from.u32()?, from.u32()?],
+                tokens: [from.u8()?, from.u8()?, from.u8()?, from.u8()?, from.u8()?, from.u8()?],
                 area: area_in(from)?,
+                metrics: {
+                    let metrics = from.list(left.min(MAX_LABEL), "character geometry", |from| {
+                        let mut coord = || from.f32().map(|x| x.clamp(-1e7, 1e7));
+                        Ok([coord()?, coord()?, coord()?, coord()?.max(0.0)])
+                    })?;
+                    left -= metrics.len();
+                    metrics
+                },
             })
         })?;
         let tree = Tree { nodes, focus: from.option(Reader::u32)?, cut: from.bool()? };
@@ -417,11 +528,26 @@ pub enum Touch {
     More,
     /// Its value goes down a step.
     Less,
+    /// Anchor and caret in Unicode scalars.
+    Select(u32, u32),
 }
 
 impl Touch {
     pub(crate) fn write(self, to: &mut Writer) {
-        to.u8(self as u8);
+        let tag = match self {
+            Self::Press => 0,
+            Self::Focus => 1,
+            Self::Show => 2,
+            Self::More => 3,
+            Self::Less => 4,
+            Self::Select(a, b) => {
+                to.u8(5);
+                to.u32(a);
+                to.u32(b);
+                return;
+            }
+        };
+        to.u8(tag);
     }
 
     pub(crate) fn read(from: &mut Reader<'_>) -> Result<Touch, Fault> {
@@ -431,6 +557,7 @@ impl Touch {
             2 => Ok(Touch::Show),
             3 => Ok(Touch::More),
             4 => Ok(Touch::Less),
+            5 => Ok(Touch::Select(from.u32()?, from.u32()?)),
             _ => Err(Fault::Value("touch")),
         }
     }
@@ -504,6 +631,35 @@ mod tests {
         let got = Tree::read(&mut from)?;
         from.finish()?;
         Ok(got)
+    }
+
+    #[test]
+    fn character_geometry_matches_the_value_and_excludes_passwords() {
+        let field = Node {
+            role: Role::TextField,
+            value: "ä".into(),
+            metrics: vec![[8., 2., -1., 12.]],
+            ..node(1, 0)
+        };
+        let mut tree = Tree {
+            nodes: vec![field],
+            ..Tree::default()
+        };
+        assert_eq!(again(&tree).as_ref(), Ok(&tree));
+        tree.nodes[0].role = Role::PasswordField;
+        assert!(again(&tree).is_err());
+        tree.nodes[0].role = Role::TextField;
+        tree.nodes[0].metrics.push([0.; 4]);
+        assert!(again(&tree).is_err());
+    }
+
+    #[test]
+    fn selection_is_in_the_value() {
+        let mut tree =
+            Tree { nodes: vec![Node { value: "ä🌐".into(), selection: Some([2, 1]), grid: [1, 2, 3, 4], ..node(1, 0) }], ..Tree::default() };
+        assert_eq!(again(&tree).as_ref(), Ok(&tree));
+        tree.nodes[0].selection = Some([3, 1]);
+        assert!(again(&tree).is_err());
     }
 
     #[test]

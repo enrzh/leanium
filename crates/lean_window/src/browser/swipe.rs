@@ -82,6 +82,10 @@ fn draw_sheet(sheet: Option<&Sheet>, f: &mut Frame, area: PxRect, unknown: u32) 
 
 /// The user goes to another page.
 struct Swipe {
+    // Keep a gesture through the commit of this load only.
+    pending: Option<crate::page::PageId>,
+    cancel_load: bool,
+    target: (u64, u32, String),
     /// -1 is back.
     way: isize,
     /// How far, up to 1.
@@ -145,6 +149,13 @@ impl Sights {
     }
 }
 
+impl State {
+    // A gesture that moved the visual viewport stays a pan even after reaching the edge.
+    pub(super) fn panned(&mut self, dx: f32) {
+        self.went |= dx.abs() > 0.01;
+    }
+}
+
 impl Browser {
     /// Trackpad movement in CSS px of the window, with what is known of the fingers;
     /// positive is further down the page.
@@ -182,6 +193,11 @@ impl Browser {
             let mix = |old: f32, d: f32| old * 0.4 + d / time * 0.6;
             p.speed = (mix(p.speed.0, by.0), mix(p.speed.1, by.1));
             p.last = Some(now);
+            // A second deliberate swipe can overtake a slow history traversal.
+            if p.fingers == Fingers::Down && p.lock.way == Way::Across && p.cover.as_ref().is_some_and(|c| c.loads) {
+                p.cover = None;
+                self.dirty = true;
+            }
             match (&mut p.swipe, p.fingers) {
                 (_, Fingers::Over) => {}
                 (Some(s), Fingers::Down) => {
@@ -281,17 +297,34 @@ impl Browser {
     }
 
     fn begin_swipe(&mut self, way: isize, now: Instant) -> bool {
-        // A page that is magnified has another end, and one that loads another place.
-        if !self.look().is_plain() || self.fullscreen().is_some() || self.loading() || self.pulls.cover.is_some() {
+        if self.fullscreen().is_some() || self.pulls.cover.is_some() {
             return false;
         }
         let area = self.page_area();
         let Some(t) = self.tab() else { return false };
-        let to = t.history.offset(t.history.position(), way).and_then(|i| t.history.get(i));
-        let Some(of) = to.map(|e| (e.document, e.state)) else { return false };
+        // A new entry doesn't exist until it commits. Back returns to the still visible document.
+        let pending = t.loading.as_ref().map(|l| l.kind);
+        let cancel_load = way < 0 && pending == Some(super::Kind::New) && t.history.current().is_some_and(|e| e.url != t.url());
+        let from = match pending {
+            Some(super::Kind::Traverse(i)) => i,
+            _ => t.history.position(),
+        };
+        let to = if cancel_load { Some(from) } else { t.history.offset(from, way) }.and_then(|i| t.history.get(i));
+        let Some(to) = to else { return false };
+        let of = (to.document, to.state);
+        let target = (to.document, to.state, to.url.clone());
         let sheet = t.sights.0.iter().find(|s| s.0 == of).and_then(|s| Sheet::of(&s.1, area));
+        let pending = t.loading.as_ref().map(|l| l.page.id);
         self.pulls.beyond = (Stretch::None, Stretch::None);
-        self.pulls.swipe = Some(Swipe { way, part: 0.0, slides: None, sheet });
+        self.pulls.swipe = Some(Swipe {
+            pending,
+            cancel_load,
+            target,
+            way,
+            part: 0.0,
+            slides: None,
+            sheet,
+        });
         self.pulls.last = Some(now);
         self.close_over_page();
         self.dirty = true;
@@ -328,6 +361,28 @@ impl Browser {
 
     /// The other page is where this one was: now it has to come.
     fn arrive(&mut self, s: Swipe, now: Instant) {
+        if let Some(page) = s.pending {
+            let Some(t) = self.tab() else { return };
+            if let Some(load) = &t.loading {
+                if load.page.id != page {
+                    return;
+                }
+                if s.cancel_load {
+                    self.stop();
+                    return;
+                }
+            } else if t.shown.as_ref().is_none_or(|shown| shown.page.id != page) {
+                return;
+            }
+        }
+        let Some(t) = self.tab() else { return };
+        let from = match t.loading.as_ref().map(|l| l.kind) {
+            Some(super::Kind::Traverse(i)) => i,
+            _ => t.history.position(),
+        };
+        if !s.still_points_to(&t.history, from) {
+            return;
+        }
         self.traverse(s.way, now);
         let loads = self.loading();
         // What the page has not let go of is seen again at once.
@@ -431,6 +486,13 @@ impl Browser {
 
     /// Another page is in front, or this tab is not any more.
     pub(super) fn end_pulls(&mut self, covered: bool) {
+        if covered {
+            if let Some(id) = self.tab().and_then(|t| t.loading.as_ref()).map(|l| l.page.id) {
+                if self.pulls.swipe.as_ref().is_some_and(|s| s.pending == Some(id)) {
+                    return;
+                }
+            }
+        }
         let cover = self.pulls.cover.take().filter(|_| covered);
         // What still comes of the movement scrolls the next page as well.
         let fingers = if self.pulls.swipe.is_some() { Fingers::Over } else { self.pulls.fingers };
@@ -475,4 +537,44 @@ impl Browser {
         };
         Some(Picture::new(pixels, (area.w, area.h), (view.x, view.y)))
     }
+}
+
+impl Swipe {
+    fn still_points_to(&self, history: &crate::history::History, from: usize) -> bool {
+        history
+            .offset(from, self.way)
+            .and_then(|i| history.get(i))
+            .is_some_and(|e| {
+                (e.document, e.state, &e.url) == (self.target.0, self.target.1, &self.target.2)
+            })
+    }
+}
+
+#[test]
+fn redirect_replacing_the_swipe_target_does_not_skip_back() {
+    let mut history = crate::history::History::default();
+    let entry = |document, url: &str| crate::history::Entry {
+        document,
+        url: url.into(),
+        state: 0,
+        scroll: (0.0, 0.0),
+        title: String::new(),
+        initiator: None,
+    };
+    history.push(entry(1, "a"));
+    history.push(entry(2, "b"));
+    let swipe = Swipe {
+        target: (2, 0, "b".into()),
+        pending: Some(3),
+        cancel_load: true,
+        way: -1,
+        part: 1.0,
+        slides: None,
+        sheet: None,
+    };
+    *history.current_mut().unwrap() = entry(3, "b");
+    assert!(!swipe.still_points_to(&history, history.position()));
+    *history.current_mut().unwrap() = entry(2, "b");
+    history.push(entry(3, "c"));
+    assert!(swipe.still_points_to(&history, history.position()));
 }

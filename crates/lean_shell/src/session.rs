@@ -497,6 +497,8 @@ pub enum Command {
     Touch(u32, Touch),
     /// He writes this into the node of this number in place of what is there.
     Enter(u32, String),
+    /// Replace the selection sent to a plain-text Service if it still matches.
+    Service(lean_ipc::favor::ServiceText, String),
     /// The browser checks the words that the user types: [`Update::Words`].
     Spell(bool),
     /// The user has chosen this for the word at the caret.
@@ -1524,6 +1526,8 @@ impl<'a> PageSession<'a> {
             has_highlights: false,
             new_highlights: false,
             generation: 0,
+            service: None,
+            copy_styles: Vec::new(),
             geometry: 0,
             heard: Default::default(),
             rebuilt: Default::default(),
@@ -2687,6 +2691,7 @@ impl<'a> PageSession<'a> {
             Command::Access(on) => self.read_aloud(on),
             Command::Touch(node, touch) => self.touch_node(node, touch),
             Command::Enter(node, text) => self.enter_text(node, &text),
+            Command::Service(old, text) => self.service_reply(old, &text),
             Command::Spell(on) => self.spell(on),
             Command::Video(token, action) => self.video_choice(token, action),
             Command::Respell(word) => self.respell(&word),

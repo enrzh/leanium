@@ -5,6 +5,8 @@
 //! The window library has its own application delegate and insists on it, so
 //! the three methods needed are added to its class instead of replacing it.
 
+pub(crate) mod services;
+
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -521,6 +523,9 @@ pub fn add_menus() {
                 let _: () = msg_send![&*manager, setTag: BOOKMARKS];
                 let _: () = msg_send![&*list, addItem: &*manager];
             }
+        }
+        if kind == "Edit" {
+            services::add(&app, &list);
         }
         add_menu(&bar, &list, title);
     }

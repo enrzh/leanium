@@ -9,8 +9,10 @@
 //! this order. Elements that are nothing of that kind leave their content to what they
 //! are in. The numbers of the nodes are those of the document.
 //!
-//! SEAM: frames are only named, not entered. Tables have rows and cells but no numbers of
-//! them, and `aria-owns` is not followed. The caret in a field is not told.
+//! SEAM: frames are only named, not entered.
+
+mod geometry;
+mod structure;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -46,7 +48,7 @@ fn named_by_content(role: Role) -> bool {
     use Role::*;
     matches!(
         role,
-        Heading | Link | Button | CheckBox | Switch | Radio | Option | Cell | ColumnHeader | RowHeader | MenuItem | MenuItemCheckBox | MenuItemRadio
+        Heading | Link | Button | CheckBox | Switch | Radio | Option | GridCell | Cell | ColumnHeader | RowHeader | MenuItem | MenuItemCheckBox | MenuItemRadio
             | Tab | TreeItem | Tooltip | Disclosure
     )
 }
@@ -70,6 +72,21 @@ fn is_checked(role: Role) -> bool {
 fn role_named(name: &str) -> Option<Option<Role>> {
     use Role::*;
     Some(Some(match name {
+        "feed" => Feed,
+        "treegrid" => TreeGrid,
+        "gridcell" => GridCell,
+        "rowgroup" => RowGroup,
+        "marquee" => Marquee,
+        "emphasis" => Emphasis,
+        "strong" => Strong,
+        "insertion" => Insertion,
+        "deletion" => Deletion,
+        "mark" => Mark,
+        "time" => Time,
+        "comment" => Comment,
+        "suggestion" => Suggestion,
+        "subscript" => Subscript,
+        "superscript" => Superscript,
         "alert" => Alert,
         "alertdialog" => AlertDialog,
         "application" => Application,
@@ -78,7 +95,7 @@ fn role_named(name: &str) -> Option<Option<Role>> {
         "blockquote" => Quote,
         "button" => Button,
         "caption" => Caption,
-        "cell" | "gridcell" => Cell,
+        "cell" => Cell,
         "checkbox" => CheckBox,
         "code" => Code,
         "columnheader" => ColumnHeader,
@@ -88,17 +105,17 @@ fn role_named(name: &str) -> Option<Option<Role>> {
         "definition" => Definition,
         "dialog" => Dialog,
         "document" => Document,
-        "feed" | "group" => Group,
+        "group" | "generic" => Group,
         "figure" => Figure,
         "form" => Form,
-        "grid" | "treegrid" => Grid,
+        "grid" => Grid,
         "heading" => Heading,
         "img" | "image" => Image,
         "link" => Link,
-        "list" => List,
+        "list" | "directory" => List,
         "listbox" => ListBox,
         "listitem" => ListItem,
-        "log" | "marquee" => Log,
+        "log" => Log,
         "main" => Main,
         "math" => Math,
         "menu" => Menu,
@@ -136,7 +153,7 @@ fn role_named(name: &str) -> Option<Option<Role>> {
         "tooltip" => Tooltip,
         "tree" => Tree,
         "treeitem" => TreeItem,
-        "none" | "presentation" | "generic" | "rowgroup" => return Some(None),
+        "none" | "presentation" => return Some(None),
         _ => return None,
     }))
 }
@@ -225,7 +242,10 @@ impl<'a> Maker<'a> {
                 if forms::is_editable(doc, node) {
                     return Some(Role::TextArea);
                 }
-                (forms::is_focusable(doc, node) || self.has_label(node) || self.attr(node, "aria-live").is_some()).then_some(Role::Group)
+                (forms::is_focusable(doc, node)
+                    || self.has_label(node)
+                    || ["aria-live", "aria-owns", "aria-busy", "aria-atomic"].iter().any(|a| self.attr(node, a).is_some()))
+                .then_some(Role::Group)
             }),
         }
     }
@@ -243,6 +263,14 @@ impl<'a> Maker<'a> {
         }
         Some(match self.tag(node) {
             "a" | "area" if self.attr(node, "href").is_some() => Role::Link,
+            "em" => Role::Emphasis,
+            "strong" => Role::Strong,
+            "del" => Role::Deletion,
+            "ins" => Role::Insertion,
+            "mark" => Role::Mark,
+            "time" => Role::Time,
+            "sub" => Role::Subscript,
+            "sup" => Role::Superscript,
             "article" => Role::Article,
             "aside" => Role::Complementary,
             "audio" if self.attr(node, "controls").is_some() => Role::Audio,
@@ -298,6 +326,7 @@ impl<'a> Maker<'a> {
             "summary" => Role::Disclosure,
             // Those that only arrange things have no borders and no heads.
             "table" if self.is_table(node) => Role::Table,
+            "thead" | "tbody" | "tfoot" if self.in_table(node) => Role::RowGroup,
             "tr" if self.in_table(node) => Role::Row,
             "td" if self.in_table(node) => Role::Cell,
             "th" if self.in_table(node) => {
@@ -321,7 +350,7 @@ impl<'a> Maker<'a> {
 
     fn in_table(&self, node: NodeId) -> bool {
         let table = self.doc.ancestors(node).take(8).find(|&n| self.tag(n) == "table");
-        table.is_some_and(|t| self.role(t) == Some(Role::Table) || self.role(t) == Some(Role::Grid))
+        table.is_some_and(|t| matches!(self.role(t), Some(Role::Table | Role::Grid | Role::TreeGrid)))
     }
 
     /// The element of an `id`.
@@ -465,6 +494,9 @@ impl<'a> Maker<'a> {
             name = name.trim().to_owned();
         }
         let mut hint = self.named_there(node, "aria-describedby");
+        if self.attr(node, "aria-invalid").is_some_and(|s| !s.eq_ignore_ascii_case("false")) {
+            put(&mut hint, &self.named_there(node, "aria-errormessage"), NAME);
+        }
         if hint.is_empty() {
             put(&mut hint, self.attr(node, "aria-description").unwrap_or(""), NAME);
         }
@@ -537,7 +569,7 @@ impl<'a> Maker<'a> {
     fn value(&self, node: NodeId, role: Role) -> (String, Option<[f32; 3]>) {
         let doc = self.doc;
         // Whatever the page says that it is.
-        if doc.holds_password(node) {
+        if doc.holds_password(node) || forms::text_kind(doc, node) == Some(TextKind::Password) {
             return Default::default();
         }
         let mut text = String::new();
@@ -582,6 +614,14 @@ impl<'a> Maker<'a> {
         let says = |name: &str| self.attr(node, name).map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty() && v != "undefined");
         let off = forms::is_disabled(doc, node) || self.is_true(node, "aria-disabled");
         let field = forms::takes_text(doc, node);
+        set(
+            matches!(role, Role::TextField | Role::TextArea | Role::SearchField | Role::EditableComboBox)
+                && matches!(forms::text_kind(doc, node), Some(TextKind::Line | TextKind::Area))
+                && !doc.holds_password(node),
+            state::TEXT,
+        );
+        set(self.is_true(node, "aria-atomic") || !has("aria-atomic") && matches!(role, Role::Status | Role::Alert), state::ATOMIC);
+        set(self.attr(node, "aria-live").is_some_and(|s| s.trim().eq_ignore_ascii_case("off")), state::SILENT);
         set(off, state::DISABLED);
         set(forms::is_focusable(doc, node), state::FOCUSABLE);
         let acts = matches!(
@@ -600,16 +640,19 @@ impl<'a> Maker<'a> {
         set(has("multiple") || self.is_true(node, "aria-multiselectable"), state::MULTIPLE);
         set(says("aria-haspopup").is_some_and(|v| v != "false"), state::POPUP);
         set(says("aria-current").is_some_and(|v| v != "false"), state::CURRENT);
-        if is_checked(role) || role == Role::Button {
+        if is_checked(role) || role == Role::Button || has("aria-checked") {
             // A button that stays down.
             let given = says(if role == Role::Button { "aria-pressed" } else { "aria-checked" });
             let native = forms::is_checkable(doc, node);
             set(native || is_checked(role) || given.is_some(), state::CHECKABLE);
             let on = if native { doc.attr(node, a::CHECKED).is_some() } else { given.as_deref() == Some("true") };
             set(on, state::CHECKED);
-            set(!native && given.as_deref() == Some("mixed"), state::MIXED);
+            set(!native && given.as_deref() == Some("mixed") && !matches!(role, Role::Switch | Role::Radio | Role::MenuItemRadio), state::MIXED);
         }
-        if matches!(role, Role::Option | Role::Tab | Role::Row | Role::Cell | Role::TreeItem) {
+        if matches!(
+            role,
+            Role::Option | Role::Tab | Role::Row | Role::Cell | Role::GridCell | Role::RowHeader | Role::ColumnHeader | Role::TreeItem
+        ) {
             let given = says("aria-selected");
             let native = self.tag(node) == "option";
             set(native || given.is_some() || role == Role::Tab, state::SELECTABLE);
@@ -625,7 +668,7 @@ impl<'a> Maker<'a> {
     }
 
     fn live(&self, node: NodeId, role: Role) -> Live {
-        match self.attr(node, "aria-live").map(str::trim) {
+        match self.attr(node, "aria-live").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
             Some("polite") => Live::Polite,
             Some("assertive") => Live::Assertive,
             Some(_) => Live::Off,
@@ -695,7 +738,21 @@ impl<'a> Maker<'a> {
                         states |= state::MODAL;
                     }
                     let (live, level) = (self.live(node, role), self.level(node, role));
-                    let new = Node { id: node.index() as u32, parent, role, states, live, level, name, value, hint, range, area: area(&r) };
+                    let mut new = Node {
+                        id: node.index() as u32,
+                        parent,
+                        role,
+                        states,
+                        live,
+                        level,
+                        name,
+                        value,
+                        hint,
+                        range,
+                        area: area(&r),
+                        ..Node::default()
+                    };
+                    self.describe(node, &mut new);
                     weight += new.name.len() + new.value.len() + new.hint.len();
                     let whole = is_whole(role) && !forms::is_editable(doc, node);
                     // Deeper ones are next to those in which they are.
@@ -717,6 +774,9 @@ impl<'a> Maker<'a> {
         let focus = self.focus.map(id).filter(known);
         let mut tree = Tree { nodes, focus, cut };
         tree.trim();
+        self.ownership(&mut tree.nodes);
+        structure::sets(&mut tree.nodes);
+        structure::tables(&mut tree.nodes);
         tree
     }
 }
@@ -780,7 +840,18 @@ impl PageSession<'_> {
             };
             let focus = self.input.focus.filter(|&n| connected(doc, n));
             let mut maker = Maker { doc, styles, focus, ids: None, labels: None, looks: LOOKED_IN_ALL, named: None };
-            Some(maker.tree(&self.title, usable.as_deref(), rect))
+            let mut tree = maker.tree(&self.title, usable.as_deref(), rect);
+            if let Some(e) = self.input.edit.as_ref().filter(|e| focus == Some(e.node)) {
+                if let Some(n) = tree.nodes.iter_mut().find(|n| n.id as usize == e.node.index() && n.is(state::TEXT) && n.value == e.text.text())
+                {
+                    n.selection = Some(e.text.access_selection());
+                }
+            }
+            self.label_selection(&mut tree, doc);
+            if let Some(fonts) = v.fonts.as_ref() {
+                self.run_geometry(&mut tree, doc, layout, fonts, &texts);
+            }
+            Some(tree)
         })
     }
 
@@ -840,6 +911,33 @@ impl PageSession<'_> {
         let Some(element) = self.read_element(number) else { return };
         let focusable = self.engine.doc(|d| forms::is_focusable(d, element));
         match touch {
+            Touch::Select(anchor, caret) => {
+                if self.select_label(number, anchor, caret) {
+                    return;
+                }
+                let Some(old) = self
+                    .input
+                    .reading
+                    .as_ref()
+                    .and_then(|r| r.told.as_ref())
+                    .and_then(|t| t.nodes.iter().find(|n| n.id == number && n.is(state::TEXT) && !n.is(state::DISABLED)))
+                    .map(|n| n.value.clone())
+                else {
+                    return;
+                };
+                if !focusable || element.index() != number as usize {
+                    return;
+                }
+                self.set_focus(Some(element));
+                self.sync_edit();
+                if self.input.composing.is_none()
+                    && self.input.focus == Some(element)
+                    && self.input.edit.as_ref().is_some_and(|e| e.node == element && e.kind != TextKind::Password && e.text.text() == old)
+                    && self.engine.doc(|d| !d.holds_password(element))
+                {
+                    self.edit_caret(|t| t.access_select(anchor, caret));
+                }
+            }
             Touch::Show => {
                 self.refresh_now();
                 self.scroll_into_view(element, ScrollAlign::Nearest);
