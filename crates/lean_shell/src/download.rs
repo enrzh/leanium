@@ -6,18 +6,17 @@
 //! twice, so it also works for the answer to a form. Only going on after an
 //! interruption takes a new request.
 //!
-//! What has arrived is in `NAME.part`. The file gets its real name when it is
+//! What has arrived is in a private folder. The file gets its real name when it is
 //! complete, never that of a file that is there. From its first byte on it has the
 //! mark of macOS for files from the internet. Nothing is ever opened here.
 
 use std::fmt;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use lean_net::{
-    create_unique, suggested_file_name, AddressPolicy, AddressSpace, CancelHandle, Client, CookieContext, CookiePartition,
+    suggested_file_name, AddressPolicy, AddressSpace, CancelHandle, Client, CookieContext, CookiePartition,
     DownloadFile, DownloadProgress, NetError, RedirectMode, Request, RequestCookies, Response, ResumePoint,
 };
 use lean_style::Url;
@@ -25,6 +24,10 @@ use lean_style::Url;
 use crate::arrive::{Incoming, Kind};
 use crate::security::{document_of, PageSecurity};
 use crate::session::Navigation;
+
+#[path = "download_part.rs"]
+mod part;
+use part::{new_part, verified};
 
 /// Something that a page or the user wants to be saved.
 #[derive(Clone, Debug, PartialEq)]
@@ -210,7 +213,7 @@ impl Answer {
     /// it cannot be had again.
     pub fn later(self) -> Result<Partial, Box<Answer>> {
         match self.request.clone() {
-            Some(request) => Ok(Partial { name: self.name, part: None, identity: None, request: Some(request), resume: None }),
+            Some(request) => Ok(Partial { interrupted: false, name: self.name, part: None, identity: None, request: Some(request), resume: None }),
             None => Err(Box::new(self)),
         }
     }
@@ -219,7 +222,7 @@ impl Answer {
     /// ends it with `false`. Blocks until it is complete.
     ///
     /// `note` hears once how it could go on if nobody could say so any more, because the program
-    /// has died: from what the file has by then, see [`Kept::after_a_crash`].
+    /// has died: from what the file has by then, see [`Partial::interrupted`].
     pub fn save(
         mut self,
         dir: &Path,
@@ -227,8 +230,8 @@ impl Answer {
         mut progress: impl FnMut(&DownloadProgress) -> bool,
     ) -> Result<PathBuf, Stopped> {
         let stop = |why: String| Stopped { why, partial: None };
-        let (part, file) = new_part(dir, &self.name).map_err(stop)?;
-        let mut partial = Partial { name: self.name, identity: file.metadata().ok().as_ref().and_then(identity), part: Some(part), request: self.request, resume: None };
+        let (part, file, id) = new_part(dir).map_err(|e| stop(e.to_string()))?;
+        let mut partial = Partial { interrupted: false, name: self.name, identity: Some(id), part: Some(part), request: self.request, resume: None };
         let mut file = DownloadFile::new(file, &self.head, self.total);
         let mut go = progress(&file.progress());
         let mut why = None;
@@ -267,35 +270,11 @@ fn may_name(to: &Navigation, url: &str) -> bool {
     }
 }
 
-fn new_part(dir: &Path, name: &str) -> Result<(PathBuf, File), String> {
-    let dir = dir.canonicalize().map_err(|e| format!("cannot write to {}: {e}", dir.display()))?;
-    let (part, file) = create_unique(&dir, &format!("{name}.part")).map_err(|e| format!("cannot write to {}: {e}", dir.display()))?;
-    // It may lie there for days.
-    if let Err(why) = mark(&part) {
-        let _ = std::fs::remove_file(&part);
-        return Err(why);
-    }
-    Ok((part, file))
-}
-
 // Include birth time where available, since a deleted inode can be reused.
 fn identity(m: &std::fs::Metadata) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let born = m.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos());
     (m.is_file() && m.nlink() == 1).then(|| format!("{}-{}-{}", m.dev(), m.ino(), born.unwrap_or_default()))
-}
-
-fn verified(part: Option<&Path>, expected: Option<&str>) -> Option<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    use nix::fcntl::OFlag;
-    let (part, expected) = (part?, expected?);
-    // Avoid even opening a device. Check again on the handle before writing.
-    if identity(&std::fs::symlink_metadata(part).ok()?)? != expected {
-        return None;
-    }
-    let flags = (OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits();
-    let file = File::options().write(true).custom_flags(flags).open(part).ok()?;
-    (identity(&file.metadata().ok()?)? == expected).then_some(file)
 }
 
 /// What is written down of a download that has stopped, for the next start of the program.
@@ -321,20 +300,6 @@ pub struct Kept {
     pub resume: Option<ResumePoint>,
 }
 
-impl Kept {
-    /// What was noted while the file still came: all that has reached it by now is good, as it is
-    /// written from its beginning to its end.
-    pub fn after_a_crash(mut self) -> Kept {
-        let there = verified(self.part.as_deref(), self.identity.as_deref()).and_then(|f| f.metadata().ok());
-        if there.is_none() {
-            self.part = None;
-            self.identity = None;
-        }
-        self.resume = self.resume.zip(there).map(|(r, m)| ResumePoint { received: m.len(), ..r });
-        self
-    }
-}
-
 /// Why a download has ended before its end.
 #[derive(Debug)]
 pub struct Stopped {
@@ -347,6 +312,7 @@ pub struct Stopped {
 /// A download that is not complete. What is there is deleted with it.
 #[derive(Debug)]
 pub struct Partial {
+    interrupted: bool,
     name: String,
     part: Option<PathBuf>,
     identity: Option<String>,
@@ -362,10 +328,36 @@ impl Drop for Partial {
 
 impl Partial {
     fn discard(&mut self) {
-        let file = verified(self.part.as_deref(), self.identity.take().as_deref());
-        if let (Some(part), Some(_file)) = (self.part.take(), file) {
-            let _ = std::fs::remove_file(part);
+        if let Ok(Some((folder, _file, _))) = verified(self.part.take().as_deref(), self.identity.take().as_deref()) {
+            folder.discard();
         }
+    }
+
+    /// Restore a running record without touching its volume on the window thread.
+    pub fn interrupted(kept: Kept) -> Partial {
+        let mut partial = Self::again(kept);
+        partial.interrupted = true;
+        partial
+    }
+
+    /// Keep the running record across restarts until its length has been recovered.
+    pub fn needs_recovery(&self) -> bool {
+        self.interrupted
+    }
+
+    fn reopen(&mut self) -> std::io::Result<Option<std::fs::File>> {
+        let checked = verified(self.part.as_deref(), self.identity.as_deref())?;
+        let recover = std::mem::take(&mut self.interrupted);
+        let Some((_, file, len)) = checked else {
+            self.part = None;
+            self.identity = None;
+            self.resume = None;
+            return Ok(None);
+        };
+        if let Some(point) = self.resume.as_mut().filter(|_| recover) {
+            point.received = len;
+        }
+        Ok(Some(file))
     }
 
     /// What to write down of it. `None` if it cannot be asked for again, or must not be written
@@ -415,13 +407,13 @@ impl Partial {
             _ => RequestCookies::Omit,
         };
         request.cookie_partition = Some(CookiePartition::top_level());
-        let valid = verified(kept.part.as_deref(), kept.identity.as_deref()).is_some();
         Partial {
+            interrupted: false,
             name: kept.name,
-            part: kept.part.filter(|_| valid),
-            identity: kept.identity.filter(|_| valid),
+            part: kept.part,
+            identity: kept.identity,
             request: Some(request),
-            resume: kept.resume.filter(|_| valid),
+            resume: kept.resume,
         }
     }
 
@@ -448,20 +440,18 @@ impl Partial {
         let Some(request) = self.request.clone() else {
             return Err(Stopped { why: "it cannot be asked for again".into(), partial: Some(self) });
         };
-        let file = verified(self.part.as_deref(), self.identity.as_deref());
-        if file.is_none() {
-            self.part = None;
-            self.identity = None;
-            self.resume = None;
-        }
+        let file = match self.reopen() {
+            Ok(file) => file,
+            Err(e) => return Err(Stopped { why: e.to_string(), partial: Some(self) }),
+        };
         self.kept().into_iter().for_each(&mut note);
         let request = Request { cancel: Some(cancel), ..request };
         let partial = file.zip(self.resume.take());
         let fresh = |head: &Response, total| {
-            let (part, file) = new_part(dir, &self.name).map_err(NetError::Io)?;
+            let (part, file, id) = new_part(dir).map_err(|e| NetError::Io(e.to_string()))?;
             // The profile writer may still have the old record when we crash.
             self.discard();
-            self.identity = file.metadata().ok().as_ref().and_then(identity);
+            self.identity = Some(id);
             self.part = Some(part);
             let out = DownloadFile::new(file, head, total);
             self.resume = out.checkpoint();
@@ -482,16 +472,11 @@ impl Partial {
     fn finish(mut self, dir: &Path) -> Result<PathBuf, Stopped> {
         let done = (|| {
             let part = self.part.as_deref().ok_or("there is no file")?;
-            let _file = verified(Some(part), self.identity.as_deref()).ok_or("the partial file changed")?;
-            let dir = part.parent().unwrap_or(dir);
-            mark(part)?;
-            // An empty file holds the name, so that no other is replaced.
-            let (path, _) = create_unique(dir, &self.name).map_err(|e| e.to_string())?;
-            std::fs::rename(part, &path).map_err(|e| {
-                let _ = std::fs::remove_file(&path);
-                e.to_string()
-            })?;
-            Ok::<_, String>(path)
+            let (folder, file, _) = verified(Some(part), self.identity.as_deref())
+                .map_err(|e| e.to_string())?.ok_or("the partial file changed")?;
+            let dir = part.parent().and_then(Path::parent).unwrap_or(dir);
+            part::mark(&file).map_err(|e| e.to_string())?;
+            folder.publish(dir, &self.name).map_err(|e| e.to_string())
         })();
         match done {
             Ok(path) => {
@@ -503,12 +488,17 @@ impl Partial {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn quarantine() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    // Downloaded by an application, not looked at yet.
+    format!("0081;{now:08x};Leanium;")
+}
+
 /// Has the system ask before it runs what is in the file.
 #[cfg(target_os = "macos")]
 pub fn mark(path: &Path) -> Result<(), String> {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    // Downloaded by an application, not looked at yet.
-    let value = format!("0081;{now:08x};Leanium;");
+    let value = quarantine();
     let mut tool = std::process::Command::new("/usr/bin/xattr");
     let done = tool.args(["-w", "com.apple.quarantine", &value]).arg(path).stderr(std::process::Stdio::null()).status();
     match done {

@@ -41,7 +41,7 @@ ring = "0.17"
 base64 = "0.22"
 # Safe wrapper around getrusage for the peak-memory figure in `--stats`, and the
 # number of O_NONBLOCK.
-nix = { version = "0.30", default-features = false, features = ["fs", "resource"] }
+nix = { version = "0.30", default-features = false, features = ["fs", "resource", "user"] }
 
 [dev-dependencies]
 # A local https server for the tests of mixed content; the versions that

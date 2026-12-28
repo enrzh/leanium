@@ -325,7 +325,10 @@ fn what_breaks_off_goes_on() {
     let ((base, asked), mut t) = (serve(), Bench::new("resume"));
     t.open(&format!("{base}/broken"));
     t.until("the end", |b| b.downloads().rows().iter().any(|r| r.acts.contains(&Act::Resume)));
-    assert_eq!(t.files(), ["a.bin.part"]);
+    let files = t.files();
+    assert_eq!(files.len(), 1);
+    assert!(files[0].starts_with(".leanium-"));
+    assert!(t.dir.join(&files[0]).join("data.part").is_file());
     t.b.downloads().act(0, Act::Resume);
     t.saved(1);
     assert!(t.read("a.bin") == big());

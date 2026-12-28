@@ -204,11 +204,17 @@ fn extension(mime: &str) -> &'static str {
 ///
 /// Those of creating a file, and `AlreadyExists` after 9999 names.
 pub fn create_unique(dir: &Path, name: &str) -> io::Result<(PathBuf, File)> {
+    with_unique_name(dir, name, |path| OpenOptions::new().write(true).create_new(true).open(path))
+}
+
+/// Tries the same names as [`create_unique`] with an atomic no-replace operation.
+/// Retries only when the name is already taken.
+pub fn with_unique_name<T>(dir: &Path, name: &str, mut create: impl FnMut(&Path) -> io::Result<T>) -> io::Result<(PathBuf, T)> {
     let name = safe_file_name(name);
     let (stem, ext) = split_extension(&name);
     for n in 0..10_000 {
         let path = dir.join(if n == 0 { name.clone() } else { format!("{stem} ({n}){ext}") });
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        match create(&path) {
             Ok(f) => return Ok((path, f)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),

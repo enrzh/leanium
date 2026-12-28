@@ -10,7 +10,7 @@ use lean_net::{Client, ClientConfig, MemoryCookieJar};
 use lean_style::{compute_styles_with, StyleChange, StyleContext, StyleMap, Url};
 
 use crate::arrive::{Ask, Incoming};
-use crate::codestore::{PageCode, SiteCode};
+use crate::codestore::SiteCode;
 use crate::css::load_sheets;
 use crate::engine::Js;
 use crate::frames::{end_guests, step_guests, Launch};
@@ -149,7 +149,7 @@ impl PageLoader {
         let cx = context(&final_url, vp);
         let mut services = Services::new(page, opts.image_decoded_budget);
         services.profile = Some(self.client.profile().clone());
-        services.code = SiteCode::open(self.client.profile(), services.page.security.origin()).map(PageCode::Own);
+        services.code = SiteCode::open(self.client.profile(), services.page.security.origin());
         services.frames.launch = Some(Launch {
             client: self.client.clone(),
             options: SessionOptions {

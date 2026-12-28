@@ -191,6 +191,7 @@ impl List {
             match &s.stage {
                 Stage::Done(path) => Some(Line::Done(s.name.clone(), path.clone())),
                 Stage::Failed(why) => Some(Line::Stopped(s.name.clone(), why.clone(), None)),
+                Stage::Stopped(_, Some(p)) if p.needs_recovery() => Some(Line::Running(s.name.clone(), p.kept())),
                 Stage::Stopped(why, partial) => Some(Line::Stopped(s.name.clone(), why.clone(), partial.as_ref().and_then(Partial::kept))),
                 Stage::Running(_) => Some(Line::Running(s.name.clone(), s.noted.clone())),
                 Stage::Waiting(_) => None,
@@ -270,7 +271,7 @@ impl Downloads {
             let (name, stage) = match line {
                 Line::Done(name, path) => (name, Stage::Done(path)),
                 Line::Stopped(name, why, kept) => (name, Stage::Stopped(why, kept.map(Partial::again))),
-                Line::Running(name, kept) => (name, Stage::Stopped(INTERRUPTED.into(), kept.map(|k| Partial::again(k.after_a_crash())))),
+                Line::Running(name, kept) => (name, Stage::Stopped(INTERRUPTED.into(), kept.map(Partial::interrupted))),
             };
             Item(Arc::new(Mutex::new(State { number: at as u64 + 1, name, since: now, stage, cancel: CancelHandle::new(), noted: None })))
         };
@@ -429,7 +430,10 @@ impl Downloads {
             _ => CancelHandle::new(),
         };
         let cancel = state.cancel.clone();
-        state.noted = None;
+        state.noted = match &source {
+            Source::Partial(p) => p.kept(),
+            _ => None,
+        };
         drop(state);
         let (client, session, news, waker, theirs) =
             (self.client.clone(), self.session.clone(), self.news.clone(), self.waker.clone(), item.clone());

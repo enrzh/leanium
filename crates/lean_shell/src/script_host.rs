@@ -28,7 +28,7 @@ use lean_style::{Adopted, ElementState, ElementStates, MediaQueryList, SheetCach
 use crate::canvas::{self, CanvasFonts, Canvases, SharedCanvases, DRAW_WAIT};
 use crate::clock::Clock;
 use crate::places::{Places, Scrolls};
-use crate::codestore::PageCode;
+use crate::codestore::SiteCode;
 use crate::computed::{computed_value, is_sized, other_value, tracks};
 use crate::link_sheets::LinkSheets;
 use crate::script_fonts::ScriptFonts;
@@ -240,7 +240,7 @@ pub(crate) struct Services {
     /// The pages that hear each other.
     pub group: BroadcastGroup,
     /// Compiled scripts of earlier visits.
-    pub code: Option<PageCode>,
+    pub code: Option<SiteCode>,
     /// Where the databases of the page are.
     pub profile: Option<Profile>,
     /// Set when nobody wants the page any more, which stops its scripts.
@@ -1589,13 +1589,7 @@ impl JsHost for ShellHost {
     }
 
     fn code_cache(&mut self, key: &CodeCacheKey) -> CodeCache {
-        let services = &mut *self.services.borrow_mut();
-        let answer = services.code.as_mut().and_then(|c| c.get(key));
-        if answer.is_none() {
-            // It is not asked again.
-            services.code = None;
-        }
-        answer.unwrap_or_default()
+        self.services.borrow_mut().code.as_mut().map(|c| c.get(key)).unwrap_or_default()
     }
 
     fn store_code_cache(&mut self, key: &CodeCacheKey, bytes: Vec<u8>) {
