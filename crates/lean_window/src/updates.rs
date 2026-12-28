@@ -503,7 +503,8 @@ mod tests {
         // As this is built.
         if Source::built_in().is_none() {
             let profile = Profile::ephemeral();
-            assert!(Updates::of(&profile).is_none() && begin(true, &[]).is_none());
+            assert!(Updates::of(&profile).is_none());
+            assert!(matches!(begin(true, &[]), Ok(None)));
             come_again(&profile);
             assert!(!has_come_again(&profile));
         }
@@ -519,7 +520,8 @@ mod tests {
             // A private window would not keep the answer, so nobody is asked there.
             assert!(!u.wants_answer(&profile));
             // A test is no app, so there is nothing to swap, with and without the rest.
-            assert!(begin(true, &[]).is_some() && begin(false, &[]).is_some());
+            assert!(matches!(begin(true, &[]), Ok(Some(_))));
+            assert!(matches!(begin(false, &[]), Ok(Some(_))));
             come_again(&profile);
             u.switch(&profile, false);
         }
