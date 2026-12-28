@@ -849,6 +849,11 @@ fn font<'s>(
     families: Option<v8::Local<'s, v8::Value>>,
     n: &[f64],
 ) -> CanvasFont {
+    const PETITE_CAPS: &[[u8; 4]] = &[*b"pcap"];
+    const ALL_PETITE_CAPS: &[[u8; 4]] = &[*b"c2pc", *b"pcap"];
+    const UNICASE: &[[u8; 4]] = &[*b"unic"];
+    const TITLING_CAPS: &[[u8; 4]] = &[*b"titl"];
+
     let families = families.and_then(|f| to_text(scope, f)).unwrap_or_default();
     CanvasFont {
         size: small(n[1]),
@@ -857,10 +862,10 @@ fn font<'s>(
         small_caps: matches!(n[4] as u8, 1 | 2),
         all_small_caps: n[4] == 2.0,
         caps_features: match n[4] as u8 {
-            3 => &[*b"pcap"],
-            4 => &[*b"c2pc", *b"pcap"],
-            5 => &[*b"unic"],
-            6 => &[*b"titl"],
+            3 => PETITE_CAPS,
+            4 => ALL_PETITE_CAPS,
+            5 => UNICASE,
+            6 => TITLING_CAPS,
             _ => &[],
         },
         kerning: n[11] != 0.0,
