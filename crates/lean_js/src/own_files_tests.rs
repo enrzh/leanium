@@ -4,10 +4,11 @@ use std::sync::{Arc, Mutex};
 type Map = Arc<Mutex<BTreeMap<Vec<u8>, Vec<u8>>>>;
 
 #[derive(Clone, Default)]
-struct Store(Map);
+struct Store(Map, Arc<std::sync::atomic::AtomicUsize>);
 
 impl DatabaseStore for Store {
     fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(self.0.lock().unwrap().get(key).cloned())
     }
 
@@ -292,4 +293,45 @@ fn sparse_writes_reserve_chunks_and_failed_saves_can_be_retried() {
         .unwrap();
     assert!(files.handles.is_empty());
     assert_eq!(files.whole("a").last(), Some(&7));
+}
+
+#[test]
+fn failed_cut_restores_partial_and_dirty_chunks() {
+    let store = Store::default();
+    let mut files = OwnFiles::read(Box::new(store.clone())).unwrap();
+    files.make("a", false);
+    files.opened("a", 0, 1);
+    files.put(1, 0, b"abc");
+    files.put(1, CHUNK, b"x");
+    files.does(FileDeed::Flush, 1, 0);
+    files.put(1, CHUNK, b"y");
+    let total = files.total();
+    store.0.lock().unwrap().insert(b"fail".to_vec(), vec![]);
+    assert!(matches!(files.cut(1, 1), Err(Fail::Full)));
+    assert_eq!(files.total(), total);
+    assert_eq!(files.read_at(1, 0, 3).unwrap(), b"abc");
+    assert_eq!(files.read_at(1, CHUNK, 1).unwrap(), b"y");
+    store.0.lock().unwrap().remove(b"fail".as_slice());
+    files.does(FileDeed::Cut, 1, 1);
+    files.does(FileDeed::Cut, 1, CHUNK + 1);
+    files.does(FileDeed::Close, 1, 0);
+    let bytes = files.whole("a");
+    assert_eq!(bytes.len(), CHUNK as usize + 1);
+    assert!(bytes[1..].iter().all(|b| *b == 0));
+}
+
+#[test]
+fn overwriting_an_uncached_chunk_reads_it_once() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let store = Store::default();
+    let mut files = OwnFiles::read(Box::new(store.clone())).unwrap();
+    files.make("a", false);
+    files.opened("a", 0, 1);
+    files.put(1, 0, b"abc");
+    files.does(FileDeed::Close, 1, 0);
+    files.opened("a", 0, 2);
+    store.1.store(0, Relaxed);
+    files.put(2, 1, b"x");
+    assert_eq!(store.1.load(Relaxed), 1);
+    assert_eq!(files.read_at(2, 0, 3).unwrap(), b"axc");
 }

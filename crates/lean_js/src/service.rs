@@ -33,6 +33,21 @@ use crate::state::Shared;
 use crate::streams::Piece;
 use crate::strings::{js_str, to_text};
 
+/// A message awaiting admission by the host. Dropping it leaves the sender intact.
+pub struct ServiceTransfer<'s>(messages::Prepared<'s>);
+
+impl ServiceTransfer<'_> {
+    /// Combined data and buffer bytes, buffer count and port count.
+    pub fn lengths(&self) -> (usize, usize, usize) {
+        self.0.lengths()
+    }
+
+    /// Takes the buffers and ports once delivery has been accepted.
+    pub fn accept(self) -> Parcel {
+        Parcel(self.0.finish())
+    }
+}
+
 /// A message of script on its way from one runtime to another.
 pub struct Parcel(pub(crate) Packet);
 
@@ -406,20 +421,28 @@ fn tell(scope: Scope, args: Args, mut rv: Ret) {
         view.copy_contents(&mut bytes);
         note.body = Some(bytes);
     }
-    if args.length() > 4 {
+    let shared = ffi::shared(scope);
+    let answer = if args.length() > 4 {
         // The other end may be another process, which takes no more.
         let ports = v8::Local::<v8::Array>::try_from(args.get(6)).map_or(0, |list| crate::bindings::list_length(list) as usize);
         if ports > ParcelRoom::MAX_PORTS {
             return crate::bindings::throw_dom(scope, "QuotaExceededError", "too many ports in a message");
         }
-        let Some(packet) = messages::pack(scope, args.get(4), args.get(5), args.get(6)) else { return };
+        let Some(packet) = messages::prepare(scope, args.get(4), args.get(5), args.get(6)) else { return };
         if ports > 0 {
             // From now on something can come through a port while the page rests.
             crate::frames::set_waker(ffi::shared(scope));
         }
-        note.parcel = Some(Parcel(packet));
-    }
-    let answer = ffi::shared(scope).host.borrow_mut().service(note);
+        let transfer = ServiceTransfer(packet);
+        if matches!(transfer.lengths(), (_, 0, 0)) {
+            note.parcel = Some(transfer.accept());
+            shared.host.borrow_mut().service(note)
+        } else {
+            shared.host.borrow_mut().service_transfer(note, transfer)
+        }
+    } else {
+        shared.host.borrow_mut().service(note)
+    };
     match answer {
         Ok(text) => rv.set(js_str(scope, &text).into()),
         Err(why) => crate::bindings::throw_dom(scope, "InvalidStateError", &why),

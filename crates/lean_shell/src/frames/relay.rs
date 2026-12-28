@@ -152,6 +152,10 @@ impl JsHost for Relay {
         self.0.borrow_mut().service(note)
     }
 
+    fn service_transfer(&mut self, note: ServiceNote, transfer: lean_js::ServiceTransfer<'_>) -> Result<String, String> {
+        self.0.borrow_mut().service_transfer(note, transfer)
+    }
+
     fn chosen_files(&mut self, view: &DomView, input: NodeId) -> Option<Vec<ChosenFile>> {
         self.0.borrow_mut().chosen_files(view, input)
     }

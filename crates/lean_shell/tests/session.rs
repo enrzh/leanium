@@ -490,6 +490,15 @@ fn radio_click_keeps_the_form_defaults() {
 }
 
 #[test]
+fn radio_reset_ignores_script_selection_before_first_click() {
+    with("<form id=f><input type=radio name=r id=x checked><input type=radio name=r id=y></form><script>y.checked=true</script>", |p| {
+        assert_eq!(p.eval("y.checked"), "true");
+        p.click_on("#x");
+        assert_eq!(p.eval("f.reset(); [x.checked,y.checked].join()"), "true,false");
+    });
+}
+
+#[test]
 fn boxes_and_buttons_toggle() {
     let html = format!(
         "{LOG}<input type=checkbox id=c><label id=l for=c>label</label><input type=radio name=r id=x checked><input type=radio name=r id=y>

@@ -60,4 +60,18 @@ fn a_registration_is_asked_for() {
     let texts = ["7", "https://example.com/dir/", "imports", "9", "https://example.com/dir/sw.js", "installing", "", "", "", "", "", "", "new"];
     js.service_note(ServiceNote::new("done", id, texts.map(str::to_owned).into()));
     assert_eq!(eval(&mut js, "r.scope + r.installing.state + r.active"), "https://example.com/dir/installingnull");
+    // This host accepts ordinary requests but refuses transfers.
+    assert_eq!(
+        eval(
+            &mut js,
+            "var buffer = new ArrayBuffer(9), ch = new MessageChannel(), got = '', error = '';
+        ch.port1.onmessage = e => got = e.data;
+        try { r.installing.postMessage(buffer, [buffer, ch.port2]); } catch(e) { error = e.name }
+        ch.port2.postMessage('ok');
+        [error,buffer.byteLength].join()"
+        ),
+        "InvalidStateError,9"
+    );
+    js.run_until_idle(std::time::Duration::from_secs(1));
+    assert_eq!(eval(&mut js, "got"), "ok");
 }

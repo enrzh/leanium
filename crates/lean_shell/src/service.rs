@@ -695,7 +695,19 @@ impl Guest {
 
     /// What script of the document wants. `page` is what it may do now.
     pub fn told(&self, note: ServiceNote, page: &PageSecurity) -> Result<String, String> {
+        self.told_with(note, page, None)
+    }
+
+    pub(crate) fn told_with(
+        &self,
+        mut note: ServiceNote,
+        page: &PageSecurity,
+        transfer: Option<lean_js::ServiceTransfer<'_>>,
+    ) -> Result<String, String> {
         if note.what == "shared-connect" {
+            if let Some(transfer) = transfer {
+                note.parcel = Some(transfer.accept());
+            }
             self.share(note, page);
             return Ok(String::new());
         }
@@ -745,6 +757,7 @@ impl Guest {
             }
             "post" => {
                 // In this order, so that a message without a worker is dropped after the lock.
+                let parcel = parcel.or_else(|| transfer.map(lean_js::ServiceTransfer::accept));
                 let Ok(version) = text(0).parse() else { return Ok(String::new()) };
                 let Some(parcel) = parcel else { return Ok(String::new()) };
                 let from = part.seats.iter().find(|s| s.id == self.id).map(client_texts).unwrap_or_default();

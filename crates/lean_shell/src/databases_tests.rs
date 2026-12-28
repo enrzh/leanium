@@ -247,3 +247,69 @@ fn partitions() {
     s.clear(None).unwrap();
     assert!(!dir.0.join("databases").exists());
 }
+
+#[test]
+fn origins_reserve_from_one_site_budget() {
+    let used = Arc::new(AtomicU64::new(0));
+    let a = Gate::new(used.clone());
+    let b = Gate::new(used.clone());
+    a.reserve(7, 10).unwrap();
+    assert_eq!(b.reserve(4, 10), Err(StoreError::Full));
+    a.forget(7);
+    b.reserve(10, 10).unwrap();
+    assert_eq!(used.load(Ordering::Relaxed), 10);
+
+    let dir = Dir::new("reserve");
+    let mut store = dir.open(None);
+    store.quota = START;
+    assert_eq!(
+        store.commit(vec![put("a", b"x")], false),
+        Err(StoreError::Full)
+    );
+    assert_eq!(store.gate.used.load(Ordering::Relaxed), 0);
+
+    store.quota = 10_000;
+    store.commit(vec![put("a", b"x")], false).unwrap();
+    let before = store.gate.used.load(Ordering::Relaxed);
+    store.file = Some(OpenFile::for_now(File::open(dir.file()).unwrap()));
+    assert!(store.write(vec![put("b", b"y")], false, false).is_err());
+    assert_eq!(store.gate.used.load(Ordering::Relaxed), before);
+}
+
+#[test]
+fn failed_worker_save_survives_the_last_document() {
+    use lean_js::{DatabaseAsk, DatabaseDesk, DatabaseSaid, FileAsk, FileDeed};
+    let dir = Dir::new("retry");
+    let profile = Profile::open(&dir.0).unwrap();
+    let storage = Storage::new(&profile, None);
+    let site = "https://a.test";
+    let db = storage.databases(site, site);
+    let weak = Arc::downgrade(&db);
+    let mut desk = DatabaseDesk::new(&db, Default::default(), || {});
+    let ask = |deed, handle, more| DatabaseAsk::File(FileAsk {
+        deed, handle, more, path: "a".into(), at: 0, count: 1,
+    });
+    desk.ask(ask(FileDeed::Find, 0, vec![])).unwrap();
+    let DatabaseSaid::Number(id) = desk.ask(ask(FileDeed::Open, 0, vec![])).unwrap() else {
+        panic!()
+    };
+    desk.ask(ask(FileDeed::Write, id, vec![7])).unwrap();
+    let gate = lock(&storage.parts).all[&format!("{site}\n{site}")]
+        .gate
+        .clone();
+    let before = gate.used.swap(u64::MAX, Ordering::Relaxed);
+    drop(desk);
+    drop(db);
+    assert!(weak.upgrade().is_some());
+    gate.used.store(before, Ordering::Relaxed);
+    let mut next = DatabaseDesk::new(&storage.databases(site, site), Default::default(), || {});
+    let DatabaseSaid::Number(id) = next.ask(ask(FileDeed::Open, 0, vec![])).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        next.ask(ask(FileDeed::Read, id, vec![])).unwrap(),
+        DatabaseSaid::Bytes(vec![7])
+    );
+    drop(next);
+    assert!(weak.upgrade().is_none());
+}

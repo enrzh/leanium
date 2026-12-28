@@ -1314,6 +1314,14 @@ impl JsHost for LiveHost {
         self.shell.service(note)
     }
 
+    fn service_transfer(
+        &mut self,
+        note: ServiceNote,
+        transfer: lean_js::ServiceTransfer<'_>,
+    ) -> Result<String, String> {
+        self.shell.service_transfer(note, transfer)
+    }
+
     fn empty_frame_inserted(&mut self, view: &DomView, element: NodeId) -> bool {
         self.shell.empty_frame_inserted(view, element)
     }

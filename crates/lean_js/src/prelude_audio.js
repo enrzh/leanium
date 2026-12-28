@@ -637,7 +637,19 @@
     });
     // Lets it run if script wants it to and the user has done something.
     const run = (c) => {
-      if (c.offline || c.over || c.runs || c.paused || !lent.audioDo(6, c.id, 0, 1)) return;
+      if (c.offline || c.over || c.runs || c.paused) return;
+      const started = lent.audioDo(6, c.id, 0, 1);
+      if (started === false) return;
+      if (started === null) {
+        c.last ??= 0;
+        c.over = true;
+        open.delete(c.id);
+        for (const pending of each(listSplice(c.waiting, 0))) {
+          pending.reject(new DOMException('the audio renderer could not start', 'OperationError'));
+        }
+        later(c, 'closed');
+        return;
+      }
       c.runs = true;
       later(c, 'running', () => {
         for (const pending of each(listSplice(c.waiting, 0))) pending.resolve();

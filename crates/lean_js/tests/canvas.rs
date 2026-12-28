@@ -756,6 +756,7 @@ fn an_idle_offscreen_canvas_can_be_collected() {
     js.collect_garbage();
     js.collect_garbage();
     assert_eq!(run(&mut js, "weak.deref() === undefined"), "true");
+    assert_eq!(js.pending(std::time::Duration::ZERO).tasks, 0);
 }
 
 #[test]

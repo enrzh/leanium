@@ -480,6 +480,36 @@ fn errors_do_not_carry_objects_across() {
 }
 
 #[test]
+fn full_frame_keeps_transfers_with_the_sender() {
+    let mut config = JsConfig::default();
+    config.limits.timers = 1;
+    let host = TestHost::default();
+    host.0.borrow_mut().draws = true;
+    let doc = lean_dom::parse_html(
+        b"<iframe id=f></iframe><canvas id=c width=7></canvas>",
+        None,
+    );
+    let mut js = JsRuntime::new(config, Box::new(host), doc, HOME).unwrap();
+    let element = elements(&js, "iframe")[0];
+    let id = js
+        .create_frame(FrameId::MAIN, element, init(OTHER, "").0)
+        .unwrap();
+    inside(&mut js, id, "onmessage = () => {}; 0");
+    check(&mut js, &[(
+        "var w = f.contentWindow, buffer = new ArrayBuffer(7), o = c.transferControlToOffscreen();
+         var channel = new MessageChannel(), got = '', error = '';
+         channel.port1.onmessage = e => got = e.data;
+         w.postMessage(0, '*');
+         try { w.postMessage([buffer,o], '*', [buffer,o,channel.port2]); } catch(e) { error = e.name }
+         channel.port2.postMessage('ok');
+         [error,buffer.byteLength,o.width].join()",
+        "QuotaExceededError,7,7",
+    )]);
+    js.run_until_idle(std::time::Duration::from_secs(1));
+    check(&mut js, &[("got", "ok")]);
+}
+
+#[test]
 fn messages_between_windows() {
     let (mut js, id, _) = framed(OTHER, "");
     inside(

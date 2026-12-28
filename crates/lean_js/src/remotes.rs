@@ -251,7 +251,7 @@ impl JsRuntime {
             queue(
                 scope,
                 &shared,
-                Posted {
+                || Posted {
                     packet,
                     origin,
                     source,
@@ -262,7 +262,11 @@ impl JsRuntime {
 }
 
 /// Queues the task that delivers a message to a window.
-pub(crate) fn queue(scope: &mut v8::PinScope, target: &Shared, message: Posted) -> bool {
+pub(crate) fn queue(
+    scope: &mut v8::PinScope,
+    target: &Shared,
+    message: impl FnOnce() -> Posted,
+) -> bool {
     let hook = target.state.borrow().hooks.receive.clone();
     let Some(function) = hook.filter(|_| target.is_realised()) else {
         return false;
@@ -278,7 +282,7 @@ pub(crate) fn queue(scope: &mut v8::PinScope, target: &Shared, message: Posted) 
         args: vec![v8::Global::new(scope, kind)],
         from: None,
     });
-    target.place.posted.borrow_mut().push_back(message);
+    target.place.posted.borrow_mut().push_back(message());
     true
 }
 

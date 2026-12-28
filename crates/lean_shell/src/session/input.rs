@@ -1228,7 +1228,15 @@ impl PageSession<'_> {
             if !nodes.contains(&node) {
                 continue;
             }
-            self.set_attr(node, "checked", checked.then_some(""));
+            // The record also marks edits for session restore. For radios the bridge
+            // has already reset the group, including changes made before the first click.
+            if self.bridge.is_none()
+                || !self
+                    .engine
+                    .doc(|d| forms::input_type(d, node).as_deref() == Some("radio"))
+            {
+                self.set_attr(node, "checked", checked.then_some(""));
+            }
             self.set_attr(node, "selected", selected.then_some(""));
         }
         self.sync_edit();

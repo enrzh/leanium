@@ -2055,6 +2055,20 @@ impl JsHost for ShellHost {
         page.guest().ok_or("the document can have no such workers")?.told(note, &page)
     }
 
+    fn service_transfer(
+        &mut self,
+        note: ServiceNote,
+        transfer: lean_js::ServiceTransfer<'_>,
+    ) -> Result<String, String> {
+        let page = self.services.borrow().page.security.clone();
+        if let Some(guest) = guest_of(&page) {
+            return guest.transfer(note, transfer);
+        }
+        page.guest()
+            .ok_or("the document can have no such workers")?
+            .told_with(note, &page, Some(transfer))
+    }
+
     fn databases(&mut self) -> Option<Arc<Databases>> {
         let services = self.services.borrow();
         let security = &services.page.security;

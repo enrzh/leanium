@@ -257,6 +257,15 @@ impl Gate {
         Arc::new(Gate { gone: Mutex::new(false), used })
     }
 
+    fn reserve(&self, bytes: u64, quota: u64) -> Result<(), StoreError> {
+        self.used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|n| *n <= quota)
+            })
+            .map(|_| ())
+            .map_err(|_| StoreError::Full)
+    }
+
     /// Something is not on the disk any more.
     fn forget(&self, bytes: u64) {
         let _ = self.used.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(bytes)));
@@ -531,8 +540,9 @@ impl FileStore {
         let new = self.file.is_none();
         if new {
             let path = self.path.clone();
-            self.file = Some(OpenFile::new(&path, self.create(&path)?));
-            gate.used.fetch_add(START, Ordering::Relaxed);
+            gate.reserve(START, self.quota)?;
+            let file = self.create(&path).inspect_err(|_| gate.forget(START))?;
+            self.file = Some(OpenFile::new(&path, file));
         }
         let written = self.write(changes, durable, new);
         if written.is_err() {
@@ -553,24 +563,23 @@ impl FileStore {
     fn write(&mut self, changes: Vec<StoreChange>, durable: bool, first: bool) -> Result<(), StoreError> {
         let (bytes, kept) = self.encode(changes, self.len, first)?;
         let size = bytes.len() as u64;
-        if self.gate.used.load(Ordering::Relaxed).saturating_add(size) > self.quota {
-            return Err(StoreError::Full);
-        }
         let at = self.len;
         let file = self.file.as_ref().ok_or_else(damaged)?;
+        self.gate.reserve(size, self.quota)?;
         let written = file.with(|f| {
             f.seek(SeekFrom::Start(at))?;
             f.write_all(&bytes)?;
             if durable { f.sync_data() } else { Ok(()) }
         });
-        written.map_err(failed)?;
+        written
+            .inspect_err(|_| self.gate.forget(size))
+            .map_err(failed)?;
         if durable {
             if first {
                 sync_dir(self.path.parent());
             }
             self.synced = at + size;
         }
-        self.gate.used.fetch_add(size, Ordering::Relaxed);
         self.len = at + size;
         kept.into_iter().for_each(|c| self.apply(c));
         Ok(())
@@ -584,7 +593,7 @@ impl FileStore {
             return Ok(());
         }
         let path = self.path.with_extension("tmp");
-        let mut new = FileStore::new(path.clone(), &self.name, self.cipher.clone(), Gate::new(Arc::default()), u64::MAX);
+        let mut new = FileStore::new(path.clone(), &self.name, self.cipher.clone(), Gate::new(Arc::default()), self.len);
         let copied = self.copy_to(&mut new).and_then(|()| fs::rename(&path, &self.path).map_err(failed));
         if let Err(e) = copied {
             let _ = fs::remove_file(&path);
@@ -593,8 +602,7 @@ impl FileStore {
         if let Some(file) = &new.file {
             file.moved(&self.path);
         }
-        gate.used.fetch_add(new.len, Ordering::Relaxed);
-        gate.forget(self.len);
+        gate.forget(self.len.saturating_sub(new.len));
         (self.file, self.id, self.keys) = (new.file, new.id, new.keys);
         (self.len, self.synced, self.live) = (new.len, new.synced, new.live);
         Ok(())
@@ -789,6 +797,10 @@ impl DatabaseBackend for Files {
     }
 
     fn delete(&mut self, name: &str) -> Result<(), StoreError> {
+        let gone = lock(&self.gate.gone);
+        if *gone {
+            return Ok(());
+        }
         let path = self.path(name);
         let len = fs::metadata(&path).map_or(0, |m| m.len());
         match fs::remove_file(&path) {
@@ -841,6 +853,7 @@ struct Part {
     dir: PathBuf,
     gate: Arc<Gate>,
     open: Weak<Databases>,
+    retry: Arc<Mutex<Option<Arc<Databases>>>>,
     items: Weak<Area>,
 }
 
@@ -887,7 +900,7 @@ impl Storage {
         let part = parts.all.entry(about.clone()).or_insert(part);
         let files =
             Files { dir: part.dir.clone(), about, cipher: cipher.clone(), gate: part.gate.clone(), quota: self.quota };
-        let open = Databases::new(Box::new(files));
+        let open = Databases::with_retry(Box::new(files), &part.retry);
         part.open = Arc::downgrade(&open);
         open
     }
@@ -980,6 +993,8 @@ impl Storage {
                 _ => {}
             }
         }
+        // A recount must not overwrite an in-flight reservation in a surviving partition.
+        let _writers: Vec<_> = parts.all.values().map(|p| lock(&p.gate.gone)).collect();
         let mut sums: HashMap<String, u64> = HashMap::new();
         for p in parts.all.values() {
             let files = fs::read_dir(&p.dir).into_iter().flatten().flatten();
@@ -998,7 +1013,15 @@ fn part(about: &str, dir: PathBuf, all: &HashMap<String, Part>) -> Part {
     let top = site.split('|').next().unwrap_or_default().to_owned();
     let used = all.values().find(|p| p.top == top).map(|p| p.gate.used.clone()).unwrap_or_default();
     let gate = Gate::new(used);
-    Part { origin: origin.to_owned(), top, dir, gate, open: Weak::new(), items: Weak::new() }
+    Part {
+        origin: origin.to_owned(),
+        top,
+        dir,
+        gate,
+        open: Weak::new(),
+        retry: Arc::default(),
+        items: Weak::new(),
+    }
 }
 
 /// The registrable domain of an origin, a site or a host.

@@ -254,6 +254,21 @@ fn a_request_keeps_a_page_awake() {
 }
 
 #[test]
+fn restored_radios_reset_to_the_markup() {
+    with("<form id=f><input id=x name=r type=radio checked><input id=y name=r type=radio></form><script>1</script>", |s| {
+        let values = ["x", "y"].into_iter().enumerate().map(|(index, id)| FormValue {
+            index,
+            name: ["input", "radio", "r", id].map(str::to_owned),
+            state: ControlState::Checked(index == 1),
+        }).collect();
+        assert!(s.restore_form(values).is_empty());
+        assert_eq!(s.form_values().len(), 2);
+        assert_eq!(eval(s, "[x.checked,y.checked,x.defaultChecked,y.defaultChecked].join()"), "false,true,true,false");
+        assert_eq!(eval(s, "f.reset(); [x.checked,y.checked].join()"), "true,false");
+    });
+}
+
+#[test]
 fn forms_are_filled_in_again() {
     let html = "<input name=q value=a><input type=password name=p><input type=checkbox id=c checked>\
         <select id=s><option>1<option>2<option>3</select><textarea name=t>x</textarea><input name=untouched value=u>";

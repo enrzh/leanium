@@ -253,6 +253,7 @@ pub struct Databases {
     open: Mutex<HashMap<String, (Arc<Database>, usize)>>,
     /// The files that pages keep for themselves, once someone has asked for them.
     files: Mutex<Option<OwnFiles>>,
+    retry: std::sync::Weak<Mutex<Option<Arc<Databases>>>>,
     /// Bytes in all of them; `None` until someone has to know.
     used: Mutex<Option<u64>>,
     in_memory: bool,
@@ -270,6 +271,24 @@ impl Databases {
     /// Those of a backend.
     pub fn new(backend: Box<dyn DatabaseBackend>) -> Arc<Databases> {
         Databases::make(backend, false, None)
+    }
+
+    /// Keeps this partition in a profile-owned slot while a file needs a retry.
+    pub fn with_retry(
+        backend: Box<dyn DatabaseBackend>,
+        slot: &Arc<Mutex<Option<Arc<Self>>>>,
+    ) -> Arc<Self> {
+        let mut db = Self::new(backend);
+        if let Some(inner) = Arc::get_mut(&mut db) {
+            inner.retry = Arc::downgrade(slot);
+        }
+        db
+    }
+
+    fn keep_pending(self: &Arc<Self>, files: &OwnFiles) {
+        if let Some(slot) = self.retry.upgrade() {
+            *lock(&slot) = files.needs_retry().then(|| self.clone());
+        }
     }
 
     /// Databases that another process has. Nothing but this may be used for them here.
@@ -297,6 +316,7 @@ impl Databases {
             backend: Mutex::new(backend),
             open: Mutex::default(),
             files: Mutex::default(),
+            retry: Default::default(),
             used: Mutex::new(None),
             in_memory,
             line,
@@ -345,6 +365,7 @@ impl Databases {
         let (said, grown) = self.with_files(|files| {
             let before = files.total();
             let said = files.ask(ask, left, number);
+            self.keep_pending(files);
             Ok((said, (files.total() as i64).saturating_sub(before as i64)))
         })?;
         *used = used.saturating_add_signed(grown);
@@ -352,11 +373,12 @@ impl Databases {
     }
 
     /// Whoever had this handle for a file is gone.
-    pub(crate) fn drop_file(&self, number: u32) {
+    pub(crate) fn drop_file(self: &Arc<Self>, number: u32) {
         let mut usage = lock(&self.used);
         let grown = self.with_files(|files| {
             let before = files.total();
             files.drop_handle(number);
+            self.keep_pending(files);
             Ok((files.total() as i64).saturating_sub(before as i64))
         });
         if let Some(used) = usage.as_mut() {

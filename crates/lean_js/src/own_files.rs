@@ -283,6 +283,11 @@ impl OwnFiles {
         self.total.saturating_add(self.reserved())
     }
 
+    /// Whether a departed writer still has data to save.
+    pub fn needs_retry(&self) -> bool {
+        self.handles.values().any(|h| h.abandoned)
+    }
+
     fn reserved(&self) -> u64 {
         self.handles.values().map(Handle::reserved).sum()
     }
@@ -650,7 +655,17 @@ impl OwnFiles {
         for index in at / CHUNK..=(end - 1) / CHUNK {
             let present = match handle.chunks.get(&index) {
                 Some(chunk) => chunk.changed || chunk.stored,
-                None => self.store.get(&chunk_key(after.id, index))?.is_some(),
+                None => {
+                    let key = chunk_key(after.id, index);
+                    let mut end = key.clone();
+                    end.push(0);
+                    let mut found = false;
+                    self.store.scan(&key, &end, false, true, &mut |_, _| {
+                        found = true;
+                        false
+                    })?;
+                    found
+                }
             };
             after.chunks = after.chunks.saturating_add(u64::from(!present));
         }
@@ -704,13 +719,9 @@ impl OwnFiles {
         // What is left of the last one, so that there are zeros if it grows again.
         let keep = (size % CHUNK) as usize;
         if keep > 0 {
-            let chunk = self.chunk(number, size / CHUNK)?;
-            if chunk.data.len() > keep {
-                chunk.data.truncate(keep);
-                chunk.changed = true;
-            }
+            self.chunk(number, size / CHUNK)?;
         }
-        let Some(handle) = self.handles.get_mut(&number) else { return Err(closed()) };
+        let handle = self.handles.get_mut(&number).ok_or_else(closed)?;
         let first = size.div_ceil(CHUNK);
         let (from, to) = chunks_from(handle.file.id, first);
         let mut gone = 0;
@@ -718,14 +729,36 @@ impl OwnFiles {
             gone += 1;
             true
         })?;
-        let _ = handle.chunks.split_off(&first);
+        // Keep the removed bytes until the range deletion has committed.
+        let old = (handle.file, handle.changed);
+        let mut removed = handle.chunks.split_off(&first);
+        let partial = handle
+            .chunks
+            .get_mut(&(size / CHUNK))
+            .filter(|chunk| keep > 0 && chunk.data.len() > keep)
+            .map(|chunk| {
+                let tail = (chunk.data.split_off(keep), chunk.changed);
+                chunk.changed = true;
+                tail
+            });
         handle.file.size = size;
         handle.changed = true;
         if gone == 0 {
             return Ok(());
         }
         handle.file.chunks = handle.file.chunks.saturating_sub(gone);
-        self.save(number, vec![StoreChange::DeleteRange(from, to)], false)
+        let result = self.save(number, vec![StoreChange::DeleteRange(from, to)], false);
+        if result.is_err() {
+            let handle = self.handles.get_mut(&number).ok_or_else(closed)?;
+            (handle.file, handle.changed) = old;
+            handle.chunks.append(&mut removed);
+            if let Some((mut bytes, changed)) = partial {
+                let chunk = handle.chunks.get_mut(&(size / CHUNK)).ok_or_else(closed)?;
+                chunk.data.append(&mut bytes);
+                chunk.changed = changed;
+            }
+        }
+        result
     }
 
     fn close(&mut self, number: u32) -> Result<(), Fail> {

@@ -532,7 +532,10 @@ fn act(scope: Scope, args: Args, mut rv: Ret) {
             // Nothing is heard before the user has done something in the document.
             let now = shared.now();
             let may = n[0] == 0.0 || shared.state.borrow().live.activation(now).0;
-            let done = may && with(shared, |audio| {
+            if !may {
+                return rv.set_bool(false);
+            }
+            let done = with(shared, |audio| {
                 let Audio { contexts, host, .. } = audio;
                 let on = n[0] != 0.0;
                 contexts.get_mut(&id).is_some_and(|c| {
@@ -540,7 +543,11 @@ fn act(scope: Scope, args: Args, mut rv: Ret) {
                     (!on && c.waits.is_some()) || ((!on || c.begin(id, host, &shared.mail)) && c.words.send(Word::Run(on)).is_ok())
                 })
             });
-            return rv.set_bool(done);
+            if !done {
+                with(shared, |audio| drop(audio.contexts.remove(&id)));
+                return rv.set_null();
+            }
+            return rv.set_bool(true);
         }
         7 => return with(shared, |audio| drop(audio.contexts.remove(&id))),
         8 => {
@@ -801,4 +808,36 @@ fn failed_thread_starts_reject_jobs_and_free_the_queue() {
         let jobs = audio.jobs.lock().unwrap();
         assert!(!jobs.is_busy && jobs.waiting.is_empty());
     });
+}
+
+#[test]
+fn live_start_failure_rejects_all_resumes_and_releases_the_context() {
+    let doc = lean_dom::parse_html(b"<p>", None);
+    let mut js = crate::JsRuntime::new(
+        Default::default(),
+        Box::new(crate::ConsoleHost),
+        doc,
+        "https://example.com/",
+    )
+    .unwrap();
+    js.eval(
+        "var errors = [], c = new AudioContext();
+        c.resume().catch(e => errors.push(e.name));
+        c.resume().catch(e => errors.push(e.name))",
+        "",
+    )
+    .unwrap();
+    FAIL_START.set(true);
+    js.user_activated();
+    let result = js.eval("c.resume().catch(e => errors.push(e.name))", "");
+    FAIL_START.set(false);
+    result.unwrap();
+    js.run_until_idle(std::time::Duration::from_secs(1));
+    assert_eq!(
+        js.eval("[c.state, c.currentTime, ...errors].join()", "")
+            .unwrap()
+            .to_string(),
+        "closed,0,OperationError,OperationError,OperationError"
+    );
+    with(js.shared(), |audio| assert!(audio.contexts.is_empty()));
 }

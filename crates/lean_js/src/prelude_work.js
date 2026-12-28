@@ -325,7 +325,11 @@
       if (pipe.id !== 0) {
         rare(6).closePort(pipe.id);
         remote.delete(pipe.id);
-      } else if (pipe.other !== null && !pipe.other.closed) native.task(fireClose, pipe.other);
+      } else if (pipe.other !== null && !pipe.other.closed) {
+        // Internal canvas listeners only unlink their peer. They need no task slot.
+        if (pipe.other.hear !== null) fireClose(pipe.other);
+        else native.task(fireClose, pipe.other);
+      }
     };
     const fireClose = (pipe) => {
       if (pipe.closed) return;
