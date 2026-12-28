@@ -202,27 +202,42 @@ fn read_a_page(page_processes: bool) {
     let all = [("manifest.json", MANIFEST), ("reader.js", READER), ("back.js", BACK), ("reader.css", "article { color: rgb(1, 2, 3) }")];
     let (mut t, dir) = bench("extensions", page_processes, &all);
     let url = serve();
+    let open_paper = |t: &mut Bench| {
+        t.go(&url, "paper");
+        t.until("paper in the reading", |b| {
+            b.reading()
+                .is_some_and(|r| r.find("Page", "paper").is_some())
+        });
+    };
 
     t.go("about:settings", "Settings");
     t.press("Choose a folder");
     t.until("the question", |b| b.reading().is_some_and(|r| r.find("Button", "Allow, and turn on").is_some()));
     // Not allowed yet.
-    t.go(&url, "paper");
+    open_paper(&mut t);
     assert!(t.b.reading().is_some_and(|r| r.find("Button", "Read").is_none()));
 
     t.go("about:settings", "Settings");
     t.press("Allow, and turn on");
     t.until("that it is on", |b| b.reading().is_some_and(|r| r.find("Button", "Turn off").is_some()));
     for count in ["4", "8"] {
-        t.go(&url, "paper");
+        open_paper(&mut t);
         t.press("Read");
-        t.until(count, |b| b.title() == format!("read {count} rgb(1, 2, 3)"));
+        let title = format!("read {count} rgb(1, 2, 3)");
+        // The reading can lag behind the title. Wait for replaceChildren to remove
+        // this button from the reading before looking for it on the next visit.
+        t.until(&title, |b| {
+            b.title() == title
+                && b.reading().is_some_and(|r| {
+                    r.find("Page", &title).is_some() && r.find("Button", "Read").is_none()
+                })
+        });
     }
 
     t.go("about:settings", "Settings");
     t.press("Remove");
     t.until("that it is gone", |b| b.reading().is_some_and(|r| r.find("Button", "Turn off").is_none()));
-    t.go(&url, "paper");
+    open_paper(&mut t);
     assert!(t.b.reading().is_some_and(|r| r.find("Button", "Read").is_none()));
     drop(t);
     let _ = std::fs::remove_dir_all(dir);
