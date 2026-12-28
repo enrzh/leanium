@@ -1,8 +1,8 @@
-//! H.264, VP9 and AV1 pictures through VideoToolbox. As in
+//! H.264, HEVC, VP9 and AV1 pictures through VideoToolbox. As in
 //! [`audio`](crate::audio), the frameworks are opened when they are first asked
 //! for, not linked. Elsewhere nothing can be opened.
 //!
-//! H.264 is decoded on every Mac. The other two are only decoded by hardware,
+//! H.264 is decoded on every Mac. The others are only decoded by hardware,
 //! which not every one has: [`decodes`] tells, and may be asked in any process,
 //! also behind the fence of a page (tried on macOS 27.2, M6: 11 ms and 2 MB the
 //! first time). That hardware takes no picture with a side below 64 pixels.
@@ -15,7 +15,83 @@ pub use mac::{Decoder, Picture};
 #[cfg(not(target_os = "macos"))]
 pub use none::{Decoder, Picture};
 
+#[cfg(any(test, target_os = "macos"))]
+#[path = "avc_sets.rs"]
+mod avc_sets;
+
 pub use crate::coding::{Codec, Coding};
+
+/// HEVC profiles and tiers accepted both in MP4 and in a codecs parameter.
+/// Main 10 is limited to Apple silicon. Hardware support is checked separately.
+pub fn hevc_profile(profile: u8, high: bool, level: u8) -> bool {
+    (profile == 1 || profile == 2 && cfg!(target_arch = "aarch64"))
+        && (matches!(level, 120 | 123 | 150 | 153 | 156)
+            || !high && matches!(level, 30 | 60 | 63 | 90 | 93))
+}
+
+/// Bounded HEVCDecoderConfigurationRecord with VPS, SPS and PPS in the description.
+pub fn hevc_record(record: &[u8]) -> bool {
+    let Some(h) = record.first_chunk::<23>() else {
+        return false;
+    };
+    let profile = h[1] & 31;
+    if record.len() > 65536
+        || h[0] != 1
+        || h[1] & 0xc0 != 0
+        || !hevc_profile(profile, h[1] & 32 != 0, h[12])
+        || h[16] & 3 != 1
+        || profile == 1 && (h[17] & 7 != 0 || h[18] & 7 != 0)
+        || h[17] & 7 > 2
+        || h[18] & 7 > 2
+        || h[21] & 3 == 2
+    {
+        return false;
+    }
+    let mut rest = &record[23..];
+    let mut found = 0;
+    for _ in 0..h[22] {
+        let Some(&[kind, a, b]) = rest.first_chunk::<3>() else {
+            return false;
+        };
+        rest = &rest[3..];
+        for _ in 0..u16::from_be_bytes([a, b]) {
+            let Some(&[hi, lo, nal, ..]) = rest.first_chunk::<4>() else {
+                return false;
+            };
+            let size = usize::from(u16::from_be_bytes([hi, lo]));
+            if size < 2 || (nal >> 1) & 63 != kind & 63 {
+                return false;
+            }
+            let Some(next) = rest.get(size + 2..) else {
+                return false;
+            };
+            rest = next;
+            if matches!(kind & 63, 32..=34) {
+                found |= 1 << (kind & 3);
+            }
+        }
+    }
+    rest.is_empty() && found == 7
+}
+
+#[test]
+fn hevc_requires_complete_parameter_arrays() {
+    let mut record = vec![0; 23];
+    record[0] = 1;
+    record[1] = 1;
+    record[12] = 93;
+    record[16] = 1;
+    record[22] = 3;
+    for kind in 32..=34 {
+        record.extend([kind, 0, 1, 0, 2, kind << 1, 1]);
+    }
+    assert!(hevc_record(&record));
+    for n in 0..record.len() {
+        assert!(!hevc_record(&record[..n]));
+    }
+    record[1] = 4;
+    assert!(!hevc_record(&record));
+}
 
 /// Whether this machine has hardware for films of this kind.
 pub fn decodes(codec: Codec) -> bool {
@@ -307,13 +383,14 @@ mod mac {
 
     fn code(codec: Codec) -> u32 {
         u32::from_be_bytes(match codec {
+            Codec::Hevc => *b"hvc1",
             Codec::Vp9 => *b"vp09",
             Codec::Av1 => *b"av01",
         })
     }
 
     pub(super) fn decodes(codec: Codec) -> bool {
-        static KNOWN: [OnceLock<bool>; 2] = [OnceLock::new(), OnceLock::new()];
+        static KNOWN: [OnceLock<bool>; 3] = [const { OnceLock::new() }; 3];
         *KNOWN[codec as usize].get_or_init(|| {
             api().is_some_and(|api| {
                 // SAFETY: both only take a number. The first has the decoder
@@ -373,12 +450,13 @@ mod mac {
         (status == 0).then_some(description)
     }
 
-    /// The description of VP9 or AV1.
+    /// The description by a sample description extension atom.
     fn describe(api: &'static Api, codec: Codec, format: &Format) -> Option<Owned> {
         if !super::fits(format.width, format.height) {
             return None;
         }
         let name = match codec {
+            Codec::Hevc => c"hvcC",
             Codec::Vp9 => c"vpcC",
             Codec::Av1 => c"av1C",
         };
@@ -424,7 +502,7 @@ mod mac {
     /// Decodes the pictures of one track.
     pub struct Decoder {
         api: &'static Api,
-        /// `None` for H.264, whose format never changes.
+        avc: Option<super::avc_sets::Sets>,
         codec: Option<Codec>,
         size: (u32, u32),
         session: Option<Session>,
@@ -443,6 +521,7 @@ mod mac {
             let mut this = Decoder {
                 api,
                 codec: None,
+                avc: None,
                 size: (width, height),
                 session: None,
                 format: None,
@@ -450,8 +529,30 @@ mod mac {
             };
             match coding {
                 Coding::Avc { length, sps, pps } => {
-                    let description = describe_avc(api, sps, pps, *length)?;
-                    this.session = Some(Session::open(api, description, this.size)?);
+                    if !matches!(length, 1 | 2 | 4) {
+                        return None;
+                    }
+                    if !sps.is_empty() && !pps.is_empty() {
+                        let description = describe_avc(api, sps, pps, *length)?;
+                        this.session = Some(Session::open(api, description, this.size)?);
+                    }
+                    this.avc = Some(super::avc_sets::Sets {
+                        length: *length,
+                        sps: sps.clone(),
+                        pps: pps.clone(),
+                    });
+                }
+                Coding::Hevc(record) => {
+                    if !decodes(Codec::Hevc) || !super::hevc_record(record) {
+                        return None;
+                    }
+                    this.codec = Some(Codec::Hevc);
+                    this.follow(Told::New(Format {
+                        width,
+                        height,
+                        record: record.clone(),
+                        matrix: None,
+                    }));
                 }
                 Coding::Vp8 => return None,
                 Coding::Vp9 => this.codec = Some(Codec::Vp9),
@@ -495,7 +596,19 @@ mod mac {
         /// The picture of one sample, `None` if it is damaged.
         pub fn decode(&mut self, sample: &[u8]) -> Option<Picture> {
             match self.codec {
-                None => {}
+                None => {
+                    let sets = self.avc.as_mut()?;
+                    if sets.update(sample)? {
+                        self.session = None;
+                        if sets.sps.is_empty() || sets.pps.is_empty() {
+                            return None;
+                        }
+                        self.session = describe_avc(self.api, &sets.sps, &sets.pps, sets.length)
+                            .and_then(|d| Session::open(self.api, d, self.size));
+                        self.stuck = self.session.is_none();
+                    }
+                }
+                Some(Codec::Hevc) => {}
                 Some(Codec::Vp9) => self.follow(coding::vp9(sample)),
                 Some(Codec::Av1) => self.follow(coding::av1(sample)),
             }

@@ -17,6 +17,8 @@ pub enum Coding {
         /// The picture parameter sets.
         pps: Vec<Vec<u8>>,
     },
+    /// HEVC with a complete hvcC configuration record.
+    Hevc(Vec<u8>),
     /// VP9, in frames or superframes.
     Vp9,
     /// AV1, in temporal units. With the `av1C` record of the file, which may be
@@ -33,6 +35,8 @@ pub enum Codec {
     Vp9,
     /// AV1.
     Av1,
+    /// HEVC.
+    Hevc,
 }
 
 /// By what the colours are made.

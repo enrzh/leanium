@@ -209,7 +209,7 @@
       delete window.CredentialsContainer;
     } else if (values.Navigator !== undefined) addSecureNavigator(values.Navigator.prototype);
     // Pages look whether it is there, and then go another way.
-    if (!takesSources) for (const name of each(['MediaSource', 'SourceBuffer', 'SourceBufferList'])) delete window[name];
+    if (!takesSources) for (const name of each(['MediaSource', 'MediaSourceHandle', 'SourceBuffer', 'SourceBufferList'])) delete window[name];
     defineProperty(window, 'window', { get: () => window, enumerable: true, configurable: false });
     defineProperty(window, 'document', { get: () => document, enumerable: true, configurable: false });
     defineProperty(window, 'location', { configurable: false });

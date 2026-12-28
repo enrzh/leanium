@@ -1,4 +1,4 @@
-//! AAC, Opus and Vorbis, packet by packet, through AudioToolbox on macOS: for
+//! AAC, MP3, Opus and Vorbis, packet by packet, through AudioToolbox on macOS: for
 //! sound that does not come as a file that the system reads, as in Media Source
 //! Extensions and in WebM. As in
 //! [`audio`](crate::audio), the framework is opened when it is first asked for.
@@ -35,12 +35,14 @@ pub enum Codec {
     Opus = 1,
     /// By its three headers, as Matroska keeps them.
     Vorbis = 2,
+    /// MPEG Layer III, described by a frame header.
+    Mp3 = 3,
 }
 
 impl Codec {
     /// By its number.
     pub fn of(number: u8) -> Option<Codec> {
-        [Codec::Aac, Codec::Opus, Codec::Vorbis]
+        [Codec::Aac, Codec::Opus, Codec::Vorbis, Codec::Mp3]
             .into_iter()
             .find(|c| *c as u8 == number)
     }
@@ -78,6 +80,7 @@ enum Kind {
     HeV2,
     Opus,
     Vorbis,
+    Mp3,
 }
 
 /// What a page says about its sound: for AAC an `AudioSpecificConfig` (ISO/IEC
@@ -133,10 +136,49 @@ impl Config {
     /// not decoded here.
     pub fn of(codec: Codec, raw: &[u8]) -> Option<Config> {
         match codec {
+            Codec::Mp3 => Self::mp3(raw).map(|p| p.0),
             Codec::Aac => Config::parse(raw),
             Codec::Opus => Config::opus(raw),
             Codec::Vorbis => Config::vorbis(raw),
         }
+    }
+
+    /// MPEG-1, 2 or 2.5 Layer III. Return the complete packet size, including padding.
+    pub fn mp3(header: &[u8]) -> Option<(Self, usize)> {
+        let &[sync, flags, info, mode] = header.first_chunk::<4>()?;
+        let version = (flags >> 3) & 3;
+        if sync != 255 || flags & 0xe6 != 0xe2 || version == 1 || info >> 4 == 0 || mode & 3 == 2 {
+            return None;
+        }
+        let rates = if version == 3 {
+            [
+                0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+            ]
+        } else {
+            [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+        };
+        let kbps: u32 = *rates.get(usize::from(info >> 4))?;
+        let rate =
+            *[44100u32, 48000, 32000].get(usize::from(info >> 2 & 3))? >> (3 - version).min(2);
+        let size =
+            (if version == 3 { 144000 } else { 72000 }) * kbps / rate + u32::from(info >> 1 & 1);
+        let channels = if mode >> 6 == 3 { 1 } else { 2 };
+        // Bitrate, padding and stereo coding may change on every packet.
+        let raw = vec![
+            255,
+            flags | 1,
+            (info & 12) | 0x80,
+            if channels == 1 { 192 } else { 0 },
+        ];
+        Some((
+            Self {
+                kind: Kind::Mp3,
+                rate,
+                channels,
+                raw,
+            },
+            size as usize,
+        ))
     }
 
     /// Of Opus, which always gives 48000 frames in a second.
@@ -255,6 +297,7 @@ impl Config {
     /// Which codec it is of.
     pub fn codec(&self) -> Codec {
         match self.kind {
+            Kind::Mp3 => Codec::Mp3,
             Kind::Opus => Codec::Opus,
             Kind::Vorbis => Codec::Vorbis,
             _ => Codec::Aac,
@@ -283,6 +326,7 @@ impl Config {
     /// where they depend on the one before.
     pub fn frames(&self, packet: &[u8]) -> Option<usize> {
         match self.kind {
+            Kind::Mp3 => Some(if self.rate > 24000 { 1152 } else { 576 }),
             Kind::Lc => Some(1024),
             Kind::He | Kind::HeV2 => Some(2048),
             // For damage what most of them have.
@@ -585,6 +629,7 @@ mod mac {
             let from = Format {
                 rate: f64::from(config.rate),
                 id: match config.kind {
+                    Kind::Mp3 => code(b".mp3"),
                     Kind::Lc => code(b"aac "),
                     Kind::He => code(b"aach"),
                     Kind::HeV2 => code(b"aacp"),
@@ -594,6 +639,7 @@ mod mac {
                 // Told only if all have the same: then the system refuses
                 // others.
                 frames_per_packet: match config.kind {
+                    Kind::Mp3 => config.frames(&[])? as u32,
                     Kind::Lc => 1024,
                     Kind::He | Kind::HeV2 => 2048,
                     Kind::Opus | Kind::Vorbis => 0,
@@ -632,6 +678,9 @@ mod mac {
                 packets: Default::default(),
                 scratch: vec![0; 2 * MAX_FRAMES.min(most) * channels as usize],
             };
+            if config.kind == Kind::Mp3 {
+                return Some(this);
+            }
             let cookie = config.cookie();
             // SAFETY: the property is the bytes of `cookie`, which are copied.
             let status = unsafe {
@@ -1023,6 +1072,20 @@ mod tests {
         let plist = "<key>ProductVersion</key>\n\t<string>27.2.1</string>";
         assert_eq!(major(plist), Some(27));
         assert_eq!(major("<key>ProductVersion</key>"), None);
+    }
+
+    #[test]
+    fn mp3_packets() {
+        for (h, size, rate, frames) in [
+            ([255, 251, 144, 0], 417, 44100, 1152),
+            ([255, 243, 130, 192], 209, 22050, 576),
+            ([255, 227, 128, 0], 417, 11025, 576),
+        ] {
+            let (c, n) = Config::mp3(&h).unwrap();
+            assert_eq!((n, c.rate(), c.frames(&[])), (size, rate, Some(frames)));
+            assert_eq!(Config::of(c.codec(), c.raw()), Some(c));
+        }
+        assert!(Config::mp3(&[255, 251, 252, 0]).is_none());
     }
 
     #[test]

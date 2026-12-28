@@ -5,7 +5,7 @@
   // It does so at once; that the standard has it done in the background shows
   // only in when the events come. A source is attached by `open` in
   // prelude_media.js, which knows it by its record, `feedOf`.
-  section('MediaSource SourceBuffer SourceBufferList', () => {
+  section('MediaSource MediaSourceHandle SourceBuffer SourceBufferList', () => {
     const { ranges, pairs, duration: tellDuration, event, error: fail } = media().parts;
     // By the numbers in `source` of media.rs.
     const { 0: ADD, 1: APPEND, 2: REMOVE, 3: RESET, 4: RETYPE, 5: SET, 6: BUFFERED, 7: DROP, 8: DURATION, 9: ENDED } = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
@@ -15,6 +15,7 @@
     const fire = (target, type) => native.task(() => send(target, type));
     const order = (m, what, ...args) => (m.s === null ? false : rare(8).player(12, m.s.id, what, ...each(args)));
     const supported = (type) => rare(8).player(13, type);
+    const generated = type => /^\s*audio\/(mpeg|aac)\s*(?:;|$)/i.test(type);
     const finite = (v) => {
       v = Number(v);
       if (!Number.isFinite(v)) throw new TypeError('the value is not a finite number');
@@ -58,12 +59,14 @@
       if (Object.is(v, m.duration)) return;
       m.duration = v;
       order(m, DURATION, v);
-      if (m.s.ready > 0) tellDuration(m.el, m.s, v);
+      if (m.pipe) notify(m);
+      else if (m.s.ready > 0) tellDuration(m.el, m.s, v);
     };
     const reopen = (m) => {
       if (m.state !== 'ended') return;
       m.state = 'open';
       order(m, ENDED, false);
+      notify(m);
       fire(m.source, 'sourceopen');
     };
     const end = (m, error) => {
@@ -72,7 +75,9 @@
       if (error === undefined) {
         setDuration(m, lastEnd(m));
         order(m, ENDED, true);
-      } else fail(m.el, m.s, error === 'network' ? 2 : 3, 'the media that script has given cannot be played');
+        notify(m);
+      } else if (m.pipe) notify(m, error === 'network' ? 2 : 3);
+      else fail(m.el, m.s, error === 'network' ? 2 : 3, 'the media that script has given cannot be played');
     };
     const needsOpen = (m) => {
       if (m.state !== 'open') throw badState('the MediaSource is not open');
@@ -134,7 +139,7 @@
     let feedOf;
     class MediaSource extends EventTarget {
       #m = {
-        source: this, state: 'closed', el: null, s: null, duration: NaN, live: null, buffers: [],
+        source: this, handle: undefined, pipe: null, state: 'closed', el: null, s: null, duration: NaN, live: null, buffers: [],
         list: new SourceBufferList(only), active: new SourceBufferList(only),
       };
       static {
@@ -164,7 +169,7 @@
         const id = order(m, ADD, type);
         if (id === null) throw new DOMException('there are too many buffers', 'QuotaExceededError');
         if (typeof id !== 'number') throw badState('the MediaSource has no player');
-        const buffer = new SourceBuffer(only, m, id);
+        const buffer = new SourceBuffer(only, m, id, type);
         m.buffers = [...each(m.buffers), stateOf(buffer)];
         refill(m.list, m.buffers, 'addsourcebuffer');
         return buffer;
@@ -184,6 +189,7 @@
         if (active) refill(m.active, listFilter(m.buffers, isActive), 'removesourcebuffer');
         refill(m.list, m.buffers, 'removesourcebuffer');
         order(m, DROP, b.id);
+        notify(m);
       }
       endOfStream(error = undefined) {
         if (error !== undefined && (error = `${error}`) !== 'network' && error !== 'decode') {
@@ -198,20 +204,101 @@
         if (this.#m.state !== 'open') throw badState('the MediaSource is not open');
         if (start < 0 || start > end) throw new TypeError('the range is not valid');
         this.#m.live = [start, end];
+        notify(this.#m);
       }
       clearLiveSeekableRange() {
         if (this.#m.state !== 'open') throw badState('the MediaSource is not open');
         this.#m.live = null;
+        notify(this.#m);
       }
       static isTypeSupported(type) {
         need(arguments, 1);
         return supported(`${type}`);
       }
-      static get canConstructInDedicatedWorker() { return false; }
+      static get canConstructInDedicatedWorker() { return takesSources; }
+      get handle() {
+        const m = this.#m;
+        if (m.handle === undefined) {
+          const { 0: near, 1: far } = work().twoPipes();
+          m.pipe = near;
+          near.hear = message => {
+            if (message === null) {
+              if (m.s !== null) detach(m);
+              work().closePipe(near);
+            } else if (m.s === null) {
+              attach(m, null, { id: message.data[0], position: message.data[1] });
+            } else m.s.position = message.data[1];
+          };
+          work().startPipe(near);
+          m.handle = new MediaSourceHandle(only, far);
+        }
+        return m.handle;
+      }
     }
+    if (!internals.dedicated) delete MediaSource.prototype.handle;
+
+    // The port travels with the handle, never in MessageEvent.ports. The
+    // element owns the player. Only the worker has SourceBuffers. Send their
+    // numbers so buffered and seekable read the same stock on either side.
+    const handles = new WeakMap();
+    class MediaSourceHandle {
+      constructor(key, pipe) {
+        guard(key);
+        handles.set(this, { pipe, assigned: false, used: false, feed: null });
+      }
+    }
+    internals.sourceHandle = value => handles.get(value);
+    const notify = (m, code = 0) => {
+      if (!m.pipe || !m.s) return;
+      const ids = listMap(listFilter(m.buffers, isActive), b => b.id);
+      work().send(m.pipe, [code, m.state, m.duration, m.live, ids]);
+    };
+    const remoteFeed = handle => {
+      const m = { state: 'closed', duration: NaN, live: null, buffers: [], s: null };
+      const position = at => work().send(handle.pipe, [m.s.id, at]);
+      return {
+        isFree: () => !handle.used && handle.pipe !== null,
+        attach(el, s) {
+          handle.used = true;
+          m.s = s;
+          const pipe = handle.pipe;
+          const weak = new WeakRef(el);
+          pipe.hear = message => {
+            if (m.s === null) return;
+            const el = weak.deref();
+            if (el === undefined) return work().closePipe(pipe);
+            if (message === null || message.data[0] >= 2) {
+              s.seeking = false;
+              fail(el, s, message?.data[0] ?? 3, 'the worker media source ended unexpectedly');
+              return;
+            }
+            const [code, state, duration, live, ids] = each(message.data);
+            m.state = state;
+            m.duration = duration;
+            m.live = live;
+            m.buffers = listMap(ids, id => ({ m, id, active: true }));
+            if (s.ready > 0 && !Number.isNaN(duration)) tellDuration(el, s, duration);
+            if (code === 1) event(el, s, 'progress');
+          };
+          work().startPipe(pipe);
+          position(s.position);
+        },
+        position,
+        detach() {
+          m.s = null;
+          work().closePipe(handle.pipe);
+          handle.pipe.hear = null;
+        },
+        duration: told => Number.isNaN(m.duration) ? told : m.duration,
+        buffered: () => buffered(m),
+        seekable: () => seekable(m),
+      };
+    };
     // What prelude_media.js asks of a source.
     const known = new WeakMap();
     internals.feedOf = (v) => {
+      const handle = handles.get(v);
+      if (handle) return handle.feed ??= remoteFeed(handle);
       const m = feedOf(v);
       if (m === undefined) return undefined;
       let feed = known.get(m);
@@ -281,17 +368,18 @@
         if (m.state === 'open') end(m, 'decode');
         return;
       }
-      event(m.el, m.s, 'progress');
+      if (m.pipe) notify(m, 1);
+      else event(m.el, m.s, 'progress');
       over(b);
     };
     class SourceBuffer extends EventTarget {
       #b;
-      constructor(key, m, id) {
+      constructor(key, m, id, type) {
         guard(key);
         super();
         this.#b = {
           target: this, m, id, updating: false, removing: false, removed: false, active: false, turn: 0,
-          mode: 'segments', offset: 0, from: 0, to: Infinity,
+          generated: generated(type), mode: generated(type) ? 'sequence' : 'segments', offset: 0, from: 0, to: Infinity,
         };
       }
       static {
@@ -309,6 +397,7 @@
         const b = this.#b;
         usable(b);
         reopen(b.m);
+        if (b.generated && v === 'segments') throw new TypeError('this format generates timestamps');
         change(b, { mode: v });
       }
       get timestampOffset() { return this.#b.offset; }
@@ -384,11 +473,13 @@
         if (order(b.m, RETYPE, b.id, type) !== true) {
           throw new DOMException('the new type has other tracks', 'NotSupportedError');
         }
+        b.generated = generated(type);
+        if (b.generated) b.mode = 'sequence';
       }
     }
     defineHandlers([MediaSource.prototype], ['sourceopen', 'sourceended', 'sourceclose']);
     defineHandlers([SourceBuffer.prototype], ['updatestart', 'update', 'updateend', 'error', 'abort']);
     defineHandlers([SourceBufferList.prototype], ['addsourcebuffer', 'removesourcebuffer']);
-    for (const cls of each([MediaSource, SourceBuffer, SourceBufferList])) tag(cls);
-    return { MediaSource, SourceBuffer, SourceBufferList };
+    for (const cls of each([MediaSource, MediaSourceHandle, SourceBuffer, SourceBufferList])) tag(cls);
+    return { MediaSource, MediaSourceHandle, SourceBuffer, SourceBufferList };
   });

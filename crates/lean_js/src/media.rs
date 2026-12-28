@@ -805,6 +805,9 @@ fn command(scope: Scope, args: Args, mut rv: Ret) {
 
 /// Whether the host has a `MediaSource`.
 pub(crate) fn feeds(shared: &Shared) -> bool {
+    if let Some(inside) = &shared.inside {
+        return inside.feeds;
+    }
     let film = "video/mp4; codecs=\"avc1.42E01E\"";
     let host = shared.host.try_borrow_mut();
     host.is_ok_and(|mut host| host.media_source_supports(film))

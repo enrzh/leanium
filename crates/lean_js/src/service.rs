@@ -197,6 +197,7 @@ impl ServiceWorker {
             service: true,
             shared,
             canvases: None,
+            feeds: false,
         };
         let stack = crate::platform::stack_size() + (3 << 20);
         let thread = std::thread::Builder::new().name("service worker".to_owned()).stack_size(stack);
@@ -237,6 +238,7 @@ impl ServiceWorker {
                 self.order(Order::Socket(request.id, SocketEvent::Failed(why), None));
                 return None;
             }
+            Report::Source(..) | Report::Supports(..) => return None,
             Report::Failed(_) | Report::Cache(..) | Report::Blob(..) | Report::Socket(_) | Report::Untrusted(..) => return None,
         })
     }

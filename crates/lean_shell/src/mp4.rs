@@ -266,7 +266,14 @@ pub(crate) fn shape(stbl: &[u8]) -> Option<Shape> {
     let height = number(entry, 26, 2)? as u32;
     let more = entry.get(78..)?;
     let coding = match kind {
-        b"avc1" | b"avc3" => avc(child(more, b"avcC")?)?,
+        b"avc1" | b"avc3" => avc(child(more, b"avcC")?, kind == b"avc3")?,
+        b"hvc1" | b"hev1" if decodes(Codec::Hevc) => {
+            let record = child(more, b"hvcC")?;
+            if !lean_sys::video::hevc_record(record) {
+                return None;
+            }
+            Coding::Hevc(record.to_vec())
+        }
         b"vp09" if decodes(Codec::Vp9) => Coding::Vp9,
         b"av01" if decodes(Codec::Av1) => Coding::Av1(child(more, b"av1C")?.to_vec()),
         _ => return None,
@@ -278,8 +285,16 @@ pub(crate) fn shape(stbl: &[u8]) -> Option<Shape> {
     })
 }
 
+#[test]
+fn avc3_can_wait_for_parameter_sets() {
+    let record = [1, 77, 64, 10, 255, 224, 0];
+    assert!(avc(&record, true).is_some());
+    assert!(avc(&record, false).is_none());
+    assert!(avc(&record[..6], true).is_none());
+}
+
 /// By an `avcC` record.
-fn avc(config: &[u8]) -> Option<Coding> {
+fn avc(config: &[u8], in_band: bool) -> Option<Coding> {
     let length = (config.get(4)? & 3) + 1;
     let mut at = 6;
     let mut sets = |count: u8| -> Option<Vec<Vec<u8>>> {
@@ -299,6 +314,9 @@ fn avc(config: &[u8]) -> Option<Coding> {
         let len = number(config, at, 2)? as usize;
         pps.push(config.get(at + 2..at + 2 + len)?.to_vec());
         at += 2 + len;
+    }
+    if length == 3 || (!in_band && (sps.is_empty() || pps.is_empty())) {
+        return None;
     }
     Some(Coding::Avc { length, sps, pps })
 }

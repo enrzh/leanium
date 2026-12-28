@@ -25,7 +25,7 @@ use crate::host::{
     ContentCheck, ContentKind, FetchCredentials, FetchMode, FetchOptions, FetchRequest,
     FetchResponse, FetchWorker, JsHost, LogLevel, ResponseInfo, ResponseKind, TrustedTypes,
 };
-use crate::media::{BlobData, BlobMaker};
+use crate::media::{BlobData, BlobMaker, MediaId, MediaSupport, SourceAnswer, SourceOrder};
 use crate::messages::{self, BroadcastGroup, Endpoint, Event, Mail, Mailbox};
 use crate::modules::{ModuleRequest, ModuleSource, ModuleType};
 use crate::runtime::{JsConfig, JsRuntime, MemoryPressure};
@@ -119,6 +119,9 @@ pub(crate) enum Report {
     /// Whether a policy with this name may be made, if there is one or not.
     /// The worker waits for [`Order::Policy`].
     Policy(String, bool),
+    /// Synchronous MSE calls. Only one request per worker can be outstanding.
+    Source(MediaId, SourceOrder),
+    Supports(String, bool),
     /// From a service worker.
     Service(service::ServiceNote),
     /// The last thing it says.
@@ -152,6 +155,7 @@ pub(crate) enum Order {
     Fetched(Box<Fetched>),
     /// The answer to [`Report::Policy`].
     Policy(bool),
+    Source(SourceAnswer),
     /// More of an answer, by the worker's number.
     Piece(u32, Piece, Option<Ticket>),
     /// What happened to a WebSocket, by the worker's number.
@@ -598,6 +602,7 @@ struct Luggage {
     service: bool,
     shared: bool,
     canvases: Option<WorkerCanvases>,
+    feeds: bool,
 }
 
 fn start(
@@ -649,6 +654,7 @@ fn start(
         service: false,
         shared: false,
         canvases,
+        feeds: worker.handle.0.worklet_rate.is_none() && crate::media::feeds(shared),
     };
     // V8 measures its limit from where the isolate is made; the rest is for
     // native code below that. Only what is touched takes memory.
@@ -718,6 +724,31 @@ pub(crate) fn on_report(scope: &mut v8::PinScope, id: u32, report: Report) {
         // None of them belongs to a page.
         Report::Service(_) => {}
         Report::Untrusted(sink, text) => shared.host.borrow_mut().worker_types_violated(id, &sink, &text),
+        request @ (Report::Source(..) | Report::Supports(..)) => {
+            let answer = match request {
+                Report::Source(player, order) => {
+                    shared.host.borrow_mut().media_source(player, order)
+                }
+                Report::Supports(mime, true)
+                    if shared.host.borrow_mut().can_play_type(&mime) == MediaSupport::Probably =>
+                {
+                    SourceAnswer::Done
+                }
+                Report::Supports(mime, false)
+                    if shared.host.borrow_mut().media_source_supports(&mime) =>
+                {
+                    SourceAnswer::Done
+                }
+                _ => SourceAnswer::Refused,
+            };
+            if let Some(worker) = shared.workers.borrow().running.get(&id) {
+                worker
+                    .handle
+                    .0
+                    .mail
+                    .push(Mail::Order(Order::Source(answer)));
+            }
+        }
         Report::Policy(name, again) => {
             let allowed = shared.host.borrow_mut().worker_allows_policy(id, &name, again);
             if let Some(worker) = shared.workers.borrow().running.get(&id) {
@@ -1000,6 +1031,7 @@ pub(crate) struct Inside {
     page: Arc<Mailbox>,
     pub name: String,
     pub module: bool,
+    pub feeds: bool,
     /// It is a service worker, or a shared one: it has no page, but whoever started it.
     pub service: bool,
     /// It is a shared one.
@@ -1105,6 +1137,21 @@ impl WorkerHost {
         }
     }
 
+    fn source_answer(&self, request: Report) -> SourceAnswer {
+        if !self.inside.feeds || self.mail.is_stopped() {
+            return SourceAnswer::Refused;
+        }
+        // Keep a loop of queries on the same watchdog turn as the script.
+        self.inside.report(request);
+        let answer = self.mail.wait_for(|mail| match mail {
+            Mail::Order(Order::Source(answer)) => {
+                Some(std::mem::replace(answer, SourceAnswer::Refused))
+            }
+            _ => None,
+        });
+        answer.unwrap_or(SourceAnswer::Refused)
+    }
+
     fn worker(&self) -> FetchWorker {
         who(self.inside.handle.id(), &self.url)
     }
@@ -1121,6 +1168,25 @@ fn who(id: u32, url: &str) -> FetchWorker {
 }
 
 impl JsHost for WorkerHost {
+    fn can_play_type(&mut self, mime: &str) -> MediaSupport {
+        if mime.len() <= 1000
+            && self.source_answer(Report::Supports(mime.to_owned(), true)) == SourceAnswer::Done
+        {
+            MediaSupport::Probably
+        } else {
+            MediaSupport::No
+        }
+    }
+
+    fn media_source_supports(&mut self, mime: &str) -> bool {
+        mime.len() <= 1000
+            && self.source_answer(Report::Supports(mime.to_owned(), false)) == SourceAnswer::Done
+    }
+
+    fn media_source(&mut self, id: MediaId, order: SourceOrder) -> SourceAnswer {
+        self.source_answer(Report::Source(id, order))
+    }
+
     fn fetch_sync(&mut self, request: FetchRequest, options: FetchOptions, timeout: Duration) -> Result<FetchResponse, &'static str> {
         let id = request.id;
         self.fetch_with(request, options).map_err(|_| "NetworkError")?;
@@ -1325,6 +1391,7 @@ fn live(luggage: Luggage) -> Result<(), JsError> {
         page: luggage.page,
         name: luggage.name,
         module: luggage.module,
+        feeds: luggage.feeds,
         service: luggage.service,
         shared: luggage.shared,
         closing: Cell::new(false),
@@ -1533,7 +1600,7 @@ pub(crate) fn import_script(scope: &mut v8::PinScope, url: &str, known: Option<S
 pub(crate) fn on_order(scope: &mut v8::PinScope, order: Order) {
     match order {
         // Nobody waits for it any more.
-        Order::Imported { .. } | Order::Policy(_) => {}
+        Order::Imported { .. } | Order::Policy(_) | Order::Source(_) => {}
         Order::Module { module, result, cache } => {
             if let Some(inside) = &ffi::shared(scope).inside {
                 inside.expect(cache);

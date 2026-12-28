@@ -7,6 +7,8 @@
 //! the limit that all players share ([`HELD`]) and one of each buffer. Times are
 //! in microseconds in here.
 
+mod audio;
+
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -64,11 +66,6 @@ fn mime_parts(mime: &str) -> Option<(String, Vec<(String, String)>)> {
     (!quoted).then_some((essence, params))
 }
 
-/// Whether media of this type is WebM, and not MP4.
-fn is_webm(mime: &str) -> bool {
-    mime_parts(mime).is_some_and(|m| m.0.ends_with("/webm"))
-}
-
 /// What is in media of this type if all of it can be played, which for some
 /// codecs depends on the machine.
 fn kinds(mime: &str) -> Option<Kinds> {
@@ -77,6 +74,7 @@ fn kinds(mime: &str) -> Option<Kinds> {
     }
     let (essence, params) = mime_parts(mime)?;
     let (film, webm) = match essence.as_str() {
+        "audio/mpeg" | "audio/aac" if params.is_empty() => return Some([false, true]),
         "video/mp4" => (true, false),
         "audio/mp4" => (false, false),
         "video/webm" => (true, true),
@@ -110,7 +108,11 @@ fn kinds(mime: &str) -> Option<Kinds> {
         }
     }
     // Without codecs nobody can tell.
-    let fits = width <= 8192.0 && height <= 8192.0 && width * height <= 4096.0 * 2304.0;
+    let fits = width >= 0.0
+        && height >= 0.0
+        && width <= 8192.0
+        && height <= 8192.0
+        && width * height <= 4096.0 * 2304.0;
     (fits && found != [false; 2]).then_some(found)
 }
 
@@ -122,15 +124,7 @@ fn codec_kind(codec: &str) -> Option<usize> {
     ) {
         return Some(AUDIO);
     }
-    // With the parameter sets in front, as `avc3` need not have them.
-    let digits = codec.strip_prefix("avc1.")?;
-    if digits.len() != 6 {
-        return None;
-    }
-    let all = u32::from_str_radix(digits, 16).ok()?;
-    let (profile, level) = (all >> 16, all & 0xff);
-    // Baseline, main and high, 8 bits each, up to level 5.2.
-    (matches!(profile, 66 | 77 | 100) && (9..=52).contains(&level)).then_some(VIDEO)
+    None
 }
 
 /// What `MediaSource.isTypeSupported` says.
@@ -338,6 +332,7 @@ struct Timeline {
 
 /// Reads the container that script has named.
 enum Parser {
+    Audio(audio::Frames),
     Mp4(segments::Parser),
     WebM(Box<matroska::Parser>),
     /// Only of a file.
@@ -346,14 +341,21 @@ enum Parser {
 
 impl Parser {
     fn of(mime: &str) -> Parser {
-        match is_webm(mime) {
-            true => Parser::WebM(Box::new(matroska::Parser::new(Use::Script))),
-            false => Parser::Mp4(segments::Parser::default()),
+        let essence = mime_parts(mime).map(|p| p.0);
+        match essence.as_deref() {
+            Some(audio @ ("audio/mpeg" | "audio/aac")) => {
+                Parser::Audio(audio::Frames::new(audio == "audio/mpeg"))
+            }
+            Some("audio/webm" | "video/webm") => {
+                Parser::WebM(Box::new(matroska::Parser::new(Use::Script)))
+            }
+            _ => Parser::Mp4(segments::Parser::default()),
         }
     }
 
     fn held(&self) -> usize {
         match self {
+            Parser::Audio(p) => p.rest.len(),
             Parser::Mp4(p) => p.held(),
             Parser::WebM(p) => p.held(),
             Parser::Ogg(p) => p.held(),
@@ -362,6 +364,7 @@ impl Parser {
 
     fn is_inside(&self) -> bool {
         match self {
+            Parser::Audio(p) => !p.rest.is_empty(),
             Parser::Mp4(p) => p.is_inside(),
             Parser::WebM(p) => p.is_inside(),
             Parser::Ogg(_) => false,
@@ -370,6 +373,7 @@ impl Parser {
 
     fn reset(&mut self) {
         match self {
+            Parser::Audio(p) => p.reset(),
             Parser::Mp4(p) => p.reset(),
             Parser::WebM(p) => p.reset(),
             Parser::Ogg(_) => {}
@@ -378,6 +382,7 @@ impl Parser {
 
     fn push(&mut self, bytes: Vec<u8>, take: &mut dyn FnMut(Event) -> bool) -> bool {
         match self {
+            Parser::Audio(p) => p.push(bytes, take),
             Parser::Mp4(p) => p.push(bytes, take),
             Parser::WebM(p) => p.push(bytes, take),
             Parser::Ogg(p) => p.push(bytes, take),
@@ -613,7 +618,22 @@ impl Buffer {
         }
         self.line.duration = None;
         let line = &mut self.line;
-        let good = self.parser.push(bytes, &mut |event| line.take(event));
+        let generated = matches!(self.parser, Parser::Audio(_));
+        let good = self.parser.push(bytes, &mut |event| {
+            if generated {
+                if let Event::Sample(sample) = event {
+                    let long = sample.long;
+                    // Every generated frame begins at timestampOffset. Advance
+                    // even across frames discarded by the append window.
+                    if !line.sample(sample) {
+                        return false;
+                    }
+                    line.offset = line.offset.saturating_add(long);
+                    return line.bytes() <= MAX_AUDIO;
+                }
+            }
+            line.take(event)
+        });
         // With what the samples take besides their bytes.
         let fits = self.settle();
         let ready = |kind: usize| self.line.lanes.get(kind).is_some_and(Option::is_some);
@@ -632,6 +652,9 @@ impl Buffer {
     fn set(&mut self, to: &BufferSettings) -> bool {
         let line = &mut self.line;
         let offset = micros(to.offset);
+        if matches!(self.parser, Parser::Audio(_)) && !to.sequence {
+            return false;
+        }
         if self.parser.is_inside() && (offset != line.offset || to.sequence != line.sequence) {
             return false;
         }
@@ -731,9 +754,12 @@ impl Inner {
                     return SourceAnswer::Full;
                 }
                 self.next = self.next.saturating_add(1);
+                let parser = Parser::of(mime);
+                let mut line = Timeline::new(kinds);
+                line.sequence = matches!(parser, Parser::Audio(_));
                 let buffer = Buffer {
-                    parser: Parser::of(mime),
-                    line: Timeline::new(kinds),
+                    parser,
+                    line,
                     held: HELD.share(),
                 };
                 self.buffers.insert(self.next, buffer);
@@ -795,9 +821,16 @@ impl Inner {
                 // Tracks can neither come nor go.
                 Some(kinds) if kinds == buffer.line.kinds => {
                     buffer.reset();
-                    let webm = matches!(buffer.parser, Parser::WebM(_));
-                    if webm != is_webm(&mime) {
-                        buffer.parser = Parser::of(&mime);
+                    let next = Parser::of(&mime);
+                    if matches!(next, Parser::Audio(_)) {
+                        buffer.line.sequence = true;
+                        buffer.line.start = Some(buffer.line.end);
+                    }
+                    // Keep the initialisation segment within the same container.
+                    if matches!(next, Parser::Audio(_))
+                        || std::mem::discriminant(&next) != std::mem::discriminant(&buffer.parser)
+                    {
+                        buffer.parser = next;
                     }
                     SourceAnswer::Done
                 }
@@ -909,7 +942,7 @@ impl Stock {
         self.file(|b| match &b.parser {
             Parser::WebM(p) => p.place_before(at),
             Parser::Ogg(p) => p.place_before(at),
-            Parser::Mp4(_) => None,
+            Parser::Mp4(_) | Parser::Audio(_) => None,
         })?
     }
 
@@ -918,7 +951,7 @@ impl Stock {
         self.file(|b| match &b.parser {
             Parser::WebM(p) => p.first_place(),
             Parser::Ogg(p) => p.first_place(),
-            Parser::Mp4(_) => None,
+            Parser::Mp4(_) | Parser::Audio(_) => None,
         })?
     }
 
@@ -933,7 +966,7 @@ impl Stock {
         self.file(|b| match &b.parser {
             Parser::WebM(p) => p.time(),
             Parser::Ogg(p) => p.time(),
-            Parser::Mp4(_) => None,
+            Parser::Mp4(_) | Parser::Audio(_) => None,
         })?
     }
 
@@ -948,7 +981,7 @@ impl Stock {
             match &mut b.parser {
                 Parser::WebM(p) => p.jump(place),
                 Parser::Ogg(p) => p.jump(place),
-                Parser::Mp4(_) => {}
+                Parser::Mp4(_) | Parser::Audio(_) => {}
             }
             for lane in b.line.all() {
                 let next = lane.next;
@@ -1081,7 +1114,14 @@ mod tests {
     #[test]
     fn types() {
         let mac = cfg!(target_os = "macos");
+        assert_eq!(
+            supports("video/mp4; codecs=hvc1.1.6.L93.B0"),
+            lean_sys::video::decodes(lean_sys::video::Codec::Hevc)
+        );
         for good in [
+            "audio/mpeg",
+            "audio/aac",
+            "video/mp4; codecs=avc3.640028",
             FILM,
             "video/mp4;codecs=\"avc1.640028, mp4a.40.2\"",
             "Video/MP4; codecs=avc1.42E01E",
@@ -1100,14 +1140,14 @@ mod tests {
             "audio/webm; codecs=\"vp8\"",
             "video/webm; codecs=\"avc1.640028\"",
             "audio/webm; codecs=\"mp4a.40.2\"",
-            "audio/mpeg",
+            "audio/mpeg; codecs=mp3",
             "audio/mp4; codecs=\"avc1.42E01E\"",
             "video/mp4; codecs=\"vp9\"",
-            "video/mp4; codecs=\"hvc1.1.6.L93.B0\"",
+            "video/mp4; codecs=\"hvc1.4.6.L93.B0\"",
             "video/mp4; codecs=\"avc1\"",
             "video/mp4; codecs=\"avc1.6E0028\"",
             "video/mp4; codecs=\"avc1.6400FF\"",
-            "video/mp4; codecs=\"avc3.640028\"",
+            "video/mp4; codecs=\"avc3.640019\"",
             "video/mp4; codecs=\"avc1.640028,avc1.640028\"",
             "video/mp4; codecs=\"avc1.640028",
             "video/mp4; codecs=\"avc1.640028\"; width=99999",

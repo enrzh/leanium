@@ -547,8 +547,7 @@ impl Sound {
                 continue;
             }
             let Some(head) = rest.first_chunk::<7>() else { break };
-            let size = usize::from(head[3] & 3) << 11 | usize::from(head[4]) << 3 | usize::from(head[5]) >> 5;
-            let start = if head[1] & 1 == 0 { 9 } else { 7 };
+            let (start, size) = adts_bounds(head);
             if size <= start {
                 at += 1;
                 continue;
@@ -583,8 +582,16 @@ impl Sound {
     }
 }
 
+/// Start of the AAC payload (past the optional CRC) and end of the ADTS frame.
+pub(crate) fn adts_bounds(head: &[u8; 7]) -> (usize, usize) {
+    let size =
+        usize::from(head[3] & 3) << 11 | usize::from(head[4]) << 3 | usize::from(head[5]) >> 5;
+    let start = if head[1] & 1 == 0 { 9 } else { 7 };
+    (start, size)
+}
+
 /// The description of AAC by the head of a frame.
-fn describe(head: [u8; 2], tones: Tones) -> Option<aac::Config> {
+pub(crate) fn describe(head: [u8; 2], tones: Tones) -> Option<aac::Config> {
     let object = u32::from(head[0] >> 6) + 1;
     let rate = u32::from(head[0] >> 2 & 15);
     let channels = u32::from(head[0] & 1) << 2 | u32::from(head[1] >> 6);

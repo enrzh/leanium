@@ -179,6 +179,17 @@
           seen.set(t, c);
           listPush(out.specials, [c, 'MessagePort', ports.length]);
           listPush(ports, t);
+        } else if (internals.sourceHandle?.(t)) {
+          const handle = internals.sourceHandle(t);
+          if (!handle.pipe || handle.assigned || handle.used) throw cloneError('the MediaSourceHandle is detached or in use');
+          const c = {};
+          seen.set(t, c);
+          listPush(out.specials, [c, 'MediaSourceHandle', ports.length]);
+          listPush(ports, new MessagePort(only, handle.pipe));
+          listPush(after, () => {
+            if (!handle.pipe || handle.assigned || handle.used) throw cloneError('the MediaSourceHandle was already transferred');
+            handle.pipe = null;
+          });
         } else if (canvasParts?.isBitmap(t)) {
           const c = {};
           const { 0: width, 1: height, 2: data } = canvasParts.bitmapParts(t);
@@ -206,7 +217,14 @@
       const pipes = [];
       for (const one of each(specials)) {
         const [c, name, ...made] = each(one);
-        if (name === 'OffscreenCanvas') {
+        if (name === 'MediaSourceHandle') {
+          if (!takesSources) throw cloneError('MediaSource is unavailable');
+          const port = ports[made[0]];
+          listPush(pipes, port);
+          const handle = new (the('MediaSourceHandle'))(only, internals.takePipe(port));
+          listPush(moved, handle);
+          seen.set(c, handle);
+        } else if (name === 'OffscreenCanvas') {
           const port = made[2] < 0 ? null : ports[made[2]];
           if (port !== null) listPush(pipes, port);
           const canvas = canvas2d().canvasFrom(made[0], made[1], port === null ? null : internals.takePipe(port));
@@ -630,6 +648,9 @@
       const audio = typeof name === 'number';
       const names = audio ? 'WebAssembly console DOMException MessagePort MessageEvent Event EventTarget ErrorEvent' : workerNames;
       const keep = new Set(each(names.split(' ')));
+      if (!audio && services !== 2 && services !== 3 && takesSources) {
+        for (const key of each(['MediaSource', 'MediaSourceHandle', 'SourceBuffer', 'SourceBufferList', 'TimeRanges', 'MediaCapabilities'])) keep.add(key);
+      }
       for (const key of each(languageNames)) keep.add(key);
       if (services === 2) for (const key of each(innerServiceNames.split(' '))) keep.add(key);
       for (const key of each(ownKeys(window))) if (typeof key !== 'string' || !keep.has(key)) Reflect.deleteProperty(window, key);
@@ -661,6 +682,9 @@
       for (const key of each(['userAgent', 'appVersion', 'appName', 'appCodeName', 'product', 'platform', 'language',
         'languages', 'onLine', 'hardwareConcurrency', 'locks', 'storage'])) {
         defineProperty(members, key, { get: () => pageNavigator[key], enumerable: true, configurable: true });
+      }
+      if (internals.dedicated && takesSources) {
+        defineProperty(members, 'mediaCapabilities', { get() { the('MediaCapabilities'); return values.mediaCapabilities; }, enumerable: true });
       }
       const navigator = create(make('WorkerNavigator', members));
       const place = { toString() { return href; } };
