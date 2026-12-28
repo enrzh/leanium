@@ -326,6 +326,55 @@ fn a_change_in_a_box_is_shown() {
     }
 }
 
+#[test]
+fn eval_before_the_first_picture_is_delivered_once() {
+    let mut t = Bench::html("<script>0</script><body>first");
+    t.b.navigate(&format!("{}/", t.at), Instant::now());
+    assert!(t.b.loading());
+    t.b.eval("window.calls = (window.calls || 0) + 1");
+    t.until("first answer", |t| {
+        let Some(answer) = t.b.take_evaluated() else {
+            return false;
+        };
+        assert_eq!(answer.unwrap(), "1");
+        true
+    });
+    t.b.eval("window.calls");
+    t.until("number of calls", |t| {
+        t.b.take_evaluated().is_some_and(|r| r.as_deref() == Ok("1"))
+    });
+}
+
+#[test]
+fn a_slow_animation_cannot_starve_eval_or_the_next_layout() {
+    let mut t = Bench::html(
+        "<body><script>
+        window.framesDone = 0;
+        function step() {
+            const start = performance.now();
+            while (performance.now() - start < 20) {}
+            if (!window.finished) {
+                document.body.style.height = (600 + ++window.framesDone % 2) + 'px';
+                requestAnimationFrame(step);
+            }
+        }
+        requestAnimationFrame(step);
+        </script>",
+    );
+    t.go("/");
+    let first = t.b.layout_id();
+    t.until("animation", |t| t.b.layout_id() != first);
+    t.b.eval("window.finished = true; document.body.style.height = '3000px'; 42");
+    t.until("answer during animation", |t| {
+        let Some(answer) = t.b.take_evaluated() else {
+            return false;
+        };
+        assert_eq!(answer.unwrap(), "42");
+        true
+    });
+    t.until("the taller page", |t| t.b.scroll().1.1 > 2000.0);
+}
+
 /// The process of the page only says where it is, and paints nothing.
 #[test]
 fn a_spinner_turns_without_a_new_layout() {

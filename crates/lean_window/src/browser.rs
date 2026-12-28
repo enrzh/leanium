@@ -4663,6 +4663,12 @@ impl Browser {
         self.evaluated = None;
         if let Some(s) = self.shown() {
             s.page.send(Command::Eval(source.to_owned()));
+        } else if self.shared.page_processes {
+            // The first rows may still be on their way. Queue once on this
+            // navigation's mailbox so a replacement page cannot inherit it.
+            if let Some(loading) = self.tab().and_then(|t| t.loading.as_ref()) {
+                loading.page.send(Command::Eval(source.to_owned()));
+            }
         }
     }
 

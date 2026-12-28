@@ -69,12 +69,17 @@ const LAST_WORDS: Duration = Duration::from_millis(200);
 const WEBGL: &str = "--webgl";
 
 fn main() -> ExitCode {
+    // Neither the payload nor a thread name is safe to print for a page.
+    std::panic::set_hook(Box::new(|panic| {
+        use std::io::Write;
+        if let Some(at) = panic.location() {
+            let file = at.file().rsplit('/').next().unwrap_or("unknown.rs");
+            let _ = writeln!(std::io::stderr(), "\nleanium-panic {file}:{}:{}", at.line(), at.column());
+        }
+    }));
     match serve() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(why) => {
-            eprintln!("leanium-page: {why}");
-            ExitCode::FAILURE
-        }
+        Err(_) => ExitCode::FAILURE,
     }
 }
 
@@ -99,7 +104,15 @@ type Messages = mpsc::Receiver<Heard>;
 /// Reads from the browser until it ends the page.
 #[allow(clippy::too_many_arguments)]
 fn read(mut from: Receiver, to: mpsc::Sender<Heard>, dialogs: Dialogs, requests: Arc<Requests>, reads: Arc<Reads>, cancel: Cancel, answers: Port, mut document: Supply) {
-    while let Ok(Some(envelope)) = from.next::<FromBrowser<Down>>() {
+    loop {
+        let envelope = match from.next::<FromBrowser<Down>>() {
+            Ok(Some(envelope)) => envelope,
+            Err(lean_ipc::LinkError::Fault(_)) => {
+                eprintln!("\nleanium-invalid-ipc");
+                break;
+            }
+            _ => break,
+        };
         match envelope.message {
             Sent::Control(Control::Stop) => break,
             Sent::Control(_) => {}
@@ -573,7 +586,14 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
                 send(port, number, Up::Alive)?;
                 continue;
             }
-            Some((_, Down::Shown)) => page.awaiting = false,
+            Some((_, Down::Shown)) => {
+                page.awaiting = false;
+                // A slow frame makes the next animation due on every acknowledgement.
+                // Give a deferred command its turn before another layout can fence it out.
+                if !later.is_empty() {
+                    continue;
+                }
+            }
             Some((number, Down::Resize(to))) => {
                 page.window = to;
                 page.command = number;
