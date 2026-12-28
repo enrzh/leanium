@@ -82,6 +82,7 @@ mod lens;
 mod lost;
 mod marks;
 mod menu;
+mod translation;
 mod notices;
 mod services;
 mod outside;
@@ -344,6 +345,7 @@ struct Live {
     notifications: notification::Inbox,
     sound_host: std::sync::OnceLock<Option<String>>,
     local_mute: bool,
+    translation: translation::State,
     listens: Listens,
     cursor: Option<Cursor>,
     link: Option<String>,
@@ -1494,6 +1496,7 @@ impl Browser {
             self.moving().then(|| self.ticked.map_or(now, |t| t + UNSEEN)),
             self.resize_at,
             self.tidy_at,
+            self.translation_at(),
             self.zoom_until,
             self.loading_at,
             self.hover_at,
@@ -2528,6 +2531,7 @@ impl Browser {
         self.house.look(self.window, now, self.tabs.iter().map(Tab::pages), || self.saved_window());
         self.keep_session(now);
         self.keep_visits(now);
+        self.tend_translation(now);
         self.tend_blocker();
         self.tend_extensions(now);
         self.tend_dev(now);
@@ -3889,6 +3893,7 @@ impl Browser {
                 self.selecting = true;
                 self.toolbar_dirty = true;
             }
+            Some(Zone::UrlBar) if self.press_translation(x) => {}
             Some(Zone::UrlBar) if self.press_refusals(x, now) => {}
             Some(Zone::UrlBar) => self.focus_address(),
             None if self.press_vault(now) => {}
@@ -4757,6 +4762,7 @@ impl Browser {
                 media: self.staged.visible,
                 extensions: &extensions,
                 full: full.as_ref(),
+                translation: self.translation_label(),
                 zoom: self.zoom_notice(),
                 private: self.is_private(),
                 refused: self.refused,

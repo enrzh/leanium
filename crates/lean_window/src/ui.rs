@@ -228,6 +228,8 @@ pub struct State<'a> {
     pub full: Option<&'a FullscreenName>,
     /// The size of the page in percent, for a moment after it has changed.
     pub zoom: Option<u32>,
+    /// On-device translation action in the address field.
+    pub translation: Option<&'a str>,
     /// How many files of the page the blocker has refused, and whether it is off for the site.
     pub refused: Option<(u32, bool)>,
     /// The question to the user, beside the address.
@@ -1020,6 +1022,11 @@ impl Toolbar {
                 self.text(&mut l, &says, TEXT, right - wide - 14.0, field.y + 15.0, c.faint);
                 room = (room - REFUSALS).max(0.0);
             }
+            if let Some(label) = s.translation.filter(|_| zoom.is_none() && !focused && right - field.x > 3.0 * REFUSALS) {
+                let wide = self.width_of(label);
+                self.text(&mut l, label, TEXT, field.x + 14.0 + room - wide, field.y + 15.0, c.link);
+                room = (room - REFUSALS).max(0.0);
+            }
             for (says, color) in s.private.then(|| (PRIVATELY.to_owned(), c.private_word)).into_iter().chain(zoom) {
                 let wide = self.width_of(&says);
                 self.text(&mut l, &says, TEXT, field.x + 14.0 + room - wide, field.y + 15.0, color);
@@ -1534,6 +1541,7 @@ mod tests {
             media: false,
             find: None,
             full: None,
+            translation: None,
             zoom: None,
             refused: Some((3, false)),
             asks: None,

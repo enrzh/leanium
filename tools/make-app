@@ -2,7 +2,8 @@
 """Makes Leanium.app from built binaries: tools/make-app OUTDIR [--bin DIR]
 
 Takes leanium-window, leanium-watch, leanium-page, leanium-decode, leanium-gpu and leanium-call from DIR (default: target/release, or
-$CARGO_TARGET_DIR/release), draws the icon, takes the version from Cargo.toml
+$CARGO_TARGET_DIR/release), compiles leanium-translate with the macOS 26 SDK,
+draws the icon, takes the version from Cargo.toml
 and signs ad hoc (no identity, nothing from the keychain). It only writes into
 OUTDIR: nothing is installed, registered or made the default browser.
 """
@@ -23,9 +24,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 IDENTIFIER = "de.aiity.leanium"
 # The first is the program of the bundle, the others are its helpers.
-PROGRAMS = ["leanium-window", "leanium-watch", "leanium-page", "leanium-decode", "leanium-gpu", "leanium-call"]
+TRANSLATE = "leanium-translate"
+BINARIES = ["leanium-window", "leanium-watch", "leanium-page", "leanium-decode", "leanium-gpu", "leanium-call"]
+PROGRAMS = BINARIES + [TRANSLATE]
 # Not beside the others: see `program` in crates/lean_decode/src/client.rs and crates/lean_call/src/client.rs.
-APART = {"leanium-decode": "Helpers", "leanium-call": "Helpers"}
+APART = {"leanium-decode": "Helpers", "leanium-call": "Helpers", TRANSLATE: "Helpers"}
 
 
 def version():
@@ -155,7 +158,7 @@ def main():
     args = parser.parse_args()
     if sys.platform != "darwin":
         sys.exit("make-app: only on macOS")
-    for name in PROGRAMS:
+    for name in BINARIES:
         if not (args.bin / name).is_file():
             sys.exit(f"make-app: no {args.bin / name}; build it first: cargo build --release -p lean_window -p lean_decode -p lean_call")
 
@@ -172,7 +175,7 @@ def main():
         programs.mkdir(parents=True)
         places = {name: new / "Contents" / APART.get(name, "MacOS") / name for name in PROGRAMS}
         resources.mkdir()
-        for name in PROGRAMS:
+        for name in BINARIES:
             places[name].parent.mkdir(exist_ok=True)
             shutil.copyfile(args.bin / name, places[name])
             places[name].chmod(0o755)
@@ -182,6 +185,9 @@ def main():
         # Inside out: the helpers first, then the bundle with its main program.
         # leanium-page, leanium-decode, leanium-gpu and leanium-call fence themselves in and need no entitlement.
         sign = ["codesign", "--force", "--sign", "-"]
+        translate = places[TRANSLATE]
+        subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-O", str(ROOT / "tools/translate.swift"),
+                        "-o", str(translate)], check=True)
         for name in PROGRAMS[1:]:
             subprocess.run(sign + [str(places[name])], check=True)
         subprocess.run(sign + [str(new)], check=True)

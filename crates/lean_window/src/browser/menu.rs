@@ -49,6 +49,7 @@ enum Deed {
     CopyImage(Navigation),
     Video(u32, VideoAction),
     Search(String),
+    Translate(super::translation::Action),
     /// Puts this in the place of the word that is written wrong.
     Respell(String),
     /// What a shortcut with this letter does in the page.
@@ -236,7 +237,46 @@ fn windows_for(to: Navigation, private: bool) -> Vec<Entry> {
     out
 }
 
+// Cutting a UTF-8 character may leave up to three bytes unused.
+fn selection_label(text: &str) -> &'static str {
+    if text.len() > lean_ipc::act::MAX_EXCERPT - 4 {
+        "Translate Selection (first 1 KB only)"
+    } else {
+        "Translate Selection"
+    }
+}
+
 impl Browser {
+    pub(super) fn translation_menu(&mut self, rows: Vec<(String, Option<super::translation::Action>)>) {
+        let Some(id) = self.shown().map(|s| s.page.id) else { return };
+        let entries = rows.into_iter().map(|(label, action)| Entry {
+            label, usable: action.is_some(), deed: action.map_or(Deed::Nothing, Deed::Translate),
+        }).collect();
+        self.take_keyboard();
+        self.show_menu(About::Page(id), self.pointer, entries);
+    }
+
+    pub(super) fn selection_result(&mut self, result: Result<String, &str>) {
+        let Some(id) = self.shown().map(|s| s.page.id) else { return };
+        let mut entries = Vec::new();
+        let text = result.as_deref().unwrap_or_else(|e| *e);
+        let mut line = String::new();
+        for ch in text.chars().filter(|c| !c.is_control() || c.is_whitespace()) {
+            line.push(if ch.is_whitespace() { ' ' } else { ch });
+            if line.chars().count() >= LETTERS || self.toolbar.width_of(&line) >= 340.0 {
+                entries.push(Entry { label: brief(&line), usable: false, deed: Deed::Nothing });
+                line.clear();
+                if entries.len() == 8 { break }
+            }
+        }
+        if !line.is_empty() { entries.push(Entry { label: brief(&line), usable: false, deed: Deed::Nothing }); }
+        if let Ok(text) = result {
+            entries.push(Entry { label: "Copy Translation".into(), usable: true, deed: Deed::Copy(text) });
+        }
+        entries.push(Entry { label: "Close".into(), usable: true, deed: Deed::Nothing });
+        self.show_menu(About::Page(id), self.pointer, entries);
+    }
+
     /// The secondary button has gone down in the page in front.
     pub(super) fn await_menu(&mut self, now: Instant) {
         let page = self.shown().map(|s| s.page.id);
@@ -257,7 +297,11 @@ impl Browser {
         let guesses = self.guesses_there(page, at, &what.selected);
         let link = what.link.clone().filter(|_| self.options.windows);
         let under = under(&what);
+        let selected = (!what.selected.trim().is_empty() && super::translation::available()).then(|| what.selected.clone());
         let mut entries = entries(what, (can(-1), can(1)), guesses, self.store().german);
+        if let Some(text) = selected {
+            entries.push(Entry { label: selection_label(&text).into(), usable: true, deed: Deed::Translate(super::translation::Action::Selection(text)) });
+        }
         let paper = entries.iter().position(|e| e.deed == Deed::SavePaper);
         if let Some(at) = paper {
             let switch = if self.print.backgrounds { "Disable print backgrounds" } else { "Enable print backgrounds" };
@@ -464,6 +508,11 @@ impl Browser {
                     s.page.send(Command::Respell(word));
                 }
             }
+            Deed::Translate(action) => {
+                if matches!(about, Some(About::Page(id)) if self.shown().is_some_and(|s| s.page.id == id)) {
+                    self.translate_action(action);
+                }
+            }
             Deed::Search(text) => {
                 let url = search_for(&text, &self.search_url());
                 self.open_tab(&url, false, now);
@@ -523,6 +572,14 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translation_warns_even_when_the_last_character_did_not_fit() {
+        let long = format!("{}😀", "a".repeat(1021));
+        let excerpt = &long[..long.floor_char_boundary(lean_ipc::act::MAX_EXCERPT)];
+        assert!(selection_label(excerpt).contains("first 1 KB"));
+        assert_eq!(selection_label("short"), "Translate Selection");
+    }
 
     fn labels(what: Menu) -> Vec<String> {
         entries(what, (true, false), vec!["word".into()], false)

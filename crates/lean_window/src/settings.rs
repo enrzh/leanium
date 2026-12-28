@@ -48,6 +48,8 @@ pub(crate) struct Settings {
     pub webgl: Option<bool>,
     /// There is a bookmark bar.
     pub bookmark_bar: bool,
+    pub no_offers: bool,
+    pub translation_rules: std::collections::BTreeMap<String, bool>,
 }
 
 impl Settings {
@@ -80,6 +82,12 @@ impl Settings {
         if self.bookmark_bar {
             out.push_str("bookmark-bar on\n");
         }
+        if self.no_offers {
+            out.push_str("no-offers on\n");
+        }
+        for (key, always) in &self.translation_rules {
+            out.push_str(&format!("translate-{} {key}\n", if *always { "always" } else { "never" }));
+        }
         out.into_bytes()
     }
 
@@ -103,6 +111,10 @@ impl Settings {
                 "default-zoom" => s.default_zoom = crate::zoom::percent(value),
                 "restore-tabs" => s.restore_tabs = value == "on",
                 "page-processes" => s.page_processes = as_switch(value),
+                "no-offers" => s.no_offers = value == "on",
+                "translate-always" | "translate-never" if value.len() <= 260 && s.translation_rules.len() < 96 => {
+                    s.translation_rules.insert(value.into(), key == "translate-always");
+                }
                 "bookmark-bar" => s.bookmark_bar = value == "on",
                 _ => {}
             }
@@ -310,6 +322,8 @@ impl Store {
         } else {
             "Send typing to the search engine for suggestions"
         };
+        let offers = if s.no_offers { "" } else { " checked" };
+        let rules = s.translation_rules.len();
         let bar = if s.bookmark_bar { " checked" } else { "" };
         data_url(&format!(
             "<!doctype html><meta charset=utf-8><title>Settings</title>{STYLE}<main><h1>Settings</h1>\
@@ -323,6 +337,9 @@ impl Store {
              <label><input type=checkbox name=page-processes value=on{apart}> Each page in a process of its own, from the next start (experiment)</label></p>\
              <p><input type=hidden name=webgl value=off>\
              <label><input type=checkbox name=webgl value=on{webgl}> WebGL on Apple silicon, from the next start</label></p>\
+             <p><input type=hidden name=offers value=off>\
+             <label><input type=checkbox name=offers value=on{offers}> Offer on-device translation into my first Mac language (macOS 26+)</label><br>\
+             <label><input type=checkbox name=forget-translations value=yes> Clear all {rules} always and never rules</label></p>\
              <p><button>Save</button></p></form>{}{}</main>",
             field("Search engine", "search", s.search.as_deref(), "default; else https://host/?q=%s"),
             field("Start page", "start-page", s.start_page.as_deref(), "new tab"),
@@ -419,6 +436,8 @@ mod tests {
             page_processes: None,
             webgl: Some(true),
             bookmark_bar: true,
+            no_offers: true,
+            translation_rules: [("language:de".into(), true), ("site:a.test".into(), false)].into(),
         };
         assert_eq!(Settings::parse(&s.to_bytes()), s);
         for on in [true, false] {
