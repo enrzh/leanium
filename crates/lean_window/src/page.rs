@@ -757,6 +757,25 @@ fn report_due(last: Instant, acted: Instant) -> Instant {
     (last + REPORTS).max((acted + CALM).min(last + STALE))
 }
 
+/// A recovery deadline wakes the worker without starting a script turn.
+/// If both are due, the page goes first and its flush includes the draft.
+#[derive(Debug, PartialEq)]
+enum Due {
+    Page,
+    Draft,
+    Wait(Option<Instant>),
+}
+
+fn due_at(now: Instant, page: Option<Instant>, draft: Option<Instant>) -> Due {
+    if page.is_some_and(|at| at <= now) {
+        Due::Page
+    } else if draft.is_some_and(|at| at <= now) {
+        Due::Draft
+    } else {
+        Due::Wait(page.into_iter().chain(draft).min())
+    }
+}
+
 /// The current layout.
 struct Laid {
     id: u64,
@@ -967,10 +986,9 @@ impl Worker<'_, '_> {
             let blocked = self.blocked(shown, now);
             let animates = self.session.wants_animation();
             let drafts = self.session.drafts_due().filter(|_| self.later.is_empty());
-            let wake = self.session.wake_at(now).into_iter().chain(drafts).min();
-            let due = wake.is_some_and(|t| t <= now);
+            let due = due_at(now, self.session.wake_at(now), drafts);
             // When frames take too long, timers still get their turn.
-            let turn = !(self.framed && due);
+            let turn = !(self.framed && due == Due::Page);
             if self.visible && !blocked && turn && now >= self.frame_at && (animates || self.session.is_dirty()) {
                 let next = self.frame_at + FRAME;
                 self.frame_at = if next > now { next } else { now + FRAME };
@@ -1005,16 +1023,23 @@ impl Worker<'_, '_> {
                 continue;
             }
             self.fill();
-            if due {
-                self.framed = false;
-                let frozen = self.session.is_frozen();
-                self.session.run(now);
-                self.flush(false);
-                if !frozen && self.session.is_frozen() {
-                    self.froze();
+            let wake = match due {
+                Due::Page => {
+                    self.framed = false;
+                    let frozen = self.session.is_frozen();
+                    self.session.run(now);
+                    self.flush(false);
+                    if !frozen && self.session.is_frozen() {
+                        self.froze();
+                    }
+                    continue;
                 }
-                continue;
-            }
+                Due::Draft => {
+                    self.send_drafts();
+                    continue;
+                }
+                Due::Wait(wake) => wake,
+            };
             let dirty = self.visible && self.session.is_dirty();
             let frame = (self.visible && (dirty || animates)).then(|| {
                 self.frame_at.max(if blocked { self.published + UNSHOWN } else { self.frame_at })
@@ -1270,6 +1295,10 @@ impl Worker<'_, '_> {
                 self.post.send(PageEvent::Update(command, update));
             }
         }
+        self.send_drafts();
+    }
+
+    fn send_drafts(&mut self) {
         // Deliver the matching SameDocument update before its draft.
         if self.later.is_empty() {
             if let Some(bytes) = self.session.take_drafts() {
@@ -1699,6 +1728,21 @@ mod tests {
         post.send(PageEvent::Loaded);
         let ids = |inbox: &Inbox| inbox.lock().unwrap().iter().map(|e| e.0).collect::<Vec<_>>();
         assert_eq!((ids(&old), ids(&new)), (vec![2], vec![1, 1]));
+    }
+
+    #[test]
+    fn a_draft_wakes_only_its_writer() {
+        let start = Instant::now();
+        let draft = start + Duration::from_millis(150);
+        let timer = draft + QUIET;
+        assert_eq!(
+            due_at(start, Some(timer), Some(draft)),
+            Due::Wait(Some(draft))
+        );
+        assert_eq!(due_at(draft, Some(timer), Some(draft)), Due::Draft);
+        assert_eq!(due_at(draft, None, Some(draft)), Due::Draft);
+        assert_eq!(due_at(timer, Some(timer), Some(draft)), Due::Page);
+        assert_eq!(due_at(timer, None, None), Due::Wait(None));
     }
 
     #[test]
