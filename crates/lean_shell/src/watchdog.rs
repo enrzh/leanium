@@ -111,6 +111,12 @@ impl Task {
 
     /// When to look again; `None` if it is over the limit.
     fn next(&self, now: Instant, clock: &Clock) -> Option<Instant> {
+        // Without an initial CPU reading the first deadline is final. A pause
+        // moves began forward but asks us to check again immediately.
+        if self.before.is_none() {
+            let end = self.began + self.limit;
+            return (now < end).then_some(end);
+        }
         let end = self.began + self.limit * WALL;
         let left = self.limit.checked_sub(self.used(clock)?).filter(|l| !l.is_zero())?;
         (now < end).then(|| (now + left.max(COARSE)).min(end))
@@ -253,6 +259,24 @@ mod tests {
         assert!(lasts(Some(0.5)) >= LIMIT * 2);
         // It waits, or the machine is so busy that it hardly gets on.
         assert!(lasts(Some(0.0)) >= LIMIT * WALL);
+    }
+
+    #[test]
+    fn a_check_on_resume_keeps_the_deadline_without_a_cpu_clock() {
+        let clock: Clock = Arc::new(|| None);
+        let began = Instant::now();
+        let end = began + LIMIT;
+        // On resume the watchdog can run before disarm, with part of the limit spent.
+        let look = began + LIMIT / 2;
+        let mut task = Task { began, before: None, limit: LIMIT, look, interrupts: 0 };
+        assert_eq!(task.next(look, &clock), Some(end));
+        assert_eq!(task.next(end - Duration::from_nanos(1), &clock), Some(end));
+        assert_eq!(task.next(end, &clock), None);
+        assert_eq!(task.next(end + LIMIT, &clock), None);
+
+        // Losing a clock after the task started still stops it immediately.
+        task.before = Some(Duration::ZERO);
+        assert_eq!(task.next(look, &clock), None);
     }
 
     #[test]
