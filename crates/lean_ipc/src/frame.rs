@@ -8,7 +8,10 @@
 //! if there is none. By the head alone it is decided whether a message may come:
 //! each kind has a [`Rule`]. So nothing is kept of one that is refused.
 
-use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::fd::OwnedFd as OwnedHandle;
+#[cfg(windows)]
+use std::os::windows::io::OwnedHandle;
 
 use zeroize::Zeroize;
 
@@ -82,7 +85,7 @@ pub struct Envelope<M> {
     /// The message.
     pub message: M,
     /// The open files that came with it. They can be of any type.
-    pub handles: Vec<OwnedFd>,
+    pub handles: Vec<OwnedHandle>,
     /// How many bytes it was.
     pub size: usize,
 }
@@ -122,14 +125,14 @@ pub struct Frames {
     /// Up to here they are done with.
     start: usize,
     /// Those of messages that are not complete.
-    handles: Vec<OwnedFd>,
+    handles: Vec<OwnedHandle>,
     failed: Option<Fault>,
 }
 
 impl Frames {
     /// Adds what has arrived. All messages that are complete should have been
     /// taken out before.
-    pub fn push(&mut self, bytes: &[u8], handles: &mut Vec<OwnedFd>) {
+    pub fn push(&mut self, bytes: &[u8], handles: &mut Vec<OwnedHandle>) {
         if self.failed.is_some() {
             handles.clear();
             return;
@@ -221,4 +224,21 @@ impl Frames {
         }
         Ok(Some(Envelope { about, message, handles: self.handles.drain(..handles).collect(), size: HEAD + length }))
     }
+}
+
+#[test]
+fn refusal_needs_no_socket() {
+    let answer = crate::Answer::Refused("unavailable".into());
+    let (mut bytes, _) = encode(17, &answer, 0).unwrap();
+    let mut frames = Frames::default();
+    frames.push(&bytes[..HEAD], &mut Vec::new());
+    assert!(frames.next::<crate::Answer>().unwrap().is_none());
+    frames.push(&bytes[HEAD..], &mut Vec::new());
+    let received = frames.next::<crate::Answer>().unwrap().unwrap();
+    assert_eq!((received.about, received.message), (17, answer));
+    assert!(received.handles.is_empty());
+
+    bytes[6] = 1;
+    frames.push(&bytes, &mut Vec::new());
+    assert_eq!(frames.next::<crate::Answer>().unwrap_err(), Fault::Handles);
 }

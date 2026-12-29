@@ -4,6 +4,16 @@
 use lean_ipc::scene::{Change, Geometry, Head, Layer, Moving, News, Order, Part, Pixels, PxRect, Row, Stick};
 use lean_ipc::{Answer, Control, FromBrowser, FromHelper, Message, Role, Welcome, PROTOCOL};
 
+#[cfg(unix)]
+use std::os::fd::OwnedFd as OwnedHandle;
+#[cfg(windows)]
+use std::os::windows::io::OwnedHandle;
+
+/// A real open file for testing frame ownership without a socket.
+pub fn null_file() -> OwnedHandle {
+    std::fs::File::open(if cfg!(windows) { "NUL" } else { "/dev/null" }).unwrap().into()
+}
+
 /// Numbers that look random and are the same each time.
 pub struct Random(pub u64);
 

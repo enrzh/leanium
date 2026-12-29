@@ -12,9 +12,11 @@
 //! the fence is up is what the helper says; it is true as long as nothing has
 //! taken it over, and before that it has seen nothing that could.
 
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use crate::frame::{Message, Rule};
+#[cfg(unix)]
 use crate::link::{LinkError, Port, Receiver, SendError};
 use crate::wire::{Fault, Reader, Writer};
 
@@ -153,11 +155,13 @@ impl Message for Answer {
 }
 
 /// Greets a helper and waits until it is ready. If this fails, end the process.
+#[cfg(unix)]
 pub fn greet(port: &Port, from: &mut Receiver, welcome: &Welcome, patience: Duration) -> Result<(), LinkError> {
     greet_while(port, from, welcome, patience, || true)
 }
 
 /// The same, given up as late once `go_on` says no.
+#[cfg(unix)]
 pub fn greet_while(port: &Port, from: &mut Receiver, welcome: &Welcome, patience: Duration, go_on: impl FnMut() -> bool) -> Result<(), LinkError> {
     send(port, welcome)?;
     match from.next_while::<Answer>(Instant::now() + patience, go_on)?.map(|e| e.message) {
@@ -170,6 +174,7 @@ pub fn greet_while(port: &Port, from: &mut Receiver, welcome: &Welcome, patience
 
 /// The part of the helper: waits for the browser, calls `prepare`, which puts
 /// up the fence, and says how that went. After an error the helper must end.
+#[cfg(unix)]
 pub fn begin(
     port: &Port,
     from: &mut Receiver,
@@ -194,6 +199,7 @@ pub fn begin(
     }
 }
 
+#[cfg(unix)]
 fn send<M: Message>(port: &Port, message: &M) -> Result<(), LinkError> {
     port.send(0, message).map_err(|e| match e {
         SendError::Fault(fault) => LinkError::Fault(fault),

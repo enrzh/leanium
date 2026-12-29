@@ -8,7 +8,7 @@
 //!
 //! - [`wire`]: numbers, texts and lists as bytes, with limits.
 //! - [`frame`]: messages one after the other, and which kinds may come at all.
-//! - [`link`]: the connection, a socket without a name, with a thread that
+//! - `link` (Unix): the connection, a socket without a name, with a thread that
 //!   writes. Sending never waits.
 //! - [`control`]: what all helpers say, and how they begin.
 //! - [`table`]: questions, streams and documents by numbers that are given once,
@@ -31,7 +31,7 @@
 //! - [`studio`]: its cameras, microphones and video calls.
 //! - [`call`]: video calls, for the process that has their network.
 //! - [`gl`]: WebGL, for the process that has the graphics processor.
-//! - [`helper`]: starts and ends the process.
+//! - `helper` (Unix): starts and ends the process.
 //!
 //! What this cannot do: whether a message is *allowed* depends on what the
 //! browser knows. A page may send a proper message with the address of another
@@ -57,8 +57,10 @@ pub mod frame;
 pub mod fresh;
 pub mod frame_want;
 pub mod gl;
+#[cfg(unix)]
 pub mod helper;
 pub mod icon;
+#[cfg(unix)]
 pub mod link;
 pub mod media;
 pub mod pad;
@@ -79,6 +81,7 @@ pub mod wire;
 
 pub use control::{Answer, Control, FromBrowser, FromHelper, Role, Welcome, FIRST_OWN, PROTOCOL};
 pub use frame::{Envelope, Frames, Lane, Message, Rule};
+#[cfg(unix)]
 pub use link::{connect, LinkError, Port, Receiver, SendError};
 pub use table::{Credit, Incoming, Numbers, Table};
 pub use wire::{Fault, Reader, Wire, Writer};

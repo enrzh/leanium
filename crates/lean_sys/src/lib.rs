@@ -20,15 +20,15 @@
 //!   a process may give bytes of a page to the decoders of [`aac`], [`audio`], [`papers`] and [`video`] and to [`decode_avif`];
 //!   all others go through `lean_decode`.
 //! - [`confine_gpu`] does so for the one that draws with the graphics processor for all pages.
-//! - [`Sheet`] is memory for pictures that two processes see.
+//! - `Sheet` is memory for pictures that two processes see.
 //! - `metal` (macOS on Apple silicon) draws with the graphics processor, for WebGL.
 //! - [`shader`] translates the shaders of WebGL for it, on all systems. It has no `unsafe`, but `metal` relies on it.
 //! - [`Trouble`] remembers that work on the graphics processor has failed.
 //! - [`reduces_motion`] asks whether the user wants less motion.
 //! - [`has_network`] and [`NetworkWatch`] (macOS) tell of the network of this machine.
-//! - [`tell_crashes`] sends a [`Crash`] through a pipe before a signal ends the
+//! - `tell_crashes` sends a [`Crash`] through a pipe before a signal ends the
 //!   process, with the [`Job`] of the thread.
-//! - [`send_with_handles`] and [`receive_with_handles`] pass open files to
+//! - `send_with_handles` and `receive_with_handles` pass open files to
 //!   another process, for `lean_ipc`.
 //! - `WindowSurface` is the picture of a window that the system shows without
 //!   a copy; only on macOS.
@@ -40,14 +40,14 @@
 //! - [`available_parallelism`] is a thread-count helper.
 //!
 //! Every `unsafe` block carries a `SAFETY` comment and is exercised by the
-//! tests in `tests/`. Platforms other than macOS and Linux get no-op results
-//! (`false`, zeros, `None`).
+//! tests in `tests/`. APIs that pass Unix file descriptors are only available on Unix.
 #![warn(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod aac;
 #[cfg(target_os = "macos")]
 mod access;
+#[cfg(unix)]
 mod alone;
 pub mod audio;
 pub mod capture;
@@ -59,12 +59,13 @@ mod dragging;
 mod exchange;
 #[cfg(target_os = "macos")]
 pub mod download;
-#[cfg(target_os = "macos")]
 pub mod encode;
+#[cfg(target_os = "macos")]
 mod escape;
 mod fence;
 mod fonts;
 mod frozen;
+#[cfg(unix)]
 mod handles;
 mod idle;
 mod imageio;
@@ -93,6 +94,7 @@ pub mod shader;
 mod share;
 #[cfg(target_os = "macos")]
 pub mod security_key;
+#[cfg(unix)]
 mod sheet;
 pub mod sound;
 mod spelling;
@@ -108,15 +110,19 @@ mod print;
 mod title_row;
 mod trouble;
 pub mod video;
+#[cfg(unix)]
 mod wait;
 mod watch;
 mod who;
 mod zone;
 #[cfg(target_os = "macos")]
 pub use access::{accesskit, WindowReader};
+#[cfg(unix)]
 pub use alone::{start_alone, Process};
 pub use cipher::open_cbc;
-pub use crash::{close_inherited, current_job, keep_crashes_quiet, same_job, tell_crashes, Crash, Job, CRASH_RECORD, KEY};
+pub use crash::{current_job, same_job, Crash, Job, CRASH_RECORD, KEY};
+#[cfg(unix)]
+pub use crash::{close_inherited, keep_crashes_quiet, tell_crashes};
 #[cfg(target_os = "macos")]
 pub use escape::{watch_escape, EscapeWatch};
 pub use exchange::exchange;
@@ -124,6 +130,7 @@ pub use fence::{confine_call, confine_decoder, confine_gpu, confine_page, Decode
 pub use fonts::{fallback_font, font_families, hyphenate};
 pub use frozen::{Arena, Freeze, Frozen, FrozenArenas, ThawError};
 pub use idle::user_idle;
+#[cfg(unix)]
 pub use handles::{receive_with_handles, send_with_handles, widen_socket, MAX_HANDLES};
 pub use imageio::{decode_avif, reads_avif};
 pub use dragging::{Outgoing, OUT_COPY, OUT_LINK};
@@ -141,6 +148,7 @@ pub use opener::{open_outside, outside_scheme, program_for, MAX_OUTSIDE};
 pub use pasteboard::{copy_formats, pasted_formats, PasteFormats, copy_html, copy_png, copy_secret, pasted_html};
 pub use pages::{page_size, PageString, PageVec, HEAP_LIMIT};
 pub use pressure::{OsPressure, OsPressureConfig, PressureLevel};
+#[cfg(unix)]
 pub use sheet::{Sheet, SheetPen, MAX_SHEET};
 #[cfg(target_os = "macos")]
 pub use spelling::SpellChecker;
@@ -160,6 +168,7 @@ pub use print::{print_sheets, DrawSheet};
 pub use share::{share, Chosen};
 pub use stage::{close_small, show_playing, show_small, small_plays, take_stage_keys, NowPlaying, StageKey};
 pub use trouble::Trouble;
+#[cfg(unix)]
 pub use wait::wait_readable;
 pub use watch::PressureWatch;
 pub use who::authenticate;
@@ -360,7 +369,10 @@ fn release_platform() -> bool {
 /// `ri_phys_footprint`) and `getrusage`. Linux: `/proc/self/statm` and
 /// `/proc/self/status`, and `getrusage`. No process is spawned.
 pub fn memory() -> ProcessMemory {
+    #[cfg(unix)]
     let peak_resident_bytes = peak_resident();
+    #[cfg(not(unix))]
+    let peak_resident_bytes = 0; // Unavailable, as specified by ProcessMemory.
     #[cfg(target_os = "macos")]
     if let Some(u) = rusage_v4(std::process::id()) {
         return ProcessMemory {
@@ -421,6 +433,7 @@ fn rusage_v4(process: u32) -> Option<libc::rusage_info_v4> {
     }
 }
 
+#[cfg(unix)]
 fn peak_resident() -> u64 {
     let mut ru = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: `ru` is a writable `rusage` (plain integers, so zeroed is a
@@ -525,4 +538,13 @@ mod tests {
         // SAFETY: as above.
         assert_eq!(unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) }, 0);
     }
+}
+
+// Keep the recorder's encoder entry point type-checked even in library-only builds.
+const _: fn(u32, u32, u32, encode::Out) -> Option<encode::Encoder> = encode::Encoder::open;
+
+#[cfg(all(test, not(target_os = "macos")))]
+#[test]
+fn no_system_encoder() {
+    assert!(encode::Encoder::open(320, 240, 500_000, Box::new(|_| panic!("unexpected output"))).is_none());
 }

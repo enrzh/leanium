@@ -15,8 +15,7 @@ fn all_of<M: Message>(message: &M) -> Vec<u8> {
 
 fn one<M: Message>(data: &[u8], files: usize) -> Result<Option<M>, Fault> {
     let mut frames = Frames::default();
-    let file = || std::fs::File::open("/dev/null").unwrap().into();
-    frames.push(data, &mut std::iter::repeat_with(file).take(files).collect());
+    frames.push(data, &mut std::iter::repeat_with(common::null_file).take(files).collect());
     frames.next().map(|e| e.map(|e| e.message))
 }
 

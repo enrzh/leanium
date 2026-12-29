@@ -4,6 +4,7 @@
 //! its own does, as long as there is a [`Line`].
 
 use std::collections::VecDeque;
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -37,6 +38,7 @@ pub struct Line(Option<Arc<Shared>>);
 
 static LINES: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 /// The microphone that plays them, by a number of its own; 0 if none does.
+#[cfg(target_os = "macos")]
 pub(super) static PLAYS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "macos")]

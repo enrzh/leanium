@@ -3,9 +3,13 @@
 //! and which thread it was. Nothing else changes: afterwards the signal does
 //! what it would have done, crash report of the system included.
 
+#[cfg(unix)]
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Bytes of the value that tells a record from anything else in the pipe.
 pub const KEY: usize = 16;
@@ -88,7 +92,9 @@ impl Drop for Job {
 }
 
 /// Where the record goes; -1 for nowhere.
+#[cfg(unix)]
 static PIPE: AtomicI32 = AtomicI32::new(-1);
+#[cfg(any(unix, test))]
 static KEYS: [AtomicU64; KEY / 8] = [const { AtomicU64::new(0) }; KEY / 8];
 
 /// From now on, a crash writes a record with `key` into `pipe`, which stays open
@@ -97,6 +103,7 @@ static KEYS: [AtomicU64; KEY / 8] = [const { AtomicU64::new(0) }; KEY / 8];
 ///
 /// Handlers that are there already (Rust has one that reports stack overflows)
 /// are called afterwards if an instruction has faulted. Those installed later replace this one.
+#[cfg(unix)]
 pub fn tell_crashes(pipe: OwnedFd, key: &[u8; KEY]) -> io::Result<()> {
     PIPE.store(-1, Ordering::Release);
     for (k, b) in KEYS.iter().zip(key.chunks_exact(8)) {
@@ -111,12 +118,14 @@ pub fn tell_crashes(pipe: OwnedFd, key: &[u8; KEY]) -> io::Result<()> {
 }
 
 /// A crash is nobody's business any more: the program is about to end.
+#[cfg(unix)]
 pub fn keep_crashes_quiet() {
     PIPE.store(-1, Ordering::Release);
 }
 
 /// Closes everything that was inherited but standard input, output and error.
 /// For small programs at their start, before they open anything.
+#[cfg(unix)]
 pub fn close_inherited() {
     imp::close_inherited();
 }
@@ -126,6 +135,7 @@ fn thread_id() -> u64 {
 }
 
 /// The record, without any memory of the heap.
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 fn record(signal: i32) -> [u8; CRASH_RECORD] {
     let mut out = [0; CRASH_RECORD];
     let mut at = 0;
@@ -143,16 +153,23 @@ fn record(signal: i32) -> [u8; CRASH_RECORD] {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod imp {
+    #[cfg(unix)]
     use std::io;
 
+    #[cfg(unix)]
     pub fn install() -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
 
+    #[cfg(unix)]
     pub fn close_inherited() {}
 
+    // No signal handler here. Jobs still need a distinct, nonzero ID per thread.
     pub fn thread_id() -> u64 {
-        1
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        thread_local! { static ID: u64 = NEXT.fetch_add(1, Ordering::Relaxed); }
+        ID.with(|id| *id)
     }
 }
 

@@ -4,8 +4,6 @@
 mod common;
 
 use std::fmt::Debug;
-use std::fs::File;
-use std::os::fd::OwnedFd;
 
 use common::{answers, bytes, from_browser, from_helper, Random, WELCOME};
 use lean_ipc::frame::{HEAD, MAX_BODY};
@@ -204,7 +202,7 @@ impl Message for Gift {
 
 #[test]
 fn open_files_only_with_their_message() {
-    let file = || -> Vec<OwnedFd> { vec![File::open("/dev/null").unwrap().into()] };
+    let file = || vec![common::null_file()];
     assert_eq!(lean_ipc::frame::encode(0, &Gift, 0).unwrap_err(), Fault::Handles);
     let gift = lean_ipc::frame::encode(0, &Gift, 1).unwrap().0;
     let mut frames = Frames::default();
