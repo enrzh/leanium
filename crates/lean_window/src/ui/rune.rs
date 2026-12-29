@@ -199,33 +199,43 @@ fn view(s: &Scene, _: &mut Cx<Scene>) -> El {
         .fill(t.surface)
         .child(el().w_full().h(TABS).absolute(0.0, 0.0).fill(t.strip));
     let mut strip = at(b.viewport).clip_rounded(0.0);
+    let dark = colors::is_dark(colors::pixel(c.surface));
+    let face = if dark { ink(Color::rgb(59, 59, 63)) } else { t.surface };
+    let edge = ink(if dark { Color::rgba(255, 255, 255, 36) } else { Color::rgba(0, 0, 0, 23) });
+    let divider = if b.private { hover } else { edge };
+    let mut previous_quiet = false;
     for tab in &b.tabs {
         let i = tab.index;
         let mut r = tab.bounds;
         r.x -= b.viewport.x;
-        let fg = if tab.active { t.text } else { inactive };
+        let fg = if tab.active { t.text } else if b.private { inactive } else { t.secondary };
         let label = tab.full_title.as_deref().unwrap_or(&tab.title);
-        let mut item = action(at(r), Zone::Tab(i), label).role("tab");
-        if tab.active {
-            item = item
-                .radius(6.0)
-                .fill(t.surface)
-                .child(el().absolute(0.0, 20.0).size(r.width, 8.0).fill(t.surface))
-                .child(el().absolute(6.0, 0.0).size(r.width - 12.0, 2.0).fill(t.accent));
-        } else if tab.over {
-            item = item.radius(6.0).fill(hover);
+        // Keep the entire slot interactive. Only the visible face is inset.
+        let mut item = action(at(r), Zone::Tab(i), label)
+            .role("tab")
+            .radius(9.0)
+            .focus_ring(2.0, -2.0, t.accent);
+        if tab.active || tab.over {
+            let plate = el().absolute(2.0, -1.0).size(r.width - 4.0, 26.0).radius(8.0);
+            item = item.child(if tab.active {
+                plate.fill(face).border(1.0, edge).shadow(1.0, 3.0, ink(Color::rgba(0, 0, 0, 32)))
+            } else {
+                plate.fill(hover)
+            });
+        } else if previous_quiet {
+            item = item.child(el().absolute(0.0, 5.0).size(1.0, 14.0).fill(divider));
         }
+        previous_quiet = !tab.active && !tab.over;
         if tab.room > 0.0 {
             let title = text(tab.title.clone())
                 .font(font(title_weight(tab.active)))
                 .single_line()
-                .w(tab.room)
                 .color(fg);
             item = item.child(
                 row()
-                    .absolute(tab.inset, 0.0)
-                    .size(tab.room, r.height)
-                    .center_y()
+                    .absolute(if r.width == PINNED { (r.width - tab.room) / 2.0 } else { tab.inset }, 0.0)
+                    .size(tab.room, 24.0)
+                    .center()
                     .clip_rounded(0.0)
                     .child(title),
             );
@@ -238,11 +248,13 @@ fn view(s: &Scene, _: &mut Cx<Scene>) -> El {
         }
         if tab.close {
             let zone = Zone::CloseTab(i);
-            let mut close = action(el().absolute(r.right() - 24.0, r.y).size(24.0, 28.0), zone, "Close tab");
+            let hit = el().absolute(r.right() - 24.0, r.y).size(24.0, r.height);
+            let close = action(hit, zone, "Close tab").radius(9.0).focus_ring(2.0, -3.0, t.accent);
+            let mut mark = el().absolute(2.0, 5.0).size(16.0, 16.0).radius(5.0).center();
             if b.hover == Some(zone) {
-                close = close.radius(6.0).fill(ink(c.hover));
+                mark = mark.fill(if tab.active { ink(c.hover) } else { hover });
             }
-            strip = strip.child(close.center().child(icon(&glyphs::CLOSE, 16.0).color(fg)));
+            strip = strip.child(close.child(mark.child(icon(&glyphs::CLOSE, 16.0).color(fg))));
         }
     }
     surface = surface.child(strip);
@@ -298,11 +310,15 @@ fn view(s: &Scene, _: &mut Cx<Scene>) -> El {
         } else {
             t.secondary
         };
-        let mut button = at(rect).center().child(icon(glyph, 16.0).color(fg));
+        let size = if zone == Zone::NewTab { 19.0 } else { 16.0 };
+        let mut button = at(rect).center().child(icon(glyph, size).color(fg));
+        if top {
+            button = button.radius(8.0).focus_ring(2.0, -1.0, t.accent);
+        }
         if enabled {
             button = action(button, zone, name);
             if b.hover == Some(zone) {
-                button = button.radius(6.0).fill(if top { hover } else { ink(c.hover) });
+                button = if top { button.fill(hover) } else { button.radius(6.0).fill(ink(c.hover)) };
             }
         }
         surface = surface.child(button);
@@ -590,6 +606,68 @@ impl Toolbar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_tab_has_a_neutral_face_and_four_clear_corners() {
+        let titles = ["Einstellungen".to_owned()];
+        let edit = LineEdit::default();
+        let state = chrome::sample(&titles, &edit);
+        let mut bar = Toolbar::for_window();
+        for dark in [false, true] {
+            bar.colors = colors::of(dark);
+            for scale in [1, 2] {
+                let width = 480 * scale;
+                bar.draw(&state, width as u32, scale as f32);
+                let frame = bar.pixels();
+                let pixel = |x: usize, y: usize| frame.pixels[scale * (y * width + x)];
+                let strip = pixel(0, 0);
+                let face = pixel(24, 18);
+                assert_ne!(face, strip);
+                assert_ne!(face, pixel(24, 5), "missing contour");
+                let accent = if dark { 0xff6ca8ff } else { 0xff0a5fd6 };
+                assert!(!(4..10).any(|y| pixel(100, y) == accent));
+                for x in [4, 223] {
+                    for y in [6, 32] {
+                        assert_eq!(pixel(x, y), strip);
+                    }
+                }
+                // Compare ink bounds, excluding the close control and the outline.
+                let ink = |x| (9..28).any(|y| {
+                    let red = (pixel(x, y) >> 16) & 255;
+                    if dark { red > 160 } else { red < 120 }
+                });
+                let left = (12..198).find(|&x| ink(x)).unwrap();
+                let right = (12..198).rfind(|&x| ink(x)).unwrap();
+                assert!(((left + right) / 2).abs_diff(106) <= 3);
+            }
+        }
+    }
+
+    #[test]
+    fn close_hover_is_inset_and_keeps_the_whole_hit_target() {
+        let titles = ["Notizen".to_owned(), "Leseliste".to_owned()];
+        let edit = LineEdit::default();
+        let mut state = chrome::sample(&titles, &edit);
+        let mut bar = Toolbar::for_window();
+        let mut sample = |zone| {
+            state.hover = Some(zone);
+            bar.draw(&state, 540, 1.0);
+            let pixels = bar.pixels();
+            [pixels.pixels[10 * 540 + 432], pixels.pixels[18 * 540 + 425]]
+        };
+        let resting = sample(Zone::Tab(1));
+        let over = sample(Zone::CloseTab(1));
+        assert_eq!(resting[0], over[0]);
+        assert_ne!(resting[1], over[1]);
+        let mut slot = bar.rune.as_ref().unwrap().bar.runtime.borrow_mut();
+        let rt = slot.as_mut().unwrap();
+        for x in [421.0, 443.0] {
+            rt.pointer_down(x, 20.0);
+            rt.pointer_up(x, 20.0);
+            rt.frame(0.0);
+            assert_eq!(rt.state.pressed.take(), Some(Zone::CloseTab(1)));
+        }
+    }
 
     #[test]
     fn tab_titles_fit_whole_clusters_or_leave_an_empty_slot() {

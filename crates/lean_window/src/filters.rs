@@ -510,17 +510,34 @@ impl Filters {
         self.keep(profile, &state);
     }
 
+    #[cfg(test)]
     /// The part of `about:settings`.
     pub fn section(&self) -> String {
+        self.section_in(false)
+    }
+
+    /// The settings panel in the window's language.
+    pub(crate) fn section_in(&self, german: bool) -> String {
+        let tr = |en, de| if german { de } else { en };
         let state = self.lock();
         let checked = |on: bool| if on { " checked" } else { "" };
         let mut out = format!(
-            "<h2>Blocker</h2><p>Refuses requests for advertising and trackers by lists that others keep. They are fetched from the addresses below while this is on, and every few days again.</p>\
+            "<h2>Blocker</h2><p>{}</p>\
              <form method=get action=\"{FORM}\"><p><input type=hidden name=blocker value=off>\
-             <label><input type=checkbox name=blocker value=on{}> Block by these lists</label></p>",
-            checked(state.on)
+             <label><input type=checkbox name=blocker value=on{}> {}</label></p>",
+            tr("Block ads and trackers using lists that refresh every few days while enabled.",
+               "Bei aktivem Schutz lädt Leanium die Listen alle paar Tage von den angegebenen Adressen."),
+            checked(state.on),
+            tr("Block by these lists", "Werbung und Tracker mit diesen Listen blockieren")
         );
         for (i, (name, from)) in KNOWN.iter().enumerate() {
+            const GERMAN: [&str; KNOWN.len()] = [
+                "EasyList · Werbung",
+                "EasyPrivacy · Tracker",
+                "EasyList Germany · Werbung auf deutschen Seiten",
+                "Peter Lowe · Werbung und Tracker",
+            ];
+            let name = tr(*name, GERMAN[i]);
             let list = state.lists.iter().find(|l| l.from == *from);
             out.push_str(&format!(
                 "<p><input type=hidden name=filter-list-{i} value=off><label><input type=checkbox name=filter-list-{i} value=on{}> {}</label><br><small>{}{}</small></p>",
@@ -530,19 +547,22 @@ impl Filters {
                 list.map(|l| format!("<br>{}", standing(l, now()))).unwrap_or_default()
             ));
         }
-        out.push_str("<p><label>Another list<br><input name=filter-add placeholder=\"https://\" size=48></label></p><p><button>Save</button></p></form>");
+        out.push_str(&format!(
+            "<p><label>{}<br><input name=filter-add placeholder=\"https://\"></label></p><p><button>{}</button></p></form>",
+            tr("Another list", "Weitere Liste"), tr("Save", "Speichern")
+        ));
         let button = |key: &str, value: &str, label: &str| {
             format!("<form method=get action=\"{FORM}\"><input type=hidden name={key} value=\"{}\"><button>{label}</button></form>", escape(value))
         };
         for l in state.lists.iter().filter(|l| KNOWN.iter().all(|k| k.1 != l.from)) {
-            out.push_str(&format!("<p>{}<br><small>{}</small></p>{}", escape(&l.from), standing(l, now()), button("filter-remove", &l.place.to_string(), "Remove")));
+            out.push_str(&format!("<p>{}<br><small>{}</small></p>{}", escape(&l.from), standing(l, now()), button("filter-remove", &l.place.to_string(), tr("Remove", "Entfernen"))));
         }
-        out.push_str(&button("filter-file", "open", "Take a list from a file"));
+        out.push_str(&button("filter-file", "open", tr("Take a list from a file", "Liste aus Datei laden")));
         if state.on && state.lists.iter().any(|l| !l.is_file()) {
-            out.push_str(&button("filter-look", "now", "Fetch the lists now"));
+            out.push_str(&button("filter-look", "now", tr("Fetch the lists now", "Listen jetzt aktualisieren")));
         }
         for site in &state.off {
-            out.push_str(&format!("<p>Off for {}</p>{}", escape(site), button("filter-site", site, "Turn on again")));
+            out.push_str(&format!("<p>{} {}</p>{}", tr("Off for", "Deaktiviert für"), escape(site), button("filter-site", site, tr("Turn on again", "Wieder aktivieren"))));
         }
         out
     }

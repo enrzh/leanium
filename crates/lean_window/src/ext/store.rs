@@ -512,10 +512,23 @@ impl Extensions {
 
     /// The part of `about:settings`.
     pub fn section(&self) -> String {
+        self.section_in(false)
+    }
+
+    /// The settings panel in the window's language.
+    pub(crate) fn section_in(&self, german: bool) -> String {
+        let tr = |en, de| if german { de } else { en };
         let button = |what: &str, id: &str, label: &str| {
             format!("<form method=get action=\"{FORM}\" style=\"display:inline\"><input type=hidden name=extension value={what}><input type=hidden name=extension-id value={id}><button>{label}</button></form> ")
         };
-        let mut out = format!("<h2>Extensions</h2><p>They can be tried from a folder or from a .zip or .crx file. Not everything that other browsers have for them is there.</p>{}{}", button("folder", "new", "Choose a folder"), button("file", "new", "Choose a file"));
+        let mut out = format!(
+            "<h2>{}</h2><p>{}</p>{}{}",
+            tr("Extensions", "Erweiterungen"),
+            tr("Try an extension from a folder, .zip or .crx file. Some features may be unavailable.",
+               "Erweiterungen aus einem Ordner oder einer .zip- oder .crx-Datei ausprobieren. Einige Funktionen sind noch nicht verfügbar."),
+            button("folder", "new", tr("Choose a folder", "Ordner auswählen")),
+            button("file", "new", tr("Choose a file", "Datei auswählen"))
+        );
         let inner = self.lock();
         for e in &inner.all {
             let m = &e.manifest;

@@ -282,70 +282,118 @@ impl Store {
 
     fn settings_html(&self, addresses: &str) -> String {
         let s = &self.settings;
+        let tr = |en, de| if self.german { de } else { en };
         let field = |label: &str, name: &str, value: Option<&str>, hint: &str| {
             format!(
-                "<p><label><b>{label}</b><br><input name={name} value=\"{}\" placeholder=\"{}\" size=48></label></p>",
+                "<p><label><b>{label}</b><br><input name={name} value=\"{}\" placeholder=\"{}\"></label></p>",
                 escape(value.unwrap_or("")),
                 escape(hint)
             )
         };
-        let label = if self.german {
-            "Standardzoom"
-        } else {
-            "Default zoom"
+        let toggle = |name: &str, on: bool, label: &str| {
+            let checked = if on { " checked" } else { "" };
+            format!(
+                "<p><input type=hidden name={name} value=off>\
+                 <label><input type=checkbox name={name} value=on{checked}> {label}</label></p>"
+            )
         };
-        let mut zoom = format!("<p><label>{label} <select name=default-zoom>");
+        let mut zoom = format!("<p><label>{} <select name=default-zoom>", tr("Default zoom", "Standardzoom"));
         for step in crate::zoom::STEPS {
-            let selected = if step == s.default_zoom.unwrap_or(crate::zoom::USUAL) {
-                " selected"
-            } else {
-                ""
-            };
+            let selected = if step == s.default_zoom.unwrap_or(crate::zoom::USUAL) { " selected" } else { "" };
             zoom.push_str(&format!("<option value={step}{selected}>{step}%</option>"));
         }
         zoom.push_str("</select></label></p>");
-        let restore = if self.german {
-            "Letzte Tabs wieder öffnen. In verschlüsselten Profilen bleiben auch der Tab-Verlauf und geeignete Texteingaben erhalten."
-        } else {
-            "Reopen the last tabs. Encrypted profiles also keep each tab’s history and eligible text entries."
+
+        let title = tr("Settings", "Einstellungen");
+        let search = tr("Search settings", "Einstellungen suchen");
+        let mut html = format!(
+            "<!doctype html><html lang={}><meta charset=utf-8><title>{title}</title>{STYLE}<style>{}</style>\
+             <main><header><h1>{title}</h1><div id=tools>\
+             <input id=filter aria-label=\"{search}\" placeholder=\"{search}\" autocomplete=off>\
+             <button id=clear type=button>{}</button><nav aria-label=\"{title}\">",
+            tr("en", "de"), include_str!("settings.css"), tr("Clear search", "Suche löschen")
+        );
+        for (group, label) in [
+            ("all", tr("All", "Alle")),
+            ("general", tr("General", "Allgemein")),
+            ("privacy", tr("Privacy", "Datenschutz")),
+            ("data", tr("Saved data", "Daten")),
+            ("system", tr("Browser", "Browser")),
+        ] {
+            html.push_str(&format!("<button type=button data-group={group}>{label}</button>"));
+        }
+        html.push_str(&format!(
+            "</nav></div></header><div><div id=empty role=status style=\"display:none\"><h2>{}</h2><p>{}</p></div>\
+             <form id=preferences method=get action=\"{FORM}\">",
+            tr("No settings found", "Keine Einstellungen gefunden"),
+            tr("Try another term or clear the search.", "Versuche einen anderen Begriff oder lösche die Suche.")
+        ));
+
+        // The preferences still submit together, with each 'off' immediately before its checkbox.
+        let section = |group: &str, keywords: &str, content: &str| {
+            if content.is_empty() {
+                String::new()
+            } else {
+                format!("<section data-category={group} data-keywords=\"{keywords}\">{content}</section>")
+            }
         };
-        let on = if s.restore_tabs { " checked" } else { "" };
-        let apart = if s.page_processes.unwrap_or(PAGE_PROCESSES) { " checked" } else { "" };
-        let webgl = if s.webgl.unwrap_or(lean_shell::WEBGL_SUPPORTED) { " checked" } else { "" };
-        let suggest = if s.suggestions == Some(true) {
-            " checked"
-        } else {
-            ""
-        };
-        let label = if self.german {
-            "Eingaben für Vorschläge an die Suchmaschine senden"
-        } else {
-            "Send typing to the search engine for suggestions"
-        };
-        let offers = if s.no_offers { "" } else { " checked" };
+        html.push_str(&section("general", "search engine suggestions suchmaschine vorschläge", &format!(
+            "<h2>{}</h2>{}<p><small>{}</small></p>{}",
+            tr("Search", "Suche"),
+            field(tr("Search engine", "Suchmaschine"), "search", s.search.as_deref(), tr("Browser default", "Browserstandard")),
+            tr("Use %s for the search term, e.g. https://example.org/?q=%s", "Für den Suchbegriff %s einsetzen, z. B. https://example.org/?q=%s"),
+            toggle("suggestions", s.suggestions == Some(true), tr("Send typing to the search engine for suggestions", "Eingaben für Vorschläge an die Suchmaschine senden"))
+        )));
+        html.push_str(&section("general", "startup home tabs startseite", &format!(
+            "<h2>{}</h2>{}{}<p><small>{}</small></p>",
+            tr("On startup", "Beim Start"),
+            field(tr("Start page", "Startseite"), "start-page", s.start_page.as_deref(), tr("New tab", "Neuer Tab")),
+            toggle("restore-tabs", s.restore_tabs, tr("Reopen the last tabs", "Letzte Tabs wieder öffnen")),
+            tr("Encrypted profiles also keep each tab’s history and eligible text entries.",
+               "In verschlüsselten Profilen bleiben auch der Tab-Verlauf und geeignete Texteingaben erhalten.")
+        )));
+        html.push_str(&section("general", "zoom bookmarks lesezeichen", &format!(
+            "<h2>{}</h2>{zoom}{}", tr("Appearance", "Darstellung"),
+            toggle("bookmark-bar", s.bookmark_bar, tr("Show bookmark bar", "Lesezeichenleiste anzeigen"))
+        )));
         let rules = s.translation_rules.len();
-        let bar = if s.bookmark_bar { " checked" } else { "" };
-        data_url(&format!(
-            "<!doctype html><meta charset=utf-8><title>Settings</title>{STYLE}<main><h1>Settings</h1>\
-             <form method=get action=\"{FORM}\">{}{}{zoom}\
-             <p><input type=hidden name=suggestions value=off><label><input type=checkbox name=suggestions value=on{suggest}> {label}</label></p>\
-             <p><input type=hidden name=restore-tabs value=off>\
-             <label><input type=checkbox name=restore-tabs value=on{on}> {restore}</label></p>\
-             <p><input type=hidden name=bookmark-bar value=off>\
-             <label><input type=checkbox name=bookmark-bar value=on{bar}> Bookmark bar</label></p>\
-             <p><input type=hidden name=page-processes value=off>\
-             <label><input type=checkbox name=page-processes value=on{apart}> Each page in a process of its own, from the next start (experiment)</label></p>\
-             <p><input type=hidden name=webgl value=off>\
-             <label><input type=checkbox name=webgl value=on{webgl}> WebGL on Apple silicon, from the next start</label></p>\
-             <p><input type=hidden name=offers value=off>\
-             <label><input type=checkbox name=offers value=on{offers}> Offer on-device translation into my first Mac language (macOS 26+)</label><br>\
-             <label><input type=checkbox name=forget-translations value=yes> Clear all {rules} always and never rules</label></p>\
-             <p><button>Save</button></p></form>{}{}</main>",
-            field("Search engine", "search", s.search.as_deref(), "default; else https://host/?q=%s"),
-            field("Start page", "start-page", s.start_page.as_deref(), "new tab"),
-            self.browser_section() + &self.permissions.list(),
-            self.updates.as_ref().map(|u| u.section()).unwrap_or_default() + &self.filters.section() + &self.extensions.section() + addresses + &self.password_list() + &self.bookmark_list() + &self.visit_list(),
-        ))
+        html.push_str(&section("general", "language translation sprache übersetzen", &format!(
+            "<h2>{}</h2>{}<p><label><input type=checkbox name=forget-translations value=yes> {} ({rules})</label></p>",
+            tr("Translation", "Übersetzung"),
+            toggle("offers", !s.no_offers, tr("Offer on-device translation into my first Mac language (macOS 26+)",
+                "Lokale Übersetzung in meine erste Mac-Sprache anbieten (macOS 26+)")),
+            tr("Clear all always and never rules", "Alle Immer- und Nie-Regeln löschen")
+        )));
+        html.push_str(&section("general", "webgl processes prozesse", &format!(
+            "<h2>{}</h2><p><small>{}</small></p>{}{}",
+            tr("Advanced", "Erweitert"), tr("Changes apply after restarting Leanium.", "Änderungen gelten nach einem Neustart von Leanium."),
+            toggle("page-processes", s.page_processes.unwrap_or(PAGE_PROCESSES),
+                tr("Use a separate process for each page (experiment)", "Jede Seite in einem eigenen Prozess öffnen (Experiment)")),
+            toggle("webgl", s.webgl.unwrap_or(lean_shell::WEBGL_SUPPORTED), tr("WebGL on Apple silicon", "WebGL auf Apple Silicon"))
+        )));
+        html.push_str(&format!("<button id=save>{}</button></form>", tr("Save preferences", "Einstellungen speichern")));
+
+        // Keep independently submitted forms outside the preferences form.
+        html.push_str(&section("privacy", "permissions berechtigungen seitenrechte", &self.permissions.list()));
+        html.push_str(&section("privacy", "privacy datenschutz werbung tracker filter", &self.filters.section_in(self.german)));
+        html.push_str(&section("data", "addresses adressen", addresses));
+        html.push_str(&section("data", "passwords passwörter", &self.password_list()));
+        html.push_str(&section("data", "bookmarks lesezeichen import", &self.bookmark_list()));
+        html.push_str(&section("data", "history verlauf", &self.visit_list()));
+        let browser = self.browser_section();
+        if !browser.is_empty() {
+            html.push_str(&section("system", "default browser standardbrowser", &format!(
+                "<h2>{}</h2>{browser}", tr("Default browser", "Standardbrowser")
+            )));
+        }
+        if let Some(updates) = &self.updates {
+            html.push_str(&section("system", "updates aktualisierung", &updates.section()));
+        }
+        html.push_str(&section("system", "extensions erweiterungen", &self.extensions.section_in(self.german)));
+        html.push_str("</div></main><script>");
+        html.push_str(include_str!("settings.js"));
+        html.push_str("</script></html>");
+        data_url(&html)
     }
 
     fn address_list(&self) -> String {
@@ -354,38 +402,56 @@ impl Store {
     }
 
     fn bookmark_list(&self) -> String {
+        let (title, hint, import) = if self.german {
+            ("Lesezeichen", "Zum Import die HTML-Datei des anderen Browsers auswählen.", "Lesezeichen importieren")
+        } else {
+            ("Bookmarks", "To import bookmarks, choose the HTML file exported by another browser.", "Import a file")
+        };
         format!(
-            "<h2>Bookmarks</h2><p>{} are kept. Those of another browser come from the HTML file that it exports.</p><form method=get action=\"{FORM}\"><input type=hidden name=import value=bookmarks><button>Import a file</button></form>",
+            "<h2>{title} ({})</h2><p>{hint}</p><form method=get action=\"{FORM}\">\
+             <input type=hidden name=import value=bookmarks><button>{import}</button></form>",
             self.bookmarks.len()
         )
     }
 
     fn visit_list(&self) -> String {
+        let (title, open, delete) = if self.german {
+            ("Verlauf", "Verlauf anzeigen", "Gesamten Verlauf löschen")
+        } else {
+            ("History", "Show the list", "Delete all history")
+        };
         format!(
-            "<h2>History</h2><p>{} pages.</p><form method=get action=\"{FORM}\"><input type=hidden name=history value=open><button>Show the list</button></form>\
-             <form method=get action=\"{FORM}\"><input type=hidden name=clear-history value=yes><button>Delete all</button></form>",
+            "<h2>{title} ({})</h2><form method=get action=\"{FORM}\"><input type=hidden name=history value=open><button>{open}</button></form>\
+             <form method=get action=\"{FORM}\"><input type=hidden name=clear-history value=yes><button class=danger>{delete}</button></form>",
             self.visits.len()
         )
     }
 
-    /// The way to `about:passwords`, and to delete all. No name or origin is in this page: it
-    /// is one like any other to those who show it.
+    /// The way to `about:passwords`, and to delete all. No name or origin is in this page.
     fn password_list(&self) -> String {
         let p = &self.passwords;
+        let tr = |en, de| if self.german { de } else { en };
+        let title = tr("Passwords", "Passwörter");
         if !p.is_usable() {
-            return "<h2>Passwords</h2><p>This window keeps none.</p>".into();
+            return format!("<h2>{title}</h2><p>{}</p>", tr("This window keeps none.", "Dieses Fenster speichert keine Passwörter."));
         }
-        let says: String = match p.all().len() {
-            _ if p.is_broken() => "The saved passwords cannot be read. None are saved or offered until they are deleted.".into(),
-            0 => "None are saved.".into(),
-            count => format!("{count} saved."),
+        let says = match p.all().len() {
+            _ if p.is_broken() => tr(
+                "The saved passwords cannot be read. None are saved or offered until they are deleted.",
+                "Gespeicherte Passwörter sind nicht lesbar. Erst nach dem Löschen können wieder Passwörter gespeichert oder vorgeschlagen werden."
+            ).to_owned(),
+            0 => tr("None are saved.", "Keine Passwörter gespeichert.").to_owned(),
+            count => format!("{count} {}", tr("saved.", "gespeichert.")),
         };
         let mut out = format!(
-            "<h2>Passwords</h2><p>{says}</p><form method=get action=\"{FORM}\"><input type=hidden name=passwords value=open><button>Show the list</button></form>"
+            "<h2>{title}</h2><p>{says}</p><form method=get action=\"{FORM}\"><input type=hidden name=passwords value=open><button>{}</button></form>",
+            tr("Show the list", "Passwörter anzeigen")
         );
         if p.is_broken() || !p.all().is_empty() || !p.never().is_empty() {
             out.push_str(&format!(
-                "<form method=get action=\"{FORM}\"><p><label><input type=checkbox name=clear-passwords value=yes> All passwords, and the sites never asked about</label> <button>Delete all</button></p></form>"
+                "<form method=get action=\"{FORM}\"><p><label><input type=checkbox name=clear-passwords value=yes> {}</label> <button class=danger>{}</button></p></form>",
+                tr("All passwords, and the sites never asked about", "Alle Passwörter und Websites, für die nie gefragt wird"),
+                tr("Delete all", "Alle löschen")
             ));
         }
         out
@@ -395,6 +461,30 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_search_is_separate_from_the_complete_preferences_form() {
+        let mut store = Store::default();
+        store.settings.search = Some("https://example.test/?q=%s&x=\"><script>".into());
+        for (german, label) in [(true, "Einstellungen suchen"), (false, "Search settings")] {
+            store.german = german;
+            let page = crate::pages::percent_decode(&store.settings_page());
+            let (tools, rest) = page.split_once("<form id=preferences").unwrap();
+            assert!(tools.contains(label) && tools.contains("id=filter"));
+            assert!(!tools.contains("name="));
+            assert!(rest.contains(if german { "Ordner auswählen" } else { "Choose a folder" }));
+            assert!(rest.contains(if german { "Weitere Liste" } else { "Another list" }));
+            let (form, _) = rest.split_once("</form>").unwrap();
+            assert!(form.contains("https://example.test/?q=%s&amp;x=&quot;&gt;&lt;script&gt;"));
+            assert!(!form.contains("<form"));
+            assert_eq!(form.matches("name=").count(), 16);
+            for name in ["suggestions", "restore-tabs", "bookmark-bar", "webgl", "page-processes", "offers"] {
+                let off = form.find(&format!("name={name} value=off")).unwrap();
+                let on = form.find(&format!("name={name} value=on")).unwrap();
+                assert!(off < on);
+            }
+        }
+    }
 
     #[test]
     fn only_a_non_default_installation_offers_the_button() {

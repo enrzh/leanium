@@ -2413,3 +2413,104 @@ fn a_press_in_the_row_of_the_tabs() {
     }
     assert!(on(&mut t, width - 30.0, 10.0));
 }
+
+#[test]
+fn settings_filter_keeps_edits_and_clears_without_navigation() {
+    let mut t = Bench::new(1.0);
+    t.open("about:settings");
+    t.key("Tab");
+    t.settle();
+    assert_eq!(t.eval("document.activeElement.id"), "filter");
+    t.eval("document.querySelector('[name=search]').value='https://search.test/?q=%s'");
+    for key in ["z", "o", "o", "m"] {
+        t.key(key);
+    }
+    t.settle();
+    assert_eq!(t.eval("document.querySelector('select').getBoundingClientRect().width > 0"), "true");
+    assert_eq!(t.eval("document.querySelector('[name=search]').getBoundingClientRect().width"), "0");
+    t.key("x");
+    t.settle();
+    t.shows("No settings found");
+    t.eval("document.getElementById('clear').click()");
+    t.settle();
+    assert_eq!(t.eval("document.activeElement.id"), "filter");
+    assert_eq!(t.eval("document.getElementById('filter').value"), "");
+    assert_eq!(t.eval("document.querySelector('[name=search]').value"), "https://search.test/?q=%s");
+    assert_eq!(t.b.url(), "about:settings");
+}
+
+#[test]
+fn settings_categories_show_only_the_selected_group() {
+    let mut t = Bench::new(1.0);
+    t.open("about:settings");
+    t.eval("document.querySelector('[data-group=privacy]').click()");
+    t.settle();
+    assert_eq!(t.eval("document.querySelector('[name=filter-add]').getBoundingClientRect().width > 0"), "true");
+    assert_eq!(t.eval("document.querySelector('select').getBoundingClientRect().width"), "0");
+    t.eval("document.querySelector('[data-group=all]').click()");
+    t.settle();
+    assert_eq!(t.eval("document.querySelector('select').getBoundingClientRect().width > 0"), "true");
+}
+
+#[test]
+fn settings_filter_drops_hidden_deletion_before_keyboard_save() {
+    let dir = Site::new("filtered-preferences", &[]);
+    let profile = Profile::open(&dir.0).unwrap();
+    let rules = "translate-always language:de\ntranslate-never site:a.test\n";
+    profile.write_own("settings", format!("{}\n{rules}", lean_shell::settings::HEAD).as_bytes()).unwrap();
+    let mut t = Bench::with(Options { profile: Some(profile.clone()), ..Options::default() }, 1.0);
+    t.open("about:settings");
+    t.eval("document.querySelector('[name=start-page]').value='about:newtab'");
+    t.eval("document.querySelector('[name=forget-translations]').checked=true");
+    let pending = "new FormData(document.getElementById('preferences')).has('forget-translations')";
+    assert_eq!(t.eval(pending), "true");
+    t.key("Tab");
+    for key in ["z", "o", "o", "m"] {
+        t.key(key);
+    }
+    t.settle();
+    assert_eq!(t.eval("document.querySelector('[name=forget-translations]').getBoundingClientRect().width"), "0");
+    // Never submit a deletion, even when running this test on a broken build.
+    assert_eq!(t.eval(pending), "false");
+    t.eval("document.querySelector('select').value='125'");
+    t.eval("document.getElementById('save').focus()");
+    t.key("Enter");
+    t.settle();
+    let saved = String::from_utf8(lean_shell::settings::read(&profile).unwrap()).unwrap();
+    for line in rules.lines().chain(["start-page about:newtab", "default-zoom 125"]) {
+        assert!(saved.lines().any(|s| s == line), "missing {line}");
+    }
+}
+
+#[test]
+fn settings_filter_cancels_destructive_choices_only_when_hidden() {
+    let mut t = Bench::new(1.0);
+    t.open("about:settings");
+    t.eval("document.querySelector('[name=filter-add]').value='draft'");
+    t.eval("document.querySelector('[name=forget-translations]').checked=true");
+    t.eval("document.getElementById('filter').focus()");
+    for key in ["t", "r", "a", "n", "s"] {
+        t.key(key);
+    }
+    t.settle();
+    let checked = "document.querySelector('[name=forget-translations]').checked";
+    assert_eq!(t.eval(checked), "true");
+    assert_eq!(t.eval("document.querySelector('[name=clear-history]').disabled"), "true");
+    t.key("x");
+    t.settle();
+    t.shows("No settings found");
+    t.key("Escape");
+    t.settle();
+    assert_eq!(t.eval(checked), "false");
+    assert_eq!(t.eval("document.querySelector('[name=clear-history]').disabled"), "false");
+    t.eval("document.querySelector('[name=forget-translations]').checked=true");
+    t.eval("document.querySelector('[data-group=privacy]').focus()");
+    t.key("Enter");
+    t.settle();
+    assert_eq!(t.eval("document.querySelector('[name=filter-add]').value"), "draft");
+    assert_eq!(t.eval("document.querySelector('button.danger').disabled"), "true");
+    t.eval("document.querySelector('[data-group=all]').click()");
+    t.settle();
+    assert_eq!(t.eval(checked), "false");
+    assert_eq!(t.eval("document.querySelector('button.danger').disabled"), "false");
+}
