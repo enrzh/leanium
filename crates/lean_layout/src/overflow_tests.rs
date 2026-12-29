@@ -19,6 +19,54 @@ fn size(html: &str) -> (f32, f32) {
     (size.width, size.height)
 }
 
+// Measure through the same two paths as the shell, in this order.
+fn offset_sizes(css: &str, children: &str) -> [(f32, f32); 4] {
+    ["visible", "auto", "hidden", "clip"].map(|overflow| {
+        let p = page(&format!(
+            "<div id=a style='width:200px;height:100px;border:1px solid;overflow:{overflow}'>\
+             <div style='position:relative;left:500px;top:300px;width:0;height:0;\
+             box-shadow:0 0 0 10px blue;{css}'>{children}</div></div>"
+        ));
+        let node = find(&p, "a");
+        let size = match p.out.scroll_boxes().into_iter().find(|s| s.node == node) {
+            Some(s) => s.content,
+            None => p.out.overflow_size(node, &mut BoxIndex::default()).unwrap(),
+        };
+        (size.width, size.height)
+    })
+}
+
+#[test]
+fn empty_offset_box_casts_no_scrollable_shadow() {
+    assert_eq!(offset_sizes("", ""), [(200.0, 100.0); 4]);
+}
+
+#[test]
+fn empty_offset_clip_does_not_extend_its_parent() {
+    let child = "<div style='width:30px;height:20px;background:red'></div>";
+    assert_eq!(offset_sizes("overflow:hidden", child), [(200.0, 100.0); 4]);
+}
+
+#[test]
+fn empty_offset_wrapper_passes_on_visible_overflow() {
+    let child = "<div style='width:30px;height:20px;background:red'></div>";
+    assert_eq!(offset_sizes("", child), [(530.0, 320.0); 4]);
+}
+
+#[test]
+fn offset_border_boxes_with_extent_still_count() {
+    for (css, expected) in [
+        ("width:30px;height:20px", (530.0, 320.0)),
+        ("border:2px solid", (504.0, 304.0)),
+        ("width:30px", (530.0, 300.0)),
+        ("height:20px", (500.0, 320.0)),
+        ("width:30px;height:20px;top:0", (530.0, 100.0)),
+        ("width:30px;height:20px;left:0", (200.0, 320.0)),
+    ] {
+        assert_eq!(offset_sizes(css, ""), [expected; 4], "{css}");
+    }
+}
+
 #[test]
 fn boxes_that_do_not_scroll_have_their_overflow() {
     let outer = "<style>#a{width:80px;height:80px;padding:1px 4px 8px 16px;border:solid;\

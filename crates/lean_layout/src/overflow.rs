@@ -201,8 +201,8 @@ fn positions(st: &ComputedStyle) -> bool {
 
 fn open(t: &Tree, styles: &[Rc<ComputedStyle>], id: u32, own: bool) -> Open {
     let b = t.b(id);
-    // Only the lines; the children follow.
-    let mut reach = Reach::NONE;
+    // The box and its lines; the children follow.
+    let mut reach = if own { Reach::scroll_border(b) } else { Reach::NONE };
     if b.has(INLINE_KIDS) {
         for l in t.lines_of(id) {
             for f in t.frags_of(l) {
@@ -214,10 +214,6 @@ fn open(t: &Tree, styles: &[Rc<ComputedStyle>], id: u32, own: bool) -> Open {
                 }
             }
         }
-    }
-    // A box without a size is nothing to scroll to.
-    if own && (b.w > 0.0 || b.h > 0.0) {
-        reach.add(0.0, 0.0, b.w, b.h);
     }
     Open {
         id,
@@ -267,8 +263,7 @@ fn reach(t: &Tree, styles: &[Rc<ComputedStyle>], root: u32) -> Reach {
         }
         // What is cut off does not count.
         if b.has(CLIP) || b.kind == Kind::Control {
-            done.reach = Reach::NONE;
-            done.reach.add(0.0, 0.0, b.w, b.h);
+            done.reach = Reach::scroll_border(b);
         }
         if st.is_transformed() && done.reach.0[0] <= done.reach.0[2] {
             done.reach = turned(done.reach, st, b);

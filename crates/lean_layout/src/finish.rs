@@ -149,6 +149,15 @@ impl Reach {
         f32::INFINITY,
         f32::INFINITY,
     ]);
+    /// A 0×0 border box has no scroll extent of its own, even when offset.
+    /// Its ink and the overflow of its descendants are independent.
+    pub(crate) fn scroll_border(b: &BoxRec) -> Self {
+        if b.w > 0.0 || b.h > 0.0 {
+            Reach([0.0, 0.0, b.w, b.h])
+        } else {
+            Reach::NONE
+        }
+    }
     pub(crate) fn add(&mut self, l: f32, t: f32, r: f32, b: f32) {
         let v = &mut self.0;
         *v = [v[0].min(l), v[1].min(t), v[2].max(r), v[3].max(b)];
@@ -672,7 +681,7 @@ fn own_reach(b: &BoxRec, st: &ComputedStyle) -> (Reach, Reach) {
         return (r, r);
     }
     r.add(0.0, 0.0, b.w, b.h);
-    let plain = r;
+    let plain = Reach::scroll_border(b);
     for s in st.rare.box_shadow.iter().filter(|s| !s.inset) {
         let d = s.blur + s.spread.max(0.0);
         r.add(s.x - d, s.y - d, b.w + s.x + d, b.h + s.y + d);
