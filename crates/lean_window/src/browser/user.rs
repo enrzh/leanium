@@ -445,7 +445,7 @@ impl Browser {
         self.user.found = rows;
     }
 
-    fn suggesting(&self) -> bool {
+    pub(super) fn suggesting(&self) -> bool {
         self.focused && !self.finds() && !self.user.found.is_empty() && self.user.typed == self.edit.text()
     }
 
@@ -454,29 +454,26 @@ impl Browser {
         (self.size.0 as f32 / self.scale - self.right_room() - 8.0 - ui::URL_X).max(0.0)
     }
 
-    /// The suggestion under the pointer.
-    pub(super) fn on_suggestion(&self) -> Option<usize> {
+    fn suggestion_origin(&self) -> (i32, i32) {
+        ((ui::URL_X * self.scale).round() as i32, self.toolbar_px())
+    }
+
+    pub(super) fn suggestion_row(&self) -> Option<usize> {
         if !self.suggesting() {
             return None;
         }
-        let (x, y) = (self.pointer.0 - ui::URL_X, self.pointer.1 - self.top());
-        if !(0.0..self.list_width()).contains(&x) || y < 0.0 {
-            return None;
-        }
-        Some((y / ui::ROW) as usize)
-            .filter(|&row| row < ROWS)
-            .map(|row| row + self.first_row())
-            .filter(|&row| row < self.user.found.len())
+        let first = self.first_row();
+        let visible = self.user.found.len().saturating_sub(first).min(ROWS);
+        let size = (self.list_width(), visible as f32 * ui::ROW);
+        let row = self.panel_row(&self.suggestion_clip, self.suggestion_origin(), size)?;
+        (row < visible).then_some(first + row)
     }
 
-    /// The pointer has moved; true if it is on the list.
-    pub(super) fn point_at_suggestion(&mut self) -> bool {
-        let Some(row) = self.on_suggestion() else { return false };
+    pub(super) fn mark_suggestion(&mut self, row: usize) {
         if self.user.at != Some(row) {
             self.user.at = Some(row);
             self.dirty = true;
         }
-        true
     }
 
     pub(super) fn open_suggestion(&mut self, row: usize, now: Instant) {
@@ -565,8 +562,8 @@ impl Browser {
         let rows: Vec<_> = labels.into_iter().map(|r| (r, true)).collect();
         let marked = (at.unwrap_or(usize::MAX), 0);
         let (pixels, size) = self.toolbar.list(&rows, marked, rows.len(), self.list_width(), self.scale);
-        let px = |v: f32| (v * self.scale).round() as i32;
-        Some(Above::new((px(ui::URL_X), px(self.top())), pixels, size.0))
+        self.suggestion_clip.record(&pixels, size, self.scale);
+        Some(Above::new(self.suggestion_origin(), pixels, size.0))
     }
 
     /// Writes the rest of the host that the user goes to most behind what he has typed. It is

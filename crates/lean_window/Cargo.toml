@@ -64,3 +64,7 @@ security-framework = { version = "3", default-features = false } # MIT OR Apache
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 # Reads the accessibility tree as the system does (MIT OR Apache-2.0). `accesskit_macos` brings it.
 accesskit_consumer = "0.39.3"
+
+[dev-dependencies]
+# The window tests share the probe’s linear-sRGB tokens. No windowing or GPU patches.
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "8aff10c78deeaf4ed558d179a70cfb9a8c8eb007", default-features = false }

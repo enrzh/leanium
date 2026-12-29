@@ -918,7 +918,7 @@ fn click(b: &mut Browser, x: f32, y: f32, now: Instant) {
 }
 
 /// Composes the window contents once more and writes them as PNG.
-fn screenshot(b: &mut Browser, file: &Path, now: Instant) -> Result<(), String> {
+pub(crate) fn screenshot(b: &mut Browser, file: &Path, now: Instant) -> Result<(), String> {
     let area = b.page_area();
     let (w, h) = (area.w as u32, (area.y + area.h) as u32);
     let mut pixels = vec![0u32; w as usize * h as usize];

@@ -811,6 +811,13 @@ struct Panel {
     drawn: Instant,
 }
 
+/// Browser lists above the page and its select popup, front to back.
+enum ListHit {
+    Downloads(f32, f32),
+    Suggestion(usize),
+    Menu(usize),
+}
+
 /// Something small that lies above the page.
 struct Above {
     at: (i32, i32),
@@ -1026,6 +1033,10 @@ pub struct Browser {
     downloads: Downloads,
     /// The list of them is open.
     listing: bool,
+    suggestion_clip: ui::PanelClip,
+    menu_clip: ui::PanelClip,
+    popup_clip: ui::PanelClip,
+    download_clip: ui::PanelClip,
     toolbar: Toolbar,
     toolbar_dirty: bool,
     /// Where the tabs begin and end.
@@ -1133,6 +1144,8 @@ impl Drop for Browser {
 }
 
 mod groups;
+#[cfg(test)]
+mod rune_tests;
 mod house;
 mod tabs;
 mod updates;
@@ -1255,7 +1268,14 @@ impl Browser {
             size: (1, 1),
             scale: 1.0,
             tiles: Tiles { cache: TileCache::new(0), layers: HashMap::new(), moving: Moving::default(), keep: HashSet::new() },
+            #[cfg(feature = "rune-ui")]
+            toolbar: Toolbar::for_window(),
+            #[cfg(not(feature = "rune-ui"))]
             toolbar: Toolbar::new(),
+            suggestion_clip: Default::default(),
+            menu_clip: Default::default(),
+            popup_clip: Default::default(),
+            download_clip: Default::default(),
             toolbar_dirty: true,
             ends: ui::Ends::default(),
             is_bar: false,
@@ -2427,7 +2447,7 @@ impl Browser {
 
     /// What of the toolbar is at a point.
     fn zone_at(&self, x: f32, y: f32) -> Option<Zone> {
-        if self.toolbar_hidden || self.fullscreen().is_some() || self.is_pane() {
+        if self.toolbar_hidden || self.fullscreen().is_some() || self.is_pane() || self.below_toolbar(y) {
             return None;
         }
         if self.in_marks(y) {
@@ -2467,16 +2487,65 @@ impl Browser {
         self.is_bar && inside && self.fullscreen().is_none() && !self.has_menu() && !self.dragging.is_going() && self.zone_at(x, y).is_none()
     }
 
-    /// Where the pointer is in the list of downloads.
+    // Undo CursorMoved's division without losing an integer pixel to
+    // float rounding. Fractional positions stay in the containing pixel.
+    fn device_pixel(&self, v: f32) -> f32 {
+        let px = v * self.scale;
+        let next = px.ceil();
+        if next / self.scale == v { next } else { px.floor() }
+    }
+
+    fn below_toolbar(&self, y: f32) -> bool {
+        self.device_pixel(y) >= self.toolbar_px() as f32
+    }
+
+    /// Device pixel relative to a composited picture.
+    fn pointer_pixel(&self, (left, top): (i32, i32)) -> (f32, f32) {
+        (self.device_pixel(self.pointer.0) - left as f32, self.device_pixel(self.pointer.1) - top as f32)
+    }
+
+    fn picture_origin(&self, x: f32, y: f32) -> (i32, i32) {
+        ((x * self.scale).round() as i32, (y * self.scale).round() as i32)
+    }
+
+    fn panel_row(&self, clip: &ui::PanelClip, origin: (i32, i32), size: (f32, f32)) -> Option<usize> {
+        let (x, y) = self.pointer_pixel(origin);
+        clip.contains_pixel(size, self.scale, x, y).then(|| (y / (ui::ROW * self.scale)) as usize)
+    }
+
+    // Reverse of prepare's paint order. Transparent corners expose the next list.
+    fn list_hit(&self) -> Option<ListHit> {
+        if let Some((x, y)) = self.in_list() {
+            return Some(ListHit::Downloads(x, y));
+        }
+        if let Some(row) = self.suggestion_row() {
+            return Some(ListHit::Suggestion(row));
+        }
+        self.menu_row().map(ListHit::Menu)
+    }
+
+    fn download_origin(&self) -> Option<(i32, i32)> {
+        if !self.listing {
+            return None;
+        }
+        let (x, y) = self.list_at()?;
+        Some(self.picture_origin(x, y))
+    }
+
+    /// Check coverage in device pixels before mapping to the action rectangles.
     fn in_list(&self) -> Option<(f32, f32)> {
-        let at = self.list_at().filter(|_| self.listing)?;
-        let (x, y) = (self.pointer.0 - at.0, self.pointer.1 - at.1);
-        let size = ui::list_size(self.downloads.rows().len());
-        ((0.0..size.0).contains(&x) && (0.0..size.1).contains(&y)).then_some((x, y))
+        let (x, y) = self.pointer_pixel(self.download_origin()?);
+        let size = self.download_size(self.downloads.row_count());
+        self.download_clip.contains_pixel(size, self.scale, x, y)
+            .then_some((x / self.scale, y / self.scale))
+    }
+
+    fn download_size(&self, rows: usize) -> (f32, f32) {
+        ui::list_size(rows, self.size.0 as f32 / self.scale)
     }
 
     fn list_at(&self) -> Option<(f32, f32)> {
-        (!self.downloads.is_empty()).then(|| ((self.size.0 as f32 / self.scale - ui::list_size(0).0 - 8.0).max(0.0), self.top() + 4.0))
+        (!self.downloads.is_empty()).then(|| ((self.size.0 as f32 / self.scale - self.download_size(0).0 - 8.0).max(0.0), self.top() + 4.0))
     }
 
     /// Gives up the load in progress.
@@ -2627,7 +2696,7 @@ impl Browser {
         if self.hover_at.is_some_and(|t| now >= t) {
             self.hover_at = None;
             // Another page may be seen by now.
-            if self.in_page() {
+            if self.in_page() && self.popup_row().is_none() {
                 self.send_pointer(MouseKind::Move, Mods::default());
             }
         }
@@ -3567,18 +3636,44 @@ impl Browser {
     /// The pointer moved to a point of the window (CSS px).
     pub fn pointer_moved(&mut self, x: f32, y: f32) {
         // It stands still, whatever the system says; see [`Self::pointer_pushed`].
-        if self.holds_pointer() || self.point_at_panes(x, y) {
+        if self.holds_pointer() {
             return;
         }
         self.pointer = (x, y);
+        if self.point_at_panes() {
+            return;
+        }
         if self.window_full && (y <= 2.0 || y >= self.top()) {
             self.reveal_toolbar(y <= 2.0, Instant::now());
         }
-        if self.move_drag(Instant::now()) || self.point_at_menu() {
+        if self.move_drag(Instant::now()) {
             return;
         }
         if self.carry_tab() || self.carry_mark() {
             return;
+        }
+        // A list may appear between Down and Up. Keep the page's gesture
+        // until release, except for a secondary press opening its own menu.
+        let page_drag = self.pressed.is_some_and(|(button, _)| button != 2 || !self.has_menu());
+        if !page_drag {
+            let hit = self.list_hit();
+            if self.has_menu() {
+                self.mark_menu(match hit {
+                    Some(ListHit::Menu(row)) => Some(row),
+                    _ => None,
+                });
+                if hit.is_none() {
+                    return;
+                }
+            }
+            if hit.is_some() && !self.selecting && !self.bars.is_dragging() {
+                if let Some(ListHit::Suggestion(row)) = hit {
+                    self.mark_suggestion(row);
+                }
+                self.toolbar_dirty |= self.hover.take().is_some();
+                self.hover_at = None;
+                return self.leave_page();
+            }
         }
         self.point_at_offer();
         if self.selecting {
@@ -3600,19 +3695,17 @@ impl Browser {
             }
             return;
         }
-        if self.on_suggestion().is_none() && self.point_at_vault() {
+        if self.point_at_vault() {
             return self.leave_page();
         }
         if self.point_at_bars(Instant::now()) {
             return;
         }
-        if let Some(row) = self.popup_row() {
+        if let Some(row) = self.popup_row().filter(|_| !page_drag) {
             if let Some(s) = self.shown_mut() {
                 s.live.marked.0 = row;
                 self.dirty = true;
             }
-        } else if self.point_at_suggestion() {
-            self.leave_page();
         } else if self.in_page() || self.pressed.is_some() {
             self.hover_at = None;
             let mods = self.pressed.map_or_else(Mods::default, |p| p.1);
@@ -3629,8 +3722,8 @@ impl Browser {
         if self.bars.is_dragging() || self.pressed.is_some() || self.dragging.is_going() || self.row.is_held() || self.marks.is_held() {
             return;
         }
-        self.point_at_panes(-1.0, -1.0);
         self.pointer = (-1.0, -1.0);
+        self.point_at_panes();
         self.hover_at = None;
         self.point_at_bars(Instant::now());
         self.leave_page();
@@ -3641,18 +3734,33 @@ impl Browser {
 
     /// Nothing of the page is under the pointer any more.
     fn leave_page(&mut self) {
+        if self.shown().is_some_and(|s| s.live.cursor.is_some()) {
+            self.send_leave();
+        }
+    }
+
+    fn send_leave(&mut self) {
         if let Some(s) = self.shown_mut() {
-            if s.live.cursor.take().is_some() {
-                s.live.link = None;
-                let (point, mods) = ((-1.0, -1.0), Mods::default());
-                s.page.send(Command::Mouse { kind: MouseKind::Leave, point, mods });
-            }
+            (s.live.cursor, s.live.link) = (None, None);
+            let (point, mods) = ((-1.0, -1.0), Mods::default());
+            s.page.send(Command::Mouse { kind: MouseKind::Leave, point, mods });
+        }
+    }
+
+    fn release_page(&mut self, button: u8, mods: Mods) {
+        self.send_pointer(MouseKind::Up(button), mods);
+        if self.list_hit().is_some() || self.popup_row().is_some() {
+            // The page may not have answered the last Move yet.
+            self.hover_at = None;
+            self.send_leave();
         }
     }
 
     /// Whether the pointer is over the page.
     fn in_page(&self) -> bool {
-        self.pointer.0 >= 0.0 && self.pointer.1 >= self.top() && self.in_list().is_none() && !self.is_covered() && !self.is_over_pane() && !self.is_over_card()
+        self.pointer.0 >= 0.0 && self.below_toolbar(self.pointer.1)
+            && self.list_hit().is_none()
+            && !self.is_covered() && !self.is_over_pane() && !self.is_over_card()
     }
 
     /// Tells the page what the pointer does.
@@ -3734,7 +3842,9 @@ impl Browser {
             return;
         }
         if down {
-            self.close_menu();
+            if self.list_press(2).is_some() {
+                return;
+            }
             if self.press_pane_with(|b| b.secondary(true, mods, now)) {
                 return;
             }
@@ -3743,7 +3853,7 @@ impl Browser {
                 Some(Zone::Tab(i) | Zone::Sound(i) | Zone::CloseTab(i)) => return self.open_tab_menu(i),
                 _ => {}
             }
-            if self.in_marks(self.pointer.1) {
+            if !self.below_toolbar(self.pointer.1) && self.in_marks(self.pointer.1) {
                 return match self.hovered_mark() {
                     Some(i) => self.open_mark_menu(i),
                     None => self.open_marks_menu(self.pointer.0),
@@ -3759,7 +3869,7 @@ impl Browser {
             }
             self.press(2, mods, now);
         } else if self.pressed.take_if(|p| p.0 == 2).is_some() {
-            self.send_pointer(MouseKind::Up(2), mods);
+            self.release_page(2, mods);
         }
     }
 
@@ -3799,10 +3909,9 @@ impl Browser {
     fn popup_row(&self) -> Option<usize> {
         let (r, _) = self.popup_rect()?;
         let live = &self.shown()?.live;
-        let (x, y) = (self.pointer.0 - r.x, self.pointer.1 - r.y);
-        let inside = x >= 0.0 && y >= 0.0 && x < r.width && y < r.height;
-        let row = live.marked.1 + (y / ui::ROW) as usize;
-        (inside && row < live.popup.as_ref()?.options.len()).then_some(row)
+        let row = self.panel_row(&self.popup_clip, self.picture_origin(r.x, r.y), (r.width, r.height))?;
+        let row = live.marked.1 + row;
+        (row < live.popup.as_ref()?.options.len()).then_some(row)
     }
 
     /// Moves the mark in the open list and keeps it in sight.
@@ -3817,20 +3926,70 @@ impl Browser {
         self.dirty = true;
     }
 
+    fn press_download(&mut self, x: f32, y: f32) {
+        let (numbers, rows) = self.downloads.panel();
+        match ui::list_part(&self.download_clip, &rows, x, y, self.download_size(rows.len()).0) {
+            Some(ui::ListPart::Act(row, act)) => {
+                if let Some(&number) = numbers.get(row) {
+                    self.downloads.act_on(number, act);
+                }
+            }
+            Some(ui::ListPart::Folder) => self.downloads.open_folder(),
+            None => {}
+        }
+        self.dirty = true;
+    }
+
+    // Resolve the frontmost target before changing focus or closing a menu.
+    // Only the primary button consumes a miss to dismiss an open menu.
+    fn list_press(&mut self, button: u8) -> Option<ListHit> {
+        let hit = self.list_hit();
+        if hit.is_some() || (button == 0 && self.has_menu()) {
+            self.focus_pane_for_press(None);
+        }
+        if button != 0 {
+            self.close_menu();
+        }
+        // Secondary presses on page space used to leave the editor before
+        // opening a context menu. Keep the blur without pressing through.
+        if button == 2 && matches!(hit, Some(ListHit::Suggestion(_) | ListHit::Menu(_))) {
+            self.take_keyboard();
+        }
+        hit
+    }
+
     /// The primary button went down. Returns false if the last tab was closed.
     pub fn pointer_pressed(&mut self, mods: Mods, now: Instant) -> bool {
         self.input_at.get_or_insert(now);
         self.finish_name(true);
-        if self.press_menu(now) || self.press_question(now) || self.press_panes(mods, now) {
+        match self.list_press(0) {
+            Some(ListHit::Downloads(x, y)) => {
+                self.close_menu();
+                self.take_keyboard();
+                self.press_download(x, y);
+                return true;
+            }
+            Some(ListHit::Suggestion(row)) => {
+                self.close_menu();
+                self.open_suggestion(row, now);
+                return true;
+            }
+            Some(ListHit::Menu(row)) => {
+                self.choose_entry(row, now);
+                return true;
+            }
+            None if self.has_menu() => {
+                self.close_menu();
+                return true;
+            }
+            None => {}
+        }
+        if self.press_question(now) || self.press_panes(mods, now) {
             return true;
         }
         let (x, y) = self.pointer;
-        if self.fullscreen().is_some() && y < self.top() {
+        if self.fullscreen().is_some() && !self.below_toolbar(y) {
             self.leave_fullscreen();
-            return true;
-        }
-        if let Some(row) = self.on_suggestion() {
-            self.open_suggestion(row, now);
             return true;
         }
         if self.press_card(now) || self.press_offer(now) {
@@ -3838,27 +3997,7 @@ impl Browser {
         }
         let zone = self.zone_at(x, y);
         if zone != Some(Zone::UrlBar) {
-            if let Some(f) = &mut self.find {
-                self.toolbar_dirty |= std::mem::take(&mut f.focused);
-            }
-        }
-        if zone != Some(Zone::UrlBar) && self.focused {
-            self.focused = false;
-            self.sync_address();
-        }
-        if let Some((x, y)) = self.in_list() {
-            let (numbers, rows) = self.downloads.panel();
-            match ui::list_part(&rows, x, y) {
-                Some(ui::ListPart::Act(row, act)) => {
-                    if let Some(&number) = numbers.get(row) {
-                        self.downloads.act_on(number, act);
-                    }
-                }
-                Some(ui::ListPart::Folder) => self.downloads.open_folder(),
-                None => {}
-            }
-            self.dirty = true;
-            return true;
+            self.take_keyboard();
         }
         if self.listing && zone != Some(Zone::Downloads) {
             self.listing = false;
@@ -3909,11 +4048,11 @@ impl Browser {
             None if self.press_vault(now) => {}
             None if self.in_page() && self.press_dev() => {}
             // As on every Mac. Elsewhere Control opens links in new tabs.
-            None if y >= self.top() && mods.ctrl && cfg!(target_os = "macos") => {
+            None if self.below_toolbar(y) && mods.ctrl && cfg!(target_os = "macos") => {
                 self.menu.by_control = true;
                 self.secondary(true, mods, now);
             }
-            None if y >= self.top() => self.press(0, mods, now),
+            None if self.below_toolbar(y) => self.press(0, mods, now),
             None => {}
         }
         true
@@ -3956,7 +4095,7 @@ impl Browser {
                 mods.ctrl = true;
             }
         }
-        self.send_pointer(MouseKind::Up(button), mods);
+        self.release_page(button, mods);
         let (x, y) = (self.pointer.0 * self.scale, self.pointer.1 * self.scale);
         if x < 0.0 || y < 0.0 || x >= self.size.0 as f32 || y >= self.size.1 as f32 {
             self.pointer_left();
@@ -3965,7 +4104,9 @@ impl Browser {
 
     /// The middle button went down.
     pub fn middle_pressed(&mut self, now: Instant) {
-        self.close_menu();
+        if self.list_press(1).is_some() {
+            return;
+        }
         if self.press_pane_with(|b| b.middle_pressed(now)) {
             return;
         }
@@ -3983,6 +4124,9 @@ impl Browser {
 
     /// Trackpad movement in CSS px; positive is further down the page.
     pub fn scroll_pixels(&mut self, dx: f32, dy: f32, now: Instant) {
+        if self.list_hit().is_some() {
+            return;
+        }
         if let Some(b) = self.pane_over() {
             return b.scroll_pixels(dx, dy, now);
         }
@@ -3991,6 +4135,9 @@ impl Browser {
 
     /// Wheel notches; positive is further down the page.
     pub fn scroll_lines(&mut self, dx: f32, dy: f32, now: Instant) {
+        if self.list_hit().is_some() {
+            return;
+        }
         if let Some(b) = self.pane_over() {
             return b.scroll_lines(dx, dy, now);
         }
@@ -4167,6 +4314,27 @@ impl Browser {
         self.escaped.is_some_and(|at| now.saturating_duration_since(at) < time)
     }
 
+    // Downloads are painted last. Escape peels off just that panel.
+    // Reveal a keyboard list before moving its mark, never confirm it blind.
+    fn download_list_key(&mut self, key: &Key) -> bool {
+        if !self.listing {
+            return false;
+        }
+        match key {
+            Key::Escape if self.fullscreen().is_none() && !self.holds_pointer() => {}
+            Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Enter
+                if self.has_menu() || self.suggesting() || self.popup_rect().is_some() => {}
+            _ => return false,
+        }
+        self.listing = false;
+        self.dirty = true;
+        if *key == Key::Enter {
+            // A repeated Enter must not run a previously covered file action.
+            self.mark_menu(None);
+        }
+        matches!(key, Key::Escape | Key::Enter)
+    }
+
     fn press_key(&mut self, key: &Key, mods: Mods, again: bool, now: Instant) -> bool {
         let bare = std::mem::take(&mut self.bare);
         self.input_at.get_or_insert(now);
@@ -4178,6 +4346,7 @@ impl Browser {
             || self.tab_key(key)
             || self.mark_key(key)
             || self.drag_key(key, mods, now)
+            || self.download_list_key(key)
             || self.menu_key(key, mods, now)
             || self.offer_key(key, mods, again, now)
         {
@@ -4815,7 +4984,6 @@ impl Browser {
         }
         let area = self.page_area();
         let scale = self.scale;
-        let px = move |v: f32| (v * scale).round() as i32;
         let mut above = Vec::new();
         self.showing = Showing::Page;
         if let Some(t) = self.tabs.get_mut(self.active) {
@@ -4841,7 +5009,8 @@ impl Browser {
         if let (Some((r, rows)), Some(s)) = (self.popup_rect(), self.shown()) {
             if let Some(p) = &s.live.popup {
                 let (pixels, size) = self.toolbar.list(&p.options, s.live.marked, rows, r.width, self.scale);
-                above.push(Above::new((px(r.x), px(r.y)), pixels, size.0));
+                self.popup_clip.record(&pixels, size, scale);
+                above.push(Above::new(self.picture_origin(r.x, r.y), pixels, size.0));
             }
         }
         above.extend(self.vault_picture());
@@ -4854,12 +5023,13 @@ impl Browser {
         above.extend(self.suggestions());
         above.extend(self.drag_picture());
         above.extend(self.tab_picture());
-        if let Some((x, y)) = self.list_at().filter(|_| self.listing) {
+        if let Some(origin) = self.download_origin() {
             let german = self.home_store().german;
             let (pixels, size) = self
                 .toolbar
                 .downloads(&self.downloads.panel().1, german, self.scale);
-            above.push(Above::new((px(x), px(y)), pixels, size.0));
+            self.download_clip.record(&pixels, size, scale);
+            above.push(Above::new(origin, pixels, size.0));
         }
         let is_old = |p: &Panel| now.saturating_duration_since(p.drawn) > Duration::from_millis(250);
         if self.panel_on && self.panel.as_ref().is_none_or(is_old) {

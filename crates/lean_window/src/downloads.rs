@@ -413,6 +413,11 @@ impl Downloads {
         self.list.borrow().items.is_empty()
     }
 
+    /// Count rows for hit testing without building labels or locking transfers.
+    pub(crate) fn row_count(&self) -> usize {
+        self.list.borrow().items.len()
+    }
+
     /// How many are under way.
     pub fn running(&self) -> usize {
         self.list.borrow().items.iter().filter(|i| i.is_running()).count()
@@ -784,4 +789,21 @@ fn forgetting_saved_downloads_leaves_the_files() {
     assert_eq!(std::fs::read(file).unwrap(), b"here");
     drop(profile);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(test)]
+impl Downloads {
+    // Real list and actions, no workers, file accesses or system opener.
+    pub(crate) fn sample_waiting(&self) {
+        let save = Save::Fetch(Navigation::to("about:blank"));
+        self.list("Entwurf.pdf".into(), Stage::Waiting(Source::Save(save)));
+    }
+
+    pub(crate) fn sample_transfers(&mut self) {
+        self.list("Archiv.zip".into(), Stage::Done(PathBuf::from("Archiv.zip")));
+        self.list("Grüße aus Köln.pdf".into(), Stage::Failed("Offline".into()));
+        let progress = DownloadProgress { received: 1536, total: Some(4096) };
+        self.list("Überblick – 東京.pdf".into(), Stage::Running(progress)).lock().paused = true;
+        self.news.fetch_add(1, Ordering::AcqRel);
+    }
 }

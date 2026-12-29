@@ -2460,6 +2460,7 @@ dependencies = [
  "nix",
  "pollster",
  "ring",
+ "rune-core",
  "security-framework",
  "serde",
  "serde_json",
@@ -3946,6 +3947,30 @@ checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
 dependencies = [
  "memchr",
 ]
+
+[[package]]
+name = "rune-core"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=8aff10c78deeaf4ed558d179a70cfb9a8c8eb007#8aff10c78deeaf4ed558d179a70cfb9a8c8eb007"
+dependencies = [
+ "js-sys",
+ "libc",
+ "portable-atomic",
+ "rune-motion",
+ "rustc-hash 2.1.5",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rune-motion"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=8aff10c78deeaf4ed558d179a70cfb9a8c8eb007#8aff10c78deeaf4ed558d179a70cfb9a8c8eb007"
 
 [[package]]
 name = "rustc-hash"

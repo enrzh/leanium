@@ -1,0 +1,92 @@
+# Same window sources, separate resolver. Do not apply these patches to the browser workspace.
+[workspace]
+resolver = "2"
+
+[profile.dev]
+debug = false
+incremental = false
+
+[package]
+name = "lean_window"
+version = "0.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+build = "../build.rs"
+description = "Leanium's browser window: tabs, toolbar, tiled scrolling, input, scripted test mode"
+
+[lib]
+name = "lean_window"
+path = "../src/lib.rs"
+
+[[bin]]
+name = "leanium-window"
+path = "../src/main.rs"
+
+[[bin]]
+name = "leanium-page"
+path = "../src/bin/leanium-page.rs"
+
+[[bin]]
+name = "leanium-watch"
+path = "../src/bin/leanium-watch.rs"
+
+[features]
+default = ["rune-ui"]
+rune-ui = ["dep:rune", "dep:rune-kit", "dep:rune-core"]
+# `--compositor gpu`: an experiment that puts tiles together on the GPU.
+gpu = ["dep:wgpu", "dep:pollster"]
+
+[dependencies]
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "8aff10c78deeaf4ed558d179a70cfb9a8c8eb007", default-features = false, optional = true }
+rune = { git = "https://github.com/anomalyco/rune", rev = "8aff10c78deeaf4ed558d179a70cfb9a8c8eb007", optional = true, default-features = false, features = ["embedded-fonts", "svg", "x11"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "8aff10c78deeaf4ed558d179a70cfb9a8c8eb007", optional = true, default-features = false }
+# WebAuthn wire data and CTAP PIN protocol 1 (MIT / Apache-2.0, ring ISC-style).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+ring = "0.17"
+aes = "0.9"
+cbc = "0.2"
+# NFC for PIN input, already in the dependency graph (Unicode-3.0).
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+zeroize = "1"
+lean_dom = { path = "../../lean_dom" }
+# Messages to the process of a page (--page-processes).
+lean_ipc = { path = "../../lean_ipc" }
+lean_layout = { path = "../../lean_layout" }
+lean_mem = { path = "../../lean_mem" }
+lean_net = { path = "../../lean_net" }
+lean_paint = { path = "../../lean_paint" }
+lean_shell = { path = "../../lean_shell" }
+lean_style = { path = "../../lean_style" }
+lean_sys = { path = "../../lean_sys" }
+lean_update = { path = "../../lean_update" }
+# Window creation and input (Apache-2.0).
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+# Presents CPU pixels in a window (MIT OR Apache-2.0).
+softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+# Safe wrapper around getrusage, for the CPU time in scripted measurements.
+nix = { version = "0.30", default-features = false, features = ["resource"] }
+# Only for the experiment behind the feature `gpu` (MIT OR Apache-2.0; both).
+wgpu = { version = "31", default-features = false, features = ["std", "metal", "vulkan", "dx12", "wgsl"], optional = true }
+pollster = { version = "1", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { version = "3", default-features = false } # MIT OR Apache-2.0; the keychain
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# Reads the accessibility tree as the system does (MIT OR Apache-2.0). `accesskit_macos` brings it.
+accesskit_consumer = "0.39.3"
+
+[dev-dependencies]
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "8aff10c78deeaf4ed558d179a70cfb9a8c8eb007", default-features = false }
+
+[patch.crates-io]
+idna = { path = "../../../third_party/idna" }
+tiny-skia-path = { path = "../../../third_party/tiny-skia-path" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "8aff10c78deeaf4ed558d179a70cfb9a8c8eb007" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "8aff10c78deeaf4ed558d179a70cfb9a8c8eb007" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "8aff10c78deeaf4ed558d179a70cfb9a8c8eb007" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "8aff10c78deeaf4ed558d179a70cfb9a8c8eb007" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "8aff10c78deeaf4ed558d179a70cfb9a8c8eb007" }

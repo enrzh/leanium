@@ -335,7 +335,7 @@ impl Browser {
     }
 
     /// The keyboard is for a menu of the window now, and not for the address any more.
-    fn take_keyboard(&mut self) {
+    pub(super) fn take_keyboard(&mut self) {
         if let Some(f) = &mut self.find {
             self.toolbar_dirty |= std::mem::take(&mut f.focused);
         }
@@ -347,6 +347,10 @@ impl Browser {
     fn show_menu(&mut self, about: About, at: (f32, f32), entries: Vec<Entry>) {
         let widest = entries.iter().map(|e| self.toolbar.width_of(&e.label)).fold(0.0, f32::max);
         let width = (widest + 20.0).clamp(WIDTH.0, WIDTH.1);
+        #[cfg(feature = "rune-ui")]
+        let width = if entries.iter().any(|e| matches!(e.deed, Deed::Site(_))) {
+            (widest + 36.0).clamp(280.0, WIDTH.1)
+        } else { width };
         self.menu.open = Some(Open { about, at, width, entries, marked: None });
         self.dirty = true;
     }
@@ -391,53 +395,39 @@ impl Browser {
     }
 
     /// The entry under the pointer.
-    fn menu_row(&self) -> Option<usize> {
+    pub(super) fn menu_row(&self) -> Option<usize> {
         let r = self.menu_rect()?;
-        let (x, y) = (self.pointer.0 - r.x, self.pointer.1 - r.y);
-        let inside = x >= 0.0 && y >= 0.0 && x < r.width && y < r.height;
-        let row = (y.max(0.0) / ui::ROW) as usize;
-        (inside && self.pointer.1 >= self.top() && row < self.menu.open.as_ref()?.entries.len()).then_some(row)
+        let row = self.panel_row(&self.menu_clip, self.picture_origin(r.x, r.y), (r.width, r.height))?;
+        (row < self.menu.open.as_ref()?.entries.len()).then_some(row)
     }
 
     /// The menu, to be drawn above the page.
-    pub(super) fn menu_picture(&self) -> Option<Above> {
+    pub(super) fn menu_picture(&mut self) -> Option<Above> {
         let (r, m) = (self.menu_rect()?, self.menu.open.as_ref()?);
         let rows: Vec<(String, bool)> = m.entries.iter().map(|e| (e.label.clone(), e.usable)).collect();
-        let (pixels, size) = self.toolbar.list(&rows, (m.marked.unwrap_or(usize::MAX), 0), rows.len(), r.width, self.scale);
-        let px = |v: f32| (v * self.scale).round() as i32;
-        Some(Above::new((px(r.x), px(r.y)), pixels, size.0))
+        let plain = || self.toolbar.list(&rows, (m.marked.unwrap_or(usize::MAX), 0), rows.len(), r.width, self.scale);
+        #[cfg(feature = "rune-ui")]
+        let (pixels, size) = if m.entries.iter().any(|e| matches!(e.deed, Deed::Site(site::Site::Choose(_)))) {
+            // Only split labels created by the site menu, never website or extension text.
+            let parts = m.entries.iter().enumerate().map(|(i, e)| {
+                let value = matches!(e.deed, Deed::Site(site::Site::Choose(_)))
+                    .then(|| e.label.rsplit_once("  ·  ")).flatten();
+                let (name, value) = value.map_or((e.label.as_str(), None), |(name, v)| (name, Some(v.to_owned())));
+                (name.to_owned(), e.usable, m.marked == Some(i) && e.usable, value)
+            }).collect();
+            self.toolbar.rune_menu(parts, rows.len(), r.width, self.scale).unwrap_or_else(plain)
+        } else { plain() };
+        #[cfg(not(feature = "rune-ui"))]
+        let (pixels, size) = plain();
+        self.menu_clip.record(&pixels, size, self.scale);
+        Some(Above::new(self.picture_origin(r.x, r.y), pixels, size.0))
     }
 
-    fn mark_menu(&mut self, row: Option<usize>) {
+    pub(super) fn mark_menu(&mut self, row: Option<usize>) {
         if let Some(m) = &mut self.menu.open {
             let row = row.filter(|&r| m.entries.get(r).is_some_and(|e| e.usable));
             self.dirty |= std::mem::replace(&mut m.marked, row) != row;
         }
-    }
-
-    /// The pointer has moved. Returns whether that is for the menu.
-    pub(super) fn point_at_menu(&mut self) -> bool {
-        if !self.has_menu() {
-            return false;
-        }
-        let row = self.menu_row();
-        self.mark_menu(row);
-        true
-    }
-
-    /// The primary button went down. Returns whether that was for the menu: anywhere
-    /// else it only closes it.
-    pub(super) fn press_menu(&mut self, now: Instant) -> bool {
-        if !self.has_menu() {
-            return false;
-        }
-        match self.menu_row() {
-            Some(row) => {
-                self.choose_entry(row, now);
-            }
-            None => self.close_menu(),
-        }
-        true
     }
 
     /// A key while it is open. Returns whether the key was for it; shortcuts close it
@@ -482,7 +472,7 @@ impl Browser {
 
     /// Does what an entry says. Returns false if it cannot be chosen; then the menu
     /// stays.
-    fn choose_entry(&mut self, row: usize, now: Instant) -> bool {
+    pub(super) fn choose_entry(&mut self, row: usize, now: Instant) -> bool {
         let entry = self.menu.open.as_ref().and_then(|m| m.entries.get(row)).filter(|e| e.usable);
         let Some(deed) = entry.map(|e| e.deed.clone()) else { return false };
         let about = self.menu.open.as_ref().map(|m| m.about);

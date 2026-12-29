@@ -20,6 +20,10 @@ use crate::tiles::{new_id, to_argb, Image};
 use crate::urlbar::LineEdit;
 
 mod cards;
+#[cfg(any(test, feature = "rune-ui"))]
+mod chrome;
+#[cfg(feature = "rune-ui")]
+mod rune;
 pub(crate) use cards::{card_height, card_part, card_rect, CardPart, CardView, CARD};
 
 /// Height of the tab strip.
@@ -521,7 +525,7 @@ pub fn zone_at(width: f32, ends: Ends, row: impl Into<TabRow>, x: f32, y: f32) -
         let i = ends.index_at(width, row, x)?;
         if i < row.tabs {
             let (from, w) = ends.tab(width, row, i);
-            let close = w >= 60.0 && x - from > w - 24.0;
+            let close = w >= 60.0 && x - from >= w - 24.0;
             return Some(if close {
                 Zone::CloseTab(i)
             } else {
@@ -603,11 +607,11 @@ pub(crate) enum ListPart {
 }
 
 /// The size of the list of downloads.
-pub(crate) fn list_size(rows: usize) -> (f32, f32) {
-    (LIST_WIDTH, rows.min(LISTED) as f32 * LIST_ROW + 32.0)
+pub(crate) fn list_size(rows: usize, available: f32) -> (f32, f32) {
+    (available.min(LIST_WIDTH), rows.min(LISTED) as f32 * LIST_ROW + 32.0)
 }
 
-pub(crate) fn act_rect(row: usize, act: usize, acts: &[Act]) -> Rect {
+pub(crate) fn act_rect(row: usize, act: usize, acts: &[Act], panel: f32) -> Rect {
     let width = |a: &Act| {
         if *a == Act::Reveal {
             112.0
@@ -615,7 +619,7 @@ pub(crate) fn act_rect(row: usize, act: usize, acts: &[Act]) -> Rect {
             LIST_BUTTON
         }
     };
-    let left = LIST_WIDTH - 8.0 - acts.iter().skip(act).map(width).sum::<f32>();
+    let left = panel - 8.0 - acts.iter().skip(act).map(width).sum::<f32>();
     Rect::new(
         left,
         row as f32 * LIST_ROW + 10.0,
@@ -624,14 +628,76 @@ pub(crate) fn act_rect(row: usize, act: usize, acts: &[Act]) -> Rect {
     )
 }
 
+#[cfg(feature = "rune-ui")]
+const PANEL_RADIUS: f32 = 10.0;
+
+/// Only the ends of the outer scanlines can be transparent. Keep their
+/// extents from the actual paint, including a possible fallback per list.
+#[derive(Default)]
+pub(crate) struct PanelClip {
+    size: (u32, u32),
+    scale: f32,
+    edges: [Vec<std::ops::Range<usize>>; 2],
+}
+
+impl PanelClip {
+    pub(crate) fn record(&mut self, pixels: &[u32], size: (u32, u32), scale: f32) {
+        self.size = size;
+        self.scale = scale;
+        for (side, edges) in self.edges.iter_mut().enumerate() {
+            edges.clear();
+            let mut rows = pixels.chunks_exact(size.0.max(1) as usize);
+            while let Some(row) = if side == 0 { rows.next() } else { rows.next_back() } {
+                let painted = |p: &u32| p >> 24 != 0;
+                let start = row.iter().position(painted).unwrap_or(row.len());
+                let end = row.iter().rposition(painted).map_or(0, |i| i + 1);
+                if start == 0 && end == row.len() {
+                    break;
+                }
+                edges.push(start..end);
+            }
+        }
+    }
+
+    pub(crate) fn contains(&self, (w, h): (f32, f32), x: f32, y: f32) -> bool {
+        if !(0.0..w).contains(&x) || !(0.0..h).contains(&y) {
+            return false;
+        }
+        let px = |v: f32| (v * self.scale).ceil() as u32;
+        if self.size != (px(w), px(h)) || self.scale == 0.0 {
+            return true;
+        }
+        let col = (x * self.scale) as usize;
+        let row = (y * self.scale) as usize;
+        self.painted(col, row)
+    }
+
+    pub(crate) fn contains_pixel(&self, (w, h): (f32, f32), scale: f32, x: f32, y: f32) -> bool {
+        let size = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
+        if !(0.0..size.0 as f32).contains(&x) || !(0.0..size.1 as f32).contains(&y) {
+            return false;
+        }
+        self.size != size || self.scale != scale || self.painted(x as usize, y as usize)
+    }
+
+    fn painted(&self, col: usize, row: usize) -> bool {
+        let bottom = (self.size.1 as usize).saturating_sub(row + 1);
+        self.edges[0].get(row).or_else(|| self.edges[1].get(bottom)).is_none_or(|r| r.contains(&col))
+    }
+}
+
 /// What is at a point of the list.
-pub(crate) fn list_part(rows: &[Row], x: f32, y: f32) -> Option<ListPart> {
+pub(crate) fn list_part(clip: &PanelClip, rows: &[Row], x: f32, y: f32, width: f32) -> Option<ListPart> {
+    let size = list_size(rows.len(), width);
+    if !clip.contains(size, x, y) {
+        return None;
+    }
     let row = (y / LIST_ROW) as usize;
     let Some(r) = rows.get(row).filter(|_| row < LISTED) else {
         return (x < 120.0).then_some(ListPart::Folder);
     };
     let hit = |i: &usize| {
-        let b = act_rect(row, *i, &r.acts);
+        let b = act_rect(row, *i, &r.acts, size.0);
         (b.x..b.right()).contains(&x) && (b.y..b.bottom()).contains(&y)
     };
     let i = (0..r.acts.len()).find(hit)?;
@@ -640,6 +706,8 @@ pub(crate) fn list_part(rows: &[Row], x: f32, y: f32) -> Option<ListPart> {
 
 /// Draws the toolbar and keeps its pixels.
 pub struct Toolbar {
+    #[cfg(feature = "rune-ui")]
+    rune: Option<rune::Hosts>,
     /// The colours of all that is drawn here.
     pub(crate) colors: &'static Colors,
     fonts: FontContext,
@@ -665,6 +733,8 @@ impl Toolbar {
     /// Nothing is drawn yet.
     pub fn new() -> Self {
         Toolbar {
+            #[cfg(feature = "rune-ui")]
+            rune: None,
             colors: colors::of(false),
             fonts: FontContext::new(),
             images: ImageStore::new(1 << 20),
@@ -675,6 +745,11 @@ impl Toolbar {
             id: 0,
             shift: 0.0,
         }
+    }
+
+    #[cfg(feature = "rune-ui")]
+    pub(crate) fn for_window() -> Self {
+        Self { rune: Some(Default::default()), ..Self::new() }
     }
 
     /// The pixels drawn last.
@@ -793,8 +868,19 @@ impl Toolbar {
             return self.keep(&l, width, high, scale);
         }
         let (strip, ink, hover) = if s.private { (c.private, c.on_private, c.private_hover) } else { (c.strip, c.ink, c.hover) };
-        l.fill_rect(Rect::new(0.0, 0.0, w, TABS), strip);
-        l.fill_rect(Rect::new(0.0, TABS, w, TOOLBAR), c.surface);
+        #[cfg(feature = "rune-ui")]
+        let layer = self.rune_bar(s, width, scale).or_else(|| {
+            self.report_fallback("toolbar");
+            None
+        });
+        #[cfg(not(feature = "rune-ui"))]
+        let layer: Option<ImageId> = None;
+        if let Some(id) = layer {
+            l.image(id, Rect::new(0.0, 0.0, w, HEIGHT), None, Sampling::default());
+        } else {
+            l.fill_rect(Rect::new(0.0, 0.0, w, TABS), strip);
+            l.fill_rect(Rect::new(0.0, TABS, w, TOOLBAR), c.surface);
+        }
         if let Some(marks) = s.marks {
             self.marks(&mut l, marks, s.hover, w);
         }
@@ -834,9 +920,9 @@ impl Toolbar {
                 l.pop_clip();
                 continue;
             }
-            if i == s.active {
+            if layer.is_none() && i == s.active {
                 l.fill_rounded_rect(r, radii, c.surface);
-            } else if over || decoration.selected {
+            } else if layer.is_none() && (over || decoration.selected) {
                 l.fill_rounded_rect(r, radii, hover);
             }
             if decoration.selected {
@@ -861,11 +947,11 @@ impl Toolbar {
                 l.image(*id, at, None, Sampling::default());
                 left += 22.0;
             }
-            if i < s.pinned && icon.is_none() {
+            if layer.is_none() && i < s.pinned && icon.is_none() {
                 // There is room for a letter.
                 let first: String = title.chars().take(1).collect();
                 self.text(&mut l, &first, 12.0, left + 3.0, r.y + r.height / 2.0, ink);
-            } else if i >= s.pinned {
+            } else if layer.is_none() && i >= s.pinned {
                 self.text(&mut l, title, 12.0, left, r.y + r.height / 2.0, ink);
             }
             l.pop_clip();
@@ -878,7 +964,7 @@ impl Toolbar {
             } else if sound != Sound::None {
                 self.note(&mut l, Rect::new((r.right() - 13.0).max(r.x), r.y + 1.0, 12.0, 12.0), sound, ink);
             }
-            if close {
+            if layer.is_none() && close {
                 let cross = Rect::new(r.x + tw - 24.0, r.y + 6.0, 18.0, 18.0);
                 if s.hover == Some(Zone::CloseTab(i)) {
                     l.fill_rounded_rect(cross, CornerRadii::uniform(9.0), if i == s.active { c.hover } else { hover });
@@ -887,29 +973,8 @@ impl Toolbar {
             }
         }
         l.pop_clip();
-        let search = place_of(Zone::SearchTabs, w, s.ends, row, s.downloads);
-        if s.hover == Some(Zone::SearchTabs) {
-            l.fill_rounded_rect(search, CornerRadii::uniform(13.0), hover);
-        }
-        self.centered(&mut l, "⌄", 18.0, search, ink);
-        let plus = place_of(Zone::NewTab, w, s.ends, row, s.downloads);
-        if s.hover == Some(Zone::NewTab) {
-            l.fill_rounded_rect(plus, CornerRadii::uniform(13.0), hover);
-        }
-        self.centered(&mut l, "+", 18.0, plus, ink);
-
-        let buttons = [
-            ("←", s.back, Zone::Back),
-            ("→", s.forward, Zone::Forward),
-            (if s.loading { "×" } else { "↻" }, true, Zone::Reload),
-            ("ⓘ", true, Zone::Site),
-        ];
-        for (i, (icon, on, zone)) in buttons.into_iter().enumerate() {
-            let r = Rect::new(8.0 + i as f32 * BUTTON + 1.0, TABS + 5.0, 30.0, 30.0);
-            if on && s.hover == Some(zone) {
-                l.fill_rounded_rect(r, CornerRadii::uniform(15.0), c.hover);
-            }
-            self.centered(&mut l, icon, 18.0, r, if on { c.ink } else { c.faint });
+        if layer.is_none() {
+            self.navigation(&mut l, s, w, row, ink, hover);
         }
 
         let mut end = w - 8.0;
@@ -982,7 +1047,7 @@ impl Toolbar {
             return self.keep(&l, width, high, scale);
         }
         let (edit, focused) = s.find.map_or((s.edit, s.focused), |f| (f.edit, f.focused));
-        if focused {
+        if layer.is_none() && focused {
             l.fill_rounded_rect(field, CornerRadii::uniform(15.0), c.accent);
             let inner = Rect::new(
                 field.x + 2.0,
@@ -991,7 +1056,7 @@ impl Toolbar {
                 26.0,
             );
             l.fill_rounded_rect(inner, CornerRadii::uniform(13.0), c.surface);
-        } else {
+        } else if layer.is_none() {
             l.fill_rounded_rect(field, CornerRadii::uniform(15.0), c.field);
         }
         let text = edit.text();
@@ -1013,29 +1078,16 @@ impl Toolbar {
             self.text(&mut l, &says, TEXT, end.x - wide - 4.0, field.y + 15.0, c.faint);
             room = (room - wide - 28.0).max(0.0);
         } else {
-            let zoom = s.zoom.map(|percent| (format!("{percent} %"), c.link));
-            // The count stands at the end, where `on_refusals` looks for it.
-            let refused = s.refused.filter(|_| zoom.is_none() && !focused && right - field.x > 2.0 * REFUSALS);
-            if let Some((count, is_off)) = refused {
-                let says = if is_off { "Blocker off".to_owned() } else { format!("{count} blocked") };
-                let wide = self.width_of(&says);
-                self.text(&mut l, &says, TEXT, right - wide - 14.0, field.y + 15.0, c.faint);
-                room = (room - REFUSALS).max(0.0);
-            }
-            if let Some(label) = s.translation.filter(|_| zoom.is_none() && !focused && right - field.x > 3.0 * REFUSALS) {
-                let wide = self.width_of(label);
-                self.text(&mut l, label, TEXT, field.x + 14.0 + room - wide, field.y + 15.0, c.link);
-                room = (room - REFUSALS).max(0.0);
-            }
-            for (says, color) in s.private.then(|| (PRIVATELY.to_owned(), c.private_word)).into_iter().chain(zoom) {
-                let wide = self.width_of(&says);
-                self.text(&mut l, &says, TEXT, field.x + 14.0 + room - wide, field.y + 15.0, color);
-                room = (room - wide - 14.0).max(0.0);
-            }
+            room = self.address_details(s, right, |says, x, color| {
+                self.text(&mut l, says, TEXT, x, field.y + 15.0, color);
+            });
         }
         let caret = self.width_of(&text[..edit.caret()]);
         self.shift = if focused {
-            self.shift.clamp(caret - room, caret).max(0.0)
+            // After replacing a long selection the old scroll offset can
+            // otherwise put the entire new value left of the visible field.
+            let extent = if edit.caret() == text.len() { caret } else { self.width_of(text) };
+            self.shift.clamp(caret - room, caret).min(extent - room).max(0.0)
         } else {
             0.0
         };
@@ -1061,7 +1113,7 @@ impl Toolbar {
                 field.y + 15.0,
                 c.faint,
             );
-        } else {
+        } else if layer.is_none() || focused || s.find.is_some() {
             self.text(&mut l, text, TEXT, x, field.y + 15.0, c.ink);
         }
         if focused {
@@ -1070,6 +1122,64 @@ impl Toolbar {
         l.pop_clip();
         l.fill_rect(Rect::new(0.0, high - 1.0, w, 1.0), c.strip);
         self.keep(&l, width, high, scale);
+        if let Some(id) = layer {
+            self.images.remove(id);
+        }
+    }
+
+    // Both renderers must leave the same room for the editor and status labels.
+    fn address_details(&self, s: &State, right: f32, mut paint: impl FnMut(&str, f32, Color)) -> f32 {
+        let c = self.colors;
+        let focused = s.focused;
+        let mut room = (right - URL_X - 28.0).max(0.0);
+        let zoom = s.zoom.map(|percent| (format!("{percent} %"), c.link));
+        // The count stands at the end, where `on_refusals` looks for it.
+        let refused = s.refused.filter(|_| zoom.is_none() && !focused && right - URL_X > 2.0 * REFUSALS);
+        if let Some((count, is_off)) = refused {
+            let says = if is_off { "Blocker off".to_owned() } else { format!("{count} blocked") };
+            let wide = self.width_of(&says);
+            paint(&says, right - wide - 14.0, c.faint);
+            room = (room - REFUSALS).max(0.0);
+        }
+        if let Some(label) = s.translation.filter(|_| zoom.is_none() && !focused && right - URL_X > 3.0 * REFUSALS) {
+            let wide = self.width_of(label);
+            paint(label, URL_X + 14.0 + room - wide, c.link);
+            room = (room - REFUSALS).max(0.0);
+        }
+        for (says, color) in s.private.then(|| (PRIVATELY.to_owned(), c.private_word)).into_iter().chain(zoom) {
+            let wide = self.width_of(&says);
+            paint(&says, URL_X + 14.0 + room - wide, color);
+            room = (room - wide - 14.0).max(0.0);
+        }
+        room
+    }
+
+    fn navigation(&self, l: &mut DisplayList, s: &State, w: f32, row: TabRow, ink: Color, hover: Color) {
+        let c = self.colors;
+        let search = place_of(Zone::SearchTabs, w, s.ends, row, s.downloads);
+        if s.hover == Some(Zone::SearchTabs) {
+            l.fill_rounded_rect(search, CornerRadii::uniform(13.0), hover);
+        }
+        self.centered(l, "⌄", 18.0, search, ink);
+        let plus = place_of(Zone::NewTab, w, s.ends, row, s.downloads);
+        if s.hover == Some(Zone::NewTab) {
+            l.fill_rounded_rect(plus, CornerRadii::uniform(13.0), hover);
+        }
+        self.centered(l, "+", 18.0, plus, ink);
+
+        let buttons = [
+            ("←", s.back, Zone::Back),
+            ("→", s.forward, Zone::Forward),
+            (if s.loading { "×" } else { "↻" }, true, Zone::Reload),
+            ("ⓘ", true, Zone::Site),
+        ];
+        for (i, (icon, on, zone)) in buttons.into_iter().enumerate() {
+            let r = Rect::new(8.0 + i as f32 * BUTTON + 1.0, TABS + 5.0, 30.0, 30.0);
+            if on && s.hover == Some(zone) {
+                l.fill_rounded_rect(r, CornerRadii::uniform(15.0), c.hover);
+            }
+            self.centered(l, icon, 18.0, r, if on { c.ink } else { c.faint });
+        }
     }
 
     /// The sign of sound, with a line through it if it is silenced.
@@ -1245,8 +1355,8 @@ impl Toolbar {
         let x = x - URL_X - 14.0 + self.shift;
         let text = edit.text();
         let mut best = (x.abs(), 0);
-        for (i, c) in text.char_indices() {
-            let end = i + c.len_utf8();
+        for (i, cluster) in lean_paint::graphemes(text) {
+            let end = i + cluster.len();
             let d = (self.width_of(&text[..end]) - x).abs();
             if d < best.0 {
                 best = (d, end);
@@ -1265,6 +1375,10 @@ impl Toolbar {
         width: f32,
         scale: f32,
     ) -> (PageVec<u32>, (u32, u32)) {
+        #[cfg(feature = "rune-ui")]
+        if let Some(result) = self.rune_list(options, marked, rows, width, scale) {
+            return result;
+        }
         let height = rows as f32 * ROW;
         let c = self.colors;
         let mut l = DisplayList::new();
@@ -1296,13 +1410,17 @@ impl Toolbar {
         scale: f32,
     ) -> (PageVec<u32>, (u32, u32)) {
         let c = self.colors;
-        let (width, height) = list_size(rows.len());
+        #[cfg(feature = "rune-ui")]
+        if let Some(result) = self.rune_downloads(rows, german, scale) {
+            return result;
+        }
+        let (width, height) = list_size(rows.len(), self.size.0 as f32 / scale);
         let mut l = DisplayList::new();
         l.fill_rounded_rect(Rect::new(0.0, 0.0, width, height), CornerRadii::uniform(8.0), c.edge);
         l.fill_rounded_rect(Rect::new(1.0, 1.0, width - 2.0, height - 2.0), CornerRadii::uniform(7.0), c.surface);
         for (i, r) in rows.iter().take(LISTED).enumerate() {
             let y = i as f32 * LIST_ROW;
-            let room = act_rect(i, 0, &r.acts).x - 16.0;
+            let room = act_rect(i, 0, &r.acts, width).x - 16.0;
             l.push_clip_rect(Rect::new(12.0, y, room, LIST_ROW));
             self.text(&mut l, &r.name, TEXT, 12.0, y + 15.0, c.ink);
             self.text(&mut l, r.status(german), 11.0, 12.0, y + 31.0, c.faint);
@@ -1312,7 +1430,7 @@ impl Toolbar {
                 l.fill_rect(Rect::new(12.0, y + 40.0, room * part, 3.0), c.accent);
             }
             for (k, act) in r.acts.iter().enumerate() {
-                let b = act_rect(i, k, &r.acts);
+                let b = act_rect(i, k, &r.acts, width);
                 l.fill_rounded_rect(b, CornerRadii::uniform(13.0), c.field);
                 self.centered(&mut l, act.localized(german), 12.0, b, c.ink);
             }
@@ -1338,6 +1456,10 @@ impl Toolbar {
     pub fn panel(&self, lines: &[String], scale: f32) -> (PageVec<u32>, (u32, u32)) {
         let width = lines.iter().map(|l| self.width_of(l)).fold(0.0, f32::max) + 20.0;
         let height = lines.len() as f32 * 17.0 + 12.0;
+        #[cfg(feature = "rune-ui")]
+        if let Some(result) = self.rune_notice(lines, (width, height), scale) {
+            return result;
+        }
         let mut l = DisplayList::new();
         l.fill_rounded_rect(
             Rect::new(0.0, 0.0, width, height),

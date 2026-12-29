@@ -568,12 +568,13 @@ impl Browser {
     }
 
     /// The pointer has moved. True if that is for one of them.
-    pub(super) fn point_at_panes(&mut self, x: f32, y: f32) -> bool {
+    pub(super) fn point_at_panes(&mut self) -> bool {
+        let (x, y) = self.pointer;
         if self.panes.is_empty() {
             return false;
         }
         let busy = self.dragging.is_going() || self.row.is_held() || self.marks.is_held() || self.pressed.is_some() || self.selecting || self.bars.is_dragging();
-        let above = self.has_menu() || self.listing;
+        let above = self.has_menu() || self.list_hit().is_some();
         let which = self.panes.held.or_else(|| if busy || above { None } else { self.pane_at(x, y) });
         let before = std::mem::replace(&mut self.panes.over, which);
         if before != which {
@@ -582,7 +583,6 @@ impl Browser {
             }
         }
         let Some(which) = which else { return false };
-        self.pointer = (x, y);
         if before != Some(which) {
             self.hover_at = None;
             self.leave_page();
@@ -610,25 +610,30 @@ impl Browser {
         self.panes.over.is_some()
     }
 
-    /// A button goes down at the pointer. That closes the popup if it is elsewhere. Returns the one
-    /// where it is, and whether all is done.
+    // A window list owns its pixels even where a pane is underneath. Run
+    // the same dismissal and keyboard cleanup without dispatching to it.
+    pub(super) fn focus_pane_for_press(&mut self, at: Option<Which>) {
+        if at != Some(Which::Popup) {
+            self.dismiss(Which::Popup);
+        }
+        self.panes.keys = at;
+    }
+
+    /// A button goes down at the pointer. Returns the pane and whether all is done.
     fn go_to_pane(&mut self) -> (Option<Which>, bool) {
         if self.panes.is_empty() {
             return (None, false);
         }
         let (x, y) = self.pointer;
         let at = self.pane_at(x, y);
-        if at != Some(Which::Popup) {
-            if let Some(extension) = self.panes.popup.as_ref().map(|p| p.extension.clone()) {
-                let on = self.zone_at(x, y);
-                let own = matches!(on, Some(Zone::Extension(i)) if self.panes.buttons.get(i).is_some_and(|b| b.button.extension == extension));
-                self.dismiss(Which::Popup);
-                if own {
-                    return (None, true);
-                }
-            }
+        // Pressing the popup's own button closes it without reopening it.
+        let own = at != Some(Which::Popup) && self.panes.popup.as_ref().is_some_and(|p| {
+            matches!(self.zone_at(x, y), Some(Zone::Extension(i)) if self.panes.buttons.get(i).is_some_and(|b| b.button.extension == p.extension))
+        });
+        self.focus_pane_for_press(at);
+        if own {
+            return (None, true);
         }
-        self.panes.keys = at;
         if at.is_none() {
             return (None, false);
         }
@@ -673,6 +678,9 @@ impl Browser {
         let Some(which) = self.panes.held.take() else { return false };
         if let Some(b) = self.panes.browser(Some(which)) {
             release(b);
+        }
+        if self.has_menu() || self.list_hit().is_some() {
+            self.point_at_panes();
         }
         true
     }
@@ -869,5 +877,37 @@ mod tests {
         let of = |t: &str| Key::Text(t.into());
         assert!(is_for_window(&of("t"), main) && is_for_window(&of("W"), main));
         assert!(!is_for_window(&of("t"), Mods::default()) && !is_for_window(&of("c"), main) && !is_for_window(&of("a"), main));
+    }
+}
+
+#[cfg(test)]
+impl Browser {
+    // Attach an inline page for synchronous input tests. A host update would
+    // remove it because no extension is registered.
+    pub(super) fn attach_test_pane(&mut self, mut page: Browser, popup: Option<PxRect>) {
+        let now = Instant::now();
+        let area = popup.unwrap_or_else(|| self.beside_area());
+        let which = if popup.is_some() { Which::Popup } else { Which::Beside };
+        page.panes.inside = Some(Inside { extension: "test".into(), wants: None });
+        page.set_size((area.w as u32, area.h as u32), self.scale);
+        *self.panes.slot(which) = Some(Pane {
+            extension: "test".into(),
+            name: "Test".into(),
+            tab: popup.map(|_| self.tab().unwrap().number.number()),
+            own: page.tab().unwrap().number,
+            browser: Box::new(page),
+            since: now,
+            seen: true,
+            asked: false,
+            area,
+            picture: None,
+            header: None,
+        });
+        if which == Which::Popup {
+            self.leave_bars();
+            self.panes.keys = Some(which);
+        } else {
+            self.place_beside(now);
+        }
     }
 }

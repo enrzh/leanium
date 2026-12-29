@@ -372,7 +372,7 @@ impl Browser {
         line.insert(edit.caret(), '│');
         let (pixels, size) = self.toolbar.panel(&[label.into(), line], self.scale);
         Some(Above::new(
-            (8, (self.scale * ui::TABS) as i32),
+            (8, self.below_bars().y + (4.0 * self.scale).round() as i32),
             pixels,
             size.0,
         ))

@@ -9,6 +9,8 @@
 //! of that, but would load it, with 130 more libraries that all have something to write.
 
 fn main() {
+    // Only the isolated manifest defines this feature.
+    println!("cargo:rustc-check-cfg=cfg(feature, values(\"rune-ui\"))");
     println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-link-arg-bins=-Wl,-fixup_chains");

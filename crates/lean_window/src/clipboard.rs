@@ -351,7 +351,7 @@ mod tests {
             panic!()
         };
         assert_eq!(files[0].0, "Cargo.toml");
-        assert_eq!(files[0].1.as_ref(), include_bytes!("../Cargo.toml"));
+        assert_eq!(files[0].1.as_ref(), include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")));
 
         let board = Pasteboard {
             formats: Some(|_| Some(PasteFormats {

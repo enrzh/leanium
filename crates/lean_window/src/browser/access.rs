@@ -666,7 +666,7 @@ impl Browser {
         let Some((x, y)) = self.list_at() else { return };
         let german = self.home_store().german;
         let (_, rows) = self.downloads.panel();
-        let (width, height) = ui::list_size(rows.len());
+        let (width, height) = self.download_size(rows.len());
         let list = p.add(0, LIST, Role::List, "Downloads", Rect::new(x, y, width, height));
         let seen = rows.len().min(ui::LISTED);
         for (i, r) in rows.iter().enumerate().take(seen) {
@@ -679,7 +679,7 @@ impl Browser {
                 area,
             );
             for (k, act) in r.acts.iter().enumerate().take(8) {
-                let b = ui::act_rect(i, k, &r.acts);
+                let b = ui::act_rect(i, k, &r.acts, width);
                 let area = Rect::new(x + b.x, y + b.y, b.width, b.height);
                 p.button(
                     row,
