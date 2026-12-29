@@ -3,7 +3,7 @@
 use lean_dom::NodeId;
 
 use crate::tests::{page, Page};
-use crate::BoxIndex;
+use crate::{BoxIndex, Point};
 
 fn find(p: &Page, id: &str) -> NodeId {
     let mut all = p.doc.descendants(p.doc.root());
@@ -91,6 +91,141 @@ fn turned_scroller_only_counts_its_own_flow() {
     for margin in [0, -20] {
         let child = format!("{child};margin-bottom:{margin}px");
         assert_eq!(scroll_size(outer, &child, ""), (100.0, 100.0));
+    }
+}
+
+// CSSOM View: zero is the initial offset. The signed distance to the far
+// edge determines both the scrollable size and the two clamped offsets.
+#[track_caller]
+fn check_range(css: &str, items: &str, dx: f32, dy: f32) -> Page {
+    let mut p = page(&format!(
+        "<style>#a{{overflow:auto;width:144px;height:120px;{css}}}\
+         #a>div{{writing-mode:horizontal-tb;direction:ltr;flex:none}}</style>\
+         <div id=a>{items}</div>"
+    ));
+    let id = find(&p, "a");
+    let s = p
+        .out
+        .scroll_boxes()
+        .into_iter()
+        .find(|s| s.node == id)
+        .unwrap();
+    let low = Point::new(dx.min(0.0), dy.min(0.0));
+    let high = Point::new(dx.max(0.0), dy.max(0.0));
+    assert_eq!((s.rect.width, s.rect.height), (144.0, 120.0), "{css}");
+    assert_eq!(s.offset, Point::new(0.0, 0.0), "{css}");
+    assert_eq!(s.start, low, "{css} {s:?}");
+    assert_eq!(
+        (s.content.width, s.content.height),
+        (144.0 + dx.abs(), 120.0 + dy.abs()),
+        "{css} {s:?}"
+    );
+    assert_eq!((s.scroll_x, s.scroll_y), (dx != 0.0, dy != 0.0), "{css}");
+    for (request, expected) in [(-1000.0, low), (1000.0, high), (0.0, Point::new(0.0, 0.0))] {
+        let actual = p.out.scroll_to(id, Point::new(request, request));
+        assert_eq!(actual, expected, "{css}");
+    }
+    p
+}
+
+#[track_caller]
+fn check_flex_list(css: &str, height: u32, end: &str, dx: f32, dy: f32) {
+    let item = format!("width:72px;height:{height}px");
+    let items = format!(
+        "<div style='{item}'>Berlin</div><div style='{item}'>東京</div>\
+         <div id=last style='{item};margin-{end}:16px'>حيفا</div>"
+    );
+    let mut p = check_range(css, &items, dx, dy);
+    let port = p.rect("a");
+    let card = p.rect("last");
+    let offset = p.out.scroll_to(find(&p, "a"), Point::new(dx, dy));
+    let x = card.x - port.x - offset.x;
+    let y = card.y - port.y - offset.y;
+    let right = port.width - x - card.width;
+    let bottom = port.height - y - card.height;
+    assert!(x.min(y).min(right).min(bottom) >= 0.0, "{css}");
+    let gap = match end {
+        "left" => x,
+        "right" => right,
+        "top" => y,
+        "bottom" => bottom,
+        _ => unreachable!(),
+    };
+    assert_eq!(gap, 16.0, "{css}");
+}
+
+#[test]
+fn vertical_blocks_with_horizontal_rtl_and_ltr_lists() {
+    // Writing Modes: rl/lr selects block progression, rtl makes inline
+    // start the bottom. Three 64px blocks plus 16px, 160px high plus 12px.
+    for (mode, side, dx) in [("vertical-rl", "left", -64.0), ("vertical-lr", "right", 64.0)] {
+        for (dir, end, dy) in [("rtl", "top", -52.0), ("ltr", "bottom", 52.0)] {
+            let item = "width:64px;height:160px";
+            let items = format!(
+                "<div style='{item}'>Berlin</div><div style='{item}'>東京</div>\
+                 <div style='{item};margin-{side}:16px;margin-{end}:12px'>حيفا</div>"
+            );
+            check_range(&format!("writing-mode:{mode};direction:{dir}"), &items, dx, dy);
+        }
+    }
+}
+
+#[test]
+fn vertical_rows_reverse_the_inline_axis() {
+    // Flexbox §5: row-reverse swaps main-start and main-end. In rtl
+    // this restores downward flow. 3 * 56 + 16 - 120 = 64.
+    for mode in ["vertical-rl", "vertical-lr"] {
+        for (dir, row, end, dy) in [
+            ("ltr", "row", "bottom", 64.0),
+            ("rtl", "row", "top", -64.0),
+            ("ltr", "row-reverse", "top", -64.0),
+            ("rtl", "row-reverse", "bottom", 64.0),
+        ] {
+            let css = format!("writing-mode:{mode};direction:{dir};display:flex;flex-direction:{row}");
+            check_flex_list(&css, 56, end, 0.0, dy);
+        }
+    }
+}
+
+#[test]
+fn vertical_wrap_reverse_swaps_the_block_end() {
+    // Flexbox §5.2: only one 80px item fits per 120px line. Reversing
+    // line stacking changes the sign of 3 * 72 + 16 - 144 = 88.
+    for (mode, wrap, end, dx) in [
+        ("vertical-rl", "wrap", "left", -88.0),
+        ("vertical-lr", "wrap", "right", 88.0),
+        ("vertical-rl", "wrap-reverse", "right", 88.0),
+        ("vertical-lr", "wrap-reverse", "left", -88.0),
+    ] {
+        let css = format!("writing-mode:{mode};direction:rtl;display:flex;\
+                           flex-direction:row-reverse;flex-wrap:{wrap};align-content:flex-start");
+        check_flex_list(&css, 80, end, dx, 0.0);
+    }
+}
+
+#[test]
+fn wrap_reverse_excludes_painted_overflow_before_the_first_line() {
+    // In vertical-rl, wrap-reverse starts on the left. A protrusion
+    // there must not add another 48px before the first item.
+    let css = "writing-mode:vertical-rl;direction:rtl;display:flex;\
+               flex-direction:row-reverse;flex-wrap:wrap-reverse";
+    let items = "<div style='width:144px;height:120px;margin-right:16px'>\
+                 <div style='position:relative;left:-48px;height:120px'>東京</div></div>";
+    check_range(css, items, 16.0, 0.0);
+}
+
+#[test]
+fn vertical_rtl_only_reaches_painted_overflow_above() {
+    // CSS Overflow 3 §2.2: union visible descendant overflow with the
+    // margin box, excluding overflow before the scroll origin (below).
+    for mode in ["vertical-rl", "vertical-lr"] {
+        for (top, dy) in [(-48, -48.0), (0, -16.0), (48, -16.0)] {
+            let items = format!(
+                "<div style='width:144px;height:120px;margin-top:16px'>\
+                 <div style='position:relative;top:{top}px;height:120px'>東京</div></div>"
+            );
+            check_range(&format!("writing-mode:{mode};direction:rtl"), &items, 0.0, dy);
+        }
     }
 }
 

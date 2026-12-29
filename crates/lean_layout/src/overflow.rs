@@ -151,18 +151,10 @@ pub(crate) fn extent(
                  back: bool| {
         let port = (size - edges[0] - edges[1]).max(0.0);
         let any = flow[0] <= flow[1];
-        // Turned boxes already account for painted overflow towards the
-        // start below. Only the flow's end edge contributes its margin.
-        let mut from = if back && turn.is_none() {
-            reach[0] - edges[0]
-        } else {
-            0.0
-        };
-        let mut to = if !back || turn.is_some() {
-            reach[1] - edges[0]
-        } else {
-            port
-        };
+        // Painted overflow and the flow's margin share the same reachable
+        // end, including when direction or flex reverses a turned axis.
+        let mut from = if back { reach[0] - edges[0] } else { 0.0 };
+        let mut to = if back { port } else { reach[1] - edges[0] };
         if any && back {
             from = from.min(flow[0] - padding[0] - edges[0]);
         } else if any {
@@ -196,8 +188,9 @@ pub(crate) fn extent(
         [f[1], f[3]],
         back.1,
     );
-    // Lines that follow each other to the left, or go up.
-    if let Some(m) = turn {
+    // Non-scrolling boxes have no mapped flow above. Include lines that
+    // follow each other to the left, or go up, in their overflow size.
+    if let Some(m) = turn.filter(|_| !scroller) {
         let start = |reach: f32, edge: f32, padding: f32| match reach < edge - 0.5 {
             true => (reach - edge).max(-1e7) - padding,
             false => 0.0,
