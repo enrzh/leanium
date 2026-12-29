@@ -1442,7 +1442,7 @@ impl<'a> Builder<'a> {
                 if tag == a::IFRAME {
                     r.ratio = None;
                 }
-                r.video = tag == a::VIDEO;
+                r.video_controls = tag == a::VIDEO && self.doc.attr(node, a::CONTROLS).is_some();
                 self.replaced(node, style, class, r);
             }
             a::AUDIO => {
@@ -1522,7 +1522,7 @@ impl<'a> Builder<'a> {
                 _ => None,
             },
             broken: false,
-            video: false,
+            video_controls: false,
         }
     }
 
@@ -1542,7 +1542,7 @@ impl<'a> Builder<'a> {
             h: known.height.map(|_| h),
             ratio: known.ratio.filter(good),
             broken: false,
-            video: false,
+            video_controls: false,
         }
     }
 

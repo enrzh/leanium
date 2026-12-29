@@ -1234,6 +1234,85 @@ fn grid_areas() {
 // ----- replaced content, controls, lists -----
 
 #[test]
+fn empty_video_only_paints_a_play_button_with_controls() {
+    let html = "<!doctype html><style>body{margin:0}div{background:lime;height:150px}
+                video{position:absolute;left:0;top:0;border-bottom:4px solid blue}</style>
+                <div>Visible under the video</div>";
+    let mut live = crate::random::Live::new(&format!(
+        "{html}<video muted preload=none playsinline aria-hidden=true></video>"
+    ));
+    let node = live
+        .doc
+        .descendants(live.doc.root())
+        .find(|&n| live.doc.tag(n) == Some(lean_dom::atoms::VIDEO))
+        .unwrap();
+    let images = lean_paint::ImageStore::default();
+    let draw = |out: &LayoutResult| {
+        let list = out.display_list(&fonts(), Rect::new(0.0, 0.0, 300.0, 154.0));
+        lean_paint::render(&list, &images, &fonts(), 300, 154, 1.0, Color::WHITE).unwrap()
+    };
+    let reference = draw(&raw(&format!("{html}<div style='height:4px;background:blue'></div>")).out);
+    let initial = draw(&live.page);
+    for controls in [true, false] {
+        live.change(|doc| {
+            let change = lean_style::StyleChange::attribute(doc, node, "controls");
+            if controls {
+                doc.set_attr(node, "controls", "").unwrap();
+            } else {
+                drop(doc.remove_attr(node, "controls"));
+            }
+            vec![change]
+        });
+        assert_eq!(
+            live.page.node_rect(node),
+            Some(Rect::new(0.0, 0.0, 300.0, 154.0))
+        );
+        if controls {
+            let screen = draw(&live.page);
+            assert_eq!(screen.pixel(5, 5).unwrap().red(), 32);
+            assert!(screen.pixel(150, 75).unwrap().red() > 200);
+        }
+    }
+    assert!(
+        initial.data() == reference.data(),
+        "empty video obscured the page"
+    );
+    assert!(
+        draw(&live.page).data() == reference.data(),
+        "controls survived removal"
+    );
+}
+
+#[test]
+fn video_without_controls_paints_its_poster() {
+    struct Poster(ImageId);
+    impl ImageResolver for Poster {
+        fn element_image(&self, doc: &Document, node: NodeId) -> Option<ResolvedImage> {
+            doc.attr(node, lean_dom::atoms::POSTER)?;
+            Some(ResolvedImage {
+                id: self.0,
+                size: Size::new(1.0, 1.0),
+            })
+        }
+        fn url_image(&self, _: &str) -> Option<ResolvedImage> {
+            None
+        }
+    }
+    let images = lean_paint::ImageStore::default();
+    let poster = Poster(images.add_rgba(1, 1, vec![255, 0, 128, 255]).unwrap());
+    let doc = lean_dom::parse_html(
+        b"<!doctype html><body style='margin:0'><video poster='cover.png' width=80 height=80></video>",
+        None,
+    );
+    let styles = lean_style::compute_styles(&doc, &lean_style::StyleContext::new(800.0, 600.0));
+    let out = layout_document(&doc, &styles, &fonts(), &poster, Size::new(800.0, 600.0));
+    let list = out.display_list(&fonts(), Rect::new(0.0, 0.0, 80.0, 80.0));
+    let pixels = lean_paint::render(&list, &images, &fonts(), 80, 80, 1.0, Color::WHITE).unwrap();
+    let pixel = pixels.pixel(40, 40).unwrap();
+    assert_eq!((pixel.red(), pixel.green(), pixel.blue()), (255, 0, 128));
+}
+
+#[test]
 fn images() {
     let p = page(
         "<img id=a><br><img id=b width=100><br><img id=c style='max-width:50px;display:block'>

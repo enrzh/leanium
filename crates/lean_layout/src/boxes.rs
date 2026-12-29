@@ -222,8 +222,8 @@ pub struct Replaced {
     pub ratio: Option<f32>,
     /// Draw a frame because the image is missing.
     pub broken: bool,
-    /// A film; without a picture it shows a play button.
-    pub video: bool,
+    /// Show a play button when a video with controls has no picture.
+    pub video_controls: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

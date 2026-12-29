@@ -512,7 +512,7 @@ impl Painter<'_> {
         let Some(image) = p.image else {
             if p.broken {
                 self.missing_picture(area);
-            } else if p.video {
+            } else if p.video_controls {
                 self.video(area);
             }
             return;
