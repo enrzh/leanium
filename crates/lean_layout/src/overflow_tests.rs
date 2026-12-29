@@ -94,6 +94,122 @@ fn turned_scroller_only_counts_its_own_flow() {
     }
 }
 
+// Both ports include padding and exclude borders. The list's border box
+// is 128 square. In the outer block axis 32 + 128 + 32 - 140 = 52.
+// In the list's main axis 3 * 80 - 100 = 140. With visible overflow
+// only the actual card edge propagates (CSS Overflow 3 §2.2).
+#[track_caller]
+fn nested_lists(overflow: &str) {
+    for (mode, list, dx, dy, visible) in [
+        // Outer start padding + spacer + list start border and padding + cards.
+        // Down: 9 + 32 + 2 + 7 + 240.
+        ("horizontal-tb", "writing-mode:vertical-rl", 0, 140, (162, 290)),
+        // Upward overflow is before the downward page's origin.
+        ("horizontal-tb", "writing-mode:vertical-lr;direction:rtl", 0, -140, (162, 204)),
+        // Right: 7 + 32 + 8 + 5 + 240.
+        ("vertical-lr", "writing-mode:horizontal-tb", 140, 0, (292, 152)),
+        // Left: 15 + 32 + 4 + 11 + 240.
+        ("vertical-rl", "writing-mode:horizontal-tb;direction:rtl", -140, 0, (302, 152)),
+        // Across a downward page: 7 + 8 + 5 + 240, no horizontal spacer.
+        ("horizontal-tb", "writing-mode:vertical-lr;flex-direction:column", 140, 0, (260, 204)),
+    ] {
+        let case = format!("{mode} / {list} / {overflow}");
+        let mut p = page(&format!(
+            "<style>#outer{{writing-mode:{mode};overflow:auto;width:140px;height:140px;\
+             padding:9px 15px 3px 7px;border:solid;border-width:1px 3px 5px 7px}}\
+             .space{{width:32px;height:32px}}\
+             #list{{display:flex;{list};overflow:{overflow};width:100px;height:100px;\
+             padding:7px 11px 13px 5px;border:solid;border-width:2px 4px 6px 8px}}\
+             #list>div{{writing-mode:horizontal-tb;direction:ltr;flex:none;width:80px;height:80px}}\
+             </style><div id=outer><div class=space></div><div id=list>\
+             <div>Berlin</div><div>東京</div><div id=last>حيفا</div></div><div class=space></div></div>"
+        ));
+        let outer = find(&p, "outer");
+        let inner = find(&p, "list");
+        let boxes = p.out.scroll_boxes();
+        let a = boxes.iter().find(|s| s.node == outer).unwrap();
+        let b = boxes.iter().find(|s| s.node == inner);
+        let clipped = overflow != "visible";
+        let down = mode == "horizontal-tb";
+        let left = mode == "vertical-rl";
+        let (w, h) = match (clipped, down) {
+            (false, _) => visible,
+            (true, true) => (162, 204),
+            (true, false) => (214, 152),
+        };
+        let zero = Point::new(0.0, 0.0);
+        let low = Point::new(if left { (162 - w) as f32 } else { 0.0 }, 0.0);
+        let high = Point::new(low.x + (w - 162) as f32, (h - 152) as f32);
+        assert_eq!((a.rect.width, a.rect.height), (162.0, 152.0), "{case}");
+        assert_eq!((a.content.width, a.content.height), (w as f32, h as f32), "{case}");
+        assert_eq!((a.offset, a.start), (zero, low), "{case}");
+        assert_eq!(p.out.scroll_to(outer, Point::new(-999.0, -999.0)), low, "{case}");
+        assert_eq!(p.out.scroll_to(outer, Point::new(999.0, 999.0)), high, "{case}");
+        // Centre the list with six pixels to spare on either side.
+        let mid = match mode {
+            "vertical-rl" => Point::new(-26.0, 0.0),
+            "vertical-lr" => Point::new(26.0, 0.0),
+            _ => Point::new(0.0, 26.0),
+        };
+        assert_eq!(p.out.scroll_to(outer, mid), mid, "{case}");
+        if !clipped {
+            assert!(b.is_none(), "{case}");
+            assert_eq!(p.out.scroll_to(inner, Point::new(dx as f32, dy as f32)), zero, "{case}");
+            continue;
+        }
+        let b = b.unwrap();
+        let user = overflow == "auto";
+        assert_eq!((b.scroll_x, b.scroll_y), (user && dx != 0, user && dy != 0), "{case}");
+        assert_eq!((b.rect.width, b.rect.height), (116.0, 120.0), "{case}");
+        let end = Point::new(dx as f32, dy as f32);
+        let start = Point::new(end.x.min(0.0), end.y.min(0.0));
+        assert_eq!((b.offset, b.start), (zero, start), "{case}");
+        assert_eq!(
+            (b.content.width, b.content.height),
+            (116.0 + end.x.abs(), 120.0 + end.y.abs()),
+            "{case}"
+        );
+        let last = p.out.boxes_of(find(&p, "last"), &mut BoxIndex::default())[0];
+        for sign in [-1.0, 1.0] {
+            let request = 999.0 * sign * if dx < 0 || dy < 0 { -1.0 } else { 1.0 };
+            let want = if sign < 0.0 { zero } else { end };
+            assert_eq!(p.out.scroll_to(inner, Point::new(request, request)), want, "{case}");
+            let now = p.out.scroll_boxes();
+            assert_eq!(now.iter().find(|s| s.node == outer).unwrap().offset, mid, "{case}");
+            assert_eq!(now.iter().find(|s| s.node == inner).unwrap().offset, want, "{case}");
+        }
+        let item = p.out.tree.b(last);
+        let card = p.out.on_page(last, crate::Rect::new(0.0, 0.0, item.w, item.h), true);
+        assert_eq!((card.width, card.height), (80.0, 80.0), "{case}");
+        let x = card.x + mid.x - b.rect.x;
+        let y = card.y + mid.y - b.rect.y;
+        let right = b.rect.width - x - card.width;
+        let bottom = b.rect.height - y - card.height;
+        assert!(x.min(y).min(right).min(bottom) >= 0.0, "{case} {card:?}");
+        match dx {
+            -140 => assert_eq!(x, 5.0, "{case}"),
+            140 => assert_eq!(right, 11.0, "{case}"),
+            _ if dy < 0 => assert_eq!(y, 7.0, "{case}"),
+            _ => assert_eq!(bottom, 13.0, "{case}"),
+        }
+    }
+}
+
+#[test]
+fn nested_auto_lists_keep_their_own_scroll_range() {
+    nested_lists("auto");
+}
+
+#[test]
+fn nested_hidden_lists_scroll_only_by_script() {
+    nested_lists("hidden");
+}
+
+#[test]
+fn nested_visible_lists_extend_the_outer_range() {
+    nested_lists("visible");
+}
+
 // CSSOM View: zero is the initial offset. The signed distance to the far
 // edge determines both the scrollable size and the two clamped offsets.
 #[track_caller]
