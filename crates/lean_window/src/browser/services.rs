@@ -271,6 +271,9 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(2));
                     continue;
                 };
+                // On macOS the stream inherits the listener's nonblocking mode.
+                // A connection can arrive before the first byte of the request.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(1)))
                     .unwrap();
@@ -294,11 +297,18 @@ mod tests {
         let windows = b.house.services.clone();
         let request = |b: &mut Browser, action| {
             let (send, receive) = std::sync::mpsc::channel();
+            let step = match &action {
+                WindowAction::Open(..) => "open",
+                WindowAction::Focus(..) => "focus",
+                WindowAction::Navigate(..) => "navigate",
+            };
             windows.request(action, Box::new(move |id| send.send(id).unwrap()));
             loop {
                 b.update(Instant::now());
                 if let Ok(id) = receive.try_recv() {
-                    break id.unwrap();
+                    let id = id.unwrap_or_else(|| panic!("{step}: no client at {}", b.url()));
+                    assert_eq!(b.shown().unwrap().page.service_client(), Some(id.as_str()), "{step}");
+                    break id;
                 }
                 assert!(start.elapsed() < Duration::from_secs(15));
                 std::thread::sleep(Duration::from_millis(5));
