@@ -116,15 +116,18 @@ pub fn available() -> bool {
 }
 
 macro_rules! plain {
-    ($name:ident { $($field:ident: $kind:ty),* }) => {
+    ($name:ident $fields:tt) => {
+        plain!($name $fields, "?");
+    };
+    ($name:ident { $($field:ident: $kind:ty),* }, $tag:literal) => {
         #[repr(C)]
         #[derive(Clone, Copy)]
         // Only the system reads them.
         #[allow(dead_code)]
         struct $name { $($field: $kind),* }
-        // SAFETY: laid out as the system has it; its name is not in the encoding.
+        // SAFETY: C layout with the system struct tag ("?" for anonymous structs).
         unsafe impl Encode for $name {
-            const ENCODING: Encoding = Encoding::Struct("?", &[$(<$kind>::ENCODING),*]);
+            const ENCODING: Encoding = Encoding::Struct($tag, &[$(<$kind>::ENCODING),*]);
         }
     };
 }
@@ -133,7 +136,18 @@ plain!(Three { x: usize, y: usize, z: usize });
 plain!(Color4 { r: f64, g: f64, b: f64, a: f64 });
 plain!(View { x: f64, y: f64, w: f64, h: f64, near: f64, far: f64 });
 plain!(Cut { x: usize, y: usize, w: usize, h: usize });
-plain!(Range { at: usize, len: usize });
+plain!(Range { at: usize, len: usize }, "_NSRange");
+
+#[test]
+fn texture_view_ranges_match_nsrange() {
+    use std::mem::{align_of, offset_of, size_of};
+
+    assert_eq!(Range::ENCODING.to_string(), "{_NSRange=QQ}");
+    assert_eq!(size_of::<Range>(), 16);
+    assert_eq!(align_of::<Range>(), 8);
+    assert_eq!(offset_of!(Range, at), 0);
+    assert_eq!(offset_of!(Range, len), 8);
+}
 
 /// Bytes that count for the limits as long as this lives, and then until the work that may use them is done.
 struct Held {

@@ -377,7 +377,7 @@ fn interactions(page: &str, index: &mut String) {
         .menu()
         .unwrap()
         .iter()
-        .position(|(name, on)| *on && name == "Pin Tab")
+        .position(|(name, on)| *on && name == "Tab anheften")
         .unwrap();
     press(&mut b, r.x + 20.0, r.y + (pin as f32 + 0.5) * ui::ROW);
     assert_eq!(b.tab_row().pinned, 1);
@@ -1432,4 +1432,48 @@ fn gesture_selection_under_select() {
     assert_eq!(b.popup_row(), Some(0));
     b.pointer_released(false, Instant::now());
     check_page_selection(&mut b, 5);
+}
+
+#[test]
+fn polish_suggestion_keeps_the_full_result() {
+    let mut b = window(false);
+    b.resize((360, 520), 1.0, Instant::now());
+    b.search_tabs();
+    let full = b.suggestion_rows().unwrap().0.remove(0);
+    let shown = b.suggestion_label(&full);
+    let prefix = shown.strip_suffix('…').expect("missing ellipsis");
+    assert!(!prefix.is_empty() && full.starts_with(prefix));
+    assert_eq!(b.suggestion_rows().unwrap().0[0], full);
+    b.resize((1100, 640), 1.0, Instant::now());
+    assert_eq!(b.suggestion_label(&full), full);
+}
+
+#[test]
+fn polish_german_tab_menu() {
+    let mut b = window(false);
+    b.open_front_menu();
+    let names: Vec<_> = b.menu().unwrap().into_iter().map(|e| e.0).collect();
+    assert_eq!(names, [
+        "Neu laden", "Duplizieren", "Tab anheften", "Website stummschalten",
+        "Tab schließen", "Andere Tabs schließen", "Tabs rechts schließen",
+        "Geschlossenen Tab wieder öffnen", "Tab zu neuer Gruppe hinzufügen",
+    ]);
+}
+
+#[test]
+fn polish_reading_follows_downloads() {
+    use lean_ipc::access::Role;
+    let mut search = window(false);
+    search.downloads.sample_transfers();
+    search.search_tabs();
+    search.toggle_list();
+    assert!(search.suggestion_rows().is_some());
+    for mut b in [covered_files_menu(), search] {
+        assert!(b.download_origin().is_some());
+        b.read_aloud(true);
+        b.tend_reading(Instant::now());
+        let reading = b.reading().unwrap();
+        assert!(reading.all().any(|(_, n)| n.role == Role::List && n.name == "Downloads"));
+        assert!(!reading.all().any(|(_, n)| matches!(n.role, Role::Menu | Role::ListBox)));
+    }
 }

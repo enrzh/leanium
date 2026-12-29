@@ -51,6 +51,7 @@ struct Facts {
 /// What is in the menu of a tab.
 fn entries(f: Facts) -> Vec<Entry> {
     let Facts { at, count, can_copy, can_reopen, .. } = f;
+    let label = |en: &'static str, de: &'static str| if f.de { de } else { en };
     let sound = match (f.de, f.muted) {
         (true, true) => "Stummschaltung der Website aufheben",
         (true, false) => "Website stummschalten",
@@ -58,16 +59,16 @@ fn entries(f: Facts) -> Vec<Entry> {
         (false, false) => "Mute Site",
     };
     [
-        ("Reload", true, TabDeed::Reload),
-        ("Duplicate", can_copy, TabDeed::Duplicate),
-        (if f.pinned { "Unpin Tab" } else { "Pin Tab" }, true, TabDeed::Pin),
+        (label("Reload", "Neu laden"), true, TabDeed::Reload),
+        (label("Duplicate", "Duplizieren"), can_copy, TabDeed::Duplicate),
+        (if f.pinned { label("Unpin Tab", "Tab lösen") } else { label("Pin Tab", "Tab anheften") }, true, TabDeed::Pin),
         (sound, true, TabDeed::Mute(f.host, f.page, !f.muted)),
-        ("Move Tab to New Window", count > 1, TabDeed::ToNewWindow),
-        ("Move Tab to Other Window", f.windows > 1, TabDeed::ToOtherWindow),
-        ("Close Tab", true, TabDeed::Close),
-        ("Close Other Tabs", count > 1, TabDeed::CloseOthers),
-        ("Close Tabs to the Right", at + 1 < count, TabDeed::CloseRight),
-        ("Reopen Closed Tab", can_reopen, TabDeed::Reopen),
+        (label("Move Tab to New Window", "Tab in neues Fenster verschieben"), count > 1, TabDeed::ToNewWindow),
+        (label("Move Tab to Other Window", "Tab in anderes Fenster verschieben"), f.windows > 1, TabDeed::ToOtherWindow),
+        (label("Close Tab", "Tab schließen"), true, TabDeed::Close),
+        (label("Close Other Tabs", "Andere Tabs schließen"), count > 1, TabDeed::CloseOthers),
+        (label("Close Tabs to the Right", "Tabs rechts schließen"), at + 1 < count, TabDeed::CloseRight),
+        (label("Reopen Closed Tab", "Geschlossenen Tab wieder öffnen"), can_reopen, TabDeed::Reopen),
     ]
     .into_iter()
     .filter(|e| f.windows > 0 || !matches!(e.2, TabDeed::ToNewWindow | TabDeed::ToOtherWindow))
@@ -107,6 +108,7 @@ impl Browser {
         }
         let Some(tab) = self.tabs.get(index) else { return };
         let number = tab.number;
+        let de = self.store().german;
         let facts = Facts {
             at: index,
             count: self.tabs.len(),
@@ -116,10 +118,9 @@ impl Browser {
             muted: tab.muted,
             host: mute_host(tab),
             page: tab.shown.as_ref().map(|s| s.page.id),
-            de: self.german(),
+            de,
             windows: if self.options.windows { self.house.count() } else { 0 },
         };
-        let de = self.store().german;
         let mut items = entries(facts);
         let several = self.row.selected.len() > 1 && self.row.selected.contains(&number);
         if several {

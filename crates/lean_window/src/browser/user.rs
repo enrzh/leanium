@@ -556,10 +556,14 @@ impl Browser {
         })
     }
 
+    pub(super) fn suggestion_label(&self, label: &str) -> String {
+        self.toolbar.suggestion_label(label, self.list_width(), self.scale)
+    }
+
     /// The list, to be drawn above the page.
     pub(super) fn suggestions(&mut self) -> Option<Above> {
         let (labels, at) = self.suggestion_rows()?;
-        let rows: Vec<_> = labels.into_iter().map(|r| (r, true)).collect();
+        let rows: Vec<_> = labels.into_iter().map(|r| (self.suggestion_label(&r), true)).collect();
         let marked = (at.unwrap_or(usize::MAX), 0);
         let (pixels, size) = self.toolbar.list(&rows, marked, rows.len(), self.list_width(), self.scale);
         self.suggestion_clip.record(&pixels, size, self.scale);

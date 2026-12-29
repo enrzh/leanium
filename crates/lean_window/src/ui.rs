@@ -729,7 +729,34 @@ impl Default for Toolbar {
     }
 }
 
+fn fit_label(value: &str, room: f32, fits: impl Fn(&str) -> bool) -> String {
+    if value.is_empty() || room <= 0.0 {
+        return String::new();
+    }
+    if value.len() <= 4096 && fits(value) {
+        return value.to_owned();
+    }
+    // Measure the suffix together with the prefix. Never split a grapheme
+    // or send an unbounded label through repeated layout passes.
+    let starts: Vec<_> = lean_paint::graphemes(value)
+        .map(|(i, _)| i)
+        .take_while(|&i| i <= 4096)
+        .collect();
+    let label = |i| format!("{}…", &value[..i]);
+    let count = starts.partition_point(|&i| fits(&label(i)));
+    if count == 0 { String::new() } else { label(starts[count - 1]) }
+}
+
 impl Toolbar {
+    pub(crate) fn suggestion_label(&self, value: &str, width: f32, _scale: f32) -> String {
+        let room = width - 16.0;
+        #[cfg(feature = "rune-ui")]
+        if self.rune.is_some() {
+            return rune::fitted_title(value, room, _scale, false);
+        }
+        fit_label(value, room, |s| self.width_of(s).ceil() <= room)
+    }
+
     /// Nothing is drawn yet.
     pub fn new() -> Self {
         Toolbar {

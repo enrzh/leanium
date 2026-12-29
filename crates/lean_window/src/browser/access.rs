@@ -316,14 +316,14 @@ impl Browser {
 
     /// The list in front of all else.
     fn open_list(&self) -> Option<List> {
+        if self.download_origin().is_some() {
+            return Some(List::Downloads);
+        }
         if self.has_menu() {
             return Some(List::Menu);
         }
         if self.suggestion_rows().is_some() {
             return Some(List::Suggestions);
-        }
-        if self.listing {
-            return Some(List::Downloads);
         }
         if self.popup_rect().is_some() {
             return Some(List::Popup);

@@ -78,23 +78,9 @@ fn title_weight(active: bool) -> f32 {
     if active { 600.0 } else { 400.0 }
 }
 
-fn fitted_title(value: &str, room: f32, scale: f32, active: bool) -> String {
+pub(super) fn fitted_title(value: &str, room: f32, scale: f32, active: bool) -> String {
     let fits = |label: &str| text_advance(label, 0..0, scale, title_weight(active)).ceil() <= room;
-    if value.is_empty() || room <= 0.0 {
-        return String::new();
-    }
-    if value.len() <= 4096 && fits(value) {
-        return value.to_owned();
-    }
-    // Measure the suffix together with the prefix. Never split a grapheme
-    // or send an unbounded page title through repeated layout passes.
-    let starts: Vec<_> = lean_paint::graphemes(value)
-        .map(|(i, _)| i)
-        .take_while(|&i| i <= 4096)
-        .collect();
-    let label = |i| format!("{}…", &value[..i]);
-    let count = starts.partition_point(|&i| fits(&label(i)));
-    if count == 0 { String::new() } else { label(starts[count - 1]) }
+    fit_label(value, room, fits)
 }
 
 fn fitted_address(value: &str, room: f32, scale: f32) -> (String, Option<std::ops::Range<usize>>) {
