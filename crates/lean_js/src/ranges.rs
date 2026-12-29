@@ -1023,7 +1023,10 @@ fn range_get(scope: Scope, args: Args, mut rv: Ret) {
 /// selection.
 fn range_set(scope: Scope, args: Args, mut rv: Ret) {
     let (id, how) = (number(scope, &args, 0), number(scope, &args, 1));
-    let offset = number(scope, &args, 3);
+    // A throwing offset conversion must leave both boundaries untouched.
+    let Some(offset) = args.get(3).uint32_value(scope) else {
+        return;
+    };
     let node = if how < 8 {
         let Some(node) = node(scope, &args, 2) else {
             return;

@@ -451,3 +451,103 @@ fn modifying_a_selection_in_a_shadow_editor() {
     "#, "").unwrap();
     assert_eq!(result.to_string(), "2,8,true,1,true,2");
 }
+
+#[test]
+fn regression_attr_is_its_own_range_root() {
+    assert_eq!(
+        run(r#"
+        const p = document.querySelector('p'), r = new Range();
+        p.setAttribute('title', 'long');
+        const a = p.getAttributeNode('title'), b = a.cloneNode();
+        r.setStart(a, 0);
+        const copy = r.cloneRange();
+        r.setEnd(b, 0);
+        [copy.startContainer === a, copy.endContainer === a, copy.collapsed,
+         r.startContainer === b, r.comparePoint(b, 0), r.intersectsNode(a),
+         r.isPointInRange(p, 0), r.toString()].join(',')
+    "#),
+        "true,true,true,true,0,false,false,"
+    );
+    assert_eq!(
+        error("p.id='test'; range.setEnd(p.getAttributeNode('id'), 1)"),
+        "IndexSizeError"
+    );
+}
+
+#[test]
+fn regression_static_range_requires_all_members() {
+    assert_eq!(
+        run(r#"
+        const init = {startContainer: document, endContainer: document, startOffset: 0, endOffset: 0};
+        Object.keys(init).map(key => {
+            try { new StaticRange({...init, [key]: undefined}); return 'accepted'; }
+            catch (e) { return e.name; }
+        }).join(',')
+    "#),
+        "TypeError,TypeError,TypeError,TypeError"
+    );
+}
+
+#[test]
+fn attr_transition_and_static_dictionary_order() {
+    assert_eq!(
+        run(r#"
+        const p = document.querySelector('p'), r = new Range();
+        p.setAttribute('data-a', 'v');
+        const a = p.getAttributeNode('data-a');
+        r.selectNodeContents(a);
+        p.removeAttribute('data-a');
+        try { r.setStart(p, 99); } catch {}
+        const unchanged = r.startContainer === a && r.commonAncestorContainer === a;
+        r.setEnd(p, 1);
+        const keys = [];
+        const init = Object.create({endContainer:p, endOffset:null, startContainer:p, startOffset:-1});
+        const s = new StaticRange(new Proxy(init, { get(t,k) { keys.push(k); return t[k]; } }));
+        [unchanged, r.startContainer === p, r.startOffset, r.collapsed, s.startOffset, s.endOffset, ...keys].join(',')
+    "#),
+        "true,true,1,true,4294967295,0,endContainer,endOffset,startContainer,startOffset"
+    );
+}
+
+#[test]
+fn failed_offset_conversion_preserves_range_boundaries() {
+    assert_eq!(
+        run(r#"
+        const p = document.querySelector('p'), text = p.firstChild;
+        p.setAttribute('title', 'test');
+        const attr = p.getAttributeNode('title'), failures = [];
+        for (const method of ['setStart', 'setEnd']) {
+            for (const target of [attr, text]) {
+                const marker = new TypeError('offset');
+                for (const offset of [Symbol(), {valueOf() { throw marker; }}]) {
+                    const r = new Range();
+                    if (target === text) {
+                        r.setStart(text, 1);
+                        r.setEnd(text, 4);
+                    }
+                    const before = r.cloneRange();
+                    let caught;
+                    try { r[method](target, offset); } catch (e) { caught = e; }
+                    if (!(typeof offset === 'symbol' ? caught instanceof TypeError : caught === marker)
+                        || r.startContainer !== before.startContainer || r.startOffset !== before.startOffset
+                        || r.endContainer !== before.endContainer || r.endOffset !== before.endOffset)
+                        failures.push([method, target.nodeName, typeof offset].join(':'));
+                }
+            }
+        }
+        failures.join(',')
+    "#),
+        ""
+    );
+}
+
+#[test]
+fn common_ancestor_requires_a_live_range() {
+    assert_eq!(
+        error(
+            "const s = new StaticRange({startContainer: p, startOffset: 0, endContainer: p, endOffset: 0}); \
+             Reflect.get(Range.prototype, 'commonAncestorContainer', s);"
+        ),
+        "TypeError"
+    );
+}

@@ -949,13 +949,15 @@ impl Nth {
 
 /// Parses `odd`, `even`, `3`, `2n+1`, `-n + 3`.
 pub(crate) fn an_plus_b(text: &str) -> Option<(i32, i32)> {
-    let text = text.trim().to_ascii_lowercase();
-    match text.as_str() {
-        "odd" => return Some((2, 1)),
-        "even" => return Some((2, 0)),
-        _ => {}
+    let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c');
+    let text = text.trim_matches(space);
+    if text.eq_ignore_ascii_case("odd") {
+        return Some((2, 1));
     }
-    let Some((a, b)) = text.split_once('n') else {
+    if text.eq_ignore_ascii_case("even") {
+        return Some((2, 0));
+    }
+    let Some((a, b)) = text.split_once(['n', 'N']) else {
         return Some((0, text.parse().ok()?));
     };
     let a = match a {
@@ -963,14 +965,17 @@ pub(crate) fn an_plus_b(text: &str) -> Option<(i32, i32)> {
         "-" => -1,
         a => a.parse().ok()?,
     };
-    let b: String = b.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    let b = if b.is_empty() {
-        0
-    } else if b.starts_with(['+', '-']) {
-        b.parse().ok()?
-    } else {
+    // A separate sign may be followed by whitespace, then one unsigned integer.
+    let b = b.trim_start_matches(space);
+    if b.is_empty() {
+        return Some((a, 0));
+    }
+    let digits = b.strip_prefix(['+', '-'])?.trim_start_matches(space);
+    if !digits.as_bytes().first()?.is_ascii_digit() {
         return None;
-    };
+    }
+    let magnitude = digits.parse::<i64>().ok()?;
+    let b = i32::try_from(if b.starts_with('-') { -magnitude } else { magnitude }).ok()?;
     Some((a, b))
 }
 

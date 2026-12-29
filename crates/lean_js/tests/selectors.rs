@@ -159,3 +159,17 @@ fn deep_selectors_are_refused() {
     assert_eq!(js.eval(source, "test").unwrap().to_string(), "");
     assert_eq!(js.eval("1 + 1", "").unwrap().to_string(), "2");
 }
+
+#[test]
+fn regression_nth_whitespace_cannot_join_digits() {
+    let (mut js, _) = page("<body><p></p><p></p>");
+    assert_eq!(
+        run(&mut js, r#"
+        ['2n - 1', 'n- 1 2', 'n+ 1 2', 'n + +2', '-n + 2'].map(expr => {
+            try { return document.querySelectorAll('p:nth-child(' + expr + ')').length; }
+            catch (e) { return e.name; }
+        }).join(',')
+    "#),
+        "1,SyntaxError,SyntaxError,SyntaxError,2"
+    );
+}

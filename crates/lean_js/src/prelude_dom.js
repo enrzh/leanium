@@ -1499,6 +1499,8 @@
 
   // ----- attributes as objects -----
 
+  let isAttribute = () => false;
+  let attributeRoot;
   let detachAttribute;
   let attachAttribute;
   let attributeText;
@@ -1513,7 +1515,7 @@
   };
   section('Attr NamedNodeMap', () => {
     class Attr {
-      #element; #name; #value; #uri;
+      #element; #name; #value; #uri; #root;
       constructor(key, element, name, value, uri = null) {
         guard(key);
         this.#element = element;
@@ -1544,6 +1546,11 @@
       cloneNode() { return new Attr(only, null, this.#name, this.value, this.namespaceURI); }
       // Kept, without the element it was on.
       static {
+        isAttribute = (v) => typeof v === 'object' && v !== null && #name in v;
+        // Attributes live only in script. Give each one used as a boundary a
+        // private, detached, empty tree so native range comparisons, selection
+        // and mutation tracking all agree on its identity and length.
+        attributeRoot = (attr) => attr.#root ??= apply(createDocumentFragment, document, []);
         detachAttribute = (attr) => {
           attr.#uri = attr.namespaceURI;
           attr.#value = attr.value;
@@ -3422,6 +3429,7 @@
   // the tree changes; see `ranges.rs`.
   section('AbstractRange NodeRange StaticRange Range Selection', () => {
     let keep;
+    let liveAttribute;
     let point;
     class AbstractRange {
       // The number of a live range, or the points.
@@ -3435,7 +3443,11 @@
         internals.rangeAt = (range) => (typeof range === 'object' && range !== null && #at in range ? range.#at : undefined);
         point = (range, i) => {
           const at = range.#at;
-          return typeof at === 'number' ? rare(7).rangeGet(at, i) : i === 5 ? at[0] === at[2] && at[1] === at[3] : at[i];
+          if (typeof at === 'number') {
+            if (i === 0 || i === 2) return liveAttribute(range) ?? rare(7).rangeGet(at, i);
+            return rare(7).rangeGet(at, i);
+          }
+          return i === 5 ? at[0] === at[2] && at[1] === at[3] : at[i];
         };
       }
     }
@@ -3449,12 +3461,24 @@
     class StaticRange extends NodeRange {
       constructor(init) {
         super(heir);
-        const { startContainer, startOffset, endContainer, endOffset } = init;
+        // Web IDL converts required dictionary members in lexicographic order.
+        const container = (node) => {
+          if (!isAttribute(node) && !native.nodeKind(node)) throw new TypeError('a container is not a node');
+          return node;
+        };
+        const offset = (value) => {
+          if (value === undefined) throw new TypeError('a range offset is required');
+          return value >>> 0;
+        };
+        const endContainer = container(init.endContainer);
+        const endOffset = offset(init.endOffset);
+        const startContainer = container(init.startContainer);
+        const startOffset = offset(init.startOffset);
         for (const node of each([startContainer, endContainer])) {
-          if (!isNode(node) && !isA('Attr', node)) throw new TypeError('a container is not a node');
-          if (node.nodeType === 10 || node.nodeType === 2) throw new DOMException('a range cannot be in a doctype', 'InvalidNodeTypeError');
+          if (isAttribute(node) || native.nodeKind(node) === 10)
+            throw new DOMException('invalid range container', 'InvalidNodeTypeError');
         }
-        keep(this, [startContainer, startOffset >>> 0, endContainer, endOffset >>> 0]);
+        keep(this, [startContainer, startOffset, endContainer, endOffset]);
       }
     }
     tag(StaticRange);
@@ -3469,14 +3493,23 @@
       });
     };
     internals.selectionMoved = selected;
+    const boundaryNode = (node) => isAttribute(node) ? attributeRoot(node) : node;
     class Range extends NodeRange {
+      #attr;
       #id;
+      static { liveAttribute = (range) => range.#attr; }
       constructor() {
         super(heir);
         keep(this, this.#id = rare(7).rangeNew(this, arguments[0] === only ? arguments[1] : undefined));
       }
-      #set(how, node, offset) { if (rare(7).rangeSet(this.#id, how, node, offset)) selected(); }
-      get commonAncestorContainer() { return rare(7).rangeGet(this.#id, 4); }
+      #set(how, node, offset) {
+        const root = boundaryNode(node);
+        const changed = rare(7).rangeSet(this.#id, how, root, offset);
+        // An Attr is always both endpoints. Only update after validation succeeds.
+        if (how < 8) this.#attr = root !== node ? node : undefined;
+        if (changed) selected();
+      }
+      get commonAncestorContainer() { return this.#attr ?? rare(7).rangeGet(this.#id, 4); }
       setStart(node, offset) { need(arguments, 2); this.#set(0, node, offset); }
       setEnd(node, offset) { need(arguments, 2); this.#set(1, node, offset); }
       setStartBefore(node) { this.#set(2, node); }
@@ -3488,7 +3521,8 @@
       collapse(toStart = false) { this.#set(8, null, toStart ? 1 : 0); }
       cloneRange() {
         const range = new Range();
-        range.#set(9, null, this.#id);
+        if (this.#attr) range.#set(7, this.#attr);
+        else range.#set(9, null, this.#id);
         return range;
       }
       compareBoundaryPoints(how, other) {
@@ -3497,14 +3531,22 @@
         if (how > 3) throw new DOMException('there is no such comparison', 'NotSupportedError');
         return rare(7).rangeOrder(this.#id, how, other.#id);
       }
-      comparePoint(node, offset) { need(arguments, 2); return rare(7).rangePoint(this.#id, node, offset, 0); }
-      isPointInRange(node, offset) { need(arguments, 2); return rare(7).rangePoint(this.#id, node, offset, 1); }
-      intersectsNode(node) { return rare(7).rangePoint(this.#id, node, 0, 2); }
+      comparePoint(node, offset) { need(arguments, 2); return rare(7).rangePoint(this.#id, boundaryNode(node), offset, 0); }
+      isPointInRange(node, offset) { need(arguments, 2); return rare(7).rangePoint(this.#id, boundaryNode(node), offset, 1); }
+      intersectsNode(node) { return rare(7).rangePoint(this.#id, boundaryNode(node), 0, 2); }
       cloneContents() { return rare(7).rangeTake(this.#id, 0); }
       extractContents() { return rare(7).rangeTake(this.#id, 1); }
       deleteContents() { rare(7).rangeTake(this.#id, 2); }
-      insertNode(node) { rare(7).rangeInsert(this.#id, node, false); }
-      surroundContents(parent) { rare(7).rangeInsert(this.#id, parent, true); }
+      #insert(node, surround) {
+        const kind = this.#attr && native.nodeKind(node);
+        if (surround && (kind === 9 || kind === 10 || kind === 11))
+          throw new DOMException('invalid surrounding node', 'InvalidNodeTypeError');
+        if (isAttribute(node) || kind)
+          throw new DOMException('an attribute cannot be a parent or child', 'HierarchyRequestError');
+        rare(7).rangeInsert(this.#id, node, surround);
+      }
+      insertNode(node) { this.#insert(node, false); }
+      surroundContents(parent) { this.#insert(parent, true); }
       createContextualFragment(html) {
         return native.fragment(this.startContainer, html);
       }

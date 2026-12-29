@@ -148,3 +148,20 @@ fn svg_units_matrices_and_live_transforms() {
         ("l.clear(); tr.animVal.length", "0"),
     ]);
 }
+
+#[test]
+fn string_list_contains_uses_the_list_record() {
+    let (mut js, _) = page("");
+    let source = r#"
+        const list = location.ancestorOrigins;
+        let reads = 0;
+        const other = { get length() { reads++; return 1; }, 0: 'x' };
+        const value = { toString() { reads++; return 'x'; } };
+        const error = f => { try { return f(); } catch (e) { return e.name; } };
+        const wrong = error(() => list.contains.call(other, value));
+        Object.defineProperty(list, 'length', { get() { reads++; return 1; } });
+        list[0] = 'x';
+        [wrong, error(() => list.contains()), list.contains('x'), reads].join()
+    "#;
+    assert_eq!(run(&mut js, source), "TypeError,TypeError,false,0");
+}

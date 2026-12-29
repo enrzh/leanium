@@ -34,7 +34,16 @@
       remove(index) { need(arguments, 1); recordOf(this, name).remove(index >>> 0); },
       clear() { recordOf(this, name).clear(); },
     });
-    if (name === 'DOMStringList') define(cls.prototype, { contains(s) { return listIndexOf(this, `${s}`) >= 0; } });
+    if (name === 'DOMStringList') define(cls.prototype, {
+      contains(s) {
+        const { length } = recordOf(this, name);
+        need(arguments, 1);
+        const value = `${s}`;
+        // The list has fixed entries even if script shadows its length.
+        for (let i = 0; i < length; i++) if (this[i] === value) return true;
+        return false;
+      },
+    });
     // `map` and `filter` return plain arrays.
     if (forms) defineProperty(cls, Symbol.species, { __proto__: null, value: Array });
     return cls;
