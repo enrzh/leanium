@@ -3028,3 +3028,27 @@ fn multiple_arrows_move_focus_and_space_toggles_only_that_option() {
         assert_eq!(p.eval(selected), "A,B");
     });
 }
+
+#[test]
+fn select_paints_the_current_option_after_each_change() {
+    fn glyphs(p: &mut Page) -> Vec<u16> {
+        p.s.paint(|layout, fonts, _| {
+            let list = layout.display_list(fonts, lean_paint::Rect::new(0.0, 0.0, 600.0, 400.0));
+            list.text_runs().iter().flat_map(|run| list.glyphs(run)).map(|g| g.id).collect()
+        }).unwrap()
+    }
+
+    let mut ticket = Vec::new();
+    with("<select><option>Tageskarte</select>", |p| ticket = glyphs(p));
+    assert!(!ticket.is_empty());
+    with("<select required id=s><option value=''>Bitte wählen<option>Tageskarte</select><script>0</script>", |p| {
+        let prompt = glyphs(p);
+        assert_ne!(prompt, ticket);
+        assert_eq!(p.eval("s.selectedIndex = 1; [s.value, s.checkValidity()].join()"), "Tageskarte,true");
+        assert_eq!(glyphs(p), ticket);
+        assert_eq!(p.eval("s.selectedIndex = 0; [s.value, s.checkValidity()].join()"), ",false");
+        assert_eq!(glyphs(p), prompt);
+        p.eval("s.value = 'Tageskarte'");
+        assert_eq!(glyphs(p), ticket);
+    });
+}
