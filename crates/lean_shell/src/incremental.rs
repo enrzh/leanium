@@ -137,7 +137,7 @@ pub(crate) fn for_layout(
         if let StyleChange::Attribute { node, name, .. } = change {
             if &**name == "title" && doc.tag(*node) == Some(a::IMG) && doc.attr(*node, a::ALT).is_none() {
                 boxes.push(Change::Content(*node));
-            } else if &**name == "selected" && doc.tag(*node) == Some(a::OPTION) {
+            } else if matches!(&**name, "selected" | "label") && doc.tag(*node) == Some(a::OPTION) {
                 // Options have no boxes of their own in a native select. Its
                 // control box holds the current label or the marked rows.
                 if let Some(select) = doc.ancestors(*node).find(|&n| doc.tag(n) == Some(a::SELECT)) {

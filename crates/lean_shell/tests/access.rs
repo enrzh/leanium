@@ -689,3 +689,32 @@ fn concrete_aria_roles_survive_tree_construction() {
         }
     });
 }
+
+#[test]
+fn option_label_updates_the_painted_and_accessible_selection() {
+    fn glyphs(p: &mut Page) -> Vec<u16> {
+        p.s.paint(|layout, fonts, _| {
+            let list = layout.display_list(fonts, lean_paint::Rect::new(0.0, 0.0, 600.0, 400.0));
+            list.text_runs().iter().flat_map(|run| list.glyphs(run)).map(|g| g.id).collect()
+        }).unwrap()
+    }
+
+    let mut renamed = Vec::new();
+    with("<select><option>Express</select>", |p| renamed = glyphs(p));
+    with("<select id=s aria-label=Ticket><option>Bus<optgroup label=Rail><option id=o selected value=r>Train</optgroup></select>", |p| {
+        p.send(Command::Access(true));
+        assert_eq!(named(&p.tree(), "Ticket").value, "Train");
+        let original = glyphs(p);
+        assert!(!original.is_empty() && !renamed.is_empty() && original != renamed);
+        for (change, label, expected) in [
+            ("o.label = 'Express'", "Express", &renamed),
+            ("o.label = ''", "Train", &original),
+            ("o.setAttribute('label', 'Express')", "Express", &renamed),
+            ("o.removeAttribute('label')", "Train", &original),
+        ] {
+            assert_eq!(p.eval(&format!("{change}; [s.selectedIndex, s.value, o.selected].join()")), "1,r,true");
+            assert_eq!(named(&p.tree(), "Ticket").value, label, "{change}");
+            assert_eq!(&glyphs(p), expected, "{change}");
+        }
+    });
+}
