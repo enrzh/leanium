@@ -19,6 +19,81 @@ fn size(html: &str) -> (f32, f32) {
     (size.width, size.height)
 }
 
+fn scroll_size(outer: &str, child: &str, content: &str) -> (f32, f32) {
+    let p = page(&format!(
+        "<div id=a style='overflow:auto;width:100px;height:100px;{outer}'>\
+         <div style='width:100px;height:100px;{child}'>{content}</div></div>"
+    ));
+    let node = find(&p, "a");
+    let s = p
+        .out
+        .scroll_boxes()
+        .into_iter()
+        .find(|s| s.node == node)
+        .unwrap();
+    (s.content.width, s.content.height)
+}
+
+#[test]
+fn orthogonal_flow_with_inline_end_margin() {
+    // css/css-overflow/orthogonal-flow-with-inline-end-margin.html
+    let child = "writing-mode:horizontal-tb;margin-bottom:200px";
+    assert_eq!(
+        scroll_size("writing-mode:vertical-rl", child, ""),
+        (100.0, 300.0)
+    );
+}
+
+#[test]
+fn vertical_lr_inline_end_uses_the_inner_line_length() {
+    let outer = "writing-mode:vertical-lr;width:140px;padding-bottom:8px";
+    let child = "writing-mode:horizontal-tb;height:90px;margin-bottom:50%";
+    assert_eq!(scroll_size(outer, child, "Text"), (140.0, 148.0));
+}
+
+#[test]
+fn vertical_rl_block_end_is_on_the_left() {
+    let child = "writing-mode:horizontal-tb;margin-left:35px";
+    assert_eq!(
+        scroll_size("writing-mode:vertical-rl", child, ""),
+        (135.0, 100.0)
+    );
+}
+
+#[test]
+fn horizontal_scroller_keeps_its_end_margins() {
+    for mode in ["vertical-rl", "vertical-lr", "horizontal-tb"] {
+        let child = format!("writing-mode:{mode};margin-right:40px;margin-bottom:25px");
+        assert_eq!(scroll_size("", &child, ""), (140.0, 125.0), "{mode}");
+    }
+}
+
+#[test]
+fn turned_margins_and_visible_content_are_unioned() {
+    let outer = "writing-mode:vertical-rl";
+    let content = "<div style='height:160px'>Text</div>";
+    for (margin, height) in [(0, 160.0), (-20, 160.0), (30, 160.0), (80, 180.0)] {
+        let child = format!("writing-mode:horizontal-tb;margin-bottom:{margin}px");
+        assert_eq!(
+            scroll_size(outer, &child, content),
+            (100.0, height),
+            "{margin}"
+        );
+    }
+}
+
+#[test]
+fn turned_scroller_only_counts_its_own_flow() {
+    let outer = "writing-mode:vertical-rl";
+    let child = "writing-mode:horizontal-tb";
+    let nested = "<div style='height:100px;margin-bottom:200px'>Text</div>";
+    assert_eq!(scroll_size(outer, child, nested), (100.0, 100.0));
+    for margin in [0, -20] {
+        let child = format!("{child};margin-bottom:{margin}px");
+        assert_eq!(scroll_size(outer, &child, ""), (100.0, 100.0));
+    }
+}
+
 // Measure through the same two paths as the shell, in this order.
 fn offset_sizes(css: &str, children: &str) -> [(f32, f32); 4] {
     ["visible", "auto", "hidden", "clip"].map(|overflow| {

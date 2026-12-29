@@ -13,7 +13,7 @@ use crate::boxes::*;
 use crate::build::turned_content;
 use crate::finish::{turned, Reach};
 use crate::places::BoxIndex;
-use crate::turn::Turn;
+use crate::turn::{is_inner, Turn};
 use crate::{LayoutResult, Size};
 
 /// The margin boxes of what is in flow in a box, and its lines, relative to its
@@ -116,12 +116,31 @@ pub(crate) fn extent(
     let b = t.b(id);
     let st = &styles[b.style as usize];
     let (v, l) = (&st.visual, &st.layout);
-    let flow = flow(t, styles, id, scroller);
-    let turned = turned_content(b, styles);
-    let back = if turned {
-        (false, false)
+    let turn = turned_content(b, styles)
+        .then(|| Turn::around(st).back().concat(&Turn::inside(st).matrix()));
+    let (flow, back) = if let Some(m) = turn.filter(|_| scroller && b.first != NONE) {
+        // The anonymous box changes coordinates. Measure the direct flow
+        // there (including percentage margins), then map it like finish::walk.
+        let inner = t.b(b.first);
+        let style = &styles[inner.style as usize];
+        let mut mapped = Reach::NONE;
+        if is_inner(style) {
+            let local = flow(t, styles, b.first, true);
+            if local.0[0] <= local.0[2] && local.0[1] <= local.0[3] {
+                mapped.merge(turned(local, style, inner), inner.x, inner.y);
+            }
+        }
+        let (x, y) = reversed(inner, style);
+        let sign = |back| if back { -1.0 } else { 1.0 };
+        let end = m.apply(lean_paint::Point::new(sign(x), sign(y)));
+        (mapped, (end.x < 0.0, end.y < 0.0))
     } else {
-        reversed(b, st)
+        let back = if turn.is_some() {
+            (false, false)
+        } else {
+            reversed(b, st)
+        };
+        (flow(t, styles, id, scroller), back)
     };
     // Returns where it ends and where it begins.
     let along = |size: f32,
@@ -132,19 +151,27 @@ pub(crate) fn extent(
                  back: bool| {
         let port = (size - edges[0] - edges[1]).max(0.0);
         let any = flow[0] <= flow[1];
-        if back {
-            let mut from = reach[0] - edges[0];
-            if any {
-                from = from.min(flow[0] - padding[0] - edges[0]);
-            }
-            (port, if from < -0.5 { from.max(-1e7) } else { 0.0 })
+        // Turned boxes already account for painted overflow towards the
+        // start below. Only the flow's end edge contributes its margin.
+        let mut from = if back && turn.is_none() {
+            reach[0] - edges[0]
         } else {
-            let mut to = reach[1] - edges[0];
-            if any {
-                to = to.max(flow[1] + padding[1] - edges[0]);
-            }
-            (if to > port + 0.5 { to.min(1e7) } else { port }, 0.0)
+            0.0
+        };
+        let mut to = if !back || turn.is_some() {
+            reach[1] - edges[0]
+        } else {
+            port
+        };
+        if any && back {
+            from = from.min(flow[0] - padding[0] - edges[0]);
+        } else if any {
+            to = to.max(flow[1] + padding[1] - edges[0]);
         }
+        (
+            if to > port + 0.5 { to.min(1e7) } else { port },
+            if from < -0.5 { from.max(-1e7) } else { 0.0 },
+        )
     };
     let (r, f) = (inside.0, flow.0);
     let (w, mut x) = along(
@@ -170,17 +197,16 @@ pub(crate) fn extent(
         back.1,
     );
     // Lines that follow each other to the left, or go up.
-    if turned {
-        let m = Turn::around(st).back().concat(&Turn::inside(st).matrix());
+    if let Some(m) = turn {
         let start = |reach: f32, edge: f32, padding: f32| match reach < edge - 0.5 {
             true => (reach - edge).max(-1e7) - padding,
             false => 0.0,
         };
         if b.w > 0.0 && m.a.min(m.c) < 0.0 {
-            x = start(r[0], v.border_left_width, l.padding_left.resolve(0.0));
+            x = x.min(start(r[0], v.border_left_width, l.padding_left.resolve(0.0)));
         }
         if b.h > 0.0 && m.b.min(m.d) < 0.0 {
-            y = start(r[1], v.border_top_width, l.padding_top.resolve(0.0));
+            y = y.min(start(r[1], v.border_top_width, l.padding_top.resolve(0.0)));
         }
     }
     [w, h, x, y]
