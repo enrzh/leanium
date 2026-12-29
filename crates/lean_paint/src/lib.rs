@@ -129,7 +129,7 @@ pub use canvas2d::{
     CanvasGradientKind, CanvasLine, CanvasMemory, CanvasPaint, CanvasPath, CanvasResources,
     CanvasStore, CanvasSurface, CanvasTextMetrics, CanvasVerb,
 };
-pub use clip_path::{ClipPart, ClipPath};
+pub use clip_path::{has_small_arcs, ClipPart, ClipPath};
 pub use path_box::svg_path_bounds;
 pub use effects::{BlendMode, Filter};
 pub use fallback::{ask_through, fallback_family};
@@ -153,7 +153,7 @@ pub use scrollbar::Scrollbar;
 pub use shape::{graphemes, is_letter_end, visual_order, BaseDirection, Glyph, Orientation, ShapeOptions, ShapedRun};
 pub use shared::{RasterAssets, Rasterizer};
 pub use tilestore::{content_hash, SharedTile, TileStore, TileStoreStats};
-pub use svg::{InlineSvg, IntrinsicSize};
+pub use svg::{svg_reference_work, InlineSvg, IntrinsicSize};
 pub use canvas::recycle;
 pub use scratch::release_scratch;
 pub use tiny_skia::Pixmap;

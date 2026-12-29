@@ -896,3 +896,22 @@ fn hints_replace_hints_above_an_auto_menu() {
     assert!(page.js.close_request());
     assert_eq!(page.run("$('m').matches(':popover-open') && !$('b').matches(':popover-open')"), "true");
 }
+
+#[test]
+fn listener_options_are_read_once_even_for_null_callbacks() {
+    let mut p = Page::new("");
+    assert_eq!(
+        p.run(r#"
+            const opts = {
+                get capture() { log.push("capture"); return true; },
+                get once() { log.push("once"); return false; },
+                get passive() { log.push("passive"); return true; },
+                get signal() { log.push("signal"); return undefined; }
+            };
+            document.addEventListener("probe", null, opts);
+            document.removeEventListener("probe", null, opts);
+            log.join(" ")
+        "#),
+        "capture once passive signal capture"
+    );
+}

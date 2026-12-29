@@ -1137,6 +1137,11 @@ impl ComputedStyle {
         text == self.text
     }
 
+    /// Stored bytes, including internal marks, without scanning the value.
+    pub fn custom_property_bytes(&self, name: &str) -> usize {
+        self.custom.as_ref().and_then(|values| values.get(name)).map_or(0, |v| v.len())
+    }
+
     /// The value of a custom property (`--name`, with the dashes).
     pub fn custom_property(&self, name: &str) -> Option<&str> {
         let value = self.custom.as_ref()?.get(name);

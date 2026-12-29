@@ -294,3 +294,235 @@ fn registered_properties() {
     let expected = ["--a <length> false Some(\"1px\")", "--b <x> true None", "--b * true None"];
     assert_eq!(*seen.borrow(), expected);
 }
+
+#[test]
+fn rule_comments_before_custom_property_colon() {
+    let mut js = sheet("p { & b {} --x/**/: {a:b}; --y /* } */ /**/: {c:d}; & i {} }");
+    check(
+        &mut js,
+        &[
+            ("l = s.cssRules[0].cssRules; [...l].map(r => r.constructor.name).join()", "CSSStyleRule,CSSNestedDeclarations,CSSStyleRule"),
+            ("l[1].style.getPropertyValue('--x')", "{a:b}"),
+            ("l[1].style.getPropertyValue('--y')", "{c:d}"),
+        ],
+    );
+}
+
+#[test]
+fn rule_comments_before_layer_statement() {
+    let mut js = sheet("p {}");
+    check(
+        &mut js,
+        &[
+            ("r = s.cssRules[0]; tryIt(() => r.insertRule('/**/@layer foo;'))", "0"),
+            ("r.cssRules[0].constructor.name", "CSSLayerStatementRule"),
+            ("r.cssRules[0].cssText", "@layer foo;"),
+            ("tryIt(() => r.insertRule(' /* { */ /**/ @layer bar;', 1))", "1"),
+            ("r.cssRules[1].cssText", "@layer bar;"),
+        ],
+    );
+}
+
+#[test]
+fn rule_comments_do_not_join_names_or_hide_extra_rules() {
+    let mut js = sheet("p { & b {} --x/**/y: {a:b}; }");
+    check(
+        &mut js,
+        &[
+            ("r = s.cssRules[0]; r.cssRules.length", "1"),
+            ("tryIt(() => r.insertRule('/**/@layer foo; @layer bar;'))", "SyntaxError"),
+            ("tryIt(() => r.insertRule('/**/@layer ;'))", "SyntaxError"),
+            ("tryIt(() => r.insertRule('/**/p/**/q {}'))", "SyntaxError"),
+            ("r.cssRules.length", "1"),
+        ],
+    );
+}
+
+#[test]
+fn css_lines_heading_dom() {
+    let (mut js, _) = page("<h1></h1><h2></h2>");
+    check(
+        &mut js,
+        &[
+            ("document.querySelector('h1:heading(+1)').localName", "h1"),
+            ("document.querySelectorAll(':heading(-2, /**/+01, 2)').length", "2"),
+            ("document.querySelector(':heading(-1, 0)') === null", "true"),
+        ],
+    );
+}
+
+#[test]
+fn css_lines_heading_rules() {
+    let mut js = sheet("");
+    check(
+        &mut js,
+        &[
+            ("s.insertRule('h1:heading(+1) {}')", "0"),
+            ("s.cssRules[0].selectorText", "h1:heading(1)"),
+            ("s.insertRule(':heading(-2, /**/+01, 2) {}')", "0"),
+            ("s.cssRules[0].selectorText", ":heading(-2, 1, 2)"),
+        ],
+    );
+}
+
+#[test]
+fn css_lines_invalid_levels() {
+    let mut js = sheet("");
+    check(
+        &mut js,
+        &[
+            ("bad = ['+', '- 1', '+/**/1', '++1', '1.0', '1e2', '1,', '1 2', '1,,2'].map(x => ':heading(' + x + ')'); bad.every(x => tryIt(() => document.querySelector(x)) === 'SyntaxError')", "true"),
+            ("bad.every(x => tryIt(() => s.insertRule(x + ' {}')) === 'SyntaxError')", "true"),
+            ("s.cssRules.length", "0"),
+        ],
+    );
+}
+
+#[test]
+fn css_lines_string_continuations() {
+    let mut js = sheet("");
+    check(
+        &mut js,
+        &[
+            (r#"rules = text => { const t = new CSSStyleSheet(); t.replaceSync(text); return [...t.cssRules].map(r => r.selectorText).join() }; rules('p{content:"a\\\r\n}b"} q{}')"#, "p,q"),
+            (r#"['\r','\n','\f','\r\n'].every(n => rules("p{content:'a\\" + n + "}b'} q{}") === 'p,q')"#, "true"),
+            (r#"rules('p{content:"a\r\n} q{}')"#, "p,q"),
+        ],
+    );
+}
+
+#[test]
+fn css_lines_large_levels() {
+    let (mut js, _) = page("<style></style><h1></h1>");
+    check(
+        &mut js,
+        &[
+            ("document.querySelector(':heading(4294967295)') === null", "true"),
+            ("s = document.querySelector('style').sheet; s.insertRule(':heading(4294967295) {}')", "0"),
+            ("s.cssRules[0].selectorText", ":heading(4294967295)"),
+        ],
+    );
+}
+
+#[test]
+fn namespace_comments_dom() {
+    let (mut js, _) = page("<p title=x></p>");
+    check(&mut js, &[
+        ("document.querySelector('*|/**/p').localName", "p"),
+        ("p = document.querySelector('p'); p.matches('*/**/|/**//**/p')", "true"),
+        ("p.matches('|/**/p')", "false"),
+        ("p.matches('*/**/|/**/*[*/**/|/**/title]')", "true"),
+        ("p.matches('[|/**/title|=x]')", "true"),
+    ]);
+}
+
+#[test]
+fn namespace_comments_sheet() {
+    let mut js = sheet("");
+    check(&mut js, &[
+        ("t = new CSSStyleSheet(); t.replaceSync('*|/**/p{}'); t.cssRules.length", "1"),
+        ("t.cssRules[0].selectorText", "p"),
+        ("s.insertRule(':/**/is(*/**/|/**/p) {}'); s.cssRules[0].selectorText", ":is(p)"),
+        ("CSS.supports('selector(*/**/|/**/p)')", "true"),
+    ]);
+}
+
+#[test]
+fn namespace_comments_setter() {
+    let mut js = sheet("b{}");
+    check(&mut js, &[
+        ("r = s.cssRules[0]; r.selectorText = '*|/**/p'; r.selectorText", "p"),
+        ("r.selectorText = '|/**/p[*/**/|/**/title]'; r.selectorText", "|p[*|title]"),
+        ("r.selectorText = '*/**/|/**/*'; r.selectorText", "*"),
+    ]);
+}
+
+#[test]
+fn namespace_spacing_remains_invalid() {
+    let mut js = sheet("b{}");
+    check(&mut js, &[
+        ("bad = ['*|/**/ p','| /**/p','[*/**/ |a]','[*|/**/ a]','*|/**/','foo/**/|p','p/**/q']; bad.every(x => tryIt(() => document.querySelector(x)) === 'SyntaxError')", "true"),
+        ("bad.every(x => tryIt(() => s.insertRule(x + '{}')) === 'SyntaxError')", "true"),
+        ("r = s.cssRules[0]; bad.every(x => { r.selectorText = x; return r.selectorText === 'b' })", "true"),
+        ("document.querySelector('*/**/ |p') === null", "true"),
+    ]);
+}
+
+#[test]
+fn continued_invalid_branch_dom() {
+    let (mut js, _) = page("<p></p>");
+    check(&mut js, &[
+        (r#"sel = ':is(:bogus[a="x\\\r\n)"], p)'; document.querySelector(sel).localName"#, "p"),
+        ("document.querySelector(sel.replace(':is', ':where')).localName", "p"),
+    ]);
+}
+
+#[test]
+fn continued_invalid_branch_cssom() {
+    let mut js = sheet("b{}");
+    check(&mut js, &[
+        (r#"sel = ':is(:bogus[a="x\\\r\n)"], p)'; r = s.cssRules[0]; r.selectorText = sel; r.selectorText"#, ":is(p)"),
+        ("t = new CSSStyleSheet(); t.replaceSync(sel + '{}'); t.cssRules[0].selectorText", ":is(p)"),
+        ("s.insertRule(sel.replace(':is', ':where') + '{}'); s.cssRules[0].selectorText", ":where(p)"),
+        ("CSS.supports('selector(' + sel + ')')", "false"),
+        ("tryIt(() => document.querySelector(sel.replace(':is', ':not')))", "SyntaxError"),
+        ("tryIt(() => s.insertRule(sel.replace(':is', ':not') + '{}'))", "SyntaxError"),
+    ]);
+}
+
+#[test]
+fn continued_attribute_strings() {
+    let mut js = sheet("b{}");
+    check(&mut js, &[
+        (r#"st.title = 'xy'; lines = ['\r\n', '\r', '\f', '\n']; attr = n => '[title="x\\' + n + 'y"]'; lines.every(n => st.matches(attr(n)))"#, "true"),
+        (r#"r = s.cssRules[0]; lines.every(n => { r.selectorText = 'b'; r.selectorText = attr(n); return r.selectorText === '[title="xy"]' })"#, "true"),
+        (r#"bad = lines.map(n => '[title="x' + n + 'y"]'); bad.every(x => tryIt(() => st.matches(x)) === 'SyntaxError')"#, "true"),
+        ("bad.every(x => tryIt(() => s.insertRule(x + '{}')) === 'SyntaxError')", "true"),
+    ]);
+}
+
+#[test]
+fn inserted_rule_at_comment_eof_does_not_hide_the_next_rule() {
+    let mut js = sheet("");
+    check(
+        &mut js,
+        &[
+            ("s.insertRule('p{}/*', 0)", "0"),
+            ("s.insertRule('b{color:red}', 1)", "1"),
+            ("s.cssRules.length", "2"),
+            ("copy = new CSSStyleSheet(); copy.replaceSync(st.textContent); copy.cssRules.length", "2"),
+            ("[copy.cssRules[0].selectorText, copy.cssRules[1].selectorText, copy.cssRules[1].style.color].join()", "p,b,red"),
+        ],
+    );
+}
+
+#[test]
+fn inserted_rule_comments_preserve_token_boundaries() {
+    let mut js = sheet("");
+    check(
+        &mut js,
+        &[
+            ("tryIt(() => s.insertRule('p{} /**/ b{}'))", "SyntaxError"),
+            ("tryIt(() => s.insertRule('p/**/b{}'))", "SyntaxError"),
+            ("[s.cssRules.length, st.textContent].join()", "0,"),
+            ("s.insertRule('/*before*/ :is(p, *|/**/b) { color: red } /*after*/ /*')", "0"),
+            ("s.insertRule('i{}', 1)", "1"),
+            ("copy = new CSSStyleSheet(); copy.replaceSync(st.textContent); copy.cssRules.length", "2"),
+            ("copy.cssRules[0].style.color", "red"),
+            ("copy.cssRules[1].selectorText", "i"),
+        ],
+    );
+}
+
+#[test]
+fn inserted_rule_does_not_join_property_name_tokens() {
+    let mut js = sheet("");
+    check(
+        &mut js,
+        &[
+            ("s.insertRule('p { co/**/lor: red; top/**/: 5px; }')", "0"),
+            ("s.cssRules[0].style.top", "5px"),
+            ("s.cssRules[0].style.color", ""),
+        ],
+    );
+}

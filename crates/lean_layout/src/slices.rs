@@ -249,6 +249,7 @@ impl LayoutResult {
             tree: self.tree.clone(),
             styles: self.styles.clone(),
             images: self.images.clone(),
+            fragments: self.fragments.clone(),
             texts: self.texts.get_mut().fork().into(),
             font_faces: self.font_faces.clone(),
             derived: self.derived.clone(),

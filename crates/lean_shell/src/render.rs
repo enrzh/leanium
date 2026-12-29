@@ -114,6 +114,7 @@ pub(crate) fn lay_out(
             },
         );
     }
+    page.images.drawings.borrow_mut().html_effects(doc, styles, &page.images.store, fonts, &mut result);
     page.images.drawings.borrow_mut().end(&page.images.store);
     for (&node, &to) in &page.scrolls {
         result.scroll_to(node, to);

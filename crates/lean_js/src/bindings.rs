@@ -30,7 +30,7 @@ use crate::shadow;
 use crate::snapshot;
 use crate::selector::{Lookup, Place, SelectorList};
 use crate::state::State;
-use crate::strings::{js_name, js_str, to_js_string, to_text, with_str, VALID_NAMES};
+use crate::strings::{js_name, js_str, js_units, lone_units, to_js_string, to_text, with_str, VALID_NAMES};
 use crate::web;
 use crate::workers;
 
@@ -1483,6 +1483,9 @@ fn node_name(scope: Scope, args: Args, mut rv: Ret) {
 fn data(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = this(&args) else { return };
     let State { doc, strings, .. } = &mut *ffi::shared(scope).state.borrow_mut();
+    if let Some(units) = doc.raw_data(node) {
+        return rv.set(js_units(scope, units).into());
+    }
     match doc.text(node) {
         Some(text) => rv.set(strings.value(scope, text).into()),
         None => rv.set_null(),
@@ -1532,14 +1535,35 @@ fn set_data(scope: Scope, args: Args, _rv: Ret) {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
         // Setting `nodeValue` of a node without data does nothing, per the
         // spec.
-        let _ = with_str(scope, text, |text| state.set_data(node, text));
+        if with_str(scope, text, |text| state.set_data(node, text)).is_ok() {
+            if let Some(units) = lone_units(scope, text) {
+                state.doc.retain_raw_data(node, &units);
+            }
+        }
     }
     settle(scope);
 }
 
 fn text_content(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = this(&args) else { return };
-    let State { doc, strings, .. } = &mut *ffi::shared(scope).state.borrow_mut();
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    // Inert documents use fragment storage, but have Document semantics.
+    if state.is_document(node) {
+        return rv.set_null();
+    }
+    let State { doc, strings, .. } = state;
+    if let Some(units) = doc.raw_data(node) {
+        return rv.set(js_units(scope, units).into());
+    }
+    if doc.has_raw_data() && matches!(doc.kind(node), Some(NodeKind::Element | NodeKind::DocumentFragment))
+        && doc.descendants(node).any(|n| doc.is_text(n) && doc.raw_data(n).is_some())
+    {
+        let mut units = Vec::new();
+        for n in doc.descendants(node).filter(|&n| doc.is_text(n)) {
+            doc.extend_data(n, &mut units);
+        }
+        return rv.set(js_units(scope, &units).into());
+    }
     let text = match doc.kind(node) {
         Some(NodeKind::Document | NodeKind::Doctype) | None => return rv.set_null(),
         Some(NodeKind::Text | NodeKind::Comment) => {
@@ -1595,6 +1619,10 @@ fn put_text<'s>(
     }
     let Some(text) = to_js_string(scope, value) else { return };
     let Some(node) = still(scope, target) else { return };
+    // Convert the argument first, even for the no-op Document setter.
+    if shared.state.borrow().is_document(node) {
+        return;
+    }
     if checked {
         // Whether it is enforced or only reported, it was asked for.
         let text = text.to_rust_string_lossy(scope);
@@ -1624,6 +1652,13 @@ fn put_text<'s>(
             }
             return;
         };
+        if result.is_ok() {
+            if let Some(units) = lone_units(scope, text) {
+                if let Some(target) = state.reusable_text(node) {
+                    state.doc.retain_raw_data(target, &units);
+                }
+            }
+        }
         result
     };
     check(scope, result);
@@ -2088,7 +2123,9 @@ fn selector_text(scope: Scope, args: Args, mut rv: Ret) {
     let Some(text) = to_text(scope, args.get(0)) else {
         return;
     };
-    let context = if args.get(1).is_true() {
+    let context = if args.get(2).is_true() {
+        Context::Supports
+    } else if args.get(1).is_true() {
         Context::Relative
     } else {
         Context::Top
@@ -2143,6 +2180,11 @@ fn attribute_ns(scope: Scope, args: Args, mut rv: Ret) {
         };
         match what {
             0 => {
+                if ns == Namespace::None && name == atoms::ID {
+                    if let Some(raw) = state.doc.raw_id(node) {
+                        return rv.set(js_units(scope, raw).into());
+                    }
+                }
                 let value = state.doc.attr_ns(node, ns, name).unwrap_or("");
                 rv.set(js_str(scope, value).into());
             }
@@ -2183,7 +2225,9 @@ fn set_attribute_ns<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
             let local = name.rsplit(':').next().unwrap_or(&name);
             let found = find_qualified(&state.doc, node, &ns, local);
             // Cannot fail: it is a live element.
+            let raw = if ns.is_empty() && local == "id" { lone_units(scope, value) } else { None };
             let _ = with_str(scope, value, |value| match found {
+                _ if raw.is_some() => state.set_dom_attribute(node, atoms::ID, value, raw),
                 Some((Namespace::None, name, _)) => state.set_attribute(node, name, value),
                 Some((Namespace::Other, _, name)) => state.set_attribute_ns(node, &ns, &name, value),
                 _ => state.set_attribute_ns(node, &ns, &name, value),
@@ -2226,6 +2270,9 @@ fn create_text_node(scope: Scope, args: Args, mut rv: Ret) {
     };
     let state = &mut *ffi::shared(scope).state.borrow_mut();
     let node = with_str(scope, text, |text| state.doc.create_text(text));
+    if let Some(units) = lone_units(scope, text) {
+        state.doc.retain_raw_data(node, &units);
+    }
     this(&args).inspect(|&d| state.made_in(d, node));
     return_node(scope, &mut rv, state, Some(node));
 }
@@ -2239,6 +2286,9 @@ fn create_comment(scope: Scope, args: Args, mut rv: Ret) {
     };
     let state = &mut *ffi::shared(scope).state.borrow_mut();
     let node = with_str(scope, text, |text| state.doc.create_comment(text));
+    if let Some(units) = lone_units(scope, text) {
+        state.doc.retain_raw_data(node, &units);
+    }
     this(&args).inspect(|&d| state.made_in(d, node));
     return_node(scope, &mut rv, state, Some(node));
 }
@@ -2259,6 +2309,11 @@ fn get_element_by_id(scope: Scope, args: Args, mut rv: Ret) {
     };
     let Some(node) = receiver(scope, &args, &[0]) else { return };
     let state = &mut *ffi::shared(scope).state.borrow_mut();
+    if let Some(units) = lone_units(scope, name) {
+        let doc = &state.doc;
+        let found = doc.descendants(node).find(|&n| doc.raw_id(n) == Some(units.as_slice()));
+        return return_node(scope, &mut rv, state, found);
+    }
     let State { doc, strings, .. } = state;
     let id = strings
         .atom(scope, doc, name, false, false)
@@ -2315,7 +2370,8 @@ fn set_reflected(scope: Scope, args: Args, name: lean_dom::Atom) {
     {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
         // Cannot fail: the receiver is a live element.
-        let _ = with_str(scope, value, |value| state.set_attribute(node, name, value));
+        let raw = if name == atoms::ID { lone_units(scope, value) } else { None };
+        let _ = with_str(scope, value, |value| state.set_dom_attribute(node, name, value, raw));
     }
     settle(scope);
 }
@@ -2394,6 +2450,11 @@ fn attribute_of(scope: Scope, args: Args, mut rv: Ret, own: bool) {
     let State { doc, strings, .. } = &mut *ffi::shared(scope).state.borrow_mut();
     if !own && doc.has_rare_names(node) {
         let first = with_str(scope, name, |name| first_named(doc, node, name));
+        if first == Some((Namespace::None, atoms::ID)) {
+            if let Some(raw) = doc.raw_id(node) {
+                return rv.set(js_units(scope, raw).into());
+            }
+        }
         return match first.and_then(|(ns, name)| doc.attr_ns(node, ns, name)) {
             Some(value) => rv.set(js_str(scope, value).into()),
             None => rv.set_null(),
@@ -2499,6 +2560,7 @@ fn set_attribute_of<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, own: bool) {
         if let Some(name) = name {
             let shared = ffi::shared(scope);
             // Cannot fail: the receiver is a live element.
+            let raw = if name == atoms::ID { lone_units(scope, value) } else { None };
             let _ = with_str(scope, value, |value| {
                 if !own && state.doc.has_rare_names(node) {
                     // The first with this name is the one to change.
@@ -2525,7 +2587,7 @@ fn set_attribute_of<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, own: bool) {
                     // refused one cannot be kept.
                     state.remove_attribute(node, name)
                 } else {
-                    state.set_attribute(node, name, value)
+                    state.set_dom_attribute(node, name, value, raw)
                 }
             });
             let same = state.strings.same_attribute;

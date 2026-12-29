@@ -415,6 +415,11 @@ pub struct Document {
     templates: HashMap<NodeId, NodeId>,
     /// The targets of processing instructions.
     targets: HashMap<NodeId, Atom>,
+    // Only while CharacterData contains lone UTF-16 surrogates. The arena
+    // remains scalar UTF-8 for layout, painting and other Rust consumers.
+    pub(crate) raw_data: HashMap<NodeId, Vec<u16>>,
+    // IDs outside Unicode scalar strings cannot be keys in the CSS ID index.
+    raw_ids: HashMap<NodeId, Vec<u16>>,
     /// What is in the inputs that somebody has changed, see [`Document::current_value`].
     typed: HashMap<NodeId, Box<str>>,
     /// Inputs that were for a password and say something else now, see
@@ -498,6 +503,8 @@ impl Document {
             doctypes: HashMap::new(),
             templates: HashMap::new(),
             targets: HashMap::new(),
+            raw_data: HashMap::new(),
+            raw_ids: HashMap::new(),
             typed: HashMap::new(),
             unmasked: HashSet::new(),
             custom_errors: HashSet::new(),
@@ -1228,6 +1235,9 @@ impl Document {
                 if !parsing {
                     self.copied = self.recent.take();
                 }
+                if let Some(raw) = self.raw_ids.get(&src).cloned() {
+                    self.keep_raw_id(copy, raw);
+                }
                 self.copy_names(None, src, copy);
                 if let Some(typed) = self.typed.get(&src).cloned() {
                     self.typed.insert(copy, typed);
@@ -1238,6 +1248,9 @@ impl Document {
                 let text = self.text.get(n.span()).to_owned();
                 let copy = self.create_chardata(kind, &text);
                 self.node_mut(copy).flags |= n.flags & (CDATA | INSTRUCTION);
+                if let Some(units) = self.raw_data.get(&src).cloned() {
+                    self.raw_data.insert(copy, units);
+                }
                 if let Some(&target) = self.targets.get(&src) {
                     self.targets.insert(copy, target);
                 }
@@ -1746,7 +1759,28 @@ impl Document {
         })
     }
 
-    /// The element's id. `None` if absent or empty.
+    /// The original UTF-16 ID when it contains an unpaired surrogate.
+    pub fn raw_id(&self, id: NodeId) -> Option<&[u16]> {
+        self.raw_ids.get(&id).map(Vec::as_slice)
+    }
+
+    /// Set a DOMString ID without making lone surrogates match CSS U+FFFD.
+    pub fn set_id_units(&mut self, id: NodeId, units: Vec<u16>) -> Result<(), DomError> {
+        let value = String::from_utf16_lossy(&units);
+        self.set_attr_ns(id, Namespace::None, atoms::ID, &value)?;
+        if self.attr(id, atoms::ID) == Some(&value) && !value.encode_utf16().eq(units.iter().copied()) {
+            self.keep_raw_id(id, units);
+        }
+        Ok(())
+    }
+
+    fn keep_raw_id(&mut self, id: NodeId, units: Vec<u16>) {
+        let slot = self.node(id).a as usize;
+        self.elements[slot].id = Atom::EMPTY;
+        self.raw_ids.insert(id, units);
+    }
+
+    /// The element's scalar id. None if absent, empty or represented by raw_id.
     pub fn id(&self, id: NodeId) -> Option<Atom> {
         Some(self.element(id).id).filter(|&a| a != Atom::EMPTY)
     }
@@ -1853,6 +1887,9 @@ impl Document {
         if !n.is_chardata() {
             return Err(DomError::WrongKind);
         }
+        if let Some(units) = self.raw_data.get_mut(&id) {
+            units.extend(text.encode_utf16());
+        }
         let (span, padded) = self.text.append(n.span(), n.flags & PADDED != 0, text);
         let n = self.node_mut(id);
         (n.a, n.b) = (span.off, span.len);
@@ -1871,6 +1908,7 @@ impl Document {
         if !n.is_chardata() {
             return Err(DomError::WrongKind);
         }
+        self.raw_data.remove(&id);
         self.text.release(n.span(), n.flags & PADDED != 0);
         let n = self.node_mut(id);
         (n.a, n.b) = (0, 0);
@@ -1971,6 +2009,9 @@ impl Document {
         if noted {
             self.note_attr(id, name);
         }
+        if key == atoms::ID.0 {
+            self.raw_ids.remove(&id);
+        }
         let slot = self.store_attr(e, key, value);
         let data = self.elements[e];
         let slots = self.attrs.get_mut(data.attrs, data.attrs_len);
@@ -2060,6 +2101,7 @@ impl Document {
         self.elements[e].attrs = self.attrs.remove(data.attrs, data.attrs_len, index);
         self.elements[e].attrs_len -= 1;
         if key == AttrSlot::key(Namespace::None, atoms::ID) {
+            self.raw_ids.remove(&id);
             self.elements[e].id = Atom::EMPTY;
         } else if key == AttrSlot::key(Namespace::None, atoms::CLASS) {
             self.replace_classes(e, &[]);
@@ -2425,6 +2467,7 @@ impl Document {
         match n.kind {
             None => return,
             Some(NodeKind::Text | NodeKind::Comment) => {
+                self.raw_data.remove(&id);
                 self.text.release(n.span(), n.flags & PADDED != 0);
                 if n.flags & INSTRUCTION != 0 {
                     self.targets.remove(&id);
@@ -2434,6 +2477,7 @@ impl Document {
                 self.doctypes.remove(&id);
             }
             Some(NodeKind::Element) if n.a != 0 => {
+                self.raw_ids.remove(&id);
                 let e = std::mem::take(&mut self.elements[n.a as usize]);
                 for i in (0..e.attrs_len as usize).rev() {
                     let slot = self.attrs.get(e.attrs, e.attrs_len)[i];

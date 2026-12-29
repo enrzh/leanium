@@ -26,7 +26,7 @@ use crate::mutation::MutationRecord;
 use crate::node::CloneError;
 use crate::scripts::settle;
 use crate::state::State;
-use crate::strings::{js_str, to_js_string, with_str};
+use crate::strings::{js_units, to_js_string, with_str};
 
 struct Entry {
     id: u32,
@@ -527,18 +527,30 @@ impl State {
         count: usize,
         text: &str,
     ) -> Result<(), RangeError> {
-        let old = self
-            .doc
-            .text(node)
-            .ok_or(RangeError::Tree(DomError::WrongKind))?;
+        self.edit_data(node, offset, count, text, None)
+    }
+
+    fn edit_data(
+        &mut self,
+        node: NodeId,
+        offset: usize,
+        count: usize,
+        text: &str,
+        raw: Option<&[u16]>,
+    ) -> Result<(), RangeError> {
+        let old = self.doc.text(node).ok_or(RangeError::Tree(DomError::WrongKind))?;
         if self.observers.active() {
             let old = old.to_owned();
             self.doc.substring_data(node, offset, 0)?;
             self.observers.text(&self.doc, node, old);
         }
-        self.doc.replace_data(node, offset, count, text)?;
+        if let Some(units) = raw {
+            self.doc.replace_data_utf16(node, offset, count, units)?;
+        } else {
+            self.doc.replace_data(node, offset, count, text)?;
+        }
         if !self.ranges.is_empty() {
-            let new = text.encode_utf16().count();
+            let new = raw.map_or_else(|| text.encode_utf16().count(), <[u16]>::len);
             self.ranges.text_replaced(node, offset, count, new);
         }
         self.record(MutationRecord::Text { node });
@@ -559,6 +571,7 @@ impl State {
         } else {
             self.doc.create_text(&rest)
         };
+        self.doc.retain_slice(node, new, offset);
         if let Some(parent) = self.doc.parent(node) {
             let next = self.doc.next_sibling(node);
             self.insert(parent, new, next)?;
@@ -595,12 +608,16 @@ impl State {
             let mut others = Vec::new();
             let mut more = String::new();
             let mut last = node;
+            let mut merged = 0;
             while let Some(&next) = texts.peek() {
                 if self.doc.next_sibling(last) != Some(next) {
                     break;
                 }
                 more.push_str(self.doc.text(next).unwrap_or(""));
                 others.push(next);
+                if self.doc.text(next) != Some("") {
+                    merged = others.len();
+                }
                 last = next;
                 texts.next();
             }
@@ -609,10 +626,21 @@ impl State {
             }
             let mut length = self.doc.node_length(node);
             // Cannot fail: it is a text, and that is its end.
-            let _ = self.replace_data(node, length, 0, &more);
-            for other in others {
+            if others.iter().any(|&n| self.doc.raw_data(n).is_some()) {
+                let mut units = Vec::new();
+                for &n in &others {
+                    self.doc.extend_data(n, &mut units);
+                }
+                let _ = self.edit_data(node, length, 0, "", Some(&units));
+            } else {
+                let _ = self.replace_data(node, length, 0, &more);
+            }
+            // Empty trailing nodes are removed at the parent boundary.
+            // Only a following contribution makes an empty node internal
+            // to the merged text, including when several empties adjoin.
+            for (i, other) in others.into_iter().enumerate() {
                 let own = self.doc.node_length(other);
-                if let Some(parent) = self.doc.parent(other).filter(|_| !self.ranges.is_empty()) {
+                if let Some(parent) = self.doc.parent(other).filter(|_| i < merged && !self.ranges.is_empty()) {
                     let index = self.ranges.index(&self.doc, parent, other);
                     for p in self.ranges.points() {
                         if p.node == other {
@@ -658,6 +686,7 @@ impl State {
             let text = self.doc.substring_data(node, from, count)?;
             let copy = self.clone_one(node)?;
             self.doc.set_text(copy, &text)?;
+            self.doc.retain_slice(node, copy, from);
             Some(copy)
         };
         if take != Take::Copy {
@@ -1012,7 +1041,7 @@ fn range_get(scope: Scope, args: Args, mut rv: Ret) {
             return_node(scope, &mut rv, state, common);
         }
         5 => rv.set_bool(at.collapsed()),
-        _ => rv.set(js_str(scope, &state.doc.range_text(&at)).into()),
+        _ => rv.set(js_units(scope, &state.doc.range_units(&at)).into()),
     }
 }
 
@@ -1282,9 +1311,13 @@ fn replace_data(scope: Scope, args: Args, _rv: Ret) {
     };
     let result = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
-        with_str(scope, text, |text| {
-            state.replace_data(node, offset as usize, count as usize, text)
-        })
+        if let Some(units) = crate::strings::lone_units(scope, text) {
+            state.edit_data(node, offset as usize, count as usize, "", Some(&units))
+        } else {
+            with_str(scope, text, |text| {
+                state.replace_data(node, offset as usize, count as usize, text)
+            })
+        }
     };
     if let Err(error) = result {
         throw_range(scope, error);

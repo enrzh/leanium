@@ -116,7 +116,11 @@ fn is_raw_text(doc: &Document, id: NodeId) -> bool {
     doc.is_html_element(id)
         && doc.tag(id).is_some_and(|t| {
             [STYLE, SCRIPT, XMP, IFRAME, NOEMBED, NOFRAMES, PLAINTEXT].contains(&t)
-                || (t == NOSCRIPT && doc.scripting_enabled())
+                // Template contents belong to an inert document even when
+                // the parser of the host document had scripting enabled.
+                || (t == NOSCRIPT
+                    && doc.scripting_enabled()
+                    && doc.template_host(doc.composed_root_node(id)).is_none())
         })
 }
 

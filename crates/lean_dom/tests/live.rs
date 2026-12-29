@@ -776,3 +776,57 @@ fn attributes_of_other_namespaces() {
     doc.set_attr(p, "src", "f").unwrap();
     assert_eq!(all(&doc, p), " src=f;urn:x src=b;urn:y y:onclick=e");
 }
+
+#[test]
+fn normalize_rejoins_a_pair_split_between_text_nodes() {
+    let (mut doc, parent) = body("a😀b");
+    let left = doc.first_child(parent).unwrap();
+    let right = doc.split_text(left, 2).unwrap();
+    let r = range(&mut doc, at(left, 1), at(right, 1));
+    assert_eq!(doc.range_text(&doc.range(r).unwrap()), "😀");
+    let half = StaticRange { start: at(left, 1), end: at(left, 2) };
+    assert_eq!(doc.range_units(&half), [0xd83d]);
+    doc.normalize(parent);
+    assert_eq!(doc.text(left), Some("a😀b"));
+    assert_eq!(points(&doc, r), (at(left, 1), at(left, 3)));
+}
+
+#[test]
+fn delete_rejoins_a_pair_in_a_comment() {
+    let (mut doc, _) = body("");
+    let n = doc.create_comment("a😀b");
+    doc.replace_data(n, 2, 0, "x").unwrap();
+    doc.replace_data(n, 2, 1, "").unwrap();
+    assert_eq!(doc.text(n), Some("a😀b"));
+    assert!(!doc.has_raw_data());
+}
+
+#[test]
+fn lone_units_leave_with_their_node_or_its_data() {
+    let (mut doc, _) = body("");
+    let n = doc.create_text("😀");
+    doc.replace_data(n, 1, 1, "").unwrap();
+    let copy = doc.clone_node(n, false);
+    assert_eq!(doc.raw_data(copy), Some(&[0xd83d][..]));
+    doc.set_text(n, "�").unwrap();
+    assert_eq!(doc.raw_data(n), None);
+    doc.remove(copy).unwrap();
+    assert!(!doc.has_raw_data());
+}
+
+#[test]
+fn raw_ids_survive_cloning_and_leave_with_the_attribute_or_element() {
+    let (mut doc, el) = body("");
+    doc.set_id_units(el, vec![0xd800]).unwrap();
+    assert!(doc.id(el).is_none());
+    let copy = doc.clone_node(el, false);
+    assert_eq!(doc.raw_id(copy), Some(&[0xd800][..]));
+    doc.set_attr(el, "id", "�").unwrap();
+    assert_eq!(doc.raw_id(el), None);
+    assert_eq!(doc.atom_str(doc.id(el).unwrap()), "�");
+    doc.remove_attr(copy, "id").unwrap();
+    assert_eq!(doc.raw_id(copy), None);
+    doc.set_id_units(copy, vec![0xdc00]).unwrap();
+    doc.remove(copy).unwrap();
+    assert_eq!(doc.raw_id(copy), None);
+}

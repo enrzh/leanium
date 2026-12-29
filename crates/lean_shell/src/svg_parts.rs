@@ -21,7 +21,7 @@ use lean_layout::{ImageResolver, NoImages};
 use lean_paint::{svg_path_bounds, Affine, FontContext, Rect};
 use lean_style::{Display, Rgba, StyleMap, PAINT_PROPERTIES};
 
-use crate::svg::{matrix, paint_text, work_out};
+use crate::svg::{matrix, paint_text, paint_text_checked, work_out, Work};
 
 pub(crate) use hits::hits;
 pub(crate) use lengths::{geometry, length, whole};
@@ -281,6 +281,126 @@ fn in_view<'a>(doc: &'a Document, styles: &'a StyleMap, around: (f32, f32)) -> P
         refs: Vec::new(),
         ids: None,
     }
+}
+
+/// Account for each visit before any attribute is trimmed, copied or
+/// parsed. Include empty slots (attribute lookup is linear), stylesheet
+/// geometry and the computed operations that matrix() will serialize.
+fn clip_input(doc: &Document, styles: &StyleMap, node: NodeId, work: &mut Work<'_>) -> Option<()> {
+    for attr in doc.attrs(node) {
+        work.charge(attr.value.len().div_ceil(4).max(1))?;
+    }
+    if let Some(style) = styles.get(node) {
+        for (_, key) in lean_style::SVG_GEOMETRY {
+            work.property(style, key)?;
+        }
+        for step in style.transforms() {
+            work.bytes(std::mem::size_of_val(step))?;
+        }
+    }
+    Some(())
+}
+
+fn has_clip_text(doc: &Document, styles: &StyleMap, node: NodeId, work: &mut Work<'_>, depth: usize) -> Option<bool> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    // Visibility is inherited but can be overridden on a descendant.
+    let visible = !styles.get(node).is_some_and(|s| s.text.visibility != lean_style::Visibility::Visible);
+    for child in doc.children(node) {
+        work.charge(1)?;
+        if visible && doc.is_text(child) {
+            let text = doc.text(child)?;
+            work.bytes(text.len())?;
+            if text.contains(|c| !matches!(c, ' ' | '\t' | '\n' | '\r')) {
+                return Some(true);
+            }
+        } else if matches!(doc.tag_name(child), Some("tspan" | "a" | "textPath"))
+            && !styles.get(child).is_some_and(|s| s.layout.display == Display::None)
+            && has_clip_text(doc, styles, child, work, depth + 1)?
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// Geometry of an HTML box's SVG clip, before placement on the page.
+pub(crate) fn html_clip(
+    doc: &Document,
+    styles: &StyleMap,
+    clip: NodeId,
+    size: (f32, f32),
+    budget: &mut usize,
+    find: impl Fn(&str) -> Option<NodeId>,
+) -> Option<lean_paint::ClipPath> {
+    let mut work = Work::Limited(budget);
+    clip_input(doc, styles, clip, &mut work)?;
+    let relative = doc.attr_by_name(clip, "clipPathUnits") == Some("objectBoundingBox");
+    let mut p = in_view(doc, styles, if relative { (1.0, 1.0) } else { size });
+    let mut base = p.placed(clip);
+    if relative {
+        base = Affine::scale(size.0, size.1).concat(&base);
+    }
+    let mut path = lean_paint::ClipPath::default();
+    for child in doc.children(clip) {
+        work.charge(1)?;
+        let visible = |n| is_svg(doc, n) && !styles.get(n).is_some_and(|s| {
+            s.layout.display == Display::None
+                || doc.tag_name(n) != Some("text") && s.text.visibility != lean_style::Visibility::Visible
+        });
+        if !visible(child) {
+            continue;
+        }
+        clip_input(doc, styles, child, &mut work)?;
+        let mut transform = base.concat(&p.placed(child));
+        // A clip's use may reference a shape directly, never another use.
+        let shape = if doc.tag_name(child) == Some("use") {
+            let href = doc.attr_by_name(child, "href")
+                .or_else(|| doc.attr_ns(child, Namespace::XLink, lean_dom::atoms::HREF));
+            let Some(target) = href.and_then(|s| s.trim().strip_prefix('#')).and_then(&find).filter(|&n| visible(n)) else {
+                continue;
+            };
+            clip_input(doc, styles, target, &mut work)?;
+            let at = Affine::translate(p.across(child, "x"), p.down(child, "y"));
+            transform = transform.concat(&at).concat(&p.placed(target));
+            target
+        } else {
+            child
+        };
+        // A missing glyph outline is not an empty clip. A partial union
+        // would also hide the text, so fall back for both paint and hits.
+        if doc.tag_name(shape) == Some("text") && has_clip_text(doc, styles, shape, &mut work, 0)? {
+            return None;
+        }
+        // A zero-area shape can legitimately have no outline. Never call
+        // own() with no parts left: its None would discard just this child.
+        if p.left == 0 {
+            return None;
+        }
+        let data = match p.outline_data(shape) {
+            Some(metrics::Outline::Path(data)) => data,
+            Some(metrics::Outline::Overflow) => return None,
+            None => continue,
+        };
+        let (outline, error) = lean_paint::CanvasPath::from_svg(&data);
+        // SVG keeps the prefix on syntax errors. An arc rejected by the
+        // renderer instead invalidates the entire union, even for hits.
+        if error && !lean_paint::has_small_arcs(&data) {
+            return None;
+        }
+        work.charge(outline.points.len() + outline.verbs.len())?;
+        let mut rule = paint_text_checked(doc, styles, shape, "clip-rule", &mut work)?;
+        if shape != child && rule.is_none() {
+            rule = paint_text_checked(doc, styles, child, "clip-rule", &mut work)?;
+        }
+        path.parts.push(lean_paint::ClipPart {
+            path: outline,
+            even_odd: rule.as_deref() == Some("evenodd"),
+            transform,
+        });
+    }
+    Some(path)
 }
 
 /// The same geometry as for SVG shape queries, in the writer's viewport.

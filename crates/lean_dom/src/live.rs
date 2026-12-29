@@ -461,6 +461,85 @@ impl Document {
 
     // ----- text by units -----
 
+    /// Exact code units when the UTF-8 view of CharacterData is lossy.
+    pub fn raw_data(&self, id: NodeId) -> Option<&[u16]> {
+        self.raw_data.get(&id).map(Vec::as_slice)
+    }
+
+    /// Whether a textContent read may need the UTF-16 path.
+    pub fn has_raw_data(&self) -> bool {
+        !self.raw_data.is_empty()
+    }
+
+    /// Restore the original code units after writing their scalar projection.
+    pub fn retain_raw_data(&mut self, id: NodeId, units: &[u16]) {
+        if let Some(text) = self.text(id) {
+            if text.contains('\u{FFFD}') && text.encode_utf16().ne(units.iter().copied())
+                && String::from_utf16_lossy(units) == text
+            {
+                self.raw_data.insert(id, units.to_vec());
+            }
+        }
+    }
+
+    /// Append the DOM code units of a CharacterData node.
+    pub fn extend_data(&self, id: NodeId, units: &mut Vec<u16>) {
+        if let Some(raw) = self.raw_data(id) {
+            units.extend_from_slice(raw);
+        } else if let Some(text) = self.text(id) {
+            units.extend(text.encode_utf16());
+        }
+    }
+
+    /// Keep a copied interval exact if it contains an unpaired surrogate.
+    pub fn retain_slice(&mut self, src: NodeId, dst: NodeId, start: usize) {
+        if let Some(text) = self.text(dst).filter(|s| s.contains('\u{FFFD}')) {
+            let end = start.saturating_add(utf16_len(text));
+            let mut units = Vec::new();
+            self.extend_data(src, &mut units);
+            if let Some(slice) = units.get(start..end) {
+                self.retain_raw_data(dst, slice);
+            }
+        }
+    }
+
+    /// Replace a UTF-16 interval, joining pairs before projecting to UTF-8.
+    pub fn replace_data_utf16(
+        &mut self, id: NodeId, offset: usize, count: usize, data: &[u16],
+    ) -> Result<(), RangeError> {
+        let text = self.text(id).ok_or(RangeError::Tree(DomError::WrongKind))?;
+        let mut units = self.raw_data(id).map_or_else(
+            || text.encode_utf16().collect::<Vec<_>>(), |u| u.to_vec(),
+        );
+        if offset > units.len() {
+            return Err(RangeError::IndexSize);
+        }
+        let appending = offset == units.len();
+        let count = count.min(units.len() - offset);
+        units.splice(offset..offset + count, data.iter().copied());
+        self.put_units(id, units)?;
+        // As in append_text, normalization has already moved the points
+        // from the next node into the appended interval.
+        if !appending && self.node(id).flags & MAY_POINT != 0 {
+            self.live_replace(id, offset, count, data.len());
+        }
+        Ok(())
+    }
+
+    // Write a complete run without moving boundary points a second time.
+    fn put_units(&mut self, id: NodeId, units: Vec<u16>) -> Result<(), DomError> {
+        #[cfg(test)]
+        tests::PROJECTED_UNITS.with(|n| n.set(n.get() + units.len()));
+        match String::from_utf16(&units) {
+            Ok(s) => self.put_text(id, &s)?,
+            Err(_) => {
+                self.put_text(id, &String::from_utf16_lossy(&units))?;
+                self.raw_data.insert(id, units);
+            }
+        }
+        Ok(())
+    }
+
     /// `node.substringData(offset, count)`
     pub fn substring_data(&self, id: NodeId, offset: usize, count: usize) -> Result<String, RangeError> {
         let text = self.text(id).ok_or(RangeError::Tree(DomError::WrongKind))?;
@@ -474,7 +553,7 @@ impl Document {
     /// `node.replaceData(offset, count, data)` in UTF-16 units; `insertData`,
     /// `appendData` and `deleteData` are special cases. Unlike
     /// [`Document::set_text`], this keeps the boundary points in the parts that
-    /// stay. Half a surrogate pair that is left over becomes U+FFFD.
+    /// stay. Unpaired units remain available via [Self::raw_data].
     pub fn replace_data(
         &mut self,
         id: NodeId,
@@ -492,12 +571,13 @@ impl Document {
             // Nothing is behind it.
             return Ok(self.append_text(id, data)?);
         }
-        let new = [
-            &utf16_slice(text, 0, offset),
-            data,
-            &utf16_slice(text, offset + count, len),
-        ]
-        .concat();
+        let (start, split_start) = utf16_position(text, offset).ok_or(RangeError::IndexSize)?;
+        let (end, split_end) = utf16_position(text, offset + count).ok_or(RangeError::IndexSize)?;
+        if split_start || split_end || self.raw_data(id).is_some() {
+            let units: Vec<_> = data.encode_utf16().collect();
+            return self.replace_data_utf16(id, offset, count, &units);
+        }
+        let new = [&text[..start], data, &text[end..]].concat();
         self.put_text(id, &new)?;
         if self.node(id).flags & MAY_POINT != 0 {
             self.live_replace(id, offset, count, utf16_len(data));
@@ -517,6 +597,7 @@ impl Document {
         } else {
             self.create_text(&rest)
         };
+        self.retain_slice(id, new, offset);
         if let Some(parent) = self.parent(id) {
             self.insert_before(parent, new, self.next_sibling(id))?;
             if self.node(id).flags & MAY_POINT != 0 {
@@ -559,13 +640,15 @@ impl Document {
                 removed.push(node);
                 continue;
             }
+            let parent = self.parent(node).unwrap_or(id);
+            let points = self.followers.is_some() && self.node(parent).flags & MAY_POINT != 0;
+            let mut length = 0;
+            let mut units = Vec::new();
             while let Some(other) = self.next_sibling(node).filter(|&n| plain(self, n)) {
-                let text = self.text(other).unwrap_or("").to_owned();
-                let points = self.followers.is_some()
-                    && self.parent(node).is_some_and(|p| self.node(p).flags & MAY_POINT != 0);
                 if points {
-                    let length = self.node_length(node);
-                    let parent = self.parent(node).unwrap_or(id);
+                    if length == 0 {
+                        length = self.node_length(node);
+                    }
                     let index = self.live_index(parent, other);
                     for p in self.live_store().points() {
                         if p.node == other {
@@ -575,13 +658,23 @@ impl Document {
                         }
                     }
                     self.mark_may_point(node);
+                    length += self.node_length(other);
                 }
-                // Cannot fail: both are live text nodes.
-                if !text.is_empty() {
-                    let _ = self.append_text(node, &text);
+                // Stay on the amortised UTF-8 append path until a sibling
+                // can complete a surrogate pair. Project the rest just once.
+                if !units.is_empty() || self.raw_data(other).is_some() {
+                    if units.is_empty() {
+                        self.extend_data(node, &mut units);
+                    }
+                    self.extend_data(other, &mut units);
+                } else if let Some(text) = self.text(other).filter(|s| !s.is_empty()) {
+                    let _ = self.append_text(node, &text.to_owned());
                 }
                 let _ = self.detach(other);
                 removed.push(other);
+            }
+            if !units.is_empty() {
+                let _ = self.put_units(node, units);
             }
             next = self.next_after(id, node);
         }
@@ -718,14 +811,25 @@ impl Document {
 
     /// `range.toString()`: the text in the range.
     pub fn range_text(&self, range: &StaticRange) -> String {
+        // A surrogate pair may straddle two nodes until normalize joins them.
+        String::from_utf16_lossy(&self.range_units(range))
+    }
+
+    /// The exact code units for the DOM Range stringifier.
+    pub fn range_units(&self, range: &StaticRange) -> Vec<u16> {
         let StaticRange { start, end } = *range;
-        let mut out = String::new();
-        let part = |id: NodeId, from: usize, to: usize| {
-            self.substring_data(id, from, to.saturating_sub(from)).unwrap_or_default()
+        let mut out = Vec::new();
+        let part = |out: &mut Vec<u16>, id: NodeId, from: usize, to: usize| {
+            let count = to.saturating_sub(from);
+            if let Some(raw) = self.raw_data(id) {
+                out.extend(raw.iter().skip(from).take(count).copied());
+            } else if let Some(text) = self.text(id) {
+                out.extend(text.encode_utf16().skip(from).take(count));
+            }
         };
         if start.node == end.node && self.text(start.node).is_some() {
             if self.is_text(start.node) {
-                return part(start.node, start.offset, end.offset);
+                part(&mut out, start.node, start.offset, end.offset);
             }
             // Comments and processing instructions contribute no text.
             return out;
@@ -738,7 +842,7 @@ impl Document {
         };
         let mut next = if self.text(start.node).is_some() {
             if self.is_text(start.node) {
-                out.push_str(&part(start.node, start.offset, usize::MAX));
+                part(&mut out, start.node, start.offset, usize::MAX);
             }
             self.next_after(self.root_node(start.node), start.node)
         } else {
@@ -747,12 +851,12 @@ impl Document {
         let last = if self.text(end.node).is_some() { Some(end.node) } else { after(end) };
         while let Some(n) = next.filter(|_| next != last) {
             if self.is_text(n) {
-                out.push_str(self.text(n).unwrap_or(""));
+                self.extend_data(n, &mut out);
             }
             next = self.next_in(self.root_node(n), n);
         }
         if self.is_text(end.node) {
-            out.push_str(&part(end.node, 0, end.offset));
+            part(&mut out, end.node, 0, end.offset);
         }
         out
     }
@@ -1228,6 +1332,26 @@ impl IteratorWalk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static PROJECTED_UNITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn normalize_projects_each_raw_unit_once() {
+        let mut doc = Document::new();
+        let parent = doc.create_element("p");
+        for _ in 0..12 {
+            let text = doc.create_text("😀");
+            doc.replace_data(text, 1, 1, "").unwrap();
+            doc.append_child(parent, text).unwrap();
+        }
+        PROJECTED_UNITS.set(0);
+        assert_eq!(doc.normalize(parent).len(), 11);
+        let first = doc.first_child(parent).unwrap();
+        assert_eq!(doc.raw_data(first), Some(&[0xd83d; 12][..]));
+        assert_eq!(PROJECTED_UNITS.get(), 12);
+    }
 
     #[test]
     fn utf16_offsets() {

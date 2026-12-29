@@ -132,13 +132,23 @@ impl Painter<'_> {
 
     /// Starts a group that is painted through the mask of a box with border
     /// box `r`. Returns whether there is one.
-    pub fn push_mask(&mut self, st: &ComputedStyle, r: Rect, e: &Edges) -> bool {
+    pub fn push_mask(&mut self, id: u32, st: &ComputedStyle, r: Rect, e: &Edges) -> bool {
         let m = &st.rare;
         let corners = CornerRadii::ZERO;
+        if let Some(image) = self.r.fragments.get(&id).and_then(|f| f.mask) {
+            let once = Tiling {
+                tile: r,
+                repeat_x: false,
+                repeat_y: false,
+                spacing: Point::default(),
+            };
+            self.list.push_mask(MaskImage::Image(image, sampling(st)), r, once, MaskMode::Alpha);
+            return true;
+        }
         let mut shapes: Vec<Option<(Shape, bool)>> = Vec::new();
         for image in m.mask_image.iter() {
             if let BackgroundImage::Url(url, _) = image {
-                // `<mask>` elements are not supported.
+                // Other unresolved fragment references keep the old fallback.
                 if url.contains('#') && !self.r.images.contains_key(url) {
                     return false;
                 }

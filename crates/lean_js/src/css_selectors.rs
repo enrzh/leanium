@@ -7,6 +7,8 @@
 
 use std::fmt::Write;
 
+use crate::selector::Restrictions;
+
 /// How deep selectors may be in each other.
 const MAX_DEPTH: usize = 32;
 
@@ -33,6 +35,8 @@ fn listed(list: &str, name: &str) -> bool {
 pub(crate) enum Context {
     /// A rule by itself.
     Top,
+    /// A single selector without error recovery for CSS.supports().
+    Supports,
     /// A rule in another one, or in `:has()`: may start with a combinator.
     Relative,
 }
@@ -40,9 +44,13 @@ pub(crate) enum Context {
 /// The selector list in the form of the object model, or `None` if it is
 /// none.
 pub(crate) fn serialize(text: &str, context: Context) -> Option<String> {
+    let lines = crate::selector::selector_lines(text);
     let mut p = Parser {
-        rest: text,
+        rest: &lines,
         too_deep: false,
+        strict: context == Context::Supports,
+        limits: Restrictions::default(),
+        unknown: false,
     };
     let out = p.list(0, context)?;
     (p.rest.is_empty() && !p.too_deep).then_some(out)
@@ -52,6 +60,10 @@ struct Parser<'a> {
     rest: &'a str,
     /// [`MAX_DEPTH`] was passed. Also a forgiving list does not forgive that.
     too_deep: bool,
+    strict: bool,
+    limits: Restrictions,
+    /// Unknown pseudo-classes are omitted from the normalized list.
+    unknown: bool,
 }
 
 impl Parser<'_> {
@@ -71,18 +83,9 @@ impl Parser<'_> {
 
     /// Skips white space and comments; returns whether there was space.
     fn space(&mut self) -> bool {
-        let mut any = false;
-        loop {
-            let trimmed = self
-                .rest
-                .trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
-            any |= trimmed.len() != self.rest.len();
-            self.rest = trimmed;
-            let Some(comment) = trimmed.strip_prefix("/*") else {
-                return any;
-            };
-            self.rest = comment.find("*/").map_or("", |end| &comment[end + 2..]);
-        }
+        let (rest, spaced) = crate::selector::spacing(self.rest);
+        self.rest = rest;
+        spaced
     }
 
     /// `None` if that is too deep, which is remembered.
@@ -94,25 +97,32 @@ impl Parser<'_> {
     fn list(&mut self, depth: usize, context: Context) -> Option<String> {
         self.fits(depth)?;
         let mut out = self.complex(depth, context)?;
-        while self.eat(',') {
+        while context != Context::Supports && self.eat(',') {
             out.push_str(", ");
             out.push_str(&self.complex(depth, context)?);
         }
         Some(out)
     }
 
-    /// The list of `:is()`: what is not valid in it is left out.
+    /// Invalid branches never match. Preserve their tokens for CSSOM when
+    /// the surrounding selector restricts otherwise known syntax.
     fn forgiving(&mut self, depth: usize) -> Option<String> {
         self.fits(depth)?;
         let mut parts = Vec::new();
         loop {
+            self.space();
             let before = self.rest;
+            self.unknown = false;
             match self.complex(depth, Context::Top) {
                 Some(part) if matches!(self.peek(), None | Some(',' | ')')) => parts.push(part),
-                _ if self.too_deep => return None,
+                _ if self.too_deep || self.strict => return None,
                 _ => {
                     self.rest = before;
-                    self.skip();
+                    self.skip()?;
+                    if !self.unknown {
+                        let raw = &before[..before.len() - self.rest.len()];
+                        parts.push(raw.trim_end_matches([' ', '\t', '\n', '\r', '\x0c']).to_owned());
+                    }
                 }
             }
             if !self.eat(',') {
@@ -122,37 +132,9 @@ impl Parser<'_> {
     }
 
     /// Goes to the next comma or closing bracket.
-    fn skip(&mut self) {
-        let mut open = Vec::new();
-        let mut chars = self.rest.char_indices();
-        while let Some((i, c)) = chars.next() {
-            match c {
-                '\\' => {
-                    chars.next();
-                }
-                '"' | '\'' => {
-                    while let Some((_, s)) = chars.next() {
-                        if s == '\\' {
-                            chars.next();
-                        } else if s == c {
-                            break;
-                        }
-                    }
-                }
-                '(' => open.push(')'),
-                '[' => open.push(']'),
-                '{' => open.push('}'),
-                ',' | ')' if open.is_empty() => {
-                    self.rest = &self.rest[i..];
-                    return;
-                }
-                c if open.last() == Some(&c) => {
-                    open.pop();
-                }
-                _ => {}
-            }
-        }
-        self.rest = "";
+    fn skip(&mut self) -> Option<()> {
+        self.rest = &self.rest[crate::selector::branch_end(self.rest)?..];
+        (!self.rest.is_empty()).then_some(())
     }
 
     fn combinator(&mut self) -> Option<char> {
@@ -175,7 +157,7 @@ impl Parser<'_> {
             let spaced = self.space();
             match self.peek() {
                 None | Some(',' | ')') => return Some(out),
-                _ if ended => return None,
+                _ if ended || self.limits.compound || self.limits.part => return None,
                 Some('>' | '+' | '~') => {
                     let c = self.combinator()?;
                     let _ = write!(out, " {c} ");
@@ -188,14 +170,25 @@ impl Parser<'_> {
 
     /// Returns whether it ends in a pseudo-element, which nothing is in.
     fn compound(&mut self, depth: usize, out: &mut String) -> Option<bool> {
+        let outer = self.limits;
+        let result = self.read_compound(depth, out);
+        self.limits = outer;
+        result
+    }
+
+    fn read_compound(&mut self, depth: usize, out: &mut String) -> Option<bool> {
+        if self.limits.part && self.peek() != Some(':') {
+            return None;
+        }
         // Those of `:host()` come here without a list around.
         self.fits(depth)?;
         let start = out.len();
         let universal = self.element_name(out)?;
-        let mut in_element = false;
+        let mut in_element = self.limits.part;
         loop {
+            self.rest = crate::selector::comments(self.rest);
             match self.peek() {
-                Some('&') => {
+                Some('&') if !in_element => {
                     self.eat('&');
                     out.push('&');
                 }
@@ -208,6 +201,7 @@ impl Parser<'_> {
                 }
                 Some('.') if !in_element => {
                     self.eat('.');
+                    self.rest = crate::selector::comments(self.rest);
                     let class = self.ident()?;
                     out.push('.');
                     write_ident(out, &class);
@@ -218,7 +212,9 @@ impl Parser<'_> {
                 }
                 Some(':') => {
                     self.eat(':');
+                    self.rest = crate::selector::comments(self.rest);
                     let element = self.eat(':');
+                    self.rest = crate::selector::comments(self.rest);
                     in_element |= self.pseudo(depth, element, out)?;
                 }
                 _ => break,
@@ -236,23 +232,20 @@ impl Parser<'_> {
     /// A type selector. Returns whether it was `*`, which is written only if
     /// nothing follows.
     fn element_name(&mut self, out: &mut String) -> Option<bool> {
-        let mut any = self.eat('*');
-        let mut name = if any { None } else { self.ident() };
-        // `*|a`, `|a`; no prefix is declared, so there can be no other.
-        if self.rest.starts_with('|') && !self.rest.starts_with("|=") {
-            if name.is_some() {
-                return None;
-            }
-            self.eat('|');
+        let prefix = crate::selector::namespace_prefix(self.rest);
+        if let Some((any, rest)) = prefix {
+            self.rest = rest;
             if !any {
                 out.push('|');
             }
-            let bare = !any;
-            any = self.eat('*');
-            name = if any { None } else { Some(self.ident()?) };
-            if bare && any {
-                out.push('*');
-            }
+        }
+        let any = self.eat('*');
+        if any && matches!(prefix, Some((false, _))) {
+            out.push('*');
+        }
+        let name = if any { None } else { self.ident() };
+        if prefix.is_some() && !any && name.is_none() {
+            return None;
         }
         if let Some(name) = name {
             write_ident(out, &name);
@@ -263,13 +256,11 @@ impl Parser<'_> {
     fn attribute(&mut self, out: &mut String) -> Option<()> {
         self.space();
         out.push('[');
-        if !self.rest.starts_with("*|") || self.rest.starts_with("*|=") {
-            if self.eat('|') {
-                // No namespace, as without a prefix.
+        if let Some((any, rest)) = crate::selector::namespace_prefix(self.rest) {
+            self.rest = rest;
+            if any {
+                out.push_str("*|");
             }
-        } else {
-            self.rest = &self.rest[2..];
-            out.push_str("*|");
         }
         let name = self.ident()?;
         write_ident(out, &name);
@@ -318,18 +309,27 @@ impl Parser<'_> {
     /// Returns whether it is a pseudo-element.
     fn pseudo(&mut self, depth: usize, element: bool, out: &mut String) -> Option<bool> {
         let name = self.ident()?.to_ascii_lowercase();
-        let old = matches!(
-            name.as_str(),
-            "before" | "after" | "first-line" | "first-letter"
-        );
+        let old = crate::selector::legacy_pseudo_element(&name);
         // None is what another selector could be about.
         if (element || old) && depth > 0 {
+            return None;
+        }
+        if self.limits.part && element && matches!(name.as_str(), "part" | "slotted") {
+            return None;
+        }
+        if !element && !old && !self.limits.allows(&name) {
             return None;
         }
         if self.eat('(') {
             let _ = write!(out, "{}{name}(", if element { "::" } else { ":" });
             self.space();
+            let outer = self.limits;
+            self.limits = outer.nested(&name);
             self.arguments(depth, element, &name, out)?;
+            self.limits = outer;
+            if element {
+                self.limits.part = name == "part";
+            }
             self.space();
             if !self.eat(')') {
                 return None;
@@ -342,9 +342,11 @@ impl Parser<'_> {
             if !listed(PSEUDO_ELEMENTS, &name) && !name.starts_with("-webkit-") {
                 return None;
             }
+            self.limits.part = false;
             out.push_str("::");
         } else {
             if !listed(PSEUDO_CLASSES, &name) {
+                self.unknown = true;
                 return None;
             }
             out.push(':');
@@ -372,14 +374,7 @@ impl Parser<'_> {
                 self.compound(depth + 1, out)?;
             }
             (false, "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type") => {
-                let end = self.rest.find([')'])?;
-                let text = &self.rest[..end];
-                let of = text.to_ascii_lowercase().find(" of ").map(|i| (i, i + 4));
-                let (formula, rest) = match of {
-                    Some((end, next)) => (&text[..end], &self.rest[next..]),
-                    None => (text, &self.rest[end..]),
-                };
-                let (a, b) = crate::selector::an_plus_b(formula)?;
+                let (a, b, consumed, of) = crate::selector::nth_argument(self.rest)?;
                 match a {
                     0 => {}
                     1 => out.push('n'),
@@ -393,8 +388,8 @@ impl Parser<'_> {
                     (_, 0) => Ok(()),
                     (_, b) => write!(out, "{b:+}"),
                 };
-                self.rest = rest;
-                if of.is_some() {
+                self.rest = &self.rest[consumed..];
+                if of {
                     if !name.ends_with("child") {
                         return None;
                     }
@@ -422,33 +417,40 @@ impl Parser<'_> {
                 let value = self.ident()?;
                 write_ident(out, &value);
             }
-            (false, "active-view-transition-type") | (true, "part") => {
-                let mut first = true;
+            (false, "active-view-transition-type") if self.eat('*') => out.push('*'),
+            (false, "active-view-transition-type") => loop {
+                let value = self.ident()?;
+                crate::selector::transition_type(&value)?;
+                write_ident(out, &value);
+                self.space();
+                if !self.eat(',') {
+                    break;
+                }
+                out.push_str(", ");
+                self.space();
+            },
+            (true, "part") => {
+                write_ident(out, &self.ident()?);
+                self.space();
                 while let Some(value) = self.ident() {
-                    if !std::mem::take(&mut first) {
-                        out.push(' ');
-                    }
+                    out.push(' ');
                     write_ident(out, &value);
                     self.space();
-                    if name != "part" && self.eat(',') {
-                        out.push(',');
-                        self.space();
-                    }
-                }
-                if first {
-                    return None;
                 }
             }
             (false, "heading") => loop {
                 self.space();
-                let digits = self.rest.len()
-                    - self
-                        .rest
-                        .trim_start_matches(|c: char| c.is_ascii_digit())
-                        .len();
-                let level: u32 = self.rest[..digits].parse().ok()?;
-                let _ = write!(out, "{level}");
-                self.rest = &self.rest[digits..];
+                let token = crate::selector::heading_integer(self.rest)?;
+                let digits = token.trim_start_matches(['+', '-']).trim_start_matches('0');
+                if digits.is_empty() {
+                    out.push('0');
+                } else {
+                    if token.starts_with('-') {
+                        out.push('-');
+                    }
+                    out.push_str(digits);
+                }
+                self.rest = &self.rest[token.len()..];
                 self.space();
                 if !self.eat(',') {
                     break;

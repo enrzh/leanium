@@ -1042,6 +1042,18 @@ impl Tree {
         out
     }
 
+    // CSS Values: numbers, percentages, dimensions by unit, then
+    // everything else in its original order, for sums and products.
+    fn ordered(terms: &[Tree]) -> Vec<&Tree> {
+        let mut terms: Vec<_> = terms.iter().collect();
+        terms.sort_by_key(|t| match t {
+            // The calc-size() keyword shares the leaf representation but is not a unit.
+            Tree::Leaf(_, u) if &**u != SIZE => (usize::from(!u.is_empty() && &**u != "%"), u.as_ref()),
+            _ => (2, ""),
+        });
+        terms
+    }
+
     /// `bare` is for what is in parentheses already.
     fn write(&self, out: &mut String, bare: bool) {
         match self {
@@ -1069,16 +1081,10 @@ impl Tree {
                 }
             }
             Tree::Sum(v) => {
-                let mut v = v.clone();
-                // Numbers, percentages, units by name, the rest.
-                v.sort_by_key(|t| match t {
-                    Tree::Leaf(_, u) => (usize::from(!u.is_empty() && &**u != "%"), u.clone()),
-                    _ => (2, "".into()),
-                });
                 if !bare {
                     out.push('(');
                 }
-                for (i, t) in v.iter().enumerate() {
+                for (i, t) in Self::ordered(v).into_iter().enumerate() {
                     if i == 0 {
                         t.write(out, false);
                         continue;
@@ -1095,7 +1101,7 @@ impl Tree {
                 if !bare {
                     out.push('(');
                 }
-                for (i, t) in v.iter().enumerate() {
+                for (i, t) in Self::ordered(v).into_iter().enumerate() {
                     match t {
                         Tree::Invert(t) => {
                             out.push_str(if i == 0 { "1 / " } else { " / " });

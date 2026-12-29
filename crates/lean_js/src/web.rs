@@ -10,7 +10,7 @@ use crate::ffi;
 use crate::host::WriteOutcome;
 use crate::limits::{throw_too_many_names, throw_too_many_nodes};
 use crate::mutation::ShadowChange;
-use crate::observer::Change;
+use crate::observer::{Change, OldValue};
 use crate::parsing::MAX_WRITE_DEPTH;
 use crate::policy;
 use crate::scripts::{run_written, settle};
@@ -1308,7 +1308,10 @@ fn records(scope: Scope, args: Args, mut rv: Ret) {
         };
         fields[0] = v8::Integer::new(scope, kind).into();
         if let Some(old) = old {
-            fields[7] = js_str(scope, &old).into();
+            fields[7] = match old.as_ref() {
+                OldValue::Text(text) => js_str(scope, text),
+                OldValue::Units(units) => crate::strings::js_units(scope, units),
+            }.into();
         }
         out.push(v8::Array::new_with_elements(scope, &fields).into());
     }

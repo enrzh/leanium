@@ -992,7 +992,7 @@ impl State {
 
     /// Sets the data of a text or comment node.
     pub fn set_data(&mut self, node: NodeId, text: &str) -> Result<(), DomError> {
-        if self.doc.text(node) == Some(text) {
+        if self.doc.text(node) == Some(text) && self.doc.raw_data(node).is_none() {
             // Ranges and observers notice all the same.
             if !self.ranges.is_empty() {
                 self.ranges.text_replaced(node, 0, usize::MAX, 0);
@@ -1032,7 +1032,15 @@ impl State {
     }
 
     pub fn set_attribute(&mut self, el: NodeId, name: Atom, value: &str) -> Result<(), DomError> {
-        if self.doc.attr(el, name) == Some(value) {
+        self.set_dom_attribute(el, name, value, None)
+    }
+
+    pub(crate) fn set_dom_attribute(
+        &mut self, el: NodeId, name: Atom, value: &str, raw_id: Option<Vec<u16>>,
+    ) -> Result<(), DomError> {
+        if self.doc.attr(el, name) == Some(value)
+            && (name != atoms::ID || self.doc.raw_id(el) == raw_id.as_deref())
+        {
             // Nothing changes, but some want to hear of it all the same.
             if self.hears_of_attributes() || self.clears_target(name, value) {
                 self.before_attribute(el, Namespace::None, name);
@@ -1045,7 +1053,11 @@ impl State {
         self.before_attribute(el, Namespace::None, name);
         let lists = self.lists_with(el, name);
         let mode = (name == atoms::TYPE).then(|| self.doc.value_mode(el)).flatten();
-        self.doc.set_attr_ns(el, Namespace::None, name, value)?;
+        if let Some(units) = raw_id {
+            self.doc.set_id_units(el, units)?;
+        } else {
+            self.doc.set_attr_ns(el, Namespace::None, name, value)?;
+        }
         self.attribute_changed(el, name, old_id, lists);
         self.type_changed(el, mode)
     }
@@ -1563,21 +1575,7 @@ impl State {
                 doc.create_doctype(data)
             }
             NodeKind::DocumentFragment => doc.create_fragment(),
-            NodeKind::Text => {
-                let text = doc.text(node).unwrap_or("").to_owned();
-                if doc.is_cdata(node) {
-                    doc.create_cdata(&text)
-                } else {
-                    doc.create_text(&text)
-                }
-            }
-            NodeKind::Comment => {
-                let text = doc.text(node).unwrap_or("").to_owned();
-                match doc.instruction_target(node).map(str::to_owned) {
-                    Some(target) => doc.create_processing_instruction(&target, &text),
-                    None => doc.create_comment(&text),
-                }
-            }
+            NodeKind::Text | NodeKind::Comment => doc.clone_node(node, false),
             NodeKind::Element => {
                 let (Some(namespace), Some(tag)) = (doc.namespace(node), doc.tag(node)) else {
                     return Err(CloneError::Document);
@@ -1612,6 +1610,9 @@ impl State {
                         }
                         None => doc.set_attr_ns(copy, ns, name, &value),
                     };
+                }
+                if let Some(units) = doc.raw_id(node).map(<[u16]>::to_vec) {
+                    let _ = doc.set_id_units(copy, units);
                 }
                 if let Some(typed) = doc.typed_value(node).map(str::to_owned) {
                     let _ = doc.set_typed_value(copy, Some(&typed));

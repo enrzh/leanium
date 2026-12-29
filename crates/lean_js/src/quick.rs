@@ -135,6 +135,9 @@ fn text_answer(q: Quick, state: &State, text: &str) -> Answer {
 pub(crate) fn data(q: Quick) -> Answer {
     let node = q.node()?;
     let state = &*q.shared().state.try_borrow().ok()?;
+    if state.doc.raw_data(node).is_some() {
+        return None;
+    }
     match state.doc.text(node) {
         Some(text) => text_answer(q, state, text),
         None => {
@@ -149,17 +152,22 @@ pub(crate) fn text_content(q: Quick) -> Answer {
     let node = q.node()?;
     let state = &*q.shared().state.try_borrow().ok()?;
     let doc = &state.doc;
-    let text = match doc.kind(node)? {
-        NodeKind::Text | NodeKind::Comment => doc.text(node)?,
+    if state.is_document(node) {
+        return None;
+    }
+    let target = match doc.kind(node)? {
+        NodeKind::Text | NodeKind::Comment => node,
         NodeKind::Element | NodeKind::DocumentFragment => match doc.first_child(node) {
-            None => "",
-            Some(only) if doc.is_text(only) && doc.next_sibling(only).is_none() => {
-                doc.text(only)?
-            }
+            None => return text_answer(q, state, ""),
+            Some(only) if doc.is_text(only) && doc.next_sibling(only).is_none() => only,
             Some(_) => return None,
         },
         NodeKind::Document | NodeKind::Doctype => return None,
     };
+    if doc.raw_data(target).is_some() {
+        return None;
+    }
+    let text = doc.text(target)?;
     text_answer(q, state, text)
 }
 
@@ -173,7 +181,11 @@ pub(crate) fn set_text_content(q: Quick) -> Answer {
     if !state.strings.same_text || state.observers.active() || !state.ranges.is_empty() {
         return None;
     }
-    let old = state.doc.text(state.reusable_text(node)?)?;
+    let target = state.reusable_text(node)?;
+    if state.doc.raw_data(target).is_some() {
+        return None;
+    }
+    let old = state.doc.text(target)?;
     let same = state.strings.known_value(old)?;
     (same.word(&q) == q.arg(0)?).then_some(())
 }
@@ -210,6 +222,9 @@ pub(crate) fn has_attributes(q: Quick) -> Answer {
 fn reflect(q: Quick, name: Atom) -> Answer {
     let node = q.node()?;
     let state = &*q.shared().state.try_borrow().ok()?;
+    if name == atoms::ID && state.doc.raw_id(node).is_some() {
+        return None;
+    }
     text_answer(q, state, state.doc.attr(node, name).unwrap_or(""))
 }
 
@@ -228,6 +243,9 @@ pub(crate) fn class_name(q: Quick) -> Answer {
 fn attribute<'s>(q: Quick, state: &'s State) -> Option<Option<&'s str>> {
     let node = q.node()?;
     let name = state.strings.known_atom(&q, &state.doc, q.arg(0)?)?;
+    if name == atoms::ID && state.doc.raw_id(q.node()?).is_some() {
+        return None;
+    }
     let value = state.doc.attr(node, name);
     // Another may have this name too, and outside HTML also one with a prefix.
     let sure = !state.doc.has_rare_names(node) && (value.is_some() || state.doc.is_html_element(node));
@@ -238,6 +256,9 @@ fn attribute<'s>(q: Quick, state: &'s State) -> Option<Option<&'s str>> {
 #[inline(always)]
 fn own<'s>(q: Quick, state: &'s State) -> Option<Option<&'s str>> {
     let name = state.strings.known_atom(&q, &state.doc, q.arg(0)?)?;
+    if name == atoms::ID && state.doc.raw_id(q.node()?).is_some() {
+        return None;
+    }
     Some(state.doc.attr(q.node()?, name))
 }
 
@@ -305,7 +326,7 @@ pub(crate) fn get_element_by_id(q: Quick) -> Answer {
     let node = q.node()?;
     let state = &*q.shared().state.try_borrow().ok()?;
     let id = state.strings.known_atom(&q, &state.doc, q.arg(0)?)?;
-    if node != state.doc.root() || id == Atom::EMPTY {
+    if node != state.doc.root() || id == Atom::EMPTY || state.doc.atom_str(id).contains(char::REPLACEMENT_CHARACTER) {
         return None;
     }
     node_answer(q, state, state.index.known_id(id)?)

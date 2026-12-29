@@ -27,7 +27,8 @@
       const c = text[i];
       if (c === '"' || c === "'") {
         for (i++; i < text.length && text[i] !== c; i++) if (text[i] === '\\') i++;
-      } else if (c === '\\') i++;
+      } else if (c === '/' && text[i + 1] === '*') i = cssEnd(text, i);
+      else if (c === '\\') i++;
       else if (c === '(' || c === '[' || c === '{') depth++;
       else if (c === ')' || c === ']' || c === '}') {
         if (depth > 0) depth--;
@@ -43,17 +44,53 @@
     if (text.slice(start).trim()) listPush(out, text.slice(start));
     return out;
   };
-  const stripComments = (text) => (text.includes('/*') ? text.replace(/\/\*[^]*?(\*\/|$)/g, '') : text);
+  // Last code unit of a comment, string or escaped character.
+  const cssEnd = (text, i) => {
+    const c = text[i];
+    if (c === '/') {
+      const end = text.indexOf('*/', i + 2);
+      return end < 0 ? text.length - 1 : end + 1;
+    }
+    if (c === '\\') return i + 1;
+    for (i++; i < text.length; i++) {
+      if (text[i] === c || text[i] === '\n' || text[i] === '\r' || text[i] === '\f') break;
+      // CSS preprocesses CRLF as a single newline before consuming escapes.
+      if (text[i] === '\\') i += text[i + 1] === '\r' && text[i + 2] === '\n' ? 2 : 1;
+    }
+    return i;
+  };
+  const stripComments = (text) => {
+    if (!text.includes('/*')) return text;
+    let out = '', start = 0;
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (c === '"' || c === "'" || c === '\\') i = cssEnd(text, i);
+      else if (c === '/' && text[i + 1] === '*') {
+        out += text.slice(start, i);
+        i = cssEnd(text, i);
+        start = i + 1;
+      }
+    }
+    return out + text.slice(start);
+  };
   // name -> [value, priority]; of `properties` as the block of a style has them,
   // see prelude_shorthands.js.
   const parseDeclarations = (text, properties = false) => {
     const map = new Map();
-    for (const declaration of each(splitCss(stripComments(text), ';'))) {
-      const colon = declaration.indexOf(':');
+    for (const declaration of each(splitCss(text, ';'))) {
+      // A comment can surround the property name, but cannot join two
+      // identifiers. Ignore colons and semicolons inside comments.
+      const comments = declaration.includes('/*');
+      const colon = comments ? findCss(declaration, ':') : declaration.indexOf(':');
       if (colon < 1) continue;
-      let name = declaration.slice(0, colon).trim();
+      const start = comments ? skipCssTrivia(declaration, 0) : 0;
+      const comment = comments ? declaration.indexOf('/*', start) : -1;
+      const end = comment >= 0 && comment < colon ? comment : colon;
+      if (end < colon && skipCssTrivia(declaration, end) !== colon) continue;
+      let name = declaration.slice(start, end).trim();
+      if (!name) continue;
       if (!name.startsWith('--')) name = name.toLowerCase();
-      let value = declaration.slice(colon + 1).trim();
+      let value = stripComments(declaration.slice(colon + 1)).trim();
       let priority = '';
       const important = /\s*!\s*important$/i.exec(value);
       if (important) {
@@ -345,6 +382,17 @@
 
   // ----- style sheets -----
 
+  // Skip trivia only at token boundaries. Removing comments from the
+  // whole prelude would join names in selectors and property names.
+  const skipCssTrivia = (text, i) => {
+    while (i < text.length) {
+      if (/\s/.test(text[i])) i++;
+      else if (text[i] === '/' && text[i + 1] === '*') i = cssEnd(text, i) + 1;
+      else break;
+    }
+    return i;
+  };
+
   // The rules in the text of a sheet or a block, as text: at-rules end with a
   // semicolon or a block. With `list`, declarations between them are told
   // apart: `[text, whether it is a rule]`.
@@ -353,6 +401,7 @@
     let depth = 0;
     let start = 0;
     let at = false;
+    let custom = false;
     let first = true;
     const push = (end, block) => {
       const part = text.slice(start, end).trim();
@@ -363,17 +412,29 @@
     };
     for (let i = 0; i < text.length; i++) {
       const c = text[i];
+      // Keep internal comments for the selector parser: two names must
+      // not become one. Leading comments belong to no rule.
+      if (c === '/' && text[i + 1] === '*') {
+        i = cssEnd(text, i);
+        if (first) start = i + 1;
+        continue;
+      }
       if (first && !/\s/.test(c)) {
         first = false;
         at = c === '@';
+        custom = false;
+        if (declarations && text.startsWith('--', i)) {
+          const prefix = /^\s*--[\w-]*\s*/.exec(text.slice(start, start + 200));
+          if (prefix && prefix[0].length < 200) {
+            custom = text[skipCssTrivia(text, start + prefix[0].length)] === ':';
+          }
+        }
       }
-      if (c === '"' || c === "'") {
-        for (i++; i < text.length && text[i] !== c; i++) if (text[i] === '\\') i++;
-      } else if (c === '\\') i++;
+      if (c === '"' || c === "'" || c === '\\') i = cssEnd(text, i);
       else if (c === '(' || c === '[' || c === '{') depth++;
       else if (c === ')' || c === ']' || c === '}') {
         if (depth > 0) depth--;
-        if (c === '}' && depth === 0 && !(declarations && !at && /^\s*--[\w-]*\s*:/.test(text.slice(start, start + 200)))) push(i + 1, true);
+        if (c === '}' && depth === 0 && !custom) push(i + 1, true);
       } else if (c === ';' && depth === 0 && (at || declarations)) push(i + 1, at);
     }
     push(text.length, at || depth > 0);
@@ -387,9 +448,7 @@
     for (let i = 0; i < text.length; i++) {
       const c = text[i];
       if (depth === 0 && wanted.includes(c)) return i;
-      if (c === '"' || c === "'") {
-        for (i++; i < text.length && text[i] !== c; i++) if (text[i] === '\\') i++;
-      } else if (c === '\\') i++;
+      if (c === '"' || c === "'" || c === '\\' || (c === '/' && text[i + 1] === '*')) i = cssEnd(text, i);
       else if (c === '(' || c === '[') depth++;
       else if ((c === ')' || c === ']') && depth > 0) depth--;
     }
@@ -590,8 +649,8 @@
     const insert = (rules, text, index, parent, sheet, nests) => {
       index >>>= 0;
       if (index > rules.length) throw new DOMException('the index is out of range', 'IndexSizeError');
-      const clean = stripComments(`${text}`);
-      const parts = splitRules(clean, nests && !/^\s*@/.test(clean) && findCss(clean, '{') < 0);
+      const clean = `${text}`;
+      const parts = splitRules(clean, nests && clean[skipCssTrivia(clean, 0)] !== '@' && findCss(clean, '{') < 0);
       let made = null;
       if (parts.length === 1 && typeof parts[0] === 'string') made = parse(parts[0], parent, sheet, nests);
       else if (nests && parts.length > 0 && listEvery(parts, (p) => typeof p !== 'string' && !p[1]) && parseDeclarations(clean).size > 0) {
@@ -610,7 +669,9 @@
         throw new DOMException('there are other rules already', 'InvalidStateError');
       }
       listSplice(rules, index, 0, made);
-      return [index, parts.closed ? clean.trim() : made.cssText];
+      // Append the same isolated source as a full rewrite. A trailing
+      // comment ending at EOF would otherwise swallow the next append.
+      return [index, parent ? null : internals.ruleText(made)];
     };
     const remove = (rules, index) => {
       index >>>= 0;
@@ -798,13 +859,14 @@
     const IDENT = '-?(?:[a-z_\\\\]|[^\\x00-\\x7f]|-)(?:[\\w-]|\\\\.|[^\\x00-\\x7f])*';
     const isIdent = (text) => new RegExp(`^${IDENT}$`, 'i').test(text);
     const isLayer = (text) => listEvery(text.split('.'), isIdent);
-    // The rule in a text without comments; `null` if it is not valid.
+    // The rule in a block of CSS; `null` if it is not valid.
     const parse = (text, parent, sheet, nested) => {
       if (parent && of(parent).depth >= 100) return null;
       text = text.trim();
       const brace = findCss(text, '{;');
       const hasBlock = text[brace] === '{';
-      const head = text.slice(0, brace < 0 ? undefined : brace).trim();
+      const raw = text.slice(0, brace < 0 ? undefined : brace).trim();
+      const head = raw.startsWith('@') || parent && of(parent).kind === 'keyframes' ? stripComments(raw) : raw;
       const { closed } = splitRules(text);
       const body = hasBlock ? text.slice(brace + 1, closed ? text.lastIndexOf('}') : undefined) : '';
       const at = /^@([a-z-]+)/i.exec(head);
@@ -976,7 +1038,7 @@
         const text = this.#source();
         if (text !== this.#seen) {
           this.#seen = text;
-          const rules = listFilter(listMap(splitRules(stripComments(text)), (t) => parse(t, null, this, false)), (rule) => rule !== null && (this.#owner !== null || of(rule).kind !== 'import'));
+          const rules = listFilter(listMap(splitRules(text), (t) => parse(t, null, this, false)), (rule) => rule !== null && (this.#owner !== null || of(rule).kind !== 'import'));
           // The list stays the same object.
           if (this.#rules === null) this.#rules = asList('CSSRuleList', rules);
           else {
@@ -3863,7 +3925,7 @@
       const inner = rest.slice(name.length + 1, name.length + 1 + end);
       rest = rest.slice(name.length + end + 2).trim();
       let one = false;
-      if (name === 'selector') one = native.selectorText(inner, false) !== undefined;
+      if (name === 'selector') one = native.selectorText(inner, false, true) !== undefined;
       else if (name === '') {
         const property = /^\s*(-{0,2}[a-z][\w-]*)\s*:\s*\S/i.exec(inner)?.[1].toLowerCase();
         one = property ? takes(property, inner.slice(inner.indexOf(':') + 1).replace(/!\s*important\s*$/i, '')) : supported(inner, depth + 1);

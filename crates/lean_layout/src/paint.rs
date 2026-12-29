@@ -498,19 +498,19 @@ impl<'a> Painter<'a> {
         };
         let turn = Turn::around(st);
         if turn == Turn::None {
-            return self.enter_shape(shape, r);
+            return self.enter_shape(id, shape, r);
         }
         if let Some(p) = &mut self.probe {
             let point = p.point;
             p.point = turn.about(r).apply(point);
-            let shaped = self.enter_shape(shape, turn.page_rect(r));
+            let shaped = self.enter_shape(id, shape, turn.page_rect(r));
             if let Some(p) = &mut self.probe {
                 p.point = point;
             }
             return shaped;
         }
         self.list.push_transform(turn.back_about(r));
-        let shaped = self.enter_shape(shape, turn.page_rect(r));
+        let shaped = self.enter_shape(id, shape, turn.page_rect(r));
         if shaped {
             self.list.push_transform(turn.about(r));
         } else {
@@ -531,8 +531,19 @@ impl<'a> Painter<'a> {
         }
     }
 
-    fn enter_shape(&mut self, shape: &ClipPath, r: Rect) -> bool {
+    fn enter_shape(&mut self, id: u32, shape: &ClipPath, r: Rect) -> bool {
         let (area, round) = match shape {
+            ClipPath::Fragment(_) => {
+                let Some(path) = self.r.fragments.get(&id).and_then(|f| f.clip.as_deref()) else {
+                    return false;
+                };
+                let mut path = path.clone();
+                let origin = Affine::translate(r.x, r.y);
+                for part in &mut path.parts {
+                    part.transform = origin.concat(&part.transform);
+                }
+                return self.enter_path(path);
+            }
             ClipPath::Polygon(points, even_odd) => {
                 let place = |(x, y): &(LengthPercentage, LengthPercentage)| {
                     Point::new(
@@ -946,7 +957,7 @@ impl<'a> Painter<'a> {
             if around != Turn::None {
                 self.list.push_transform(around.back_about(r));
             }
-            masked = self.push_mask(st, around.page_rect(r), &around.page_edges(&e));
+            masked = self.push_mask(id, st, around.page_rect(r), &around.page_edges(&e));
             if around != Turn::None {
                 self.list.push_transform(around.about(r));
             }

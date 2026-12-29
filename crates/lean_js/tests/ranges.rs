@@ -551,3 +551,22 @@ fn common_ancestor_requires_a_live_range() {
         "TypeError"
     );
 }
+
+#[test]
+fn normalize_distinguishes_empty_text_at_and_between_merge_points() {
+    assert_eq!(
+        run(r#"
+            const p = document.createElement('p');
+            p.append('😀', '', '', 'x', '', '', document.createElement('i'));
+            const ranges = [1, 2, 4, 5].map(i => {
+                const r = new Range(), t = p.childNodes[i];
+                r.setStartBefore(t);
+                r.setEnd(t, 0);
+                return r;
+            });
+            p.normalize();
+            ranges.map(r => [r.collapsed, r.startContainer.nodeName, r.startOffset].join(':')).join()
+        "#),
+        "true:#text:2,true:#text:2,true:P:1,true:P:1"
+    );
+}

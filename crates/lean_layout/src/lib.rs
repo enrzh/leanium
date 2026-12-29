@@ -345,10 +345,20 @@ pub struct LayoutStats {
     pub text_runs: usize,
 }
 
+/// Local SVG effects in border-box coordinates.
+#[derive(Clone, Default)]
+pub struct SvgEffects {
+    /// Geometry shared by painting and hit testing.
+    pub clip: Option<Rc<lean_paint::ClipPath>>,
+    /// Alpha image of a single SVG mask.
+    pub mask: Option<ImageId>,
+}
+
 /// A laid out page. Independent of the document and style map it came from.
 pub struct LayoutResult {
     pub(crate) tree: boxes::Tree,
     pub(crate) styles: Vec<Rc<ComputedStyle>>,
+    fragments: HashMap<u32, SvgEffects>,
     pub(crate) images: HashMap<Rc<str>, (ResolvedImage, IntrinsicSize)>,
     pub(crate) texts: RefCell<text::TextCache>,
     font_faces: Rc<Vec<lean_style::FontFace>>,
@@ -518,6 +528,7 @@ fn from_boxes(
     }
     LayoutResult {
         images: built.images,
+        fragments: HashMap::new(),
         tree,
         font_faces: styles.font_face_snapshot(),
         texts: RefCell::new(text::TextCache::for_page(
@@ -551,6 +562,40 @@ fn from_boxes(
 }
 
 impl LayoutResult {
+    /// Resolve local SVG references after container queries and sizing.
+    /// The same fragment can have different geometry for different boxes.
+    pub fn resolve_svg_effects(
+        &mut self,
+        mut resolve: impl FnMut(NodeId, &ComputedStyle, Size) -> SvgEffects,
+    ) {
+        let local = |st: &ComputedStyle| {
+            matches!(st.rare.clip_path.as_deref(), Some(lean_style::ClipPath::Fragment(_)))
+                || matches!(&st.rare.mask_image[..], [lean_style::BackgroundImage::Url(u, _)] if u.starts_with('#'))
+        };
+        self.fragments.clear();
+        if !self.styles.iter().any(|st| local(st)) {
+            return;
+        }
+        for (i, b) in self.tree.boxes.iter().enumerate() {
+            if b.node == 0 || b.extra & boxes::DEAD != 0 || !(b.w > 0.0 && b.h > 0.0) {
+                continue;
+            }
+            let st = &self.styles[b.style as usize];
+            if !local(st) {
+                continue;
+            }
+            let Some(node) = NodeId::from_index(b.node as usize) else { continue };
+            let size = match turn::Turn::around(st) {
+                turn::Turn::None => Size::new(b.w, b.h),
+                _ => Size::new(b.h, b.w),
+            };
+            let effect = resolve(node, st, size);
+            if effect.clip.is_some() || effect.mask.is_some() {
+                self.fragments.insert(i as u32, effect);
+            }
+        }
+    }
+
     /// The last steps of every layout.
     pub(crate) fn complete(&mut self, resized: bool) {
         self.canvas = finish::canvas(&mut self.tree, &self.styles, self.root.0, self.root.1);
@@ -679,7 +724,18 @@ impl LayoutResult {
 
     /// Heap bytes held, without the styles shared with the [`StyleMap`].
     pub fn memory_usage(&self) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        let geometry = self.fragments.values().filter_map(|f| f.clip.as_ref())
+            .filter(|path| seen.insert(Rc::as_ptr(path)))
+            .map(|path| {
+                path.parts.capacity() * size_of::<lean_paint::ClipPart>()
+                    + path.parts.iter().map(|p| {
+                        p.path.verbs.capacity() + p.path.points.capacity() * size_of::<[f32; 2]>()
+                    }).sum::<usize>()
+            }).sum::<usize>();
         self.tree.memory()
+            + self.fragments.capacity() * size_of::<(u32, SvgEffects)>()
+            + geometry
             + self.styles.capacity() * size_of::<Rc<ComputedStyle>>()
             + self.shown.memory()
             + self.moves.memory()

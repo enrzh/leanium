@@ -1404,6 +1404,15 @@ impl<'a> Builder<'a> {
             self.replaced(node, style, class, r);
             return true;
         }
+        // A single image replaces the element's contents, including its children.
+        if let Content::Items(items) = &st.rare.content {
+            if let [ContentItem::Url(url)] = &items[..] {
+                if let Some(image) = self.images.url_image(url) {
+                    self.replaced(node, style, class, self.picture(image));
+                    return true;
+                }
+            }
+        }
         let attr = |n| self.doc.attr(node, n);
         let number = |n| attr(n).and_then(|v| v.trim().parse::<f32>().ok());
         match tag {

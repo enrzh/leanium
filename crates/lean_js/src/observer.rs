@@ -39,6 +39,11 @@ pub(crate) enum Change {
     Text,
 }
 
+pub(crate) enum OldValue {
+    Text(String),
+    Units(Vec<u16>),
+}
+
 pub(crate) struct Record {
     pub target: NodeId,
     pub change: Change,
@@ -48,7 +53,7 @@ pub(crate) struct Record {
 pub(crate) struct Observers {
     registrations: Vec<Registration>,
     /// `(observer, record, old value if wanted)`
-    queue: Vec<(u32, Rc<Record>, Option<Rc<str>>)>,
+    queue: Vec<(u32, Rc<Record>, Option<Rc<OldValue>>)>,
     /// Several changes are about to become one record.
     pub quiet: bool,
 }
@@ -99,7 +104,7 @@ impl Observers {
     }
 
     /// Takes the queued records of one observer.
-    pub fn take(&mut self, observer: u32) -> Vec<(Rc<Record>, Option<Rc<str>>)> {
+    pub fn take(&mut self, observer: u32) -> Vec<(Rc<Record>, Option<Rc<OldValue>>)> {
         let mut out = Vec::new();
         self.queue.retain(|(o, record, old)| {
             if *o != observer {
@@ -226,7 +231,12 @@ impl Observers {
             target,
             change: change(),
         });
-        let old: Option<Rc<str>> = old.map(Into::into);
+        let old = old.filter(|_| interested.iter().any(|&(_, keep)| keep)).map(|text| {
+            Rc::new(match doc.raw_data(target) {
+                Some(units) => OldValue::Units(units.to_vec()),
+                None => OldValue::Text(text),
+            })
+        });
         for (observer, with_old) in interested {
             self.queue
                 .push((observer, record.clone(), old.clone().filter(|_| with_old)));

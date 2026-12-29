@@ -237,7 +237,7 @@ pub(crate) struct Element {
     pub lazy: bool,
 }
 
-/// A `<use>` that refers to another file.
+/// A `<use>` or `<image>` that refers to another file.
 pub(crate) struct Use {
     /// The `<svg>` element around everything.
     pub svg: NodeId,
@@ -251,10 +251,15 @@ fn external_use(doc: &Document, node: NodeId, base: &Url) -> Option<Use> {
     let href = |namespace| doc.attrs(node).find(|a| a.namespace == namespace && doc.atom_str(a.name) == "href");
     let link = href(Namespace::None).or_else(|| href(Namespace::XLink))?.value;
     let link = crate::urls::bare(link);
-    if link.starts_with('#') || !link.contains('#') {
+    if link.is_empty() || link.starts_with('#') || (doc.tag_name(node) == Some("image") && link.contains('#')) {
         return None;
     }
     let url = resolve_url(Some(base), link).filter(|u| !matches!(u.scheme(), "data" | "blob"))?;
+    // Whole documents go only to the SVG reader. Do not start requests
+    // for arbitrary image formats or for extensionless document URLs.
+    if !link.contains('#') && !url.path().rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("svg")) {
+        return None;
+    }
     let svg = around(doc, node).filter(|n| doc.tag(*n) == Some(a::SVG)).last()?;
     // Other origins may not be used, whatever they say.
     let mut request = SubresourceRequest { of_sheet: false, ..SubresourceRequest::new(url, Destination::Image) };
@@ -311,7 +316,11 @@ fn reference(doc: &Document, node: NodeId, cx: &StyleContext) -> Option<(String,
 /// The image URLs of a style.
 pub(crate) fn style_urls(style: &ComputedStyle) -> impl Iterator<Item = &str> {
     let border = style.rare.extra.as_deref().map(|x| &x.border_image_source);
-    let layers = style.visual.background_image.iter().chain(style.rare.mask_image.iter()).chain(border);
+    // A fragment-only mask names an element here, not an image to fetch.
+    let masks = style.rare.mask_image.iter().filter(|layer| {
+        !matches!(layer, BackgroundImage::Url(u, _) if u.starts_with('#'))
+    });
+    let layers = style.visual.background_image.iter().chain(masks).chain(border);
     let layers = layers.filter_map(|layer| match layer {
         BackgroundImage::Url(u, _) => Some(&**u),
         _ => None,
@@ -353,7 +362,7 @@ pub(crate) fn find(doc: &Document, styles: &StyleMap, base: &Url, cx: &StyleCont
                 found.elements.push(Element { node, request: Err(String::new()), density: 1.0, lazy: false });
             }
         }
-        if doc.namespace(node) == Some(Namespace::Svg) && doc.tag_name(node) == Some("use") {
+        if doc.namespace(node) == Some(Namespace::Svg) && matches!(doc.tag_name(node), Some("use" | "image")) {
             found.uses.extend(external_use(doc, node, base));
         }
         if left.is_empty() {

@@ -36,6 +36,18 @@ pub(crate) fn with_str<R>(
     }
 }
 
+/// Capture only inputs that cannot round-trip through Rust strings.
+pub(crate) fn lone_units(isolate: &mut v8::Isolate, s: v8::Local<v8::String>) -> Option<Vec<u16>> {
+    let view = v8::ValueView::new(isolate, s);
+    let v8::ValueViewData::TwoByte(units) = view.data() else { return None };
+    char::decode_utf16(units.iter().copied()).any(|c| c.is_err()).then(|| units.to_vec())
+}
+
+pub(crate) fn js_units<'s>(scope: &v8::PinScope<'s, '_, ()>, units: &[u16]) -> v8::Local<'s, v8::String> {
+    v8::String::new_from_two_byte(scope, units, v8::NewStringType::Normal)
+        .unwrap_or_else(|| v8::String::empty(scope))
+}
+
 /// Strings up to this length are never too long, which saves the look at the
 /// limit.
 const SHORT: usize = 1 << 10;
@@ -353,6 +365,11 @@ impl StringCaches {
         node: NodeId,
         name: Atom,
     ) -> Option<v8::Local<'s, v8::String>> {
+        if name == lean_dom::atoms::ID {
+            if let Some(raw) = doc.raw_id(node) {
+                return Some(js_units(scope, raw));
+            }
+        }
         doc.attr(node, name).map(|text| self.value(scope, text))
     }
 

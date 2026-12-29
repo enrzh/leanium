@@ -603,6 +603,8 @@
       if (blankEvents !== null) blankEvents.delete(this);
       this.#trusted = false;
       this.#type = `${type}`;
+      this.#target = null;
+      this.#stop = this.#stopNow = false;
       this.#bubbles = !!bubbles;
       this.#cancelable = !!cancelable;
       this.#prevented = false;
@@ -1260,23 +1262,27 @@
       if (arguments.length < 2) need(arguments, 2);
       const target = this ?? window;
       type = `${type}`;
-      if (callback === null || callback === undefined) return;
-      if (typeof callback !== 'function' && typeof callback !== 'object') {
+      const absent = callback === null || callback === undefined;
+      if (!absent && typeof callback !== 'function' && typeof callback !== 'object') {
         throw new TypeError("parameter 2 is not of type 'Object'");
       }
-      const o = typeof options === 'object' && options !== null ? options : { capture: !!options };
-      const capture = !!o.capture;
-      const signal = o.signal;
-      if (signal?.aborted) return;
+      // Web IDL converts the inherited dictionary members first, even
+      // when the listener is null or already registered.
+      const o = (typeof options === 'object' && options !== null) || typeof options === 'function' ? options : null;
+      const capture = o ? !!o.capture : !!options;
+      const once = !!o?.once;
+      const requestedPassive = o?.passive;
+      const signal = o?.signal;
+      if (absent || signal?.aborted) return;
       let lists = registry.get(target);
       if (lists === undefined) registry.set(target, (lists = create(null)));
       const list = lists[type];
       if (list !== undefined) {
         for (let i = 0; i < list.length; i++) if (list[i].callback === callback && list[i].capture === capture) return;
       }
-      const passive = o.passive === undefined ? passiveTypes[type] === true && isRoot(target) : !!o.passive;
+      const passive = requestedPassive === undefined ? passiveTypes[type] === true && isRoot(target) : !!requestedPassive;
       if (!(heard[type] >= (passive ? 1 : 2))) hear(type, passive);
-      const l = { callback, handler: false, asked: false, capture, once: !!o.once, passive, removed: false };
+      const l = { callback, handler: false, asked: false, capture, once, passive, removed: false };
       noteAsker(callback, l);
       lists[type] = withLast(list, l);
       if (signal) {
@@ -1287,7 +1293,7 @@
       if (arguments.length < 2) need(arguments, 2);
       const target = this ?? window;
       type = `${type}`;
-      const capture = typeof options === 'object' && options !== null ? !!options.capture : !!options;
+      const capture = (typeof options === 'object' && options !== null) || typeof options === 'function' ? !!options.capture : !!options;
       const list = registry.get(target)?.[type];
       if (list === undefined) return;
       for (let i = 0; i < list.length; i++) {

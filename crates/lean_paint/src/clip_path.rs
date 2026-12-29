@@ -14,7 +14,7 @@ const MAX_RADIUS: f64 = 1e12;
 /// Whether the arcs of a path become few curves. `svgtypes` makes more of them
 /// the larger an arc is, without an end, and takes them from the front of a
 /// list: one arc to 1e39 never finishes.
-pub(crate) fn has_small_arcs(data: &str) -> bool {
+pub fn has_small_arcs(data: &str) -> bool {
     use PathSegment::*;
     if !data.contains(['a', 'A']) {
         return true;

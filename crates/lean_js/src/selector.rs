@@ -9,6 +9,7 @@
 //! `tests/selectors.rs` checks. Anything else is a parse error, which script
 //! sees as a `SyntaxError`.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -119,7 +120,7 @@ enum Simple {
 
 /// Pseudo-classes that are known, but that nothing here has.
 const NEVER: &[&str] = &[
-    "visited", "target-within", "indeterminate",
+    "visited", "target-within", "indeterminate", "past", "future",
     "default", "autofill", "-webkit-autofill", "picture-in-picture", "local-link", "blank", "active-view-transition",
     "seeking", "buffering", "stalled", "muted", "volume-locked", "host",
 ];
@@ -199,6 +200,63 @@ enum AttrOp {
 
 // ----- parsing -----
 
+/// CSS pseudo-elements that also accept a single colon.
+pub(crate) fn legacy_pseudo_element(name: &str) -> bool {
+    matches!(name, "before" | "after" | "first-line" | "first-letter")
+}
+
+/// Restrictions inherited by logical pseudo-classes in both selector parsers.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Restrictions {
+    pub part: bool,
+    pub compound: bool,
+    pub in_has: bool,
+}
+
+impl Restrictions {
+    pub fn allows(self, name: &str) -> bool {
+        if self.in_has && name == "has" {
+            return false;
+        }
+        // A part exposes states, never the structure of the shadow tree.
+        !self.part || matches!(name,
+            "is" | "where" | "not" | "lang" | "dir" | "state" | "hover" | "active"
+            | "focus" | "focus-visible" | "focus-within" | "disabled" | "enabled" | "checked"
+            | "indeterminate" | "default" | "required" | "optional" | "valid" | "invalid"
+            | "user-valid" | "user-invalid" | "read-only" | "read-write" | "in-range"
+            | "out-of-range" | "placeholder-shown" | "autofill" | "open" | "modal"
+            | "popover-open" | "defined" | "link" | "any-link" | "visited" | "fullscreen"
+            | "playing" | "paused" | "muted" | "seeking" | "buffering" | "stalled"
+            | "volume-locked" | "picture-in-picture" | "target" | "past" | "future"
+            | "active-view-transition" | "active-view-transition-type")
+    }
+
+    pub fn nested(mut self, name: &str) -> Self {
+        match name {
+            // A relative selector list has its own combinators, even inside :host().
+            "has" => {
+                self.in_has = true;
+                self.compound = false;
+            }
+            "host" | "host-context" | "slotted" => self.compound = true,
+            _ => {}
+        }
+        self
+    }
+}
+
+
+/// CSS View Transitions 2 excludes reserved names from <view-transition-type>.
+pub(crate) fn transition_type(value: &str) -> Option<()> {
+    let reserved = ["none", "default", "initial", "inherit", "unset", "revert", "revert-layer"];
+    if value.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("-ua-"))
+        || reserved.iter().any(|name| value.eq_ignore_ascii_case(name))
+    {
+        return None;
+    }
+    Some(())
+}
+
 struct Parser<'a, 'd> {
     src: &'a str,
     pos: usize,
@@ -207,6 +265,7 @@ struct Parser<'a, 'd> {
     volatile: bool,
     /// The last compound ends in a pseudo-element, so nothing may follow.
     ended: bool,
+    limits: Restrictions,
     /// What there is so far of the selector of the outermost list.
     all: usize,
     /// The longest one inside of the one that is being read, see [`MAX_LONG`].
@@ -220,32 +279,100 @@ fn names(name: &str) -> (Name, Name) {
     (Name::new(name), Name::new(&name.to_ascii_lowercase()))
 }
 
-/// Takes the comments out. Inside of brackets they part two words.
-fn without_comments(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    let (mut quote, mut brackets) = (None, 0);
-    let mut rest = src;
-    while let Some(c) = rest.chars().next() {
-        if quote.is_none() && rest.starts_with("/*") {
-            rest = rest[2..].split_once("*/").map_or("", |r| r.1);
-            if brackets > 0 {
-                out.push(' ');
-            }
-            continue;
+/// Comments separate tokens but never create a descendant combinator.
+pub(crate) fn comments(mut rest: &str) -> &str {
+    while let Some(body) = rest.strip_prefix("/*") {
+        rest = body.split_once("*/").map_or("", |(_, after)| after);
+    }
+    rest
+}
+
+/// CSS Syntax §3.3, before either list parser reads strings or skips branches.
+pub(crate) fn selector_lines(text: &str) -> Cow<'_, str> {
+    if !text.contains(['\r', '\x0c', '\0']) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(['\r', '\x0c', '\0']) {
+        out.push_str(&rest[..at]);
+        out.push(if rest.as_bytes()[at] == 0 { char::REPLACEMENT_CHARACTER } else { '\n' });
+        rest = &rest[at + if rest[at..].starts_with("\r\n") { 2 } else { 1 }..];
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+/// A wildcard or empty namespace prefix, for both types and attributes.
+/// Only comments may intervene between tokens here, never whitespace.
+pub(crate) fn namespace_prefix(text: &str) -> Option<(bool, &str)> {
+    let (any, rest) = match text.strip_prefix('*') {
+        Some(after) => (true, comments(after)),
+        None => (false, text),
+    };
+    Some((any, comments(rest.strip_prefix('|')?)))
+}
+
+/// Skip CSS whitespace and comments, reporting only actual whitespace.
+pub(crate) fn spacing(mut rest: &str) -> (&str, bool) {
+    let mut spaced = false;
+    loop {
+        rest = comments(rest);
+        let trimmed = rest.trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
+        if trimmed.len() == rest.len() {
+            return (rest, spaced);
         }
-        let mut len = c.len_utf8();
+        spaced = true;
+        rest = trimmed;
+    }
+}
+
+/// One signed integer token in :heading(). The caller checks the separator.
+pub(crate) fn heading_integer(text: &str) -> Option<&str> {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+    (len != 0).then(|| &text[..text.len() - digits.len() + len])
+}
+
+/// Find a list separator outside strings, escapes, comments and nested blocks.
+/// At EOF the DOM allows implicit closers; CSSOM checks for a real delimiter.
+pub(crate) fn branch_end(text: &str) -> Option<usize> {
+    let mut open = Vec::new();
+    let mut rest = text;
+    let mut quote = None;
+    loop {
+        if quote.is_none() {
+            rest = comments(rest);
+        }
+        let Some(c) = rest.chars().next() else {
+            return Some(text.len());
+        };
+        let index = text.len() - rest.len();
+        rest = &rest[c.len_utf8()..];
         match c {
-            '\\' => len += rest[len..].chars().next().map_or(0, char::len_utf8),
-            '"' | '\'' if quote == Some(c) => quote = None,
-            '"' | '\'' if quote.is_none() => quote = Some(c),
-            '[' if quote.is_none() => brackets += 1,
-            ']' if quote.is_none() => brackets -= 1,
+            '\\' => {
+                let mut chars = rest.chars();
+                chars.next();
+                rest = chars.as_str();
+            }
+            _ if quote.is_some() => {
+                if quote == Some(c) || matches!(c, '\n' | '\r' | '\x0c') {
+                    quote = None;
+                }
+            }
+            '"' | '\'' => quote = Some(c),
+            '(' => open.push(')'),
+            '[' => open.push(']'),
+            '{' => open.push('}'),
+            ',' | ')' if open.is_empty() => return Some(index),
+            ')' | ']' | '}' => {
+                if open.pop() != Some(c) {
+                    return None;
+                }
+            }
             _ => {}
         }
-        out.push_str(&rest[..len]);
-        rest = &rest[len..];
     }
-    out
 }
 
 /// Parses a selector list and looks up its names in `doc`. `custom` has the names
@@ -257,25 +384,21 @@ pub(crate) fn parse(
     custom: &FastSet<Atom>,
     live: &Rc<Live>,
 ) -> Result<SelectorList, String> {
-    if src.contains("/*") {
-        let bare = without_comments(src);
-        if !bare.contains("/*") {
-            return parse(&bare, doc, custom, live);
-        }
-    }
+    let lines = selector_lines(src);
     let mut p = Parser {
-        src,
+        src: &lines,
         pos: 0,
         custom,
         live,
         volatile: false,
         ended: false,
+        limits: Restrictions::default(),
         all: 0,
         long: 0,
         too_much: false,
     };
     match p.list(0) {
-        Some(list) if p.pos == src.len() && !p.too_much => {
+        Some(list) if p.pos == lines.len() && !p.too_much => {
             list.look_up(doc);
             Ok(list)
         }
@@ -300,13 +423,17 @@ impl Parser<'_, '_> {
         self.eat(bracket) || self.pos == self.src.len()
     }
 
+    fn comments(&mut self) {
+        if self.peek() == Some(b'/') {
+            self.pos = self.src.len() - comments(&self.src[self.pos..]).len();
+        }
+    }
+
     /// Skips whitespace; returns whether there was any.
     fn space(&mut self) -> bool {
-        let start = self.pos;
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')) {
-            self.pos += 1;
-        }
-        self.pos > start
+        let (rest, spaced) = spacing(&self.src[self.pos..]);
+        self.pos = self.src.len() - rest.len();
+        spaced
     }
 
     fn list(&mut self, depth: usize) -> Option<SelectorList> {
@@ -342,7 +469,7 @@ impl Parser<'_, '_> {
                 _ if self.too_much => return None,
                 _ => {
                     (self.pos, self.all, self.long) = (start, all, long);
-                    self.skip();
+                    self.skip()?;
                 }
             }
             if !self.eat(b',') {
@@ -352,33 +479,9 @@ impl Parser<'_, '_> {
     }
 
     /// Goes to the next comma or bracket that closes what is around.
-    fn skip(&mut self) {
-        let mut open = Vec::new();
-        while let Some(c) = self.src[self.pos..].chars().next() {
-            match c {
-                ',' | ')' if open.is_empty() => return,
-                '(' => open.push(')'),
-                '[' => open.push(']'),
-                '{' => open.push('}'),
-                c if open.last() == Some(&c) => {
-                    open.pop();
-                }
-                _ => {}
-            }
-            self.pos += c.len_utf8();
-            match c {
-                '"' | '\'' => {
-                    let start = self.pos;
-                    if self.string(c as u8).is_none() {
-                        self.pos = start;
-                    }
-                }
-                '\\' => {
-                    self.escape();
-                }
-                _ => {}
-            }
-        }
+    fn skip(&mut self) -> Option<()> {
+        self.pos += branch_end(&self.src[self.pos..])?;
+        Some(())
     }
 
     fn made(&self, all: Vec<Complex>) -> SelectorList {
@@ -394,7 +497,13 @@ impl Parser<'_, '_> {
     }
 
     fn complex(&mut self, depth: usize) -> Option<Complex> {
-        self.ended = false;
+        if depth == 0 {
+            self.limits = Restrictions::default();
+        }
+        self.ended = self.limits.part;
+        if self.ended && self.peek() != Some(b':') {
+            return None;
+        }
         // Those inside of this one count from here.
         let beside = std::mem::take(&mut self.long);
         let mut own = 0;
@@ -404,7 +513,7 @@ impl Parser<'_, '_> {
             let spaced = self.space();
             let combinator = match self.peek() {
                 None | Some(b',' | b')') => break,
-                _ if self.ended => return None,
+                _ if self.ended || self.limits.compound => return None,
                 Some(b'>') => Combinator::Child,
                 Some(b'+') => Combinator::Next,
                 Some(b'~') => Combinator::Later,
@@ -441,18 +550,17 @@ impl Parser<'_, '_> {
 
     fn compound(&mut self, depth: usize, own: &mut usize) -> Option<Vec<Simple>> {
         let mut out = Vec::new();
-        let mut universal = self.eat(b'*');
-        if self.eat(b'|') {
+        let prefix = namespace_prefix(&self.src[self.pos..]);
+        if let Some((any, rest)) = prefix {
+            self.pos = self.src.len() - rest.len();
             self.count(own)?;
-            // Of any namespace, as without this, or of none. No prefix is
-            // declared.
-            if !universal {
+            if !any {
                 out.push(Simple::NoNamespace);
             }
-            universal = self.eat(b'*');
-            if !universal && !self.at_ident() {
-                return None;
-            }
+        }
+        let universal = self.eat(b'*');
+        if prefix.is_some() && !universal && !self.at_ident() {
+            return None;
         }
         if !universal && self.at_ident() {
             let name = self.ident()?;
@@ -463,6 +571,7 @@ impl Parser<'_, '_> {
             self.count(own)?;
         }
         loop {
+            self.comments();
             if matches!(self.peek(), Some(b'#' | b'.' | b'[' | b':')) {
                 self.count(own)?;
             }
@@ -470,11 +579,12 @@ impl Parser<'_, '_> {
                 Some(b'#' | b'.' | b'[') if self.ended => return None,
                 Some(b'#') => {
                     self.pos += 1;
-                    let id = self.name()?;
+                    let id = self.name(true)?;
                     out.push(Simple::Id(Name::new(&id)));
                 }
                 Some(b'.') => {
                     self.pos += 1;
+                    self.comments();
                     let class = self.ident()?;
                     out.push(Simple::Class(Name::new(&class)));
                 }
@@ -484,7 +594,9 @@ impl Parser<'_, '_> {
                 }
                 Some(b':') => {
                     self.pos += 1;
+                    self.comments();
                     if self.eat(b':') {
+                        self.comments();
                         let name = self.ident()?.to_ascii_lowercase();
                         out.push(self.pseudo_element(depth, &name)?);
                     } else {
@@ -500,14 +612,21 @@ impl Parser<'_, '_> {
     fn pseudo(&mut self, depth: usize, out: &mut Vec<Simple>) -> Option<()> {
         let name = self.ident()?.to_ascii_lowercase();
         let of_user = ["hover", "active", "focus", "focus-visible", "focus-within"];
-        if self.ended && !of_user.contains(&name.as_str()) {
+        let old = legacy_pseudo_element(&name);
+        if (!old && !self.limits.allows(&name))
+            || (self.ended && !self.limits.part && !of_user.contains(&name.as_str()))
+        {
             return None;
         }
         let simple = match name.as_str() {
-            "before" | "after" | "first-line" | "first-letter" => {
-                self.pseudo_element(depth, &name)?
-            }
-            _ if self.peek() == Some(b'(') => self.functional(depth, &name)?,
+            _ if old => self.pseudo_element(depth, &name)?,
+            _ if self.peek() == Some(b'(') => {
+                let outer = self.limits;
+                self.limits = outer.nested(&name);
+                let result = self.functional(depth, &name);
+                self.limits = outer;
+                result?
+            },
             "root" => Simple::Root,
             "scope" => {
                 self.volatile = true;
@@ -576,26 +695,21 @@ impl Parser<'_, '_> {
             "not" => Simple::Not(self.list(depth + 1)?),
             "is" | "where" | "-webkit-any" => Simple::Is(self.forgiving_list(depth + 1)?),
             "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
-                let rest = &self.src[self.pos..];
-                let text = &rest[..rest.find(')').unwrap_or(rest.len())];
-                let of = text.to_ascii_lowercase().find(" of ");
-                let (a, b) = an_plus_b(&text[..of.unwrap_or(text.len())])?;
+                let (a, b, consumed, of) = nth_argument(&self.src[self.pos..])?;
+                self.pos += consumed;
                 let nth = Nth {
                     a,
                     b,
                     from_end: name.contains("last"),
                     of_type: name.ends_with("type"),
                 };
-                match of {
-                    Some(_) if nth.of_type => return None,
-                    Some(end) => {
-                        self.pos += end + 4;
-                        Simple::NthOf(nth, self.list(depth + 1)?, numbers(1))
+                if of {
+                    if nth.of_type {
+                        return None;
                     }
-                    None => {
-                        self.pos += text.len();
-                        Simple::Nth(nth)
-                    }
+                    Simple::NthOf(nth, self.list(depth + 1)?, numbers(1))
+                } else {
+                    Simple::Nth(nth)
                 }
             }
             "has" => {
@@ -652,10 +766,10 @@ impl Parser<'_, '_> {
                 let mut levels = Vec::new();
                 loop {
                     self.space();
-                    let rest = &self.src[self.pos..];
-                    let end = rest.find([',', ')', ' ']).unwrap_or(rest.len());
-                    levels.push(rest[..end].parse().ok()?);
-                    self.pos += end;
+                    let token = heading_integer(&self.src[self.pos..])?;
+                    // An overflowing integer is valid but, like zero, cannot match.
+                    levels.push(token.parse().unwrap_or(0));
+                    self.pos += token.len();
                     self.space();
                     if !self.eat(b',') {
                         break Simple::Heading(levels);
@@ -668,7 +782,25 @@ impl Parser<'_, '_> {
                 self.one_compound(depth)?;
                 Simple::Never
             }
-            "state" | "active-view-transition-type" => self.anything()?,
+            "state" => {
+                self.space();
+                self.ident()?;
+                Simple::Never
+            }
+            "active-view-transition-type" => {
+                self.space();
+                if !self.eat(b'*') {
+                    loop {
+                        transition_type(&self.ident()?)?;
+                        self.space();
+                        if !self.eat(b',') {
+                            break;
+                        }
+                        self.space();
+                    }
+                }
+                Simple::Never
+            }
             _ => return None,
         };
         self.space();
@@ -691,16 +823,16 @@ impl Parser<'_, '_> {
     fn anything(&mut self) -> Option<Simple> {
         self.space();
         let start = self.pos;
-        self.skip();
+        self.skip()?;
         while self.eat(b',') {
-            self.skip();
+            self.skip()?;
         }
         (self.pos > start).then_some(Simple::Never)
     }
 
     /// What follows `::`.
     fn pseudo_element(&mut self, depth: usize, name: &str) -> Option<Simple> {
-        if depth > 0 {
+        if depth > 0 || (self.ended && matches!(name, "part" | "slotted")) {
             return None;
         }
         if self.eat(b'(') {
@@ -709,8 +841,10 @@ impl Parser<'_, '_> {
                 "part" => {
                     self.space();
                     self.ident()?;
-                    while self.space() && self.at_ident() {
+                    self.space();
+                    while self.at_ident() {
                         self.ident()?;
+                        self.space();
                     }
                 }
                 _ if ELEMENTS_OF.contains(&name) => {
@@ -725,20 +859,19 @@ impl Parser<'_, '_> {
         } else if !ELEMENTS.contains(&name) && !name.starts_with("-webkit-") {
             return None;
         }
+        self.limits.part = name == "part";
         self.ended = true;
         Some(Simple::Never)
     }
 
     fn attribute(&mut self) -> Option<Simple> {
         self.space();
-        let rest = &self.src[self.pos..];
-        let any_namespace = rest.starts_with("*|");
-        if any_namespace {
-            self.pos += 2;
+        let any_namespace = if let Some((any, rest)) = namespace_prefix(&self.src[self.pos..]) {
+            self.pos = self.src.len() - rest.len();
+            any
         } else {
-            // Of none, as without a prefix.
-            self.eat(b'|');
-        }
+            false
+        };
         let name = self.ident()?;
         let (name, lower) = names(&name);
         self.space();
@@ -797,14 +930,14 @@ impl Parser<'_, '_> {
 
     fn ident(&mut self) -> Option<String> {
         if self.at_ident() {
-            self.name()
+            self.name(false)
         } else {
             None
         }
     }
 
     /// A run of name characters, with escapes resolved.
-    fn name(&mut self) -> Option<String> {
+    fn name(&mut self, hash: bool) -> Option<String> {
         let mut out = String::new();
         while let Some(c) = self.src[self.pos..].chars().next() {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii() {
@@ -812,7 +945,13 @@ impl Parser<'_, '_> {
                 self.pos += c.len_utf8();
             } else if c == '\\' {
                 self.pos += 1;
-                out.push(self.escape()?);
+                // CSS Syntax: EOF during a hash token's escape yields U+FFFD.
+                // Keep the existing restrictions on non-hash identifiers.
+                if hash && self.pos == self.src.len() {
+                    out.push(char::REPLACEMENT_CHARACTER);
+                } else {
+                    out.push(self.escape()?);
+                }
             } else {
                 break;
             }
@@ -938,12 +1077,44 @@ impl Nth {
     }
 
     fn has(self, position: i32) -> bool {
-        let offset = position.saturating_sub(self.b);
+        let offset = i64::from(position) - i64::from(self.b);
+        let step = i64::from(self.a);
         if self.a == 0 {
             offset == 0
         } else {
-            offset.wrapping_rem(self.a) == 0 && offset.wrapping_div(self.a) >= 0
+            offset % step == 0 && offset / step >= 0
         }
+    }
+}
+
+/// Parse just the formula and optional "of", leaving the selector list intact.
+/// Comments in the formula are token boundaries, even when they contain ')'.
+pub(crate) fn nth_argument(text: &str) -> Option<(i32, i32, usize, bool)> {
+    let mut formula = String::new();
+    let mut rest = text;
+    loop {
+        let n = rest.find(['/', ')']).unwrap_or(rest.len());
+        let chunk = &rest[..n];
+        let space = |b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 12);
+        let of = chunk.as_bytes().windows(2).enumerate().find(|&(i, w)| {
+            w.eq_ignore_ascii_case(b"of")
+                && (i > 0 && space(chunk.as_bytes()[i - 1]) || i == 0 && !formula.is_empty())
+                && rest.as_bytes().get(i + 2).is_some_and(|&b| space(b) || b == b'/')
+        });
+        let part = &chunk[..of.map_or(n, |(i, _)| i)];
+        if of.is_some() || !rest[n..].starts_with("/*") {
+            let (a, b) = if formula.is_empty() {
+                an_plus_b(part)?
+            } else {
+                formula.push_str(part);
+                an_plus_b(&formula)?
+            };
+            let consumed = text.len() - rest.len() + part.len() + if of.is_some() { 2 } else { 0 };
+            return Some((a, b, consumed, of.is_some()));
+        }
+        formula.push_str(part);
+        formula.push(' ');
+        rest = comments(&rest[n..]);
     }
 }
 

@@ -1226,3 +1226,31 @@ fn what_a_host_has_depends_on_the_scope() {
         &[("one", 1), ("two", 0), ("three", 1)],
     );
 }
+
+#[test]
+fn webstates_part_styles_follow_the_control() {
+    let doc = parse(
+        "<style>x-a::part(key) { color: rgb(1 0 0) }
+          x-a::part(key):disabled { color: rgb(2 0 0) }
+          x-a::part(key):checked { color: rgb(3 0 0) }
+          x-a::part(key):where(:hover) { color: rgb(4 0 0) }
+          x-a::part(key):is(:focus) { color: rgb(5 0 0) }
+          x-a::part(key):is(button, [id]) { color: rgb(9 0 0) }</style>
+         <x-a><template shadowrootmode=open>
+          <button part=key id=a disabled></button><button part=key id=b></button>
+          <input type=checkbox part=key id=c checked></template></x-a>",
+    );
+    let mut states = ElementStates::new();
+    let colors = |states: &ElementStates| {
+        let map = compute_styles(&doc, &cx().with_states(states));
+        ["a", "b", "c"].map(|name| map.get(id(&doc, name)).unwrap().text.color.r)
+    };
+    assert_eq!(colors(&states), [2, 1, 3]);
+    states.set_hovered(&doc, Some(id(&doc, "b")));
+    assert_eq!(colors(&states), [2, 4, 3]);
+    states.set_focused(&doc, Some(id(&doc, "b")), true);
+    assert_eq!(colors(&states), [2, 5, 3]);
+    states.set_hovered(&doc, None);
+    states.set_focused(&doc, None, false);
+    assert_eq!(colors(&states), [2, 1, 3]);
+}

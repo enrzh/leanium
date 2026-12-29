@@ -31,8 +31,16 @@ const NONE: u32 = u32::MAX;
 pub(crate) struct Load {
     /// All visits of elements, in units of a sixteenth of one.
     pub work: u64,
+    /// The part of the work that is due to references.
+    extra: u64,
     /// How often one of the images inside may be drawn, at most.
     pub repeats: u64,
+}
+
+impl Load {
+    pub(crate) fn reference_visits(self) -> u64 {
+        self.extra.div_ceil(UNIT)
+    }
 }
 
 /// The load of a document, or `None` if it is too much.
@@ -43,7 +51,7 @@ pub(crate) fn measure(doc: &Document) -> Option<Load> {
         let elements: Vec<Node> = doc.descendants().filter(Node::is_element).collect();
         let work = elements.len() as u64 * UNIT + text.len() as u64 / 8;
         let fine = steps(&elements, |_| 1) <= MAX_STEPS;
-        return fine.then_some(Load { work, repeats: 1 });
+        return fine.then_some(Load { work, extra: 0, repeats: 1 });
     }
     let sum = Drawing::new(doc).sum()?;
     sum.is_fine().then_some(sum.load)
@@ -51,8 +59,6 @@ pub(crate) fn measure(doc: &Document) -> Option<Load> {
 
 struct Sum {
     load: Load,
-    /// The part of the work that is due to references.
-    extra: u64,
     copies: u64,
     /// To match style sheets.
     steps: u64,
@@ -60,7 +66,7 @@ struct Sum {
 
 impl Sum {
     fn is_fine(&self) -> bool {
-        self.extra <= MAX_WORK && self.copies <= MAX_COPIES && self.steps <= MAX_STEPS
+        self.load.extra <= MAX_WORK && self.copies <= MAX_COPIES && self.steps <= MAX_STEPS
     }
 }
 
@@ -798,9 +804,9 @@ impl<'a, 'input> Drawing<'a, 'input> {
         Some(Sum {
             load: Load {
                 work: root[0],
+                extra: root[0].saturating_sub(self.plain),
                 repeats: root[1].saturating_sub(others).max(1),
             },
-            extra: root[0].saturating_sub(self.plain),
             copies: root[2],
             steps,
         })

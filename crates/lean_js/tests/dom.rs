@@ -499,3 +499,93 @@ fn members_of_interfaces_are_enumerable() {
         ],
     );
 }
+
+#[test]
+fn webstates_init_event_clears_propagation_flags() {
+    let (mut js, _) = page("<p></p>");
+    check(&mut js, &[
+        ("const p = document.querySelector('p'), e = new Event('old', {cancelable:true});
+          let seen = '';
+          p.addEventListener('again', () => seen += 'p');
+          document.body.addEventListener('again', () => seen += 'b');
+          for (const bubbles of [false, true]) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            e.initEvent('again', bubbles, true);
+            seen += [e.cancelBubble, e.defaultPrevented, e.target === null].join();
+            p.dispatchEvent(e);
+          }
+          seen", "false,false,truepfalse,false,truepb"),
+    ]);
+}
+
+#[test]
+fn character_data_preserves_utf16_edits() {
+    let (mut js, _) = page(HTML);
+    check(&mut js, &[
+        (r#"for (const n of [document.createTextNode('😀!'), document.createComment('😀!')]) {
+              n.insertData(1, 'x');
+              if (n.data !== '\ud83dx\ude00!' || n.nodeValue !== n.data || n.textContent !== n.data)
+                throw Error('insert split');
+              n.deleteData(1, 1);
+              if (n.data !== '😀!') throw Error('delete join');
+              n.replaceData(1, 1, '\ude01');
+              if (n.data !== '😁!') throw Error('replace join');
+              n.deleteData(0, 1);
+              if (n.data !== '\ude01!') throw Error('delete split');
+              n.insertData(0, '\ud83d');
+              if (n.data !== '😁!') throw Error('insert join');
+            } true"#, "true"),
+    ]);
+}
+
+#[test]
+fn character_data_distinguishes_lone_units_from_replacement_characters() {
+    let (mut js, _) = page(HTML);
+    check(&mut js, &[
+        (r#"const p = document.createElement('p'), t = document.createTextNode('\ud800');
+            p.append(t);
+            t.data === '\ud800' && p.textContent === '\ud800' && t.cloneNode().data === t.data"#, "true"),
+        (r#"t.data = '\ufffd'; t.data === '\ufffd' && p.textContent === '\ufffd'"#, "true"),
+        (r#"t.nodeValue = '\ud83d'; t.appendData('\ude00'); t.data === '😀'"#, "true"),
+        (r#"const u = t.splitText(1);
+            t.data === '\ud83d' && u.data === '\ude00' && p.textContent === '😀'"#, "true"),
+        (r#"const r = document.createRange();
+            r.selectNodeContents(p);
+            const joined = String(r);
+            r.setEnd(t, 1);
+            joined === '😀' && String(r) === '\ud83d'"#, "true"),
+        (r#"p.normalize(); p.firstChild.data === '😀' && p.childNodes.length === 1"#, "true"),
+    ]);
+}
+
+#[test]
+fn character_data_observer_keeps_the_original_units() {
+    let (mut js, _) = page(HTML);
+    check(&mut js, &[
+        (r#"const t = document.createTextNode('😀'), o = new MutationObserver(() => {});
+            o.observe(t, {characterDataOldValue: true});
+            t.deleteData(1, 1);
+            t.appendData('\ude01');
+            const records = o.takeRecords();
+            records.length === 2 && records[0].oldValue === '😀' &&
+              records[1].oldValue === '\ud83d' && t.data === '😁'"#, "true"),
+    ]);
+}
+
+#[test]
+fn webtext_inert_documents_ignore_text_content_after_conversion() {
+    let (mut js, _) = page(HTML);
+    check(&mut js, &[(r#"(() => {
+        const impl = document.implementation;
+        return [impl.createDocument('', 'root'), impl.createHTMLDocument('title'),
+                new DOMParser().parseFromString('<p>data</p>', 'text/html')].every(doc => {
+            const root = doc.documentElement, before = root.textContent;
+            let calls = 0;
+            if (doc.textContent !== null) return false;
+            doc.textContent = { toString() { calls++; return 'replacement'; } };
+            return calls === 1 && doc.textContent === null &&
+                doc.documentElement === root && root.textContent === before;
+        });
+    })()"#, "true")]);
+}

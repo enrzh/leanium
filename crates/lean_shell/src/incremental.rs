@@ -132,10 +132,13 @@ pub(crate) fn for_layout(
         return None;
     }
     let mut boxes = Change::list(changes, result);
-    // title ordinarily affects only style, but can supply an image's text.
+    // Change::list treats title, id and href as style-only. An image can show
+    // its title as text, and SVG references are part of the drawing.
     for change in changes {
         if let StyleChange::Attribute { node, name, .. } = change {
-            if &**name == "title" && doc.tag(*node) == Some(a::IMG) && doc.attr(*node, a::ALT).is_none() {
+            let image_text = &**name == "title" && doc.tag(*node) == Some(a::IMG) && doc.attr(*node, a::ALT).is_none();
+            let svg_link = matches!(&**name, "href" | "id") && doc.namespace(*node) == Some(lean_dom::Namespace::Svg);
+            if image_text || svg_link {
                 boxes.push(Change::Content(*node));
             } else if matches!(&**name, "selected" | "label") && doc.tag(*node) == Some(a::OPTION) {
                 // Options have no boxes of their own in a native select. Its

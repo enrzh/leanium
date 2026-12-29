@@ -2131,3 +2131,11 @@ fn one_due_animation_does_not_hide_the_other_targets() {
     assert!(seen.borrow().contains(&p.id("a")));
     assert!(seen.borrow().contains(&p.id("b")));
 }
+
+#[test]
+fn flex_calc_sorts_dimensions_before_functions() {
+    assert_eq!(
+        check_declaration("flex", "2 3 calc(12px + (sign(30cqw - 9px) * 4px))"),
+        DeclarationCheck::Valid("2 3 calc(12px + (4px * sign(30cqw - 9px)))".into())
+    );
+}

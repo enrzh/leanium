@@ -1259,3 +1259,937 @@ fn a_picture_without_a_matching_source_uses_its_title() {
         assert_eq!(p.eval("a.alt=''; a.width"), "40");
     });
 }
+
+fn blue_icon(markup: &str) {
+    let page = format!("<!doctype html><style>body{{margin:0}} div,svg{{display:block;width:40px;height:40px}}</style>{markup}");
+    let server = Server::start(vec![
+        route("/", "text/html", page),
+        route("/blue.svg", "image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'><rect width='40' height='40' fill='blue'/></svg>"),
+    ]);
+    let picture = shot(&load(&server, "/"));
+    assert_eq!(pixel(&picture, 20, 20), [0, 0, 255]);
+    assert_eq!(server.hits("/blue.svg"), 1);
+}
+
+#[test]
+fn whole_icon_content() {
+    blue_icon("<div style='content:url(blue.svg)'><div style='background:red'></div></div>");
+}
+
+#[test]
+fn whole_icon_image() {
+    blue_icon("<svg><image href='blue.svg' width='40' height='40'/></svg>");
+}
+
+#[test]
+fn whole_icon_use() {
+    blue_icon("<svg><use href='blue.svg'/></svg>");
+}
+
+#[test]
+fn whole_icons_share_files_but_do_not_follow_nested_links() {
+    let icon = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><rect width='20' height='20' fill='blue'/><image href='nested.svg' width='20' height='20'/></svg>";
+    let other = Server::start(vec![route("/other.svg", "image/svg+xml", icon)]);
+    let page = format!("<!doctype html><style>body{{margin:0}}</style><svg width=120 height=20>
+        <image xlink:href='a.svg' width='20' height='20'/>
+        <use href='a.svg' x='20'/><use href='b.svg' x='40'/>
+        <image href='{}' x='60' width='20' height='20'/><use href='{}' x='80'/>
+        <use href='a.svg#root' x='100'/></svg>", other.url("/other.svg"), other.url("/other.svg"));
+    let server = Server::start(vec![
+        route("/", "text/html", page.clone()),
+        route("/blocked", "text/html", page).header("Content-Security-Policy: img-src 'none'"),
+        route("/a.svg", "image/svg+xml", icon),
+        route("/b.svg", "image/svg+xml", icon.replace("blue", "red")),
+        route("/nested.svg", "image/svg+xml", icon),
+    ]);
+    let white = [255; 3];
+    let row = |path| {
+        let p = shot(&load(&server, path));
+        [10, 30, 50, 70, 90, 110].map(|x| pixel(&p, x, 10))
+    };
+    assert_eq!(row("/"), [[0, 0, 255], [0, 0, 255], [255, 0, 0], white, white, white]);
+    assert_eq!(row("/blocked"), [white; 6]);
+    assert_eq!((server.hits("/a.svg"), server.hits("/b.svg")), (1, 1));
+    assert_eq!((server.hits("/nested.svg"), other.hits("/other.svg")), (0, 0));
+}
+
+fn local_svg_effect(css: &str) {
+    let page = format!("<!doctype html><style>body{{margin:0}}div{{margin-left:10px;width:40px;height:40px;background:red;{css}}}</style>
+        <div></div><svg width='0' height='0'><defs>
+        <clipPath id='cut'><circle cx='20' cy='20' r='12'/></clipPath>
+        <mask id='shade'><circle cx='20' cy='20' r='12' fill='white'/></mask>
+        </defs></svg>");
+    let server = Server::start(vec![route("/", "text/html", page)]);
+    let p = shot(&load(&server, "/"));
+    assert_eq!(pixel(&p, 30, 20), [255, 0, 0]);
+    assert_eq!(pixel(&p, 12, 2), [255; 3]);
+    assert_eq!(server.hits("/"), 1);
+}
+
+#[test]
+fn local_svg_clip_on_html() {
+    local_svg_effect("clip-path:url(#cut)");
+}
+
+#[test]
+fn local_svg_mask_on_html() {
+    local_svg_effect("mask:url(#shade)");
+}
+
+#[test]
+fn local_svg_clip_hit_testing_tracks_box_size() {
+    let page = "<!doctype html><style>body{margin:0}div{width:40px;height:40px;clip-path:url(#half)}</style>
+        <div id='box'></div><svg width='0' height='0'><defs>
+        <clipPath id='half' clipPathUnits='objectBoundingBox'><path d='M0 0H.5V1H0Z'/></clipPath>
+        </defs></svg><script>0</script>";
+    let server = Server::start(vec![route("/", "text/html", page)]);
+    let client = Arc::new(Client::new(Default::default()));
+    open(&client, server.url("/"), |p| {
+        let hits = "[10,30,50].map(x => document.elementFromPoint(x,10).id === 'box').join()";
+        assert_eq!(p.eval(hits), "true,false,false");
+        p.eval("document.getElementById('box').style.width='80px'; 0");
+        assert_eq!(p.eval(hits), "true,true,false");
+    });
+}
+
+#[test]
+fn local_svg_mask_luminance_and_alpha_cover_children() {
+    let page = "<!doctype html><style>body{margin:0}div,p{margin:0;width:60px;height:20px}p{background:blue}</style>
+        <div style='mask:url(#lum)'><p></p></div><div style='mask-image:url(#alpha)'><p></p></div>
+        <svg width='0' height='0'><defs>
+        <mask id='lum'><rect width='40' height='20' fill='white'/><rect width='20' height='20' fill='black'/></mask>
+        <mask id='alpha' style='mask-type:alpha'><rect width='40' height='20' fill='black'/></mask>
+        </defs></svg>";
+    let server = Server::start(vec![route("/", "text/html", page)]);
+    let p = shot(&load(&server, "/"));
+    let row = |y| [10, 30, 50].map(|x| pixel(&p, x, y));
+    let blue = [0, 0, 255];
+    assert_eq!(row(10), [[255; 3], blue, [255; 3]]);
+    assert_eq!(row(30), [blue, blue, [255; 3]]);
+    assert_eq!(server.hits("/"), 1);
+}
+
+#[test]
+fn local_svg_clip_use_and_empty_clip() {
+    let page = "<!doctype html><style>body{margin:0}div{width:40px;height:40px;background:red;clip-path:url(#full)}</style>
+        <div id='box'></div><div style='clip-path:url(#empty)'></div>
+        <svg width='0' height='0'><defs><rect id='r' width='40' height='40'/>
+        <clipPath id='full'><use href='#r'/></clipPath><clipPath id='empty'></clipPath>
+        <clipPath id='part' clipPathUnits='objectBoundingBox'><use xlink:href='#small' x='.1' transform='translate(.1 0)'/></clipPath>
+        <rect id='small' width='.25' height='1' transform='translate(.1 0)'/>
+        <clipPath id='bad'><use href='#missing'/><use id='loop' href='#loop'/><use href='#hidden'/><use href='#chain'/></clipPath>
+        <rect id='hidden' display='none' width='40' height='40'/><use id='chain' href='#r'/>
+        </defs></svg><script>0</script>";
+    let server = Server::start(vec![route("/", "text/html", page)]);
+    let pic = shot(&load(&server, "/"));
+    assert_eq!(pixel(&pic, 20, 60), [255; 3]);
+    assert_eq!(pixel(&pic, 20, 20), [255, 0, 0]);
+    let client = Arc::new(Client::new(Default::default()));
+    open(&client, server.url("/"), |p| {
+        let hits = "[10,16,24,36].map(x => + (document.elementFromPoint(x,10).id === 'box')).join('')";
+        for (id, want) in [("full", "1111"), ("empty", "0000"), ("part", "0100"), ("bad", "0000"), ("full", "1111")] {
+            p.eval(&format!("document.getElementById('box').style.clipPath='url(#{id})'; 0"));
+            assert_eq!(p.eval(hits), want, "{id}");
+        }
+    });
+}
+
+#[test]
+fn local_svg_masks_release_old_sizes_but_keep_shared_images() {
+    let page = "<!doctype html><style>body{margin:0}div{width:40px;height:20px;background:red;mask:url(#m)}</style>
+        <div id='changing'></div><div></div><svg width='0' height='0'><defs>
+        <mask id='m' maskContentUnits='objectBoundingBox'><rect width='.5' height='1' fill='white'/></mask>
+        </defs></svg><script>0</script>";
+    let server = Server::start(vec![route("/", "text/html", page)]);
+    let client = Arc::new(Client::new(Default::default()));
+    open(&client, server.url("/"), |p| {
+        let initial = p.s.memory().images_encoded;
+        assert!(initial > 0);
+        let mut peak = initial;
+        for width in (41..=240).chain([40, 100, 40]) {
+            assert_eq!(p.eval(&format!("changing.style.width='{width}px'; changing.offsetWidth")), width.to_string());
+            peak = peak.max(p.s.memory().images_encoded);
+            if matches!(width, 40 | 100 | 240) {
+                let pic = p.s.paint(|layout, fonts, images| {
+                    let list = layout.display_list(fonts, lean_paint::Rect::new(0.0, 0.0, 250.0, 40.0));
+                    lean_paint::render(&list, images, fonts, 250, 40, 1.0, lean_paint::Color::WHITE).unwrap()
+                }).unwrap();
+                for (y, w) in [(10, width), (30, 40)] {
+                    assert_eq!(pixel(&pic, w / 4, y), [255, 0, 0]);
+                    assert_eq!(pixel(&pic, 3 * w / 4, y), [255; 3]);
+                }
+            }
+        }
+        assert!(peak <= initial * 3, "initial {initial}, peak {peak}");
+        assert_eq!(p.s.memory().images_encoded, initial);
+        p.eval("document.querySelectorAll('div').forEach(d => d.style.mask = 'none'); 0");
+        assert!(p.s.memory().images_encoded < initial);
+    });
+}
+
+fn dual_href_icon(tag: &str) {
+    let page = format!("<!doctype html><style>body{{margin:0}}</style><svg style='display:block' width='32' height='8'>
+        <rect width='8' height='8' fill='red'/>
+        <{tag} x='8' width='8' height='8' href='a.svg' xlink:href='a.svg'/>
+        <{tag} x='16' width='8' height='8' xlink:href='unused.svg' href='a.svg'/>
+        <{tag} x='24' width='8' height='8' href='' xlink:href='a.svg'/></svg>");
+    let server = Server::start(vec![
+        route("/", "text/html", page),
+        route("/a.svg", "image/svg+xml", svg_of("blue")),
+        route("/unused.svg", "image/svg+xml", svg_of("green")),
+    ]);
+    let pic = shot(&load(&server, "/"));
+    assert_eq!([4, 12, 20, 28].map(|x| pixel(&pic, x, 4)),
+        [[255, 0, 0], [0, 0, 255], [0, 0, 255], [255; 3]]);
+    assert_eq!((server.hits("/a.svg"), server.hits("/unused.svg")), (1, 0));
+}
+
+#[test]
+fn dual_href_image() {
+    dual_href_icon("image");
+}
+
+#[test]
+fn dual_href_use() {
+    dual_href_icon("use");
+}
+
+#[test]
+fn dual_href_tracks_local_changes() {
+    let page = "<!doctype html><style>body{margin:0}</style><svg style='display:block' width='16' height='8'>
+        <defs><rect id='b' width='8' height='8' fill='blue'/><rect id='g' width='8' height='8' fill='lime'/></defs>
+        <rect width='8' height='8' fill='red'/><use x='8' xlink:href='#g'/></svg><script>0</script>";
+    let server = Server::start(vec![route("/", "text/html", page)]);
+    let client = Arc::new(Client::new(Default::default()));
+    open(&client, server.url("/"), |p| {
+        let green = [0, 255, 0];
+        let blue = [0, 0, 255];
+        for (link, want) in [("#b", blue), ("#missing", [255; 3]), ("#g", green), ("#b", blue), ("", green)] {
+            let change = if link.is_empty() {
+                "removeAttribute('href')".to_owned()
+            } else {
+                format!("setAttribute('href','{link}')")
+            };
+            let before = p.s.generation();
+            p.eval(&format!("document.querySelector('use').{change}; 0"));
+            assert!(p.s.generation() > before, "no new frame for {change}");
+            let pic = p.s.paint(|layout, fonts, images| {
+                let list = layout.display_list(fonts, lean_paint::Rect::new(0.0, 0.0, 16.0, 8.0));
+                lean_paint::render(&list, images, fonts, 16, 8, 1.0, lean_paint::Color::WHITE).unwrap()
+            }).unwrap();
+            assert_eq!([4, 12].map(|x| pixel(&pic, x, 4)), [[255, 0, 0], want], "{change}");
+        }
+    });
+}
+
+#[test]
+fn svg_limit_keeps_siblings_around_large_images() {
+    let icon = format!("<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'>
+        <rect width='10' height='10' fill='blue' data-label='{}'/></svg>", "x".repeat(20 * 1024));
+    let image = "<image x='10' width='10' height='10' href='a.svg'/>";
+    let page = format!("<!doctype html><style>body{{margin:0}}</style><svg width='40' height='10'>
+        <rect width='10' height='10' fill='red'/>{}
+        <image x='20' width='10' height='10' href='a.svg'/>
+        <rect x='30' width='10' height='10' fill='lime'/></svg>", image.repeat(100));
+    let server = Server::start(vec![route("/", "text/html", page), route("/a.svg", "image/svg+xml", icon)]);
+    let pic = shot(&load(&server, "/"));
+    assert_eq!([5, 15, 25, 35].map(|x| pixel(&pic, x, 5)),
+        [[255, 0, 0], [0, 0, 255], [255; 3], [0, 255, 0]]);
+    assert_eq!(server.hits("/a.svg"), 1);
+}
+
+#[test]
+fn svg_limit_text_clip_falls_back_but_empty_clip_hides() {
+    let page = "<!doctype html><style>body{margin:0}div{width:40px;height:40px;background:red}</style>
+        <div id='box'></div><svg width='0' height='0'><defs>
+        <clipPath id='letters'><text id='letter' y='34' font-size='40'>M</text></clipPath>
+        <clipPath id='via'><use href='#letter'/></clipPath>
+        <clipPath id='mixed'><circle r='2'/><text y='34'><tspan>M</tspan></text></clipPath>
+        <clipPath id='empty'><text></text><text display='none'>M</text></clipPath>
+        </defs></svg><script>0</script>";
+    let server = Server::start(vec![route("/", "text/html", page)]);
+    let client = Arc::new(Client::new(Default::default()));
+    open(&client, server.url("/"), |p| {
+        for id in ["letters", "empty", "via", "mixed", "empty", "letters"] {
+            p.eval(&format!("document.getElementById('box').style.clipPath='url(#{id})'; 0"));
+            let pic = p.s.paint(|layout, fonts, images| {
+                let list = layout.display_list(fonts, lean_paint::Rect::new(0.0, 0.0, 40.0, 40.0));
+                lean_paint::render(&list, images, fonts, 40, 40, 1.0, lean_paint::Color::WHITE).unwrap()
+            }).unwrap();
+            let hit = p.eval("document.elementFromPoint(10,20).id === 'box'") == "true";
+            let visible = id != "empty";
+            assert_eq!((pixel(&pic, 10, 20), hit), (if visible { [255, 0, 0] } else { [255; 3] }, visible), "{id}");
+        }
+    });
+}
+
+#[test]
+fn svg_external_use_over_budget_preserves_siblings() {
+    let icon = format!("<svg width='10' height='10'>
+        <rect width='10' height='10' fill='blue' data-label='{}'/></svg>", "x".repeat(1_153_434));
+    let page = "<!doctype html><style>body{margin:0}</style><svg width='40' height='10'>
+        <rect width='10' height='10' fill='red'/>
+        <use href='a.svg' x='10'/><use href='b.svg' x='20'/>
+        <rect x='30' width='10' height='10' fill='lime'/></svg>";
+    let server = Server::start(vec![
+        route("/", "text/html", page),
+        route("/a.svg", "image/svg+xml", icon.clone()),
+        route("/b.svg", "image/svg+xml", icon),
+    ]);
+    let pic = shot(&load(&server, "/"));
+    let row = [5, 15, 25, 35].map(|x| pixel(&pic, x, 5));
+    assert_eq!([row[0], row[3]], [[255, 0, 0], [0, 255, 0]]);
+    assert!(matches!([row[1], row[2]], [[0, 0, 255], [255, 255, 255]] | [[255, 255, 255], [0, 0, 255]]));
+}
+
+#[test]
+fn svg_external_use_preserves_the_last_fragment() {
+    let mut icon = String::from("<svg width='10' height='10'>");
+    let mut page = String::from("<!doctype html><style>body{margin:0}</style><svg width='30' height='10'>
+        <use id='first' href='a.svg'/>");
+    for i in 1..=200 {
+        icon.push_str(&format!("<rect id='r{i}' width='10' height='10' fill='blue'/>"));
+        let x = if i == 200 { 20 } else { 10 };
+        page.push_str(&format!("<use href='a.svg#r{i}' x='{x}'/>"));
+    }
+    icon.push_str(&"<g>".repeat(121));
+    icon.push_str(&"</g>".repeat(121));
+    icon.push_str("</svg>");
+    page.push_str("</svg><script>0</script>");
+    let server = Server::start(vec![route("/", "text/html", page), route("/a.svg", "image/svg+xml", icon)]);
+    let client = Arc::new(Client::new(Default::default()));
+    open(&client, server.url("/"), |p| {
+        p.until("svg", |p| !p.s.is_fetching());
+        for href in ["a.svg", "a.svg#r1", "a.svg", "a.svg#r200", "a.svg"] {
+            p.eval(&format!("document.getElementById('first').setAttribute('href','{href}'); 0"));
+            let pic = p.s.paint(|layout, fonts, images| {
+                let list = layout.display_list(fonts, lean_paint::Rect::new(0.0, 0.0, 30.0, 10.0));
+                lean_paint::render(&list, images, fonts, 30, 10, 1.0, lean_paint::Color::WHITE).unwrap()
+            }).unwrap();
+            let blue = [0, 0, 255];
+            let first = if href.contains('#') { blue } else { [255; 3] };
+            assert_eq!([5, 15, 25].map(|x| pixel(&pic, x, 5)), [first, blue, blue], "{href}");
+        }
+    });
+}
+
+#[test]
+fn svg_external_use_too_deep_keeps_other_targets() {
+    let deep = format!("<svg width='10' height='10'><rect id='ok' width='10' height='10' fill='blue'/>{}{}</svg>",
+        "<g>".repeat(121), "</g>".repeat(121));
+    let page = "<!doctype html><style>body{margin:0}</style><svg width='30' height='10'>
+        <rect width='10' height='10' fill='red'/>
+        <use href='a.svg#ok' x='10'/><use href='a.svg' x='20'/></svg><script>0</script>";
+    let server = Server::start(vec![route("/", "text/html", page), route("/a.svg", "image/svg+xml", deep)]);
+    let pic = shot(&load(&server, "/"));
+    assert_eq!([5, 15, 25].map(|x| pixel(&pic, x, 5)), [[255, 0, 0], [0, 0, 255], [255; 3]]);
+    let client = Arc::new(Client::new(Default::default()));
+    open(&client, server.url("/"), |p| {
+        p.until("svg", |p| !p.s.is_fetching());
+        for href in ["a.svg", "a.svg#ok", "a.svg", "a.svg#ok"] {
+            p.eval(&format!("document.querySelector('use').setAttribute('href','{href}'); 0"));
+            let pic = p.s.paint(|layout, fonts, images| {
+                let list = layout.display_list(fonts, lean_paint::Rect::new(0.0, 0.0, 30.0, 10.0));
+                lean_paint::render(&list, images, fonts, 30, 10, 1.0, lean_paint::Color::WHITE).unwrap()
+            }).unwrap();
+            let middle = if href.contains('#') { [0, 0, 255] } else { [255; 3] };
+            assert_eq!([5, 15, 25].map(|x| pixel(&pic, x, 5)), [[255, 0, 0], middle, [255; 3]], "{href}");
+        }
+    });
+}
+
+#[test]
+fn svg_external_clip_visible_span_under_hidden_text() {
+    let page = "<!doctype html><style>body{margin:0}div{width:40px;height:40px;background:red;clip-path:url(#clip)}</style>
+        <div id='box'></div><svg width='0' height='0'><defs>
+        <clipPath id='clip'><text style='visibility:hidden'>X<tspan style='visibility:visible'>M</tspan></text></clipPath>
+        </defs></svg><script>0</script>";
+    let server = Server::start(vec![route("/", "text/html", page)]);
+    let client = Arc::new(Client::new(Default::default()));
+    open(&client, server.url("/"), |p| {
+        for (change, visible) in [
+            ("0", true),
+            ("document.querySelector('tspan').style.visibility='hidden'", false),
+            ("document.querySelector('tspan').style.visibility='visible'", true),
+            ("document.querySelector('text').style.display='none'", false),
+            ("document.querySelector('text').style.display='inline'", true),
+        ] {
+            p.eval(&format!("{change}; 0"));
+            let pic = p.s.paint(|layout, fonts, images| {
+                let list = layout.display_list(fonts, lean_paint::Rect::new(0.0, 0.0, 40.0, 40.0));
+                lean_paint::render(&list, images, fonts, 40, 40, 1.0, lean_paint::Color::WHITE).unwrap()
+            }).unwrap();
+            let hit = p.eval("document.elementFromPoint(10,20).id === 'box'") == "true";
+            assert_eq!((pixel(&pic, 10, 20), hit), (if visible { [255, 0, 0] } else { [255; 3] }, visible), "{change}");
+        }
+    });
+}
+
+fn external_drawing(body: &str) -> [[u8; 3]; 3] {
+    let page = "<!doctype html><style>body{margin:0}</style><svg width='30' height='10'>
+        <rect width='10' height='10' fill='red'/>
+        <use href='a.svg' x='10'/><use href='b.svg' x='20'/></svg>";
+    let server = Server::start(vec![
+        route("/", "text/html", page),
+        route("/a.svg", "image/svg+xml", format!("<svg width='10' height='10'>{body}</svg>")),
+        route("/b.svg", "image/svg+xml", "<svg width='10' height='10'><rect width='10' height='10' fill='lime'/></svg>"),
+    ]);
+    let pic = shot(&load(&server, "/"));
+    [5, 15, 25].map(|x| pixel(&pic, x, 5))
+}
+
+#[test]
+fn svg_isolation_rejected_arc_keeps_siblings() {
+    let row = external_drawing("<rect width='10' height='10' fill='blue'/>
+        <path fill='black' d='M0 0 A1e13 1e13 0 0 1 10 10 Z'/>");
+    assert_eq!(row, [[255, 0, 0], [0, 0, 255], [0, 255, 0]]);
+}
+
+#[test]
+fn svg_isolation_style_stays_in_source() {
+    let row = external_drawing("<style>rect{display:none}circle{fill:blue}</style>
+        <circle cx='5' cy='5' r='5'/><rect width='10' height='10' fill='black'/>");
+    assert_eq!(row, [[255, 0, 0], [0, 0, 255], [0, 255, 0]]);
+}
+
+#[test]
+fn svg_isolation_repeated_paths_consume_input_budget() {
+    // Whitespace costs parsing work even though the path has just four points.
+    let page = |copies| format!("<!doctype html><style>body{{margin:0}}div{{background:red;width:20px;height:20px;clip-path:url(#clip)}}</style>
+        <div></div><svg width='0' height='0'><defs><path id='p' d='M0 0{}H5V5H0Z'/>
+        <clipPath id='clip'>{}</clipPath></defs></svg>", " ".repeat(65536), "<use href='#p'/>".repeat(copies));
+    let server = Server::start(vec![route("/", "text/html", page(1)), route("/many", "text/html", page(8))]);
+    for (url, outside) in [("/", [255; 3]), ("/many", [255, 0, 0])] {
+        let pic = shot(&load(&server, url));
+        assert_eq!([2, 15].map(|x| pixel(&pic, x, 2)), [[255, 0, 0], outside], "{url}");
+    }
+}
+
+#[test]
+fn svg_id_changes_refresh_clip_paint_and_hits() {
+    let page = "<!doctype html><style>body{margin:0}div{background:red;width:20px;height:20px;clip-path:url(#cut)}</style>
+        <div id='box'></div><svg width='0' height='0'><defs><clipPath id='cut'></clipPath></defs></svg>
+        <script>const clip = document.getElementById('cut')</script>";
+    check_clip_changes(page, &[
+        ("0", false),
+        ("clip.id='other'", true),
+        ("clip.id='cut'", false),
+        ("clip.removeAttribute('id')", true),
+        ("clip.setAttribute('id','cut')", false),
+    ]);
+}
+
+#[test]
+fn svg_rejection_distinguishes_empty_and_oversized_circles() {
+    let page = "<!doctype html><style>body{margin:0}div{background:red;width:20px;height:20px;clip-path:url(#cut)}</style>
+        <div id='box'></div><svg width='0' height='0'><defs><clipPath id='cut'>
+        <circle id='arc' r='10000000000000'/></clipPath></defs></svg>
+        <script>const arc = document.getElementById('arc')</script>";
+    check_clip_changes(page, &[
+        ("0", true),
+        ("arc.setAttribute('r','0')", false),
+        ("arc.setAttribute('r','20')", true),
+        ("arc.setAttribute('r','1')", false),
+        ("arc.setAttribute('r','1e13')", true),
+        ("arc.removeAttribute('r')", false),
+    ]);
+}
+
+#[test]
+fn svg_rejection_discards_partial_unions() {
+    let rect = "<rect width='5' height='5'/>";
+    let defs = "<circle id='large' r='1e13'/>";
+    check_clip_budget(defs, &format!("{rect}<use href='#large'/>"), [true, true]);
+    // A syntax error, unlike a rejected arc, preserves the valid prefix.
+    check_clip_budget("", "<path d='M0 0h5v5h-5Z A1 1'/>", [true, false]);
+    for (radius, visible) in [("1e12", false), ("1000000000001", true)] {
+        let arc = format!("<path d='M0 0 A{radius} {radius} 0 0 1 1 0Z'/>");
+        check_clip_budget("", &format!("{arc}{rect}"), [true, visible]);
+    }
+}
+
+fn check_clip_changes(page: &str, changes: &[(&str, bool)]) {
+    let server = Server::start(vec![route("/", "text/html", page)]);
+    let client = Arc::new(Client::new(Default::default()));
+    open(&client, server.url("/"), |p| {
+        for &(change, visible) in changes {
+            p.eval(change);
+            let pic = p.s.paint(|layout, fonts, images| {
+                let list = layout.display_list(fonts, lean_paint::Rect::new(0.0, 0.0, 20.0, 20.0));
+                lean_paint::render(&list, images, fonts, 20, 20, 1.0, lean_paint::Color::WHITE).unwrap()
+            }).unwrap();
+            let hit = p.eval("document.elementFromPoint(10,10).id === 'box'") == "true";
+            assert_eq!((pixel(&pic, 10, 10), hit), (if visible { [255, 0, 0] } else { [255; 3] }, visible), "{change}");
+        }
+    });
+}
+
+#[test]
+fn svg_id_repeated_target_transforms_consume_input_budget() {
+    // Six instances fit the 100k budget. The seventh must drop the whole clip.
+    let page = |copies| format!("<!doctype html><style>body{{margin:0}}div{{background:red;width:20px;height:20px;clip-path:url(#clip)}}</style>
+        <div></div><svg width='0' height='0'><defs><rect id='r' width='5' height='5' transform='translate({}5)'/>
+        <clipPath id='clip'>{}</clipPath></defs></svg>", " ".repeat(65536), "<use href='#r'/>".repeat(copies));
+    let server = Server::start(vec![route("/", "text/html", page(6)), route("/over", "text/html", page(7))]);
+    for (url, outside) in [("/", [255; 3]), ("/over", [255, 0, 0])] {
+        let pic = shot(&load(&server, url));
+        assert_eq!([2, 7, 15].map(|x| pixel(&pic, x, 2)), [outside, [255, 0, 0], outside], "{url}");
+    }
+}
+
+fn check_clip_budget(defs: &str, content: &str, expected: [bool; 2]) {
+    let page = format!("<!doctype html><style>body{{margin:0}}div{{background:red;width:20px;height:20px;clip-path:url(#clip)}}</style>
+        <div id='box'></div><svg width='0' height='0'><defs>{defs}<clipPath id='clip'>{content}</clipPath></defs></svg><script>0</script>");
+    let server = Server::start(vec![route("/", "text/html", page)]);
+    let client = Arc::new(Client::new(Default::default()));
+    open(&client, server.url("/"), |p| {
+        let pic = p.s.paint(|layout, fonts, images| {
+            let list = layout.display_list(fonts, lean_paint::Rect::new(0.0, 0.0, 20.0, 20.0));
+            lean_paint::render(&list, images, fonts, 20, 20, 1.0, lean_paint::Color::WHITE).unwrap()
+        }).unwrap();
+        let actual = [2, 15].map(|x| {
+            let hit = p.eval(&format!("document.elementFromPoint({x},2).id === 'box'")) == "true";
+            (pixel(&pic, x, 2), hit)
+        });
+        assert_eq!(actual, expected.map(|on| (if on { [255, 0, 0] } else { [255; 3] }, on)));
+    });
+}
+
+#[test]
+fn svg_cost_repeated_line_lengths() {
+    let line = format!("<line id='l' x1='{}1' x2='10' y2='10'/>", " ".repeat(65536));
+    for copies in [6, 7] {
+        let clip = format!("<rect width='5' height='5'/>{}", "<use href='#l'/>".repeat(copies));
+        check_clip_budget(&line, &clip, [true, copies == 7]);
+    }
+}
+
+#[test]
+fn svg_cost_empty_parts_and_exhaustion() {
+    let empty = "<rect width='0' height='5'/>";
+    let final_rect = "<rect width='5' height='5'/>";
+    check_clip_budget("", &empty.repeat(20_000), [false, false]);
+    check_clip_budget("", &(empty.repeat(19_999) + final_rect), [true, false]);
+    check_clip_budget("", &(empty.repeat(20_000) + final_rect), [true, true]);
+    let full = "<rect width='20' height='20'/>";
+    check_clip_budget("", &(empty.repeat(20_000) + full), [true, true]);
+    // Do not keep an earlier, partial union either.
+    check_clip_budget("", &format!("{final_rect}{}{full}", empty.repeat(19_999)), [true, true]);
+}
+
+#[test]
+fn svg_cost_direct_and_use_inputs() {
+    let spaces = " ".repeat(65536);
+    let rect = "<rect id='r' width='5' height='5'/>";
+    for shape in [
+        format!("<rect width='5' height='5' rx='{spaces}0'/>"),
+        format!("<use xlink:href='#r' x='{spaces}0'/>"),
+        format!("<use href='{spaces}#r'/>"),
+    ] {
+        check_clip_budget(rect, &shape.repeat(6), [true, false]);
+        check_clip_budget(rect, &shape.repeat(7), [true, true]);
+    }
+}
+
+#[test]
+fn svg_cost_inherited_clip_rule() {
+    let defs = format!("<g clip-rule='{}evenodd'><rect id='r' width='5' height='5'/></g>", " ".repeat(65536));
+    let instance = "<use href='#r'/>";
+    check_clip_budget(&defs, &instance.repeat(6), [true, false]);
+    check_clip_budget(&defs, &instance.repeat(7), [true, true]);
+}
+
+#[test]
+fn svg_dimensions_overflow_drops_the_whole_clip() {
+    let page = "<!doctype html><style>body{margin:0}div{background:red;width:20px;height:20px;clip-path:url(#cut)}</style>
+        <div id='box'></div><svg width='0' height='0'><defs><clipPath id='cut'>
+        <circle id='arc' r='2e38'/></clipPath></defs></svg>
+        <script>const arc = document.getElementById('arc')</script>";
+    check_clip_changes(page, &[
+        ("0", true),
+        ("arc.setAttribute('r','0')", false),
+        ("arc.setAttribute('r','1.7e38')", true),
+        ("arc.setAttribute('r','1')", false),
+        ("arc.setAttribute('r','1.71e38')", true),
+        ("arc.removeAttribute('r')", false),
+    ]);
+}
+
+#[test]
+fn svg_dimensions_overflow_in_a_union() {
+    let rect = "<rect width='5' height='5'/>";
+    let circle = "<circle id='large' r='2e38'/>";
+    check_clip_budget(circle, &format!("{rect}<use href='#large'/>"), [true, true]);
+    check_clip_budget("", &format!("{rect}{circle}"), [true, true]);
+    check_clip_budget("", &format!("<ellipse rx='1' ry='2e38'/>{rect}"), [true, true]);
+    check_clip_budget("", &format!("<ellipse rx='2e38' ry='0'/>{rect}"), [true, false]);
+    check_clip_budget("", &format!("<polygon/>{rect}"), [true, false]);
+    check_clip_budget("", &format!("<circle cx='-3e38' r='1e38'/>{rect}"), [true, true]);
+}
+
+#[test]
+fn svg_dimensions_mask_respects_embedded_image_policy() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let mut white = Pixmap::new(10, 20).unwrap();
+    white.data_mut().fill(255);
+    let data = STANDARD.encode(encode_png(&white));
+    let page = format!("<!doctype html><style>body{{margin:0}}div{{background:red;width:20px;height:20px;mask:url(#m)}}</style>
+        <div></div><svg width='0' height='0'><defs><mask id='m'>
+        <rect width='10' height='20' fill='white'/>
+        <image id='pic' x='10' width='10' height='20' href='data:image/png;base64,{data}'/>
+        </mask></defs></svg><script>const image = document.getElementById('pic'), src = image.getAttribute('href')</script>");
+    let server = Server::start(vec![
+        route("/", "text/html", page.clone()),
+        route("/blocked", "text/html", page).header("Content-Security-Policy: img-src 'none'"),
+    ]);
+    let client = Arc::new(Client::new(Default::default()));
+    for url in ["/blocked", "/"] {
+        open(&client, server.url(url), |p| {
+            for present in [true, false, true, false, true] {
+                p.eval(if present { "image.setAttribute('href',src)" } else { "image.removeAttribute('href')" });
+                let pic = p.s.paint(|layout, fonts, images| {
+                    let list = layout.display_list(fonts, lean_paint::Rect::new(0.0, 0.0, 20.0, 20.0));
+                    lean_paint::render(&list, images, fonts, 20, 20, 1.0, lean_paint::Color::WHITE).unwrap()
+                }).unwrap();
+                let red = [255, 0, 0];
+                let right = if present && url == "/" { red } else { [255; 3] };
+                assert_eq!([5, 15].map(|x| pixel(&pic, x, 10)), [red, right], "{url} {present}");
+            }
+        });
+    }
+}
+
+#[test]
+fn svg_fragment_survives_image_byte_pressure_in_either_order() {
+    // Reuse a small image until the remaining space is less than one
+    // image (and hence less than the blue fragment).
+    let image = format!("<svg width='10' height='10'>
+        <rect width='10' height='10' fill='red' data-label='{}'/></svg>", "x".repeat(20 * 1024));
+    let part = format!("<svg><rect id='r' width='10' height='10' fill='blue'
+        data-label='{}'/></svg>", "y".repeat(32 * 1024));
+    let pictures = "<image width='10' height='10' href='a.svg'/>".repeat(80);
+    let fragment = "<use x='10' href='b.svg#r'/>";
+    let page = format!("<!doctype html><style>body{{margin:0}}svg{{display:block}}</style>
+        <svg width='20' height='10'>{pictures}{fragment}</svg>
+        <svg width='20' height='10'>{fragment}{pictures}</svg>");
+    let server = Server::start(vec![
+        route("/", "text/html", page),
+        route("/a.svg", "image/svg+xml", image),
+        route("/b.svg", "image/svg+xml", part),
+    ]);
+    let pic = shot(&load(&server, "/"));
+    let rows = [5, 15].map(|y| [5, 15].map(|x| pixel(&pic, x, y)));
+    assert_eq!(rows, [[[255, 0, 0], [0, 0, 255]]; 2]);
+}
+
+fn check_svg_external_group(group_first: bool) {
+    let mut icon = String::from("<svg width='10' height='10'><g id='all'>");
+    let mut children = String::new();
+    for i in 1..=200 {
+        icon.push_str(&format!("<rect id='r{i}' width='10' height='10' fill='blue'/>"));
+        let x = if i == 200 { 10 } else { 0 };
+        children.push_str(&format!("<use href='a.svg#r{i}' x='{x}'/>"));
+    }
+    icon.push_str("</g></svg>");
+    let group = "<use href='a.svg#all' x='20'/>";
+    let (first, last) = if group_first { (group, children.as_str()) } else { (children.as_str(), group) };
+    let page = format!("<!doctype html><style>body{{margin:0}}</style><svg width='30' height='10'>{first}{last}</svg>");
+    let server = Server::start(vec![route("/", "text/html", page), route("/a.svg", "image/svg+xml", icon)]);
+    let pic = shot(&load(&server, "/"));
+    assert_eq!([5, 15, 25].map(|x| pixel(&pic, x, 5)), [[0, 0, 255]; 3]);
+}
+
+#[test]
+fn svg_external_group_before_children() {
+    check_svg_external_group(true);
+}
+
+#[test]
+fn svg_external_group_after_children() {
+    check_svg_external_group(false);
+}
+
+fn check_svg_group_alias(first: bool, aliases: &str) {
+    let mut icon = String::from("<svg width='10' height='10'><g id='all'>");
+    let mut children = String::new();
+    for i in 1..=200 {
+        icon.push_str(&format!("<rect id='r{i}' width='10' height='10' fill='blue'/>"));
+        let x = if i == 200 { 10 } else { 0 };
+        children.push_str(&format!("<use href='a.svg#r{i}' x='{x}'/>"));
+    }
+    icon.push_str(&format!("</g>{aliases}</svg>"));
+    let alias = "<use href='a.svg#alias' x='20'/>";
+    let (a, b) = if first { (alias, children.as_str()) } else { (children.as_str(), alias) };
+    let page = format!("<!doctype html><style>body{{margin:0}}</style><svg width='30' height='10'>{a}{b}</svg>");
+    let server = Server::start(vec![route("/", "text/html", page), route("/a.svg", "image/svg+xml", icon)]);
+    let pic = shot(&load(&server, "/"));
+    assert_eq!([5, 15, 25].map(|x| pixel(&pic, x, 5)), [[0, 0, 255]; 3]);
+}
+
+#[test]
+fn svg_group_alias_after_children() {
+    check_svg_group_alias(false, "<g id='alias'><use href='#all'/></g>");
+}
+
+#[test]
+fn svg_group_alias_before_children() {
+    check_svg_group_alias(true, "<g id='alias'><use href='#all'/></g>");
+}
+
+#[test]
+fn svg_group_alias_nested() {
+    let aliases = "<g id='alias'><g><use href='#middle'/></g></g>
+        <g id='middle'><use xlink:href='#all'/></g>";
+    for first in [false, true] {
+        check_svg_group_alias(first, aliases);
+    }
+}
+
+#[test]
+fn svg_group_alias_inside_an_import() {
+    let mut icon = String::from("<svg><g id='all'>");
+    let mut uses = String::from("<g id='alias'><use href='#all'/>");
+    for i in 1..=200 {
+        icon.push_str(&format!("<rect id='r{i}' width='10' height='10' fill='blue'/>"));
+        uses.push_str(&format!("<use href='#r{i}'/>"));
+    }
+    icon.push_str(&format!("</g>{uses}</g></svg>"));
+    let page = "<!doctype html><style>body{margin:0}</style><svg width='10' height='10'>
+        <use href='a.svg#alias'/></svg>";
+    let server = Server::start(vec![route("/", "text/html", page), route("/a.svg", "image/svg+xml", icon)]);
+    assert_eq!(pixel(&shot(&load(&server, "/")), 5, 5), [0, 0, 255]);
+}
+
+fn repeated_svg_pixels(repeat_after_all: bool) -> [[u8; 3]; 4] {
+    let mut icon = String::from("<svg><rect id='a' width='10' height='10' fill='red'/>");
+    let mut uses = String::from("<use href='a.svg#a'/><use href='a.svg#b0' x='10'/>");
+    let repeat = "<use href='a.svg#a' x='20'/>";
+    if !repeat_after_all {
+        uses.push_str(repeat);
+    }
+    for i in 0..200 {
+        icon.push_str(&format!("<rect id='b{i}' width='10' height='10' fill='blue'/>"));
+        if i > 0 {
+            uses.push_str(&format!("<use href='a.svg#b{i}' x='30'/>"));
+        }
+    }
+    if repeat_after_all {
+        uses.push_str(repeat);
+    }
+    icon.push_str("</svg>");
+    let page = format!("<!doctype html><style>body{{margin:0}}</style><svg width='40' height='10'>{uses}</svg>");
+    let server = Server::start(vec![route("/", "text/html", page), route("/a.svg", "image/svg+xml", icon)]);
+    let pic = shot(&load(&server, "/"));
+    [5, 15, 25, 35].map(|x| pixel(&pic, x, 5))
+}
+
+#[test]
+fn svg_repeated_fragment_last() {
+    assert_eq!(repeated_svg_pixels(true), [[255, 0, 0], [255; 3], [255, 0, 0], [0, 0, 255]]);
+}
+
+#[test]
+fn svg_repeated_fragment_one_slot_left() {
+    assert_eq!(repeated_svg_pixels(false), [[255, 0, 0], [255; 3], [255, 0, 0], [0, 0, 255]]);
+}
+
+fn check_svg_alias_priority(count: usize) {
+    let mut icon = String::from("<svg><rect id='a' width='10' height='10' fill='red'/>
+        <g id='alias'><use href='#a'/></g>");
+    let mut uses = String::from("<use href='a.svg#alias' x='10'/>");
+    for i in 0..count {
+        icon.push_str(&format!("<rect id='b{i}' width='10' height='10' fill='blue'/>"));
+        uses.push_str(&format!("<use href='a.svg#b{i}'/>"));
+    }
+    icon.push_str("</svg>");
+    let page = format!("<!doctype html><style>body{{margin:0}}</style><svg width='30' height='10'>
+        {uses}<use href='a.svg#a' x='20'/></svg>");
+    let server = Server::start(vec![route("/", "text/html", page), route("/a.svg", "image/svg+xml", icon)]);
+    let pic = shot(&load(&server, "/"));
+    assert_eq!([5, 15, 25].map(|x| pixel(&pic, x, 5)), [[0, 0, 255], [255; 3], [255, 0, 0]]);
+}
+
+#[test]
+fn svg_alias_priority_full() {
+    check_svg_alias_priority(200);
+}
+
+#[test]
+fn svg_alias_priority_one_slot_left() {
+    check_svg_alias_priority(199);
+}
+
+fn check_svg_direct_child(before: bool, group: &str, end: &str, count: usize) {
+    let mut icon = format!("<svg>{group}<rect id='p' width='10' height='10' fill='blue'/>{end}</g>
+        <rect id='q' width='10' height='10' fill='red'/>");
+    let parent = "<use href='a.svg#g'/>";
+    let child = "<use href='a.svg#p' x='10'/>";
+    let mut uses = if before { format!("{parent}{child}") } else { format!("{child}{parent}") };
+    for i in 0..count {
+        icon.push_str(&format!("<rect id='r{i}' width='10' height='10' fill='red'/>"));
+        uses.push_str(&format!("<use href='a.svg#r{i}' x='20'/>"));
+    }
+    icon.push_str("</svg>");
+    let page = format!("<!doctype html><style>body{{margin:0}}</style><svg width='30' height='10'>{uses}</svg>");
+    let server = Server::start(vec![route("/", "text/html", page), route("/a.svg", "image/svg+xml", icon)]);
+    let pic = shot(&load(&server, "/"));
+    let last = if count == 0 { [255; 3] } else { [255, 0, 0] };
+    assert_eq!([5, 15, 25].map(|x| pixel(&pic, x, 5)), [[255; 3], [0, 0, 255], last]);
+}
+
+#[test]
+fn svg_direct_child_hidden_parent_first() {
+    check_svg_direct_child(true, "<g id='g' style='display:none'>", "", 0);
+}
+
+#[test]
+fn svg_direct_child_hidden_parent_last() {
+    check_svg_direct_child(false, "<g id='g' style='display:none'>", "", 0);
+}
+
+#[test]
+fn svg_direct_child_last_slot() {
+    check_svg_direct_child(true, "<g id='g'><use href='#q'/>", "", 199);
+}
+
+#[test]
+fn svg_direct_child_omitted_ancestor() {
+    check_svg_direct_child(true, "<g id='g'><metadata>", "</metadata>", 0);
+}
+
+fn check_svg_independent_slot(extra: &str) {
+    let mut icon = format!("<svg><g id='g'><rect id='p' width='10' height='10' fill='blue'/>
+        <use href='#q'/>{extra}</g><rect id='b' width='10' height='10' fill='red'/>
+        <rect id='q' width='1' height='1'/><rect id='s' width='1' height='1'/>");
+    let mut uses = String::from("<use href='a.svg#g'/><use href='a.svg#b' x='10'/><use href='a.svg#p' x='20'/>");
+    for i in 0..198 {
+        icon.push_str(&format!("<rect id='r{i}' width='1' height='1'/>"));
+        uses.push_str(&format!("<use href='a.svg#r{i}'/>"));
+    }
+    icon.push_str("</svg>");
+    let page = format!("<!doctype html><style>body{{margin:0}}</style><svg width='30' height='10'>{uses}</svg>");
+    let server = Server::start(vec![route("/", "text/html", page), route("/a.svg", "image/svg+xml", icon)]);
+    let pic = shot(&load(&server, "/"));
+    assert_eq!([15, 25, 5].map(|x| pixel(&pic, x, 5)), [[255, 0, 0], [0, 0, 255], [255; 3]]);
+}
+
+#[test]
+fn svg_independent_slot_before_expensive_group() {
+    check_svg_independent_slot("");
+}
+
+#[test]
+fn svg_independent_slot_before_failed_group() {
+    check_svg_independent_slot("<use href='#s'/>");
+}
+
+#[test]
+fn svg_group_preserves_partial_dependency_pixels() {
+    let mut icon = String::from("<svg><g id='g'><rect id='p' width='10' height='10' fill='blue'/>
+        <use href='#q'/></g><g id='b'><rect width='10' height='10' fill='red'/>
+        <use href='#s' x='10'/></g><rect id='q' width='1' height='1'/>
+        <rect id='s' width='10' height='10' fill='lime'/>");
+    let mut uses = String::from("<use href='a.svg#g'/><use href='a.svg#b' x='10'/><use href='a.svg#p' x='30'/>");
+    for i in 0..197 {
+        icon.push_str(&format!("<rect id='r{i}' width='1' height='1'/>"));
+        uses.push_str(&format!("<use href='a.svg#r{i}'/>"));
+    }
+    icon.push_str("</svg>");
+    let page = format!("<!doctype html><style>body{{margin:0}}</style><svg width='40' height='10'>{uses}</svg>");
+    let server = Server::start(vec![route("/", "text/html", page), route("/a.svg", "image/svg+xml", icon)]);
+    let pic = shot(&load(&server, "/"));
+    assert_eq!([15, 25, 35, 5].map(|x| pixel(&pic, x, 5)), [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255; 3]]);
+}
+
+fn check_svg_partial_group(parent_first: bool, group: &str) {
+    let mut icon = format!("<svg>{group}<rect id='p' width='10' height='10' fill='blue'/></g>
+        <rect id='q' width='10' height='10' fill='red'/>");
+    let parent = "<use href='a.svg#g'/>";
+    let child = "<use href='a.svg#p' x='10'/>";
+    let mut uses = if parent_first { format!("{parent}{child}") } else { format!("{child}{parent}") };
+    for i in 0..199 {
+        icon.push_str(&format!("<rect id='r{i}' width='10' height='10' fill='red'/>"));
+        uses.push_str(&format!("<use href='a.svg#r{i}' x='20'/>"));
+    }
+    icon.push_str("</svg>");
+    let page = format!("<!doctype html><style>body{{margin:0}}</style><svg width='30' height='10'>{uses}</svg>");
+    let server = Server::start(vec![route("/", "text/html", page), route("/a.svg", "image/svg+xml", icon)]);
+    let pic = shot(&load(&server, "/"));
+    let first = if parent_first { [255; 3] } else { [0, 0, 255] };
+    assert_eq!([5, 15, 25].map(|x| pixel(&pic, x, 5)), [first, [0, 0, 255], [255, 0, 0]]);
+}
+
+#[test]
+fn svg_partial_group_parent_last() {
+    check_svg_partial_group(false, "<g id='g'><use href='#q'/>");
+}
+
+#[test]
+fn svg_partial_group_parent_first() {
+    check_svg_partial_group(true, "<g id='g'><use href='#q'/>");
+}
+
+#[test]
+fn svg_partial_group_data_parent_last() {
+    check_svg_partial_group(false, "<g id='g' data-ref='url(#q)'>");
+}
+
+#[test]
+fn svg_partial_group_data_parent_first() {
+    check_svg_partial_group(true, "<g id='g' data-ref='url(#q)'>");
+}
+
+#[test]
+fn svg_partial_group_reuses_an_import_in_either_order() {
+    for refs in ["<use href='#b'/><use href='#q'/>", "<use href='#q'/><use href='#b'/>"] {
+        let mut icon = format!("<svg><g id='g'>{refs}</g>
+            <rect id='b' width='10' height='10' fill='blue'/>
+            <rect id='q' width='10' height='10' fill='red'/>");
+        let mut uses = String::from("<use href='a.svg#g'/><use href='a.svg#b' x='10'/>");
+        for i in 0..198 {
+            icon.push_str(&format!("<rect id='r{i}' width='1' height='1'/>"));
+            uses.push_str(&format!("<use href='a.svg#r{i}'/>"));
+        }
+        icon.push_str("</svg>");
+        let page = format!("<!doctype html><style>body{{margin:0}}</style><svg width='20' height='10'>{uses}</svg>");
+        let server = Server::start(vec![route("/", "text/html", page), route("/a.svg", "image/svg+xml", icon)]);
+        let pic = shot(&load(&server, "/"));
+        assert_eq!([5, 15].map(|x| pixel(&pic, x, 5)), [[0, 0, 255]; 2], "{refs}");
+    }
+}
+
+fn check_svg_host_name(fragment: bool, occupied: bool) {
+    let (name, link) = if fragment { ("leanium0-p", "a.svg#p") } else { ("leanium0", "a.svg") };
+    let local = if occupied {
+        format!("<defs><rect id='{name}' width='8' height='8' fill='red'/></defs>")
+    } else {
+        String::new()
+    };
+    let page = format!("<!doctype html><style>body{{margin:0}}</style><svg width='40' height='10'>
+        {local}<use href='#{name}'/><use href='{link}' x='20'/></svg>");
+    let icon = "<svg width='8' height='8'><rect id='p' width='8' height='8' fill='blue'/></svg>";
+    let server = Server::start(vec![route("/", "text/html", page), route("/a.svg", "image/svg+xml", icon)]);
+    let pic = shot(&load(&server, "/"));
+    let expected = if occupied { [255, 0, 0] } else { [255; 3] };
+    assert_eq!([4, 24].map(|x| pixel(&pic, x, 4)), [expected, [0, 0, 255]]);
+}
+
+#[test]
+fn svg_host_name_missing_whole() {
+    check_svg_host_name(false, false);
+}
+
+#[test]
+fn svg_host_name_occupied_whole() {
+    check_svg_host_name(false, true);
+}
+
+#[test]
+fn svg_host_name_missing_fragment() {
+    check_svg_host_name(true, false);
+}
+
+#[test]
+fn svg_host_name_occupied_fragment() {
+    check_svg_host_name(true, true);
+}

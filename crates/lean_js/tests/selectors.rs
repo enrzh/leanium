@@ -173,3 +173,316 @@ fn regression_nth_whitespace_cannot_join_digits() {
         "1,SyntaxError,SyntaxError,SyntaxError,2"
     );
 }
+
+#[test]
+fn webstates_part_states_and_boundaries() {
+    let (mut js, _) = page("<style></style><x-a></x-a>");
+    check(&mut js, &[
+        ("const sheet = document.querySelector('style').sheet;
+          function accepts(s) {
+            const query = document.querySelector(s);
+            const i = sheet.insertRule(s + '{}');
+            return query === null && sheet.cssRules[i].selectorText === s;
+          }
+          [':disabled', ':checked', ':is(:focus)', ':where(:hover)', ':lang(en)', ':dir(ltr)',
+           ':is(:where(:focus), :hover):enabled'].every(p => accepts('x-a::part(foo)' + p))", "true"),
+        ("function rejects(s) {
+            try { document.querySelector(s); return false } catch(e) { if(e.name !== 'SyntaxError') throw e }
+            try { sheet.insertRule(s + '{}'); return false } catch(e) { return e.name === 'SyntaxError' }
+          }
+          [':first-child', ':has(b)', ':not(.x)', ':where(:hover).x', ':is(:focus) > p',
+           ':is(:focus)#id', ':is(:focus)[a]', ':is(:focus)::part(y)'].every(p => rejects('x-a::part(foo)' + p))", "true"),
+    ]);
+}
+
+#[test]
+fn webstates_nth_whitespace() {
+    let (mut js, _) = page("<style></style><p id=a></p><p id=b></p>");
+    check(&mut js, &[
+        ("const s = 'p:nth-child(1\\nOF\\tp)';
+          const sheet = document.querySelector('style').sheet;
+          [document.querySelector(s).id, sheet.cssRules[sheet.insertRule(s + '{}')].selectorText].join()", "a,p:nth-child(1 of p)"),
+    ]);
+}
+
+#[test]
+fn webstates_nth_large_difference() {
+    let (mut js, _) = page("<p id=a></p><p id=b></p>");
+    check(&mut js, &[
+        ("[...document.querySelectorAll('p:nth-child(2n-2147483647)')].map(e => e.id).join()", "a"),
+    ]);
+}
+
+#[test]
+fn webstates_supports_is_strict_but_rules_are_forgiving() {
+    let (mut js, _) = page("<style></style><p></p>");
+    check(&mut js, &[
+        ("const sheet = document.querySelector('style').sheet;
+          const selectors = ['::part(key):where(button, :hover)', '::part(key):is([id])',
+            ':where(::before)', ':is(,,,)', ':host(:where(p b))', ':has(:is(:has(b)))'];
+          selectors.every(s => !CSS.supports('selector(' + s + ')') &&
+            document.querySelector(s) === null && sheet.cssRules[sheet.insertRule(s + '{}')].selectorText === s.replace(',,,', ', , , '))", "true"),
+        ("CSS.supports('selector(::part(key):is(:focus, :disabled))')", "true"),
+        ("document.querySelector(':is(::before, p)').localName", "p"),
+    ]);
+}
+
+#[test]
+fn webstates_forgiving_lists_respect_context() {
+    let (mut js, _) = page("<div><p><b></b></p></div>");
+    check(&mut js, &[
+        ("document.querySelector('div:has(:is(:has(b)))') === null", "true"),
+        ("document.querySelector('div:has(:is(:has(b), p))').localName", "div"),
+        ("const bad = ':is([x)';
+          try { document.querySelector(bad); 'accepted' } catch(e) { e.name }", "SyntaxError"),
+    ]);
+}
+
+#[test]
+fn shadow_selector_arguments_agree_in_dom_and_cssom() {
+    let (mut js, _) = page("<style></style><div></div>");
+    let wrong = run(&mut js, r#"
+        const sheet = document.querySelector('style').sheet;
+        const valid = [
+            ':active-view-transition-type(*)', '::part(x):active-view-transition-type(*)',
+            '::part(x):target', '::part(x):past', '::part(x):future',
+            '::part(x):active-view-transition', '::part(x):active-view-transition-type(foo)',
+            '::part(x):active-view-transition-type(foo, bar)', '::part(x y):state(--0)',
+            ':state(  ready  )', ':host(:has(section h1)) div',
+            ':host(:has(> section + article, div p))', ':host(:not(:has(div > b)))'
+        ];
+        const invalid = [
+            '::part(x):first-child', '::part(x):has(a)', ':host(section h1)',
+            ':host(:has(a b) div)', ':host(:has(a:has(b)))', ':host(:has(>))',
+            ':state(0)', '::part(x):state(0)', '::part(x):state(foo())',
+            ':state()', ':state(a b)', ':state(a,b)', ':state("foo")',
+            ':active-view-transition-type(*, foo)', ':active-view-transition-type(foo, NoNe)',
+            ':active-view-transition-type(-UA-test)', ':active-view-transition-type(inherit)',
+            ':active-view-transition-type(0)', ':active-view-transition-type(foo bar)',
+            ':active-view-transition-type(foo,)', '::part(x):active-view-transition-type(foo,,bar)'
+        ];
+        function parses(f) {
+            try { f(); return true }
+            catch (e) { if (e.name !== 'SyntaxError') throw e; return false }
+        }
+        [...valid, ...invalid].map(s => {
+            const results = [parses(() => document.querySelector(s)),
+                parses(() => sheet.insertRule(s + '{}')), CSS.supports('selector(' + s + ')')];
+            return results.every(v => v === valid.includes(s)) ? '' : s + ' ' + results;
+        }).filter(Boolean).join('; ')
+    "#);
+    assert_eq!(wrong, "");
+}
+
+#[test]
+fn legacy_part_cssom() {
+    let (mut js, _) = page("<style></style>");
+    check(&mut js, &[
+        ("const sheet = document.querySelector('style').sheet;
+          ['before','after','first-line','first-letter'].every(name => {
+            const i = sheet.insertRule('x-a::part(x):' + name + '{}');
+            return sheet.cssRules[i].selectorText === 'x-a::part(x)::' + name;
+          })", "true"),
+        ("!CSS.supports('selector(x-a::part(x):before())') &&
+          !CSS.supports('selector(x-a::part(x):is(:before))')", "true"),
+    ]);
+}
+
+#[test]
+fn legacy_part_dom() {
+    let (mut js, _) = page("<x-a></x-a>");
+    check(&mut js, &[
+        ("['before','after','first-line','first-letter'].every(name =>
+            document.querySelector('x-a::part(x):' + name) === null)", "true"),
+        ("[':before()', ':not(:before)', ':before:after'].every(s => {
+            try { document.querySelector('x-a::part(x)' + s); return false }
+            catch(e) { return e.name === 'SyntaxError' }
+          })", "true"),
+    ]);
+}
+
+#[test]
+fn legacy_part_list_comments() {
+    let (mut js, _) = page("<style>b {}</style><p></p>");
+    check(&mut js, &[
+        ("const rule = document.querySelector('style').sheet.cssRules[0];
+          rule.selectorText = ':is(:bogus/*]*/, p)';
+          rule.selectorText", ":is(p)"),
+        ("rule.selectorText = ':where(:bogus/*), [ **/, p)';
+          rule.selectorText", ":where(p)"),
+        ("rule.selectorText = ':is(:bogus], b)';
+          rule.selectorText", ":where(p)"),
+        ("document.querySelector(':is(:bogus/*]*/, p)').localName", "p"),
+    ]);
+}
+
+#[test]
+fn css_strings_forgiving_branches() {
+    let (mut js, _) = page("<style>b {}</style><p></p>");
+    check(&mut js, &[
+        (r#"document.querySelector(':is(:bogus/*]*/, p, [data-x="/*"])').localName"#, "p"),
+        (r#"const rule = document.querySelector('style').sheet.cssRules[0];
+            const q = String.raw`:where(:bogus\]/*), [ **/, p, [data-x='a\'/*'])`;
+            rule.selectorText = q;
+            document.querySelector(q).matches(rule.selectorText) && !CSS.supports('selector(' + q + ')')"#, "true"),
+        (r#"const saved = rule.selectorText;
+            [':is(:bogus/*]*/], p, [data-x="/*"])', ':not(:bogus/*]*/, p)'].every(s => {
+                rule.selectorText = s;
+                try { document.querySelector(s); return false }
+                catch(e) { return e.name === 'SyntaxError' && rule.selectorText === saved }
+            })"#, "true"),
+    ]);
+}
+
+#[test]
+fn css_strings_compound_dom() {
+    let (mut js, _) = page("<p class=x data-x='/*'></p>");
+    check(&mut js, &[
+        (r#"document.querySelector('p/**/.x[data-x="/*"]').localName"#, "p"),
+        (r#"document.querySelector('p/**/ .x[data-x="/*"]') === null"#, "true"),
+        (r#"document.querySelector('p/**/.x[data-x="/**/"]') === null"#, "true"),
+    ]);
+}
+
+#[test]
+fn css_strings_compound_cssom() {
+    let (mut js, _) = page("<style>b {}</style><p class=x data-x='/*'></p>");
+    check(&mut js, &[
+        (r#"const rule = document.querySelector('style').sheet.cssRules[0];
+            rule.selectorText = 'p/**/.x[data-x="/*"]';
+            rule.selectorText"#, r#"p.x[data-x="/*"]"#),
+        (r#"CSS.supports('selector(p/**/.x[data-x="/*"])')"#, "true"),
+        (r#"!CSS.supports('selector(p/**/q)')"#, "true"),
+    ]);
+}
+
+#[test]
+fn css_strings_escaped_delimiters() {
+    let (mut js, _) = page("<style>b {}</style><p class='a/ x'></p>");
+    check(&mut js, &[
+        (r#"const q = String.raw`.a\//**/.x`;
+            const rule = document.querySelector('style').sheet.cssRules[0];
+            rule.selectorText = q;
+            document.querySelector(q).matches(rule.selectorText)"#, "true"),
+        (r#"const bad = 'p/**/q';
+            try { document.querySelector(bad); 'accepted' } catch(e) { e.name }"#, "SyntaxError"),
+    ]);
+}
+
+#[test]
+fn css_strings_insert_rule() {
+    let (mut js, _) = page("<style></style><p class=x data-x='/*'></p>");
+    check(&mut js, &[
+        (r#"const sheet = document.querySelector('style').sheet;
+            const q = 'p/*]*/.x[data-x="/*"]';
+            sheet.cssRules[sheet.insertRule(q + '{}')].selectorText"#, r#"p.x[data-x="/*"]"#),
+        (r#"CSS.supports('selector(' + q + ')')"#, "true"),
+        (r#"try { sheet.insertRule('p/**/q{}'); 'accepted' } catch(e) { e.name }"#, "SyntaxError"),
+    ]);
+}
+
+#[test]
+fn css_strings_argument_tokens() {
+    let (mut js, _) = page("<style>b {}</style><p class=x></p>");
+    check(&mut js, &[
+        (r#"const rule = document.querySelector('style').sheet.cssRules[0];
+            const q = 'p:nth-child(1/*)*/ of .x)';
+            rule.selectorText = q;
+            document.querySelector(q).matches(rule.selectorText)"#, "true"),
+        (r#"const bad = ':state(a/**/b)';
+            try { document.querySelector(bad); 'accepted' } catch(e) { e.name }"#, "SyntaxError"),
+        ("!CSS.supports('selector(' + bad + ')')", "true"),
+    ]);
+}
+
+#[test]
+fn css_strings_token_boundaries() {
+    let (mut js, _) = page("<style></style>");
+    let wrong = run(&mut js, r#"
+        const sheet = document.querySelector('style').sheet;
+        function rejected(f) {
+            try { f(); return false } catch(e) { return e.name === 'SyntaxError' }
+        }
+        ['p/**/q', ':state(a/**/b)', ':active-view-transition-type(a/**/b)'].map(s => [
+            rejected(() => document.querySelector(s)), rejected(() => sheet.insertRule(s + '{}')),
+            !CSS.supports('selector(' + s + ')')
+        ].every(Boolean) ? '' : s).filter(Boolean).join()
+    "#);
+    assert_eq!(wrong, "");
+}
+
+#[test]
+fn css_strings_supports() {
+    let (mut js, _) = page("<p></p>");
+    check(&mut js, &[
+        (r#"CSS.supports('selector(p/*]*/.x[data-x="/*"])')"#, "true"),
+        (r#"CSS.supports('selector(:is(p/*)*/, [a="/*"]))')"#, "true"),
+        (r#"!CSS.supports('selector(:is(p/*)*/], [a="/*"]))')"#, "true"),
+    ]);
+}
+
+#[test]
+fn css_strings_comments_between_tokens() {
+    let (mut js, _) = page("<style>b {}</style><p class=x></p>");
+    check(&mut js, &[
+        (r#"const rule = document.querySelector('style').sheet.cssRules[0];
+            const q = 'p./**/x:/**/is(p)';
+            rule.selectorText = q;
+            document.querySelector(q).matches(rule.selectorText)"#, "true"),
+    ]);
+}
+
+#[test]
+fn css_strings_part_names() {
+    let (mut js, _) = page("<style>b {}</style><p></p>");
+    check(&mut js, &[
+        (r#"const rule = document.querySelector('style').sheet.cssRules[0];
+            document.querySelector('::part(a/**/b)') === null"#, "true"),
+        (r#"rule.selectorText = '::part(a/**/b)'; rule.selectorText"#, "::part(a b)"),
+    ]);
+}
+
+#[test]
+fn css_strings_heading_level() {
+    let (mut js, _) = page("<p></p>");
+    check(&mut js, &[
+        (r#"document.querySelector('p:heading(1/**/)') === null"#, "true"),
+    ]);
+}
+
+#[test]
+fn webtext_null_and_eof_escape() {
+    let (mut js, _) = page("<!doctype html><p>");
+    check(&mut js, &[(r##"(() => {
+        const p = document.querySelector('p');
+        p.id = 'a\\';
+        if (p.matches('#a\\')) return false;
+        p.id = 'a\ufffd';
+        return p.matches('#a\\') && document.querySelector('#a\0') === p &&
+            p.matches('[id="a\0"]') && p.matches('#a\\0');
+    })()"##, "true")]);
+}
+
+#[test]
+fn webtext_id_units_are_distinct_from_replacement_characters() {
+    let (mut js, _) = page("<!doctype html><div><i></i><b></b></div>");
+    check(&mut js, &[(r##"(() => {
+        const div = document.querySelector('div'), first = div.firstChild, last = div.lastChild;
+        last.id = 'x\ufffd';
+        for (const unit of ['\ud800', '\udfff']) {
+            const id = 'x' + unit, css = '#x\\' + unit.charCodeAt(0).toString(16);
+            first.id = id;
+            if (div.querySelector(css) !== last || document.querySelector(css) !== last ||
+                first.matches(css) || document.querySelectorAll(css).length !== 1 ||
+                first.id !== id || first.getAttribute('id') !== id || first.cloneNode().id !== id ||
+                document.getElementById(id) !== first || document.getElementById(last.id) !== last) return false;
+            first.setAttribute('id', last.id);
+            if (!first.matches(css) || document.querySelector(css) !== first) return false;
+            first.setAttributeNS(null, 'id', id);
+            if (first.matches(css)) return false;
+            first.removeAttribute('id');
+            if (first.id !== '' || document.getElementById(id)) return false;
+        }
+        return true;
+    })()"##, "true")]);
+}

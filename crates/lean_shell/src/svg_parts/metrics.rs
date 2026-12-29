@@ -202,9 +202,15 @@ impl Trace {
     }
 }
 
+/// Overflow invalidates a clip union, while an absent outline adds nothing.
+pub(super) enum Outline {
+    Overflow,
+    Path(String),
+}
+
 impl Parts<'_> {
     /// The outline of a shape in its own units, from where SVG lets it start.
-    fn outline(&mut self, node: NodeId) -> Option<CanvasPath> {
+    pub(super) fn outline_data(&mut self, node: NodeId) -> Option<Outline> {
         let doc = self.doc;
         let tag = doc.tag_name(node)?;
         let data = match tag {
@@ -224,6 +230,11 @@ impl Parts<'_> {
                 if !(w > 0.0 && h > 0.0) {
                     return None;
                 }
+                // A finite radius can overflow when doubled. Formatting an
+                // infinite move would stop parsing before the arc is checked.
+                if ![x, y, w, h, r.right(), r.bottom()].into_iter().all(f32::is_finite) {
+                    return Some(Outline::Overflow);
+                }
                 let (rx, ry) = if tag == "rect" { self.radii(node, w, h) } else { (w / 2.0, h / 2.0) };
                 if tag != "rect" {
                     format!("M{} {}a{rx} {ry} 0 0 1 -{w} 0a{rx} {ry} 0 0 1 {w} 0Z", x + w, y + ry)
@@ -237,7 +248,7 @@ impl Parts<'_> {
             }
             _ => return None,
         };
-        Some(CanvasPath::from_svg(&data).0)
+        Some(Outline::Path(data))
     }
 
     /// The radii of the corners of a rectangle.
@@ -255,7 +266,8 @@ impl Parts<'_> {
     }
 
     pub(super) fn trace(&mut self, node: NodeId, point: Pair, distance: f64) -> Option<Trace> {
-        let path = self.outline(node)?;
+        let Outline::Path(data) = self.outline_data(node)? else { return None };
+        let path = CanvasPath::from_svg(&data).0;
         // Long ones can be shown many times.
         self.left = self.left.saturating_sub(path.verbs.len() / 100);
         let (doc, styles) = (self.doc, self.styles);

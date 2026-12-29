@@ -215,6 +215,13 @@ fn harmless(doc: &Document) -> Option<Load> {
     }
 }
 
+/// Extra visits in ordinary element units, including nested references.
+/// Check a staged import before it can invalidate the surrounding drawing.
+/// The decoder still checks the final document independently.
+pub fn svg_reference_work(text: &str) -> Option<u64> {
+    Some(harmless(&parse(text)?)?.reference_visits())
+}
+
 /// Reads the declared size. Gives `None` for documents that cannot be drawn.
 pub(crate) fn intrinsic_size(data: &[u8]) -> Option<IntrinsicSize> {
     let doc = parse(std::str::from_utf8(data).ok()?)?;

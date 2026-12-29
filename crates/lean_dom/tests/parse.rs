@@ -279,3 +279,23 @@ fn processing_instructions_in_html_fragments_keep_their_target() {
     assert_eq!(doc.instruction_target(nodes[0]), Some("note"));
     assert_eq!(doc.instruction_target(nodes[1]), None);
 }
+
+#[test]
+fn noscript_in_template_contents_uses_inert_document() {
+    let mut d = parse_html_with(
+        b"<body><template><section><noscript><b>&</b></noscript></section></template>",
+        &ParseOptions { scripting: true, ..Default::default() },
+    );
+    let template = find(&d, "template");
+    let content = d.template_contents(template).unwrap();
+    let n = d.descendants(content).find(|&n| d.tag(n) == Some(atoms::NOSCRIPT)).unwrap();
+    assert_eq!(d.text_content(n), "<b>&</b>");
+    assert_eq!(d.get_html(n, &Default::default()), "&lt;b&gt;&amp;&lt;/b&gt;");
+    assert_eq!(
+        serialize(&d, template),
+        "<template><section><noscript>&lt;b&gt;&amp;&lt;/b&gt;</noscript></section></template>"
+    );
+    let body = find(&d, "body");
+    d.append_child(body, n).unwrap();
+    assert_eq!(d.get_html(n, &Default::default()), "<b>&</b>");
+}

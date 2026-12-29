@@ -641,7 +641,8 @@ fn near(scroll: (f32, f32), size: Size) -> Rect {
     Rect::new(scroll.0, scroll.1 - size.height / 2.0, size.width, size.height * 2.0)
 }
 
-/// Applies `@container` rules. Returns whether anything changed.
+/// Apply container queries, then resolve SVG effects at the final size.
+/// The return value reports changes from container queries.
 fn settle(
     layout: &mut LayoutResult,
     styles: &mut StyleMap,
@@ -651,19 +652,17 @@ fn settle(
     states: &ElementStates,
     images: &Images,
 ) -> bool {
-    if !styles.has_containers() {
-        return false;
-    }
-    let cx = sheets.dress(cx, Some(states));
-    lean_layout::settle_containers(
+    let changed = styles.has_containers() && lean_layout::settle_containers(
         layout,
         styles,
         fonts,
-        |styles, sizes| styles.resize_containers(doc, &cx, sheets.document, sizes),
+        |styles, sizes| styles.resize_containers(doc, &sheets.dress(cx, Some(states)), sheets.document, sizes),
         |layout, styles, changes| {
             layout.update(doc, styles, fonts, &Resolver(images, styles, fonts), changes);
         },
-    )
+    );
+    images.drawings.borrow_mut().html_effects(doc, styles, &images.store, fonts, layout);
+    changed
 }
 
 /// Answers the scripts of a live page.
