@@ -114,6 +114,8 @@ impl<T> Video<T> {
 /// Something the user or the window does.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
+    /// A browser-checked source reference, source origin, target origin and JSON message.
+    WindowMessage(String, String, String, String),
     /// The pointer. `kind`: 0 moved, 1 left, 2 down, 3 up.
     Mouse { kind: u8, button: u8, point: (f32, f32), mods: Mods },
     /// The wheel, while the page listens to it.
@@ -374,6 +376,12 @@ impl Act {
                 to.u8(5);
                 to.bool(*on);
             }
+            Act::WindowMessage(key, origin, target, data) => {
+                to.u8(94);
+                for field in [key, origin, target, data] {
+                    to.text(field);
+                }
+            }
             Act::DarkMode(on) => {
                 to.u8(6);
                 to.bool(*on);
@@ -548,6 +556,7 @@ impl Act {
                 Act::Scroll(x, y)
             }
             5 => Act::Visible(from.bool()?),
+            94 => Act::WindowMessage(text(from, 32)?, text(from, MAX_URL)?, text(from, MAX_URL)?, text(from, 16384)?),
             6 => Act::DarkMode(from.bool()?),
             7 => Act::ReduceMotion(from.bool()?),
             8 => Act::Covered(from.bool()?),

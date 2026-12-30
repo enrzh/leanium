@@ -511,6 +511,10 @@ impl Browser {
         if leaves {
             self.leave_tab(now);
         }
+        let moved = self.tabs.iter().filter(|t| ids.contains(&t.number)).flat_map(Tab::pages).collect();
+        for tab in &mut self.tabs {
+            tab.contact.disconnect(&moved);
+        }
         let mut block = self.extract(ids);
         self.active = next.min(self.tabs.len().saturating_sub(1));
         self.row.selected.clear();

@@ -1750,6 +1750,12 @@ pub trait JsHost {
         None
     }
 
+    /// A top-level window request. None means this host has no window channel.
+    /// An empty answer is a refusal or a window opened without a reference.
+    fn window_contact(&mut self, _action: &str, _key: &str, _target: &str, _data: &str) -> Option<String> {
+        None
+    }
+
     /// `window.open(url, name, features)` for a window that is no frame of this
     /// page. `url` is absolute, or empty for `about:blank`. Script gets no
     /// access to the new window. Returns whether it is opened; not called where

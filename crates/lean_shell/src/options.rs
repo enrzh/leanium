@@ -32,6 +32,16 @@ impl Default for Viewport {
     }
 }
 
+/// A synchronous, document-bound route to the browser. No route in frames.
+#[derive(Clone, Default)]
+pub struct WindowPort(pub Option<std::sync::Arc<dyn Fn(lean_ipc::favor::Contact, Option<crate::session::Navigation>) -> String + Send + Sync>>);
+
+impl std::fmt::Debug for WindowPort {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("WindowPort")
+    }
+}
+
 /// How a page is loaded, and its limits.
 #[derive(Clone, Debug)]
 pub struct LoadOptions {
@@ -84,6 +94,8 @@ pub struct LoadOptions {
     pub cache_mode: CacheMode,
     /// The `sessionStorage` of the tab the page is in.
     pub tab: TabStorage,
+    /// Top-level browser window messages, if available.
+    pub windows: WindowPort,
     /// Who answers `alert`, `confirm` and `prompt`. Nobody by default: scripts
     /// then go on at once.
     pub dialogs: Dialogs,
@@ -206,6 +218,7 @@ impl Default for LoadOptions {
             initiator: None,
             cache_mode: CacheMode::Default,
             tab: TabStorage::default(),
+            windows: WindowPort::default(),
             dialogs: Dialogs::default(),
             page: 0,
         }

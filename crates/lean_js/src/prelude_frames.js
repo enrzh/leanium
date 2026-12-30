@@ -282,6 +282,29 @@
     const { 0: get, 1: set } = windowGetters[name];
     defineProperty(window, name, { get, set, enumerable: true, configurable: true });
   }
+  // The key stays in this realm. Neither endpoint has a reference to the
+  // other's global object, even when the two origins happen to match.
+  const contacts = new Map();
+  const contact = (op, key = '', target = '', data = '') => rare(8).windowContact(op, key, target, data);
+  const contactView = (key) => {
+    if (!key) return null;
+    if (contacts.has(key)) return contacts.get(key);
+    const proxy = freeze({
+      __proto__: null,
+      get closed() { return contact('live', key) !== 'yes'; },
+      close() { contact('close', key); },
+      postMessage(data, options, transfer) {
+        const { 0: target, 1: ports } = targetOf(options, transfer, arguments.length);
+        if (!target || target === '*' || target === '/') return;
+        if (ports.length) throw new DOMException('Transfers between windows are unavailable', 'DataCloneError');
+        const text = JSON.stringify(data);
+        if (typeof text !== 'string' || text.length > 16384) throw new DOMException('Unsupported window message', 'DataCloneError');
+        contact('post', key, target, text);
+      },
+    });
+    contacts.set(key, proxy);
+    return proxy;
+  };
   const openWindow = (url = '', target = '_blank', features = '') => {
     const to = `${url}` === '' ? '' : native.resolveFor(`${url}`);
     if (to === null) throw new DOMException(`'${url}' is not a valid URL`, 'SyntaxError');
@@ -298,6 +321,8 @@
       if (to !== '') if (id === ownFrame) navigate(to); else steer(id, to, 0);
       return viewOf(id);
     }
-    if (!rare(8).openWindow(to, target, `${features}`)) native.log(3, 'window.open is not supported here');
+    const opened = rare(8).openWindow(to, target, `${features}`);
+    if (typeof opened === 'string') return contactView(opened);
+    if (!opened) native.log(3, 'window.open is not supported here');
     return null;
   };

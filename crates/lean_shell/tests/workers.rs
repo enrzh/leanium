@@ -163,6 +163,422 @@ impl Page<'_> {
     }
 }
 
+fn settled_frame(worker: &'static str, before: &str, after: &str, expected: &str) {
+    let html = format!("<script>
+        new Worker('/clock.js').onmessage = e => {{
+            if (e.data === 'ready') {{
+                document.title = 'start';
+                setTimeout(() => {{
+                    {before}
+                    setTimeout(() => document.title = 'early', 100);
+                }}, 400);
+            }} else {{
+                {after}
+            }}
+        }};
+    </script>");
+    let w = world("", &html, |url| match url {
+        "a.test/clock.js" => js(worker),
+        _ => None,
+    });
+    let mut options = LoadOptions::default();
+    options.scripts.budget = Duration::from_secs(1);
+    let page = w.load_with(&options);
+    let r = page.scripts.as_ref().unwrap();
+    assert_eq!(title(&page), expected, "{r:?}");
+    assert!(!r.timed_out && r.workers_stopped == 0, "{r:?}");
+}
+
+const SILENT: &str = "setTimeout(() => {}, 250); postMessage('ready')";
+const PING: &str = "setTimeout(() => postMessage('ping'), 180); postMessage('ready')";
+const OLD_FRAME: &str = "requestAnimationFrame(() => document.title += '+old')";
+
+fn settled_response(worker: &'static str, request: &str, expected: &str) {
+    let html = format!("<script>
+        new Worker('/clock.js').onmessage = () => {{
+            document.title = 'start';
+            {request}
+            setTimeout(() => {{
+                setTimeout(() => document.title = 'early', 60);
+            }}, 400);
+        }};
+    </script>");
+    let w = world("", &html, |url| match url {
+        "a.test/clock.js" => js(worker),
+        "a.test/kept" => {
+            std::thread::sleep(Duration::from_millis(140));
+            js("")
+        }
+        _ => None,
+    });
+    let mut options = LoadOptions::default();
+    options.scripts.budget = Duration::from_secs(1);
+    let page = w.load_with(&options);
+    let r = page.scripts.as_ref().unwrap();
+    assert_eq!(title(&page), expected, "{r:?}");
+    assert!(!r.timed_out && r.workers_stopped == 0, "{r:?}");
+}
+
+const KEPT: &str = "fetch('/kept', {keepalive:true})";
+
+#[test]
+fn settled_response_without_worker_timer() {
+    settled_response("postMessage('ready')", KEPT, "start");
+}
+
+#[test]
+fn settled_response_without_fetch() {
+    settled_response(SILENT, "", "start");
+}
+
+#[test]
+fn settled_response_does_not_wake_an_old_timer() {
+    settled_response(SILENT, KEPT, "start");
+}
+
+#[test]
+fn settled_response_can_schedule_a_new_timer() {
+    settled_response(SILENT, "fetch('/kept', {keepalive:true}).then(() => setTimeout(() => document.title += '+new', 90))", "start+new");
+}
+
+#[test]
+fn settled_frame_without_a_worker_timer() {
+    settled_frame("postMessage('ready')", OLD_FRAME, "", "start");
+}
+
+#[test]
+fn settled_frame_silent_worker_without_frame() {
+    settled_frame(SILENT, "", "", "start");
+}
+
+#[test]
+fn settled_frame_does_not_wake_an_old_timer() {
+    settled_frame(SILENT, "requestAnimationFrame(() => {})", "", "start");
+}
+
+#[test]
+fn settled_frame_ignores_a_worker_ping() {
+    settled_frame(PING, OLD_FRAME, "", "start");
+}
+
+#[test]
+fn settled_frame_allows_a_new_timer() {
+    settled_frame(PING, OLD_FRAME, "setTimeout(() => document.title += '+timer', 150)", "start+timer");
+}
+
+#[test]
+fn settled_frame_allows_a_new_frame_and_timer() {
+    settled_frame(PING, OLD_FRAME, "
+        requestAnimationFrame(() => document.title += '+new');
+        setTimeout(() => document.title += '+timer', 150);
+    ", "start+new+timer");
+}
+
+#[test]
+fn settled_frame_keeps_only_the_new_animation() {
+    settled_frame(PING, "
+        requestAnimationFrame(function old() {
+            document.title += '+old';
+            requestAnimationFrame(old);
+        });
+    ", "
+        requestAnimationFrame(() => requestAnimationFrame(() => document.title += '+new'));
+    ", "start+new");
+}
+
+fn settled_interval(start: &str, worker: &'static str) {
+    let html = format!("<script>
+        function start() {{
+            document.title = 'start';
+            let i = 0;
+            setTimeout(() => setInterval(() => document.title = String(++i), 100), 400);
+        }}
+        {start}
+    </script>");
+    let w = world("", &html, move |url| match url {
+        "a.test/clock.js" => js(worker),
+        _ => None,
+    });
+    let mut options = LoadOptions::default();
+    options.scripts.budget = Duration::from_secs(1);
+    let page = w.load_with(&options);
+    let r = page.scripts.as_ref().unwrap();
+    assert_eq!(title(&page), "start", "{r:?}");
+    assert!(r.skipped > Duration::from_millis(300) && r.skipped < Duration::from_millis(450), "{r:?}");
+    assert!(!r.timed_out && r.workers_stopped == 0, "{r:?}");
+}
+
+#[test]
+fn settled_interval_without_a_worker() {
+    settled_interval("start()", "");
+}
+
+#[test]
+fn settled_interval_with_a_silent_worker() {
+    settled_interval("new Worker('/clock.js').onmessage = start", "setTimeout(() => {}, 220); postMessage('ready')");
+}
+
+#[test]
+fn settled_interval_with_a_recurring_worker() {
+    settled_interval("new Worker('/clock.js').onmessage = start", "setInterval(() => {}, 80); postMessage('ready')");
+}
+
+#[test]
+fn settled_interval_ignores_a_worker_ping() {
+    settled_interval(
+        "new Worker('/clock.js').onmessage = e => { if (e.data === 'ready') start() }",
+        "setTimeout(() => postMessage('ping'), 180); postMessage('ready')",
+    );
+}
+
+#[test]
+fn settled_interval_ignores_recurring_worker_pings() {
+    settled_interval(
+        "new Worker('/clock.js').onmessage = e => { if (e.data === 'ready') start() }",
+        "setInterval(() => postMessage('ping'), 180); postMessage('ready')",
+    );
+}
+
+fn after_settled_interval(on_ping: &str) {
+    let html = format!("<script>
+        new Worker('/clock.js').onmessage = e => {{
+            if (e.data === 'ready') {{
+                document.title = 'start';
+                setTimeout(() => setInterval(() => document.title = 'early', 200), 400);
+            }} else {{
+                {on_ping}
+            }}
+        }};
+    </script>");
+    let w = world("", &html, |url| match url {
+        "a.test/clock.js" => js("setTimeout(() => postMessage('ping'), 180); postMessage('ready')"),
+        _ => None,
+    });
+    let mut options = LoadOptions::default();
+    options.scripts.budget = Duration::from_secs(1);
+    let page = w.load_with(&options);
+    let r = page.scripts.as_ref().unwrap();
+    assert_eq!(title(&page), "start+awake", "{r:?}");
+    assert!(!r.timed_out && r.workers_stopped == 0, "{r:?}");
+}
+
+#[test]
+fn settled_interval_does_not_replace_a_new_timer() {
+    after_settled_interval("setTimeout(() => document.title += '+awake', 250)");
+}
+
+#[test]
+fn settled_interval_does_not_replace_a_new_frame() {
+    after_settled_interval("requestAnimationFrame(() => document.title += '+awake')");
+}
+
+#[test]
+fn settled_interval_wakes_for_a_worker_message() {
+    let w = world("", "<script>
+        let timer;
+        const w = new Worker('/clock.js');
+        w.onmessage = e => {
+            if (e.data === 'ready') {
+                document.title = 'start';
+                setTimeout(() => {
+                    timer = setInterval(() => document.title = 'early', 100);
+                }, 400);
+            } else {
+                clearInterval(timer);
+                const title = document.title;
+                setTimeout(() => document.title = title + '+awake', 450);
+            }
+        };
+    </script>", |url| match url {
+        "a.test/clock.js" => js("setTimeout(() => postMessage('wake'), 180); postMessage('ready')"),
+        _ => None,
+    });
+    let page = w.load();
+    assert_eq!(title(&page), "start+awake");
+    assert!(!page.scripts.unwrap().timed_out);
+}
+
+fn page_timer_with_worker(worker: &'static str, expected: &str) {
+    let w = world("", "<script>
+        const w = new Worker('/clock.js');
+        let frame = '';
+        w.onmessage = e => {
+            if (e.data === 'ready') {
+                document.title = 'start';
+                setTimeout(() => document.title = 'finished' + frame, 450);
+            } else {
+                frame = e.data;
+                document.title += frame;
+            }
+        };
+    </script>", move |url| match url {
+        "a.test/clock.js" => js(worker),
+        _ => None,
+    });
+    let mut options = LoadOptions::default();
+    options.scripts.budget = Duration::from_secs(2);
+    let page = w.load_with(&options);
+    assert_eq!(title(&page), expected);
+    let r = page.scripts.unwrap();
+    assert!(!r.timed_out && r.workers_stopped == 0, "{r:?}");
+    assert!(r.skipped > Duration::from_millis(300), "{r:?}");
+}
+
+#[test]
+fn page_timer_survives_an_idle_worker_interval() {
+    page_timer_with_worker("setInterval(() => {}, 80); postMessage('ready')", "finished");
+}
+
+#[test]
+fn page_timer_survives_a_silent_worker_timeout() {
+    page_timer_with_worker("setTimeout(() => {}, 275); postMessage('ready')", "finished");
+}
+
+#[test]
+fn page_timer_after_a_quiet_callback_still_runs() {
+    let w = world("", "<script>
+        const w = new Worker('/clock.js');
+        w.onmessage = () => {
+            document.title = 'start';
+            setTimeout(() => setTimeout(() => document.title = 'finished', 450), 180);
+        };
+    </script>", |url| match url {
+        "a.test/clock.js" => js("setInterval(() => {}, 80); postMessage('ready')"),
+        _ => None,
+    });
+    let page = w.load();
+    assert_eq!(title(&page), "finished");
+    assert!(!page.scripts.unwrap().timed_out);
+}
+
+#[test]
+fn page_timer_and_a_worker_frame_both_run() {
+    page_timer_with_worker(
+        "postMessage('ready'); setTimeout(() => requestAnimationFrame(() => postMessage('+frame')), 180)",
+        "finished+frame",
+    );
+}
+
+#[test]
+fn capture_waits_for_a_worker_frame_after_a_timer() {
+    let w = world("", &shows("'/draw.js'", "{}"), |url| match url {
+        "a.test/draw.js" => js("postMessage('scheduled');
+            setTimeout(() => requestAnimationFrame(() => postMessage('drawn')), 150)"),
+        _ => None,
+    });
+    let page = w.load();
+    assert_eq!(title(&page), "drawn");
+    assert!(!page.scripts.unwrap().timed_out);
+}
+
+#[test]
+fn capture_finishes_with_a_recurring_worker_timer() {
+    let w = world("", &shows("'/repeat.js'", "{}"), |url| match url {
+        "a.test/repeat.js" => js("setInterval(() => {}, 16); postMessage('started')"),
+        _ => None,
+    });
+    let page = w.load();
+    assert_eq!(title(&page), "started");
+    let r = page.scripts.unwrap();
+    assert!(!r.timed_out && r.workers_stopped == 0, "{r:?}");
+}
+
+#[test]
+fn capture_finishes_with_periodic_worker_updates() {
+    let w = world("", &shows("'/repeat.js'", "{}"), |url| match url {
+        "a.test/repeat.js" => js("let i = 0; postMessage(i); setInterval(() => postMessage(++i), 150)"),
+        _ => None,
+    });
+    let page = w.load();
+    let ticks = title(&page).parse::<u32>().unwrap();
+    assert!(ticks > 0, "no interval message arrived");
+    let r = page.scripts.unwrap();
+    assert!(!r.timed_out && r.workers_stopped == 0, "{ticks} ticks: {r:?}");
+}
+
+#[test]
+fn worker_grace_ends_during_frequent_title_changes() {
+    let w = world("", &shows("'/repeat.js'", "{}"), |url| match url {
+        "a.test/repeat.js" => js("postMessage(0);
+            setTimeout(() => { let i = 0; setInterval(() => postMessage(++i), 10) }, 150)"),
+        _ => None,
+    });
+    let mut options = LoadOptions::default();
+    options.scripts.budget = Duration::from_secs(2);
+    let page = w.load_with(&options);
+    let ticks = title(&page).parse::<u32>().unwrap();
+    // Only 150 ms of the quiet period remain when the interval starts.
+    assert!((1..30).contains(&ticks), "{ticks} ticks");
+    let r = page.scripts.unwrap();
+    assert!(!r.timed_out && r.workers_stopped == 0, "{r:?}");
+}
+
+#[test]
+fn worker_grace_ends_during_two_ms_updates() {
+    let w = world("", &shows("'/repeat.js'", "{}"), |url| match url {
+        "a.test/repeat.js" => js("postMessage(0);
+            setTimeout(() => { let i = 0; setInterval(() => postMessage(++i), 2) }, 150)"),
+        _ => None,
+    });
+    let mut options = LoadOptions::default();
+    options.scripts.budget = Duration::from_secs(2);
+    let page = w.load_with(&options);
+    let ticks = title(&page).parse::<u32>().unwrap();
+    eprintln!("{ticks} ticks");
+    // Only 150 ms of the quiet period remain when the interval starts.
+    assert!((1..150).contains(&ticks), "{ticks} ticks");
+    let r = page.scripts.unwrap();
+    assert!(!r.timed_out && r.workers_stopped == 0, "{r:?}");
+}
+
+#[test]
+fn worker_grace_preserves_a_page_timer_started_by_a_tick() {
+    let w = world("", "<script>
+        const w = new Worker('/repeat.js');
+        w.onmessage = e => {
+            if (e.data === 1) setTimeout(() => document.title = 'done', 450);
+            if (document.title !== 'done') document.title = e.data;
+        };
+    </script>", |url| match url {
+        "a.test/repeat.js" => js("postMessage(0);
+            setTimeout(() => { let i = 0; setInterval(() => postMessage(++i), 10) }, 150)"),
+        _ => None,
+    });
+    let mut options = LoadOptions::default();
+    options.scripts.budget = Duration::from_secs(2);
+    let page = w.load_with(&options);
+    assert_eq!(title(&page), "done");
+    assert!(!page.scripts.unwrap().timed_out);
+}
+
+#[test]
+fn worker_grace_is_timer_time() {
+    let w = world("", &shows("'/silent.js'", "{}"), |url| match url {
+        "a.test/silent.js" => js("setTimeout(() => {}, 220); postMessage('ready')"),
+        _ => None,
+    });
+    let page = w.load();
+    assert_eq!(title(&page), "ready");
+    let r = page.scripts.unwrap();
+    eprintln!("timer {:?}, fetch {:?}", r.timer_wait, r.fetch_wait);
+    assert!(r.timer_wait >= Duration::from_millis(100), "{r:?}");
+    assert!(r.fetch_wait < r.timer_wait, "{r:?}");
+}
+
+#[test]
+fn capture_finishes_with_a_short_budget_and_an_idle_worker_interval() {
+    let w = world("", &shows("'/repeat.js'", "{}"), |url| match url {
+        "a.test/repeat.js" => js("setInterval(() => {}, 16); postMessage('started')"),
+        _ => None,
+    });
+    let mut options = LoadOptions::default();
+    options.scripts.budget = Duration::from_millis(200);
+    let page = w.load_with(&options);
+    assert_eq!(title(&page), "started");
+    let r = page.scripts.unwrap();
+    assert!(!r.timed_out && r.workers_stopped == 0, "{r:?}");
+}
+
 #[test]
 fn a_page_waits_for_the_answer() {
     // 150 ms of work, with a request, an import and a nested timer.

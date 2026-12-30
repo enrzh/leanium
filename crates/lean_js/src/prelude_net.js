@@ -564,32 +564,60 @@
   section('FormData', () => {
     class FormData {
       #list = [];
+      static {
+        // An overridden append can add entries to the source during construction.
+        internals.formPairs = (value) => #list in value ? copyOf(value.#list) : undefined;
+      }
       constructor(form, submitter) {
         if (form === undefined) return;
-        for (const e of each(form.elements)) {
-          if (e.localName.includes('-')) {
-            const value = internalsOf.has(e) ? internals.formValue(internalsOf.get(e)) : null;
-            const name = ownAttr(e, 'name');
+        checkElement(form, XHTML, 'form');
+        const inputType = (e) => apply(toLowerCase, ownAttr(e, 'type') ?? '', []);
+        let image = false;
+        if (submitter != null) {
+          const tag = apply(localNameOf, checkElement(submitter, XHTML), []);
+          const type = tag === 'button' ? buttonType(submitter) : tag === 'input' ? inputType(submitter) : '';
+          image = type === 'image';
+          if (!image && type !== 'submit') throw new TypeError('the submitter is not a submit button');
+          if (formOwner(submitter) !== form) throw new DOMException('the submitter is not of this form', 'NotFoundError');
+        }
+        // Unlike form.elements, the entry list includes the chosen image in tree order.
+        const owner = elsewhere(apply(ownerOfNode, form, [])) ?? internals;
+        for (const e of each(owner.controlsOf(form, image))) {
+          const tag = apply(localNameOf, e, []);
+          if (apply(isOne, e, [':disabled'])) continue;
+          const name = ownAttr(e, 'name');
+          if (e === submitter) {
+            if (image) {
+              const prefix = name ? name + '.' : '';
+              this.append(prefix + 'x', '0');
+              this.append(prefix + 'y', '0');
+            } else if (name) this.append(name, ownAttr(e, 'value') ?? '');
+            continue;
+          }
+          if (tag.includes('-')) {
+            const value = owner.customFormValue(e);
             if (value === null || ownAttr(e, 'disabled') !== null) continue;
-            if (value instanceof FormData) for (const { 0: k, 1: v } of each(value)) this.append(k, v);
+            const pairs = typeof value === 'object'
+              ? internals.formPairs(value) ?? native.kinOf?.(0, value)?.internals.formPairs?.(value) : undefined;
+            if (pairs) for (const { 0: k, 1: v } of each(pairs)) this.append(k, v);
             else if (name) this.append(name, value);
             continue;
           }
-          if (!e.name || e.disabled || /^(button|fieldset|object|output)$/.test(e.localName)) continue;
-          if (e.localName === 'select') for (const o of each(e.selectedOptions)) this.append(e.name, o.value);
-          else if (e.localName === 'input') {
-            if (/^(submit|button|reset|image)$/.test(e.type)) continue;
-            if (e.type === 'file') {
-              const files = internals.filesOf(e);
-              for (let i = 0; i < files.length; i++) this.append(e.name, files[i]);
-              if (!files.length) this.append(e.name, new (the('File'))(each([]), '', { type: 'application/octet-stream' }));
+          if (!name || /^(button|fieldset|object|output)$/.test(tag)) continue;
+          if (tag === 'select') for (const o of each(e.selectedOptions)) this.append(name, o.value);
+          else if (tag === 'input') {
+            const type = inputType(e);
+            if (/^(submit|button|reset|image)$/.test(type)) continue;
+            if (type === 'file') {
+              const files = owner.filesOf(e);
+              for (let i = 0; i < files.length; i++) this.append(name, files[i]);
+              if (!files.length) this.append(name, new (the('File'))(each([]), '', { type: 'application/octet-stream' }));
               continue;
             }
-            if (/^(checkbox|radio)$/.test(e.type) && !e.checked) continue;
-            this.append(e.name, e.value);
-          } else this.append(e.name, e.value);
+            if (/^(checkbox|radio)$/.test(type) && !e.checked) continue;
+            this.append(name, e.value);
+          } else this.append(name, e.value);
         }
-        if (submitter?.name) this.append(submitter.name, submitter.value);
       }
       append(k, v, name) {
         listPush(this.#list, [`${k}`, internals.isBlob(v) ? (internals.isFile(v) && name === undefined ? v : new (the('File'))(each([v]), name ?? 'blob', { type: v.type })) : `${v}`]);

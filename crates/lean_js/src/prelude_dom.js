@@ -2588,14 +2588,32 @@
   });
 
   const internalsOf = new WeakMap();
-  // Names of the custom elements that take part in forms.
-  const formNames = [];
+  let hasFormDefinitions = false;
+  internals.customFormValue = (e) => internalsOf.has(e) ? internals.formValue(internalsOf.get(e)) : null;
+  // Same-origin frames have distinct HTMLElement prototypes. Use the DOM
+  // namespace and local name, even when script shadows those properties.
+  const isHtmlForm = (e) => native.nodeKind(e) === 1
+    && apply(elementNamespace, e, []) === XHTML && apply(localNameOf, e, []) === 'form';
+  const formParent = getOwnPropertyDescriptor(Node.prototype, 'parentElement').get;
+  const formConnected = getOwnPropertyDescriptor(Node.prototype, 'isConnected').get;
+  const formRoot = Node.prototype.getRootNode;
+  const documentById = Document.prototype.getElementById;
+  const fragmentById = DocumentFragment.prototype.getElementById;
+  const formById = (element, id) => {
+    if (!id || !apply(formConnected, element, [])) return null;
+    const root = apply(formRoot, element, []);
+    const candidate = apply(native.nodeKind(root) === 9 ? documentById : fragmentById, root, [id]);
+    return isHtmlForm(candidate) ? candidate : null;
+  };
   const formOwner = (element) => {
     const id = ownAttr(element, 'form');
-    if (id === null) return apply(closestAncestor, element, ['form']);
-    if (!id || !element.isConnected) return null;
-    const candidate = element.getRootNode().getElementById?.(id);
-    return candidate instanceof HTMLElement && apply(localNameOf, candidate, []) === 'form' ? candidate : null;
+    if (id !== null) return formById(element, id);
+    let ancestor = apply(closestAncestor, element, ['form']);
+    while (ancestor && !isHtmlForm(ancestor)) {
+      const parent = apply(formParent, ancestor, []);
+      ancestor = parent && apply(closestAncestor, parent, ['form']);
+    }
+    return ancestor;
   };
   // `validity` of an element: `flags()` is what is wrong now.
   const validities = new WeakMap();
@@ -3310,7 +3328,7 @@
           definition.formAssociated = callback('formAssociated') ?? Object;
           definition.formDisabled = callback('formDisabled');
           definition.formReset = callback('formReset');
-          listPush(formNames, name);
+          hasFormDefinitions = true;
         }
         if (definitions.has(name)) throw new DOMException(`"${name}" was defined meanwhile`, 'NotSupportedError');
         if (definitions.size === 0) {

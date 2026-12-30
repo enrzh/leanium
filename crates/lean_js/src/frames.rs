@@ -2065,6 +2065,23 @@ fn dialog(scope: Scope, args: Args, mut rv: Ret) {
     }
 }
 
+// Only the calling top-level realm can use a reference. A function borrowed
+// by another frame must never send as the top-level document.
+fn window_contact(scope: Scope, args: Args, mut rv: Ret) {
+    let Some((_, home)) = here(scope) else { return };
+    let from = initiator(scope, &home);
+    if !Rc::ptr_eq(&from, &home) || home.place.parent != home.place.id || !is_there(&home) {
+        return;
+    }
+    let (Some(action), Some(key), Some(target), Some(data)) = (
+        to_text(scope, args.get(0)), to_text(scope, args.get(1)),
+        to_text(scope, args.get(2)), to_text(scope, args.get(3)),
+    ) else { return };
+    if let Some(answer) = home.host.borrow_mut().window_contact(&action, &key, &target, &data) {
+        rv.set(js_str(scope, &answer).into());
+    };
+}
+
 /// `openWindow(url, name, features)`: `window.open` for another window.
 fn open_window(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_bool(false);
@@ -2085,6 +2102,15 @@ fn open_window(scope: Scope, args: Args, mut rv: Ret) {
     }
     if leads_to_files(&shared, &url) {
         return rv.set_bool(true);
+    }
+    if Rc::ptr_eq(&shared, &home) && home.place.id == home.place.parent && is_there(&home)
+        && (url.starts_with("https://") || url.starts_with("http://"))
+    {
+        let reply = shared.host.borrow_mut().window_contact("open", &name, &url, &features);
+        if let Some(key) = reply {
+            use_activation(&shared);
+            return rv.set(js_str(scope, &key).into());
+        }
     }
     let blob = url
         .starts_with("blob:")
@@ -2193,6 +2219,7 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add_native(s, natives, "answerFor", set_answer);
     add_native(s, natives, "resolveFor", resolve_for);
     add_native(s, natives, "maySteer", may_steer);
+    add_native(s, natives, "windowContact", window_contact);
     add_native(s, natives, "openWindow", open_window);
     add_native(s, natives, "dialog", dialog);
     add_native(s, natives, "desktop", crate::desktop::device);

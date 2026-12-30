@@ -84,7 +84,7 @@
     scrollTo(...args) { scroll(null, false, args); },
     scroll(...args) { scroll(null, false, args); },
     scrollBy(...args) { scroll(null, true, args); },
-    focus() {}, blur() {}, print() {}, stop() {}, close() {},
+    focus() {}, blur() {}, print() {}, stop() {}, close() { contact('self'); },
     moveTo() {}, resizeTo() {}, moveBy() {}, resizeBy() {}, captureEvents() {}, releaseEvents() {},
     open: openWindow,
     alert(...m) { askUser(0, 'alert', m.length ? `${m[0]}` : '', ''); },
@@ -163,7 +163,7 @@
   // Read the bindings updated by configure and by the shell on resize.
   const replaceable = {
     get self() { return window; }, get frames() { return window; },
-    get opener() { return null; }, get status() { return ''; },
+    get opener() { return contactView(contact('opener')); }, get status() { return ''; },
     get screenX() { return 0; }, get screenY() { return 0; },
     get screenLeft() { return 0; }, get screenTop() { return 0; },
     get innerWidth() { return innerWidth; }, get innerHeight() { return innerHeight; },
@@ -344,6 +344,11 @@
       if (call === 29) return apply(services === 3 || begins(name, 'shared-') ? work().sharedNote : service().note, undefined, apply(slice, arguments, [1]));
       if (call === 30) return internals.permissionAnswered?.(name, arguments[2]);
       if (call === 31) return internals.fontAnswered?.(name, arguments[2]);
+      if (call === 35) {
+        let data;
+        try { data = JSON.parse(arguments[3]); } catch { return; }
+        return work().fireMessage(window, { data, ports: [] }, { origin: arguments[2], source: contactView(name) });
+      }
       if (call === 32) return the('Response'), internals.compileFrom(name, arguments[2]);
       if (call === 24) return goToFragment(name, arguments[2], { user: true, element: arguments[3] });
       if (call === 25) return onName.tell(name, arguments[2]);

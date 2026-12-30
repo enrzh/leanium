@@ -201,6 +201,76 @@ fn custom_elements() {
 }
 
 #[test]
+fn form_data_html_controls_only() {
+    let (mut js, host) = page(
+        "<input form=f name=x value=a><form id=f><input name=x value=b>\
+         <input form=g name=x value=no><button name=x value=c>Go</button></form>\
+         <form id=g><input form=f name=x value=d><button>Other</button></form>",
+    );
+    check(
+        &mut js,
+        &[
+            ("const f = document.getElementById('f'), button = f.querySelector('button'); const data = s => new URLSearchParams(new FormData(f, s)).toString(); const svg = 'http://www.w3.org/2000/svg'; const fake = (ns, tag) => { const e = document.createElementNS(ns, tag); e.setAttribute('name', 'x'); f.appendChild(e); return e; }; const select = fake(svg, 'select'); data()", "x=a&x=b&x=d"),
+            ("Object.defineProperty(select, 'namespaceURI', {value: f.namespaceURI}); fake('http://www.w3.org/1998/Math/MathML', 'textarea'); const input = fake(svg, 'input'); input.setAttribute('form', 'f'); document.body.appendChild(input); data(button)", "x=a&x=b&x=c&x=d"),
+            ("const error = (form, s) => { try { new FormData(form, s) } catch (e) { return e.name } }; error(f, fake(svg, 'button'))", "TypeError"),
+            ("error(fake(svg, 'form'), null)", "TypeError"),
+            ("error(f, document.querySelector('#g button'))", "NotFoundError"),
+            ("button.setAttribute('form', 'g'); error(f, button)", "NotFoundError"),
+            ("button.setAttribute('form', 'f'); data(button)", "x=a&x=b&x=c&x=d"),
+        ],
+    );
+    assert!(host.0.borrow().errors.is_empty());
+}
+
+#[test]
+fn form_data_submitter_order() {
+    let (mut js, host) = page(
+        "<form id=f><input name=x value=a><button name=x value=b>Run</button>\
+         <input type=submit name=x value=c><input name=x value=d></form>",
+    );
+    check(
+        &mut js,
+        &[
+            ("const f = document.getElementById('f'); const values = s => new FormData(f, s).getAll('x').join(''); values()", "ad"),
+            ("values(f.elements[1])", "abd"),
+            ("Object.defineProperty(f.elements[1], 'type', { value: 'image', configurable: true }); values(f.elements[1])", "abd"),
+            ("const trap = { get() { throw Error('type'); } }; Object.defineProperty(f.elements[1], 'type', trap); Object.defineProperty(f.elements[2], 'type', trap); values(f.elements[1])", "abd"),
+            ("values(f.elements[2])", "acd"),
+            ("f.elements[1].disabled = true; values(f.elements[1])", "ad"),
+            ("f.elements[2].disabled = true; values(f.elements[2])", "ad"),
+            ("values(null)", "ad"),
+            ("try { new FormData(f.elements[1], f.elements[2]) } catch (e) { e.name }", "TypeError"),
+        ],
+    );
+    assert!(host.0.borrow().errors.is_empty());
+}
+
+#[test]
+fn form_data_image_and_disabled_submitters() {
+    let (mut js, host) = page(
+        "<input form=f name=a value=1><form id=f><input id=i type=IMAGE name=p value=no>\
+         <input name=b value=2><fieldset disabled><button name=x>Go</button>\
+         <input type=submit name=y><input type=image name=z></fieldset></form>\
+         <input form=f type=image id=j><button id=k>Other</button>",
+    );
+    check(
+        &mut js,
+        &[
+            ("const byId = id => document.getElementById(id), f = byId('f'), i = byId('i'); const data = s => new URLSearchParams(new FormData(f, s)).toString(); data()", "a=1&b=2"),
+            ("Object.defineProperty(i, 'type', { get() { throw Error('type'); } }); data(i)", "a=1&p.x=0&p.y=0&b=2"),
+            ("data(byId('j'))", "a=1&b=2&x=0&y=0"),
+            ("i.disabled = true; data(i)", "a=1&b=2"),
+            ("[...f.querySelectorAll('fieldset > *')].map(data).join('|')", "a=1&b=2|a=1&b=2|a=1&b=2"),
+            ("f.elements.length", "5"),
+            ("const error = s => { try { data(s) } catch (e) { return e.name } }; error(byId('k'))", "NotFoundError"),
+            ("Object.defineProperty(f.elements[0], 'type', {value:'submit'}); error(f.elements[0])", "TypeError"),
+            ("const b = f.querySelector('button'); b.type = 'reset'; error(b)", "TypeError"),
+        ],
+    );
+    assert!(host.0.borrow().errors.is_empty());
+}
+
+#[test]
 fn html_interfaces() {
     let (mut js, host) = page(
         "<a id=a href='/p?x=1#h'></a><form id=f><input id=i value=v name=n><input id=c type=checkbox>\

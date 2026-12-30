@@ -61,6 +61,7 @@ mod states;
 mod transition;
 mod undo;
 pub(crate) mod view;
+pub use view::window_restrictions;
 mod worlds;
 mod whole;
 pub use whole::{PageBody, Whole};
@@ -319,6 +320,8 @@ impl Cancel {
 /// to the viewport.
 #[derive(Clone, Debug)]
 pub enum Command {
+    /// A browser-checked source reference, source origin, target origin and JSON message.
+    WindowMessage(String, String, String, String),
     /// The user sees the page magnified: so much larger, and from this place of its window
     /// on. That is what `visualViewport` tells.
     Look {
@@ -986,6 +989,17 @@ impl Arrived {
         self.options.load.viewport = viewport;
     }
 
+    /// Only actual HTTP documents without an isolating opener policy may be linked.
+    pub fn contact_origin(&self) -> Option<String> {
+        let origin = self.judge().origin();
+        let isolated = self.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("cross-origin-opener-policy") && value.trim() != "unsafe-none"
+        });
+        (!isolated && !self.framed && self.security.made_url().is_none()
+            && matches!(self.url.scheme(), "http" | "https") && origin == self.url.origin().ascii_serialization()
+            && origin.len() <= lean_ipc::act::MAX_URL).then_some(origin)
+    }
+
     /// The URL after redirects.
     pub fn url(&self) -> &str {
         self.security.made_url().unwrap_or(&self.url).as_str()
@@ -1491,6 +1505,12 @@ impl<'a> PageSession<'a> {
         let third = security.is_third_party();
         let page = ScriptContext { security: security.clone(), cookies };
         let mut services = Services::new(page, opts.image_decoded_budget);
+        if !*framed {
+            services.windows = opts.windows.clone();
+            if crate::far::line().is_some() {
+                services.windows.0 = Some(Arc::new(|request, _| crate::far::window_request(request).unwrap_or_default()));
+            }
+        }
         services.dialogs = opts.dialogs.clone();
         services.gone = cancel.clone();
         services.notifications = options.notifications;
@@ -2564,6 +2584,18 @@ impl<'a> PageSession<'a> {
 
     // ----- the event loop -----
 
+    /// Identify a synchronous window.open during button release. The number
+    /// is scoped to this command so a later script cannot inherit the click.
+    pub fn numbered_command(&mut self, number: u64, command: Command, now: Instant) {
+        if matches!(command, Command::Mouse { kind: MouseKind::Up(0), .. }) {
+            self.services.borrow_mut().window_command = number;
+            self.command(command, now);
+            self.services.borrow_mut().window_command = 0;
+        } else {
+            self.command(command, now);
+        }
+    }
+
     /// Tells the page something.
     pub fn command(&mut self, command: Command, now: Instant) {
         if self.is_gone() {
@@ -2598,6 +2630,11 @@ impl<'a> PageSession<'a> {
         }
         self.before_login(&command, now);
         match command {
+            Command::WindowMessage(key, origin, target, data) => {
+                if !self.framed && !self.security.origin().is_opaque() && self.security.origin().to_string() == target {
+                    self.stir(|js| js.window_message(&key, &origin, &data));
+                }
+            }
             Command::ReduceMotion(_) | Command::Covered(_) | Command::DarkMode(_) | Command::Watch(_) => {}
             Command::Mouse { kind, point, mods } => self.mouse(kind, point, mods, now),
             Command::Wheel { point, delta, mods, notched } => self.wheel(point, delta, mods, notched, now),

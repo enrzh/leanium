@@ -199,9 +199,26 @@ pub struct Post {
     pub by: u32,
 }
 
+/// Top-level window request. No sender identity comes from the page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Contact {
+    /// Input command for foreground placement only. Never grants activation.
+    pub command: u64,
+    /// Open, query a peer, send, or request closure.
+    pub action: String,
+    /// A peer local to this document.
+    pub key: String,
+    /// Destination URL on open, exact target origin on post.
+    pub target: String,
+    /// Features on open, JSON text on post.
+    pub data: String,
+}
+
 /// What a page wants.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Favor {
+    /// A synchronous request answered on the numbered reply channel.
+    Contact(Contact),
     /// Show or close a list.
     List(Option<List>),
     /// Ask the user for files. The answer is [`Deed::Files`].
@@ -734,6 +751,13 @@ impl Favor {
                 to.u8(8);
                 to.text(cut(words, MAX_WORDS));
             }
+            Favor::Contact(c) => {
+                to.u8(9);
+                to.u64(c.command);
+                for field in [&c.action, &c.key, &c.target, &c.data] {
+                    to.text(field);
+                }
+            }
             Favor::Family { script, language } => {
                 to.u8(7);
                 to.u32(u32::from_be_bytes(*script));
@@ -744,6 +768,11 @@ impl Favor {
 
     pub(crate) fn read(from: &mut Reader<'_>) -> Result<Favor, Fault> {
         Ok(match from.u8()? {
+            9 => Favor::Contact(Contact {
+                command: from.u64()?,
+                action: text(from, 8)?, key: text(from, 32)?,
+                target: text(from, MAX_URL)?, data: text(from, 16384)?,
+            }),
             0 => Favor::List(from.option(List::read)?),
             1 => Favor::Files { ask: from.u64()?, multiple: from.bool()?, folder: from.bool()? },
             2 => {

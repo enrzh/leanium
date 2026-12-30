@@ -183,23 +183,48 @@
     },
   };
   define(formOf, labelled);
+  const buttonType = (button) => {
+    const value = apply(toLowerCase, ownAttr(button, 'type') ?? '', []);
+    if (value === 'button' || value === 'reset' || value === 'submit') return value;
+    return ownAttr(button, 'command') !== null || ownAttr(button, 'commandfor') !== null ? 'button' : 'submit';
+  };
   // The controls of a form in the order of the tree, also those that are
   // elsewhere and name it.
   // By the functions of the browser: what a page has put in their place is not asked.
   const { querySelectorAll: within, matches: isOne, closest: closestAncestor } = Element.prototype;
-  const controlsOf = (form) => {
-    const kinds = ['button, fieldset, input:not([type=image i]), object, output, select, textarea', ...each(formNames)];
-    const id = form.id;
-    const named = id !== '' && form.isConnected && form.getRootNode().getElementById(id) === form;
+  const documentControls = Document.prototype.querySelectorAll;
+  const fragmentControls = DocumentFragment.prototype.querySelectorAll;
+  const containsControl = Node.prototype.contains;
+  const controlsOf = internals.controlsOf = (form, includeImages = false) => {
+    const kinds = includeImages
+      ? 'button, fieldset, input, object, output, select, textarea'
+      : 'button, fieldset, input:not([type=image i]), object, output, select, textarea';
+    const id = ownAttr(form, 'id');
+    const named = formById(form, id) === form;
     const all = [];
-    for (const e of each(apply(within, form, [kinds.join()]))) {
+    const collect = (e) => {
+      if (apply(elementNamespace, e, []) !== XHTML) return;
       const owner = ownAttr(e, 'form');
       if (owner === null ? formOwner(e) === form : named && owner === id) listPush(all, e);
+    };
+    for (const e of each(apply(within, form, [kinds]))) collect(e);
+    const count = all.length;
+    // A definition name need not be a CSS identifier. Only successfully
+    // upgraded elements participate. The native walk includes shadow trees,
+    // where the same id can identify a different form.
+    if (hasFormDefinitions) {
+      for (const e of each(native.customElements(form))) {
+        if (upgraded.get(e)?.formAssociated && formOwner(e) === form) listPush(all, e);
+      }
     }
-    if (!named) return all;
-    const others = listFilter([...each(form.getRootNode().querySelectorAll(`[form="${CSS.escape(id)}"]`))], (e) => !form.contains(e) && apply(isOne, e, [kinds.join()]));
-    if (others.length === 0) return all;
-    return listSort([...each(all), ...each(others)], (a, b) => (a.compareDocumentPosition(b) & 4 ? -1 : 1));
+    if (named) {
+      const root = apply(formRoot, form, []);
+      const query = native.nodeKind(root) === 9 ? documentControls : fragmentControls;
+      for (const e of each(apply(query, root, ['[form]']))) {
+        if (!apply(containsControl, form, [e]) && (upgraded.get(e)?.formAssociated || apply(isOne, e, [kinds]))) collect(e);
+      }
+    }
+    return all.length === count ? all : listSort(all, (a, b) => (native.position(a, b) & 4 ? -1 : 1));
   };
   // One, a list of several, or undefined.
   const controlNamed = (all, name) => {
@@ -740,13 +765,15 @@
         reset() {
           if (!dispatch(this, new Event('reset', { bubbles: true, cancelable: true }), true)) return;
           internals.forgetEdits(this);
-          for (const e of each(controlsOf(this))) {
+          // A callback can change ownership for the next reset, not this one.
+          const controls = controlsOf(this);
+          for (const e of each(controls)) {
             if (e.localName !== 'input' && e.localName !== 'textarea') continue;
             if (e.type === 'file') e.value = '';
             else native.setCurrentValue(e, null);
           }
-          if (formNames.length === 0) return;
-          for (const e of each(this.querySelectorAll(formNames.join()))) {
+          if (!hasFormDefinitions) return;
+          for (const e of each(controls)) {
             const callback = upgraded.get(e)?.formReset;
             if (callback) guarded(() => apply(callback, e, []));
           }
@@ -896,11 +923,7 @@
       keyword(p, 'formMethod', 'get post dialog', '', 'get');
       keyword(p, 'popoverTargetAction', 'toggle show hide', 'toggle');
       define(p, {
-        get type() {
-          const value = apply(toLowerCase, ownAttr(this, 'type') ?? '', []);
-          if (value === 'button' || value === 'reset' || value === 'submit') return value;
-          return ownAttr(this, 'command') !== null || ownAttr(this, 'commandfor') !== null ? 'button' : 'submit';
-        },
+        get type() { return buttonType(this); },
         set type(v) { putAttr(this, 'type', v); },
       });
       bool(p, 'disabled formNoValidate');

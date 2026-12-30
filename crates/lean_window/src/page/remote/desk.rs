@@ -443,7 +443,7 @@ impl Process {
 impl Remote<'_> {
     /// Whether the user has just pressed something in the page.
     fn is_pressed(&self) -> bool {
-        self.pressed.is_some_and(|at| at.elapsed() < ACTIVATION)
+        self.process.pressed.is_some_and(|at| at.elapsed() < ACTIVATION)
     }
 
     /// Does what the page asks for, or has the window do it.
@@ -460,7 +460,7 @@ impl Remote<'_> {
                     self.process.send(self.passed, Down::Deed(Deed::Files { ask, files: Vec::new() }))?;
                     return Ok(None);
                 }
-                self.pressed = None;
+                self.process.pressed = None;
                 self.process.ask_files(0, ask, (multiple, folder))
             }
             Favor::Post(post) => {
@@ -469,7 +469,7 @@ impl Remote<'_> {
             }
             Favor::Save { url, name, by } => {
                 let Some(mut to) = self.process.documents.get(by).and_then(|who| who.download(&url, name)) else { return Ok(None) };
-                to.touched = self.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
+                to.touched = self.process.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
                 Update::Save(Save::Fetch(to))
             }
             Favor::Marks(marks) => {
@@ -487,7 +487,7 @@ impl Remote<'_> {
             }
             Favor::Found { .. } => return Ok(None),
             // Answered where it arrives.
-            Favor::Read { .. } | Favor::Family { .. } => return Ok(None),
+            Favor::Contact(_) | Favor::Read { .. } | Favor::Family { .. } => return Ok(None),
         };
         Ok(Some(PageEvent::Update(about, update)))
     }
@@ -508,7 +508,7 @@ impl Remote<'_> {
             if !self.process.documents.get(made.by).is_some_and(|who| who.may_save()) {
                 continue;
             }
-            let touched = self.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
+            let touched = self.process.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
             if touched.is_none() && made.bytes.len() > MAX_UNASKED {
                 self.process.desk.lose(made.name, made.by, UNASKED);
             } else {
@@ -528,14 +528,14 @@ impl Remote<'_> {
     fn lead_to(&mut self, page: Page, by: u32, mime: &str, bytes: Vec<u8>) -> Option<Update> {
         let Page { url, new_tab, replace } = page;
         let mut to = self.process.documents.to_made(by, &url, mime, bytes, new_tab)?;
-        to.touched = self.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
+        to.touched = self.process.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
         Some(Update::Navigate { to, new_tab, replace })
     }
 
     fn post(&mut self, post: Post) -> Option<Update> {
         let (new_tab, replace) = (post.new_tab, post.replace);
         let mut to = self.process.posted(post)?;
-        to.touched = self.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
+        to.touched = self.process.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
         Some(Update::Navigate { to, new_tab, replace })
     }
 

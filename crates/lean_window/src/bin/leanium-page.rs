@@ -616,7 +616,7 @@ fn show(open: Open, body: Supplied, port: &Port, (messages, bell): (&Messages, m
                 // The browser has dropped the pictures.
                 page.unsent |= matches!(act, Act::Visible(true));
                 page.session.set_turn(number);
-                page.session.command(hand::command(act), Instant::now());
+                page.session.numbered_command(number, hand::command(act), Instant::now());
                 if hides {
                     page.hide();
                 }

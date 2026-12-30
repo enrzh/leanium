@@ -232,7 +232,7 @@ impl WorkerHandle {
     }
 
     /// Whether it waits for a timer that is due within a time.
-    fn has_timer(&self, within: Duration) -> bool {
+    pub fn has_timer(&self, within: Duration) -> bool {
         let at = self.0.timer_at.load(Ordering::Relaxed);
         at != 0 && Duration::from_millis(at - 1) <= epoch().elapsed().saturating_add(within)
     }

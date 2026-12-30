@@ -547,6 +547,22 @@ impl JsRuntime {
         self.shared.from_snapshot.get()
     }
 
+    /// Retire page timers and frame callbacks before dispatching a late
+    /// worker message in a settled capture. Tasks and worker clocks stay live.
+    pub fn clear_page_timers_and_frames(&mut self) {
+        for s in self.covered(true) {
+            s.queues.borrow_mut().clear_timers_and_frames();
+        }
+    }
+
+    /// Whether a document timer is due within the given time, even when
+    /// queued messages would make [`JsRuntime::next_timer_due`] return now.
+    pub fn has_page_timer_within(&self, milliseconds: f64) -> bool {
+        self.covered(true).into_iter().any(|s| {
+            s.queues.borrow_mut().next_due().is_some_and(|at| at <= s.now() + milliseconds)
+        })
+    }
+
     /// Whether any timer is set.
     pub fn has_pending_timers(&self) -> bool {
         let mut all = self.covered(true).into_iter();
@@ -1190,6 +1206,14 @@ impl JsRuntime {
             self.call_host(crate::events::Call::Fragment, &args),
             crate::events::Answer::Flag(true)
         )
+    }
+
+    /// Delivers a browser-routed message to this document only.
+    pub fn window_message(&mut self, source: &str, origin: &str, data: &str) {
+        use crate::events::{Arg, Call};
+        if !self.is_bare() {
+            self.call_host(Call::WindowMessage, &[Arg::Text(source), Arg::Text(origin), Arg::Text(data)]);
+        }
     }
 
     /// The encoding the document came in, by any of its labels, for

@@ -173,6 +173,9 @@ pub(crate) struct Services {
     /// What the document allows. Every host asks here, whether the page is
     /// rendered once or stays open; there is none without it.
     pub page: ScriptContext,
+    /// Top-level window messages only.
+    pub windows: crate::options::WindowPort,
+    pub window_command: u64,
     /// Whom `alert`, `confirm` and `prompt` ask.
     pub dialogs: crate::dialogs::Dialogs,
     pub sheets: SheetSet,
@@ -565,6 +568,8 @@ impl Services {
     pub fn new(page: ScriptContext, decoded: usize) -> Services {
         Services {
             page,
+            windows: Default::default(),
+            window_command: 0,
             dialogs: Default::default(),
             canvases: Rc::new(RefCell::new(Canvases::new(Rc::new(ImageStore::new(decoded))))),
             decoded,

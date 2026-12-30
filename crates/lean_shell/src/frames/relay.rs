@@ -587,6 +587,10 @@ impl JsHost for Relay {
         self.0.borrow_mut().dialog(kind, message, default)
     }
 
+    fn window_contact(&mut self, action: &str, key: &str, target: &str, data: &str) -> Option<String> {
+        self.0.borrow_mut().window_contact(action, key, target, data)
+    }
+
     fn open_window(&mut self, url: &str, name: &str, features: &str) -> bool {
         self.0.borrow_mut().open_window(url, name, features)
     }

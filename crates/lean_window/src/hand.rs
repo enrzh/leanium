@@ -91,6 +91,7 @@ pub fn act(command: &Command) -> Option<Act> {
         }
         Command::Scroll(x, y) => Act::Scroll(*x, *y),
         Command::Visible(on) => Act::Visible(*on),
+        Command::WindowMessage(k, o, t, d) => Act::WindowMessage(k.clone(), o.clone(), t.clone(), d.clone()),
         Command::DarkMode(on) => Act::DarkMode(*on),
         Command::ReduceMotion(on) => Act::ReduceMotion(*on),
         Command::Covered(on) => Act::Covered(*on),
@@ -162,6 +163,7 @@ pub fn command(act: Act) -> Command {
         }
         Act::Scroll(x, y) => Command::Scroll(x, y),
         Act::Visible(on) => Command::Visible(on),
+        Act::WindowMessage(k, o, t, d) => Command::WindowMessage(k, o, t, d),
         Act::DarkMode(on) => Command::DarkMode(on),
         Act::ReduceMotion(on) => Command::ReduceMotion(on),
         Act::Covered(on) => Command::Covered(on),

@@ -457,3 +457,121 @@ fn changes_that_restyle_shadow_trees() {
     assert_eq!(news("s.replaceSync('b{}')"), "text 1");
     assert_eq!(news("h.title = 'x'"), "");
 }
+
+fn check_form_trees(expression: &str, expected: &str) {
+    for mode in ["open", "closed"] {
+        let (mut js, _) = page("<form id=f><div id=host></div></form>");
+        run(
+            &mut js,
+            &format!(
+                "const root = document.getElementById('host').attachShadow({{mode:'{mode}'}})"
+            ),
+        );
+        run(
+            &mut js,
+            r#"
+            const outer = document.getElementById('f'), resets = [];
+            customElements.define('x-probe', class extends HTMLElement {
+                static formAssociated = true;
+                constructor() { super(); this.i = this.attachInternals(); }
+                formResetCallback() { resets.push(this.getAttribute('name')); }
+            });
+            function field(parent, name, named) {
+                const x = document.createElement('x-probe');
+                x.setAttribute('name', name);
+                if (named) x.setAttribute('form', 'f');
+                x.i.setFormValue(name);
+                parent.append(x);
+                return x;
+            }
+            field(outer, 'light', false);
+            field(document.body, 'external', true);
+            const probe = field(root, 'shadow', true);
+            field(root, 'loose', false);
+            const inner = document.createElement('form');
+            inner.id = 'f';
+            function values(form) { return [...new FormData(form).values()].join(); }
+        "#,
+        );
+        check(&mut js, &[(expression, expected)]);
+    }
+}
+
+#[test]
+fn form_trees_keep_values_local() {
+    check_form_trees(
+        "const unowned = probe.i.form === null; root.append(inner); [unowned, probe.i.form === inner, outer.elements.length, values(outer), inner.elements.length, values(inner)].join('|')",
+        "true|true|2|light,external|1|shadow",
+    );
+}
+
+#[test]
+fn form_trees_keep_reset_local() {
+    check_form_trees(
+        "outer.reset(); resets.push('/'); root.append(inner); inner.reset(); resets.join()",
+        "light,external,/,shadow",
+    );
+}
+
+#[test]
+fn reset_keeps_the_original_controls_when_form_ownership_changes() {
+    let (mut js, _) = page("<form id=f></form><form id=g></form>");
+    run(
+        &mut js,
+        r#"
+        const f = document.getElementById('f'), g = document.getElementById('g'), log = [];
+        customElements.define('x-probe', class extends HTMLElement {
+            static formAssociated = true;
+            formResetCallback() {
+                log.push(this.id);
+                if (this.id === 'a') {
+                    document.getElementById('b').setAttribute('form', 'g');
+                    document.getElementById('c').setAttribute('form', 'f');
+                }
+            }
+        });
+        f.innerHTML = '<x-probe id=a></x-probe><x-probe id=b></x-probe>';
+        g.innerHTML = '<x-probe id=c></x-probe>';
+        "#,
+    );
+    check(
+        &mut js,
+        &[(
+            "f.reset(); log.push('/'); g.reset(); log.push('/'); f.reset(); log.join()",
+            "a,b,/,b,/,a,c",
+        )],
+    );
+}
+
+#[test]
+fn custom_form_data_keeps_the_pairs_present_before_append() {
+    let (mut js, _) = page("<form id=f></form>");
+    run(
+        &mut js,
+        r#"
+        const f = document.getElementById('f'), src = new FormData();
+        src.append('a', '1');
+        customElements.define('x-probe', class extends HTMLElement {
+            static formAssociated = true;
+            constructor() {
+                super();
+                this.attachInternals().setFormValue(src);
+            }
+        });
+        f.append(document.createElement('x-probe'));
+        class Capture extends FormData {
+            append(k, v) {
+                super.append(k, v);
+                if (k === 'a') src.append('b', '2');
+            }
+        }
+        "#,
+    );
+    check(
+        &mut js,
+        &[
+            ("[...new Capture(f).keys()].join()", "a"),
+            ("[...src.keys()].join()", "a,b"),
+        ],
+    );
+}

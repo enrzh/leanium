@@ -91,6 +91,8 @@ pub(crate) mod live;
 
 /// The page counts as finished when it has not changed for this long.
 const QUIET: Duration = Duration::from_millis(300);
+/// Longest wait between checks for worker messages.
+const POLL: Duration = Duration::from_millis(50);
 /// See [`Driver::send_for_pictures`].
 const PICTURE_PATIENCE: Duration = Duration::from_millis(4);
 /// Timers further away than this are not waited for.
@@ -412,6 +414,7 @@ enum Answer {
 #[derive(Clone, Copy)]
 enum For {
     Network,
+    WorkerTimer,
     Timer,
     Frame,
 }
@@ -1615,7 +1618,7 @@ impl Driver {
 
         // `load` waits for async scripts and for what scripts inserted.
         while self.pending_before_load() && !self.left.is_zero() {
-            self.turn(None);
+            self.turn(None, false);
         }
         self.services.borrow_mut().is_loaded = true;
         self.enter(|js| {
@@ -1665,9 +1668,10 @@ impl Driver {
             return;
         }
         let waits = matches!(self.opts.scripts.until, Until::Console(_));
-        let mut last_change = self.now();
+        let mut last_change = (self.now(), Instant::now());
         // When the next animation frame is due, if the page wants one.
         let mut frame_due = None;
+        let mut resumed = false;
         loop {
             if self.left.is_zero() {
                 self.report.timed_out = true;
@@ -1679,24 +1683,71 @@ impl Driver {
             } else {
                 frame_due = None;
             }
-            let idle = self.turn(frame_due) && !self.wants_frame();
+            let idle = self.turn(frame_due, std::mem::take(&mut resumed)) && !self.wants_frame();
             if frame_due.is_some_and(|at| self.now() >= at) {
                 frame_due = None;
                 self.frame();
             }
-            if self.report.mutations != before.0 {
-                last_change = self.now();
-            } else if self.received != before.1 {
+            let changed = self.report.mutations != before.0;
+            if changed {
+                last_change = (self.now(), Instant::now());
+            }
+            if self.received != before.1 {
                 // Script has not had its turn with the answer yet.
-            } else if self.services.borrow().last_words.is_some() {
-                if idle {
+                continue;
+            }
+            if self.services.borrow().last_words.is_some() {
+                if !changed && idle {
                     // Somebody else may still have something to say, in real time.
                     let from = Instant::now();
                     self.receive(Duration::from_millis(20).min(self.left));
                     self.left = self.left.saturating_sub(from.elapsed());
                 }
-            } else if waits || !self.awaits() && (idle || self.now() - last_change >= QUIET) {
-                break;
+            } else if waits {
+                if !changed {
+                    break;
+                }
+            } else {
+                match self.settle_step(changed, idle || self.now() - last_change.0 >= QUIET) {
+                    minder::Settle::Continue => continue,
+                    minder::Settle::Finish => break,
+                    minder::Settle::CheckTimers => {}
+                }
+                if !self.wait_for_worker_event(last_change.1 + QUIET) {
+                    break;
+                }
+                // A new task may schedule a page timer without changing the DOM.
+                // The worker deadline, unlike the page clock, stays fixed.
+                resumed = true;
+                last_change.0 = self.now();
+            }
+        }
+    }
+
+    /// The page has settled. Polling a sleeping worker must not take another
+    /// page turn: even a silent poll could advance the clock to an old interval.
+    fn wait_for_worker_event(&mut self, quiet_until: Instant) -> bool {
+        let received = self.received;
+        let Some(mut time) = self.worker_timer_wait(quiet_until) else { return false };
+        // Capture would end here without the worker. Retire old callbacks
+        // before waiting: receive can itself dispatch an answer and schedule
+        // fresh callbacks, regardless of what wakes the page.
+        self.js.page(|js| js.clear_page_timers_and_frames());
+        loop {
+            self.wait(time, For::WorkerTimer);
+            self.mind_workers(Some(self.opts.scripts.budget / 2));
+            if self.received != received || self.awaits_other_work() || self.js.pending(Duration::ZERO).tasks > 0 {
+                return true;
+            }
+            if self.workers_work() {
+                time = self.worker_poll().0;
+                if time.is_zero() || self.left <= POLL {
+                    return false;
+                }
+            } else if let Some(next) = self.worker_timer_wait(quiet_until) {
+                time = next;
+            } else {
+                return false;
             }
         }
     }
@@ -1799,9 +1850,9 @@ impl Driver {
     fn wait(&mut self, time: Duration, why: For) {
         let time = time.min(self.left);
         let from = (Instant::now(), self.report.script_time);
-        let waited = if self.awaits() || self.services.borrow().frames.is_loading() {
+        let waited = if matches!(why, For::WorkerTimer) || self.awaits() || self.services.borrow().frames.is_loading() {
             // Workers are looked after in between.
-            let most = self.pictures_due.unwrap_or(Duration::from_millis(50));
+            let most = self.pictures_due.unwrap_or(POLL);
             self.receive(time.min(most));
             if let Some(left) = &mut self.pictures_due {
                 *left = left.saturating_sub(from.0.elapsed());
@@ -1830,7 +1881,7 @@ impl Driver {
         let real = self.waited_since(from);
         *match why {
             For::Network => &mut self.report.fetch_wait,
-            For::Timer => &mut self.report.timer_wait,
+            For::Timer | For::WorkerTimer => &mut self.report.timer_wait,
             For::Frame => &mut self.report.frame_wait,
         } += real;
     }
@@ -1838,7 +1889,7 @@ impl Driver {
     /// One round of the event loop. If nothing is due, waits for what comes
     /// first: a timer, the network, or the animation frame at `frame`. Returns
     /// whether nothing is left to do that is worth waiting for.
-    fn turn(&mut self, frame: Option<Duration>) -> bool {
+    fn turn(&mut self, frame: Option<Duration>, resumed: bool) -> bool {
         self.services.borrow_mut().moves.follow(self.js.now());
         self.mind_frames();
         crate::frames::step_guests(&self.services, &self.js, Instant::now());
@@ -1868,6 +1919,11 @@ impl Driver {
             }
             IdleState::Idle | IdleState::WaitingForTimer { .. } => None,
         };
+        // A late task can request both a frame and a timer. Let settle
+        // schedule the new frame before skipping to the timer.
+        if resumed && frame.is_none() && timer.is_some() && self.wants_frame() {
+            return false;
+        }
         let frame = frame.map(|at| at.saturating_sub(self.now()));
         match (timer, frame) {
             (Some(timer), None) => self.wait(timer, For::Timer),
@@ -1877,7 +1933,8 @@ impl Driver {
                 let received = self.received;
                 let working = self.workers_work();
                 if working || self.awaits() {
-                    self.wait(Duration::from_millis(50), For::Network);
+                    let (time, why) = if working { self.worker_poll() } else { (POLL, For::Network) };
+                    self.wait(time, why);
                 }
                 // What came in may have queued tasks.
                 return self.received == received && !working;

@@ -816,15 +816,18 @@ impl Scrolls for View {
 }
 
 /// HTML window features use comma or ASCII whitespace between names.
-/// Only an equals sign starts a value, and the last occurrence wins.
-fn window_noreferrer(mut rest: &str) -> bool {
+/// Only an equals sign starts a value. Returns (detach opener, hide referrer).
+/// The last noreferrer wins. Keep explicit noopener restrictions even if
+/// another occurrence follows, and treat unknown noopener values as restrictive.
+pub fn window_restrictions(mut rest: &str) -> (bool, bool) {
     let space = |c: char| c.is_ascii_whitespace();
     let separator = |c: char| space(c) || matches!(c, ',' | '=');
+    let mut detach = false;
     let mut hide = false;
     loop {
         rest = rest.trim_start_matches(separator);
         if rest.is_empty() {
-            return hide;
+            return (detach || hide, hide);
         }
         let (name, after) = rest.split_at(rest.find(separator).unwrap_or(rest.len()));
         rest = after.trim_start_matches(space);
@@ -838,6 +841,8 @@ fn window_noreferrer(mut rest: &str) -> bool {
             let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
             hide = value.is_empty() || value.eq_ignore_ascii_case("yes") || value.eq_ignore_ascii_case("true")
                 || digits.bytes().take_while(u8::is_ascii_digit).any(|b| b != b'0');
+        } else if name.eq_ignore_ascii_case("noopener") {
+            detach |= value != "0" && !value.eq_ignore_ascii_case("no") && !value.eq_ignore_ascii_case("false");
         }
     }
 }
@@ -1646,10 +1651,46 @@ impl JsHost for LiveHost {
         true
     }
 
+    fn window_contact(&mut self, action: &str, key: &str, target: &str, data: &str) -> Option<String> {
+        let route = self.services.borrow().windows.0.clone()?;
+        // Parse the full feature list before applying the message limit.
+        // Only opener and referrer restrictions cross the process boundary.
+        let data = if action == "open" {
+            match window_restrictions(data) {
+                (_, true) => "noreferrer",
+                (true, false) => "noopener",
+                (false, false) => "",
+            }
+        } else {
+            data
+        };
+        if data.len() > 16384 || target.len() > lean_ipc::act::MAX_URL {
+            return Some(String::new());
+        }
+        let mut to = None;
+        if action == "open" {
+            let security = self.page_now();
+            let touched = self.services.borrow_mut().touched.take();
+            if !touched.is_some_and(|at| at.elapsed() < crate::frames::ACTIVATION) || security.is_sandboxed("allow-popups") {
+                return Some(String::new());
+            }
+            let mut by = security.as_initiator();
+            by.sandbox = security.sandbox_of_popups();
+            to = Some(super::Navigation { url: target.into(), initiator: Some(by), touched, ..Default::default() });
+        }
+        let request = lean_ipc::favor::Contact {
+            command: self.services.borrow().window_command,
+            action: action.into(), key: if action == "open" { String::new() } else { key.into() },
+            target: target.into(), data: data.into(),
+        };
+        Some(route(request, to))
+    }
+
     fn open_window(&mut self, url: &str, _: &str, features: &str) -> bool {
         if !url.is_empty() {
             let mut args = vec![url.to_owned()];
-            if window_noreferrer(features) {
+            let (_, hide) = window_restrictions(features);
+            if hide {
                 args.push("noreferrer".into());
             }
             self.view.borrow_mut().note("open", args, Vec::new());

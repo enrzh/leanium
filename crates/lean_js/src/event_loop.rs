@@ -194,6 +194,14 @@ impl Queues {
         self.heap.push(Due { at, seq, id });
     }
 
+    /// Retire the settled capture's callbacks without reusing their IDs.
+    /// A late cancellation must not affect a subsequent message's callbacks.
+    pub fn clear_timers_and_frames(&mut self) {
+        self.heap.clear();
+        self.timers.clear();
+        self.frames.clear();
+    }
+
     pub fn clear_timer(&mut self, id: u32) {
         self.timers.remove(&id);
         // Cancelled entries stay in the heap until due; drop them in bulk when

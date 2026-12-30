@@ -97,6 +97,59 @@ fn builtin_text_across_frames() {
 }
 
 #[test]
+fn form_data_uses_only_the_forms_custom_elements() {
+    let (mut js, id, _) = framed(HOME, "<form id=g><input name=x value=a><button name=b value=c></button></form>");
+    check(&mut js, &[
+        ("customElements.define('x-a.', class extends HTMLElement { static formAssociated = true }); const d = f.contentDocument, form = d.querySelector('form'); new FormData(form).get('x')", "a"),
+    ]);
+    check_inside(&mut js, id, &[
+        ("customElements.define('x-field.', class extends HTMLElement { static formAssociated = true; constructor() { super(); this.i = this.attachInternals() } }); const field = document.createElement('x-field.'); field.setAttribute('name', 'k'); field.setAttribute('form', 'g'); field.i.setFormValue('v'); document.body.prepend(field); document.querySelector('form').elements[0] === field", "true"),
+    ]);
+    check(&mut js, &[
+        ("const b = form.querySelector('button'), data = () => new URLSearchParams(new FormData(form, b)).toString(); data()", "k=v&x=a&b=c"),
+        ("const field = d.body.firstElementChild; form.append(field); data()", "x=a&b=c&k=v"),
+    ]);
+    check_inside(&mut js, id, &[
+        ("const pairs = new FormData(); pairs.append('y', '1'); pairs.append('y', '2'); field.i.setFormValue(pairs); field.i.form === document.querySelector('form')", "true"),
+    ]);
+    check(&mut js, &[
+        ("data()", "x=a&b=c&y=1&y=2"),
+        ("field.setAttribute('form', 'missing'); data()", "x=a&b=c"),
+    ]);
+}
+
+#[test]
+fn form_data_in_a_frame_reads_the_parent_form_registry() {
+    let (mut js, id, _) = framed(HOME, "<body>");
+    check(&mut js, &[
+        ("customElements.define('x-key', class extends HTMLElement { static formAssociated = true; constructor() { super(); this.attachInternals().setFormValue('v') } }); const form = document.createElement('form'); document.body.append(form); form.innerHTML = '<x-key name=k></x-key><input type=image name=i>'; form.elements.length", "1"),
+    ]);
+    check_inside(&mut js, id, &[
+        ("const form = parent.document.querySelector('form'); new URLSearchParams(new FormData(form, form.querySelector('input'))).toString()", "k=v&i.x=0&i.y=0"),
+    ]);
+}
+
+#[test]
+fn form_data_uses_the_submitters_document_across_realms() {
+    let (mut js, _, _) = framed(
+        HOME,
+        "<input form=f name=x value=a><form id=f><input name=x value=b></form>\
+         <button form=f name=go value=1>Go</button><input form=f name=x value=c><form id=g></form>",
+    );
+    check(&mut js, &[
+        ("const d = f.contentDocument, form = d.getElementById('f'), b = d.querySelector('button'); new FormData(form, b).get('go')", "1"),
+        ("const data = () => new URLSearchParams(new FormData(form, b)).toString(); data()", "x=a&x=b&go=1&x=c"),
+        ("Object.defineProperty(form, 'namespaceURI', {value: 'fake'}); Object.defineProperty(form, 'id', {value: 'fake'}); Object.defineProperty(b, 'getRootNode', {value: () => document}); d.body.prepend(b); data()", "go=1&x=a&x=b&x=c"),
+        ("const error = (f, s) => { try { new FormData(f, s) } catch (e) { return e.name } }; b.setAttribute('form', 'g'); error(form, b)", "NotFoundError"),
+        ("const outer = document.createElement('form'); outer.id = 'g'; document.body.append(outer); error(outer, b)", "NotFoundError"),
+        ("const foreign = (ns, name) => { const e = d.createElementNS(ns, name); Object.defineProperty(e, 'namespaceURI', {value: form.ownerDocument.body.namespaceURI}); e.setAttribute('name', 'x'); form.append(e); return e; }; const svg = 'http://www.w3.org/2000/svg', math = 'http://www.w3.org/1998/Math/MathML'; error(form, foreign(svg, 'button'))", "TypeError"),
+        ("error(foreign(math, 'form'), b)", "TypeError"),
+        ("const impostor = foreign(svg, 'form'); impostor.id = 'g'; d.body.prepend(impostor); b.form === null", "true"),
+        ("foreign(svg, 'select'); foreign(math, 'input'); b.removeAttribute('form'); foreign(math, 'form').append(b); data()", "x=a&x=b&go=1&x=c"),
+    ]);
+}
+
+#[test]
 fn same_origin_documents_reach_each_other() {
     let (mut js, id, _) = framed(HOME, "<p id=q class=x>inside</p>");
     check(

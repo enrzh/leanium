@@ -65,6 +65,7 @@ mod blink;
 mod blocker;
 mod budget;
 mod capture;
+mod contact;
 mod copy;
 mod dev;
 mod dialogs;
@@ -450,6 +451,7 @@ impl Shown {
 
 #[derive(Default)]
 struct Tab {
+    contact: contact::Endpoint,
     /// Stays the same wherever the tab is.
     number: access::TabNumber,
     /// Where a page wants to go by itself as soon as someone has seen it.
@@ -1781,7 +1783,7 @@ impl Browser {
         self.open_navigation(Navigation::to(url), background, now);
     }
 
-    fn open_navigation(&mut self, to: Navigation, background: bool, now: Instant) {
+    fn open_navigation(&mut self, to: Navigation, background: bool, now: Instant) -> usize {
         let at = if background {
             self.tabs.len()
         } else {
@@ -1801,6 +1803,7 @@ impl Browser {
             self.focused = to.url == "about:newtab";
         }
         self.load(at, to, Kind::New, now);
+        at
     }
 
     /// Shows another tab. The one left keeps its document and drops its tiles
@@ -1977,6 +1980,7 @@ impl Browser {
         }
         let viewport = self.viewport_for(&to.url);
         let visible = index == self.active;
+        self.revoke_contacts(index);
         let Some(t) = self.tabs.get_mut(index) else {
             return;
         };
@@ -2851,6 +2855,11 @@ impl Browser {
         };
         let from_loading = t.loading.as_ref().is_some_and(|l| l.page.id == id);
         match event {
+            PageEvent::ContactOrigin(origin) if from_loading => t.contact.arrive(id, origin),
+            PageEvent::Contact(until, request, to, reply) if Instant::now() < until => {
+                let answer = self.window_contact(index, id, request, to, now);
+                let _ = reply.send(answer.unwrap_or_default());
+            }
             PageEvent::Loaded => {
                 if let Some(l) = t.loading.as_mut().filter(|_| from_loading) {
                     l.loaded = true;

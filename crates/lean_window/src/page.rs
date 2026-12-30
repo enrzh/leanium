@@ -201,6 +201,10 @@ pub struct LayoutInfo {
 
 /// What a page reports.
 pub enum PageEvent {
+    /// Origin from the fetched response, never supplied by a page process.
+    ContactOrigin(Option<String>),
+    /// A synchronous question on the sending document's own channel.
+    Contact(Instant, lean_ipc::favor::Contact, Option<Box<Navigation>>, std::sync::mpsc::SyncSender<String>),
     /// Current address and typed text for encrypted session recovery.
     Drafts(String, Vec<u8>),
     /// It is no page but a file, or nothing if that is `None`: what was there
@@ -291,6 +295,7 @@ struct State {
 
 #[derive(Default)]
 struct Mailbox {
+    contact: std::sync::OnceLock<Post>,
     service_client: std::sync::OnceLock<String>,
     state: Mutex<State>,
     wake: Condvar,
@@ -415,6 +420,14 @@ impl PageHandle {
         drop(s);
         self.mailbox.wake.notify_one();
         number
+    }
+
+    /// Bound messages in flight, including those already sent to a page process.
+    pub(super) fn post_window(&self, message: Command) {
+        let state = self.mailbox.lock();
+        if state.quit || state.sent.saturating_sub(state.done) >= 32 { return; }
+        drop(state);
+        self.send(message);
     }
 
     /// Sends a command to the page. Returns its number.
@@ -567,6 +580,13 @@ impl Post {
         inbox.iter().filter(|e| e.0 == self.id).count() >= CROWD
     }
 
+    fn contact(&self, request: lean_ipc::favor::Contact, to: Option<Navigation>) -> String {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let wait = std::time::Duration::from_secs(2);
+        self.send(PageEvent::Contact(Instant::now() + wait, request, to.map(Box::new), send));
+        receive.recv_timeout(wait).unwrap_or_default()
+    }
+
     fn send(&self, event: PageEvent) {
         {
             // It is held until the event is there, or that would be left behind.
@@ -595,6 +615,8 @@ fn fetch(shared: &Shared, to: &Navigation, storage: TabStorage, viewport: Viewpo
     options.dark = shared.dark.load(Ordering::Acquire);
     options.painted_is_told = true;
     options.load.tab = storage;
+    let route = post.clone();
+    options.load.windows.0 = Some(Arc::new(move |request, to| route.contact(request, to)));
     options.load.dialogs = dialogs.clone();
     // Extensions that look at requests hear of this one, too.
     options.load.page = post.id;
@@ -653,6 +675,9 @@ fn run(
     if let Some(id) = arrived.service_client_id().filter(|_| !failed) {
         let _ = mailbox.service_client.set(id);
     }
+    let origin = arrived.contact_origin().filter(|_| !failed && !own);
+    post.send(PageEvent::ContactOrigin(origin));
+    let _ = mailbox.contact.set(post.clone());
     arrived.judge().tally().set_page(post.id);
     let asks_as = arrived.judge().asks_as(&PermissionAsk::Notifications);
     arrived.set_notifications(asks_as.map_or(Permission::Denied, |origin| shared.notifications(&origin)));
@@ -1149,7 +1174,7 @@ impl Worker<'_, '_> {
                 }
                 let frozen = self.session.is_frozen();
                 let at_rest = matches!(command, Command::Resize(_)) && !self.visible;
-                self.session.command(command, now);
+                self.session.numbered_command(number, command, now);
                 if at_rest {
                     self.session.refresh();
                 }

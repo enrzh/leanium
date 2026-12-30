@@ -34,6 +34,44 @@ pub(super) struct Minder {
     stopped: HashSet<u32>,
     looked: Option<Instant>,
     calm: Option<Instant>,
+    /// A recurring worker cannot start another quiet period for its timers.
+    timers_until: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Settle {
+    Continue,
+    CheckTimers,
+    Finish,
+}
+
+impl Minder {
+    fn settle(&self, now: Instant, page_work: bool, busy: bool) -> Settle {
+        if page_work {
+            Settle::Continue
+        } else if self.timers_until.is_some_and(|until| now >= until) {
+            Settle::Finish
+        } else if busy {
+            Settle::Continue
+        } else {
+            Settle::CheckTimers
+        }
+    }
+}
+
+#[test]
+fn worker_grace_ends_with_messages_pending() {
+    let start = Instant::now();
+    let end = start + QUIET;
+    let mut minder = Minder::default();
+    let pending = true;
+    assert_eq!(minder.settle(start, false, false), Settle::CheckTimers);
+    assert_eq!(minder.settle(end, false, pending), Settle::Continue);
+    minder.timers_until = Some(end);
+    assert_eq!(minder.settle(start, false, pending), Settle::Continue);
+    assert_eq!(minder.settle(end + SLICE, true, pending), Settle::Continue);
+    assert_eq!(minder.settle(end + SLICE, false, pending), Settle::Finish);
+    assert_eq!(minder.settle(end, false, pending), Settle::Finish);
 }
 
 /// See [`Driver::awaits_pictures`].
@@ -130,7 +168,12 @@ impl Driver {
 
     /// Whether the page is not finished because of a request or a worker.
     pub(super) fn awaits(&mut self) -> bool {
-        self.awaits_pictures() || self.orders.awaited() > 0 || self.sockets.awaited() || self.media.awaited() || self.services.borrow().frames.is_busy() || self.workers_work()
+        self.awaits_other_work() || self.workers_work()
+    }
+
+    /// Work that would keep the page waiting even without a worker timer.
+    pub(super) fn awaits_other_work(&self) -> bool {
+        self.awaits_pictures() || self.orders.awaited() > 0 || self.sockets.awaited() || self.media.awaited() || self.services.borrow().frames.is_busy()
     }
 
     /// Before `load` a page waits for all pictures, later only a while: pages
@@ -141,8 +184,7 @@ impl Driver {
     }
 
     /// Whether a worker starts, computes, or has a message to deal with, or the
-    /// page has one from a worker. (Those that wait for timers of their own do
-    /// not tell.)
+    /// page has one from a worker. Sleeping timers do not block the page clock.
     pub(super) fn workers_work(&mut self) -> bool {
         if self.js.workers().is_empty() {
             return false;
@@ -153,6 +195,42 @@ impl Driver {
             return true;
         }
         self.minder.calm.get_or_insert_with(Instant::now).elapsed() < CALM
+    }
+
+    pub(super) fn settle_step(&mut self, changed: bool, quiet: bool) -> Settle {
+        let now = Instant::now();
+        let network = self.awaits_other_work();
+        let busy = changed || (!network && self.workers_work()) || !quiet;
+        // A message may have started work on the page. Only override a
+        // continuing turn when the extra wait is solely for the worker.
+        let page_work = network || (busy && self.minder.timers_until.is_some()
+            && (self.wants_frame() || self.js.page(|js| js.has_page_timer_within(TIMER_CAP_MS))));
+        self.minder.settle(now, page_work, busy)
+    }
+
+    /// Only after the page would finish, give worker timers (including frames)
+    /// the rest of the quiet period. Their clock never skips with the page.
+    pub(super) fn worker_timer_wait(&mut self, quiet_until: Instant) -> Option<Duration> {
+        let until = self.minder.timers_until.unwrap_or(quiet_until);
+        let left = until.saturating_duration_since(Instant::now()).min(self.left.saturating_sub(POLL));
+        if left.is_zero() || !self.js.workers().iter().any(|w| w.has_timer(left)) {
+            return None;
+        }
+        self.minder.timers_until = Some(until);
+        self.minder.calm = None;
+        Some(left.min(POLL))
+    }
+
+    /// Avoid spending the last part of the budget on a full poll after a timer.
+    pub(super) fn worker_poll(&self) -> (Duration, For) {
+        // The calm check belongs to the timer wait only while a request
+        // does not keep the page waiting in its own right.
+        if let Some(until) = self.minder.timers_until.filter(|_| !self.awaits_other_work()) {
+            let time = POLL.min(self.left.saturating_sub(POLL).max(CALM));
+            (time.min(until.saturating_duration_since(Instant::now())), For::Timer)
+        } else {
+            (POLL, For::Network)
+        }
     }
 
     /// Ends workers that compute for longer than `most` without a break, and the

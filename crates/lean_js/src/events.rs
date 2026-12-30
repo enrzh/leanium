@@ -790,6 +790,7 @@ pub(crate) enum Call {
     Compile = 32,
     Indexed = 33,
     SetIndexed = 34,
+    WindowMessage = 35,
 }
 
 fn mouse_args<'a>(m: &MouseFields, out: &mut Vec<Arg<'a>>) {

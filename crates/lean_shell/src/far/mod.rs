@@ -76,6 +76,13 @@ pub fn write_acts(write: fn(&Command) -> Option<Act>) {
     crate::frames::write_acts(write);
 }
 
+/// Reuse the numbered reply channel while the script waits for the browser.
+pub(crate) fn window_request(request: lean_ipc::favor::Contact) -> Option<String> {
+    let line = line()?;
+    let message = Up::Favor(lean_ipc::favor::Favor::Contact(request));
+    String::from_utf8(keep::ask(|number| line.send(number, message))?).ok()
+}
+
 /// The connection to the browser, if this is the process of a page.
 pub(crate) fn line() -> Option<&'static Line> {
     LINE.get()

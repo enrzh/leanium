@@ -303,6 +303,8 @@ struct Process {
     mailbox: Arc<Mailbox>,
     /// Who asks the user.
     dialogs: Dialogs,
+    /// One press shared by navigation, files, fullscreen and synchronous opens.
+    pressed: Option<Instant>,
     /// The user has pressed something in the page.
     used: bool,
     /// A `beforeunload` is under way.
@@ -361,6 +363,7 @@ impl Process {
             backlog: Backlog::new(KEPT, KEPT_BYTES),
             order: Order::default(),
             mailbox: mailbox.clone(),
+            pressed: None,
             dialogs: dialogs.clone(),
             used: false,
             leaving: false,
@@ -423,10 +426,28 @@ impl Process {
         }
     }
 
+    fn contact(&mut self, request: lean_ipc::favor::Contact) -> Option<String> {
+        if self.desk.is_strict || self.leaving { return None; }
+        let route = self.mailbox.contact.get()?;
+        let to = if request.action == "open" {
+            let pressed = self.pressed.take().filter(|at| at.elapsed() < ACTIVATION)?;
+            if !self.documents.first().may_open_tabs() { return None; }
+            let mut to = self.documents.navigation(lean_ipc::frame_want::FIRST, &request.target, None, false, true)?;
+            to.touched = Some(pressed);
+            Some(to)
+        } else { None };
+        Some(route.contact(request, to))
+    }
+
     /// Does what does not wait for its turn: the page may not go on before that.
     /// Returns every other message.
     fn serve(&mut self, size: usize, message: (u64, Up)) -> Result<Option<(u64, Up)>, String> {
         match message {
+            (about, Up::Favor(Favor::Contact(request))) => {
+                let answer = self.contact(request).unwrap_or_default();
+                let reply = lean_ipc::store::Kept::Part { bytes: answer.into_bytes(), last: true };
+                self.send(about, Down::Kept(reply))?;
+            }
             // Whether these may is for `far` to say.
             other @ (_, Up::Ask(_) | Up::Saved(_)) if self.desk.is_strict => return Ok(Some(other)),
             (_, Up::Ask(question)) => self.consent(question, &self.documents.first())?,
@@ -793,8 +814,6 @@ struct Remote<'a> {
     overlay: Overlay,
     /// The user looks for something in the page.
     finding: bool,
-    /// When the user has last pressed something in it, until that is used.
-    pressed: Option<Instant>,
     /// Pages that have led here by themselves.
     refreshes: u32,
     /// Its frames of other sites.
@@ -996,7 +1015,7 @@ impl Remote<'_> {
                     post.send(PageEvent::Update(turn | LATE, Update::WheelDefault { delta, notched }));
                 }
             }
-            Up::Far(Word::Screen(said)) if about == 0 => self.far.screen(None, said, &mut self.pressed),
+            Up::Far(Word::Screen(said)) if about == 0 => self.far.screen(None, said, &mut self.process.pressed),
             Up::Far(Word::Sheets(sheets)) if about == 0 => {
                 let may = self.process.desk.is_printing(sheets.job) || (sheets.job == 0 && self.process.documents.first().may_save());
                 self.far.print(*sheets, may);
@@ -1032,7 +1051,7 @@ impl Remote<'_> {
             Tell::Navigate { url, post, form, new_tab, replace, refresh, by, no_referrer } => {
                 let mut to = self.process.documents.navigation(by, &url, post, form, new_tab)?;
                 hand::restrict_referrer(&mut to, new_tab && no_referrer);
-                to.touched = self.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
+                to.touched = self.process.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
                 if refresh {
                     to.refreshes = if self.process.used { 1 } else { self.refreshes.saturating_add(1) };
                     if to.refreshes > REFRESHES {
@@ -1122,7 +1141,7 @@ impl Remote<'_> {
             // The origin is that of the document that the browser gave out under the number.
             Tell::Outside { url, by } => {
                 let judge = self.process.documents.get(by).filter(|j| j.may_open_tabs())?;
-                self.pressed.take().filter(|at| at.elapsed() < ACTIVATION)?;
+                self.process.pressed.take().filter(|at| at.elapsed() < ACTIVATION)?;
                 Update::Outside { to: Box::new(Navigation::to(url)), origin: judge.origin() }
             }
             // Only with the button down that went down on the page. The window looks once more.
@@ -1152,7 +1171,7 @@ impl Remote<'_> {
         };
         if presses {
             self.process.used = true;
-            self.pressed = Some(Instant::now());
+            self.process.pressed = Some(Instant::now());
         }
         match command {
             Command::Scroll(x, y) => self.scroll = (*x, *y),
@@ -1230,7 +1249,7 @@ impl Remote<'_> {
         for (drag, mods, files) in self.far.drag_on() {
             let mut mine = Vec::new();
             if drag.step == Step::Drop {
-                (self.process.used, self.pressed) = (true, Some(Instant::now()));
+                (self.process.used, self.process.pressed) = (true, Some(Instant::now()));
                 mine = self.process.desk.drop_files(&files);
             }
             let Some(act) = hand::act(&Command::Drag { drag: Box::new(drag), mods, files: mine }) else { continue };
@@ -1357,7 +1376,6 @@ pub(super) fn show(
         seeks_link: false,
         overlay: Overlay::default(),
         finding: false,
-        pressed: None,
         refreshes: to.refreshes,
         far,
         rows: Rows::default(),
