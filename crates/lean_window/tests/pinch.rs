@@ -504,3 +504,73 @@ fn back_cancels_an_uncommitted_page() {
         assert!(t.b.url().ends_with("/next"));
     });
 }
+
+/// A cancelled navigation precedes the three ways to act on a covered page.
+/// Each gesture starts in a fresh window but shares the process with the previous ones.
+#[test]
+fn local_regression_covered_controls_recover_after_swiping_back() {
+    {
+        let mut t = Bench::new("local-cancel", false);
+        let at = serve();
+        t.open(&format!("{at}/slow"));
+        t.open(&format!("{at}/next"));
+        t.settle();
+        t.b.navigate(&format!("{at}/slow"), Instant::now());
+        t.b.pointer_moved(300.0, HEIGHT + 100.0);
+        t.slide(0.0, 0.0, Phase::Began);
+        for _ in 0..12 {
+            t.slide(-30.0, 0.0, Phase::Moved);
+        }
+        t.slide(0.0, 0.0, Phase::Ended);
+        t.until("navigation cancelled", |t| !t.b.loading());
+        assert!(t.b.url().ends_with("/next"));
+    }
+    // Exercise the same order repeatedly to cover different timings of the page thread.
+    for _ in 0..5 {
+        for asks in ["list", "menu", "reader"] {
+            let mut t = Bench::new(asks, false);
+            let at = serve();
+            t.open(&format!("{at}/slow"));
+            t.until("the box", |t| t.red() == 5000);
+            t.settle();
+            t.open(&format!("{at}/lists"));
+            t.b.read_aloud(true);
+            let button = |t: &Bench| t.b.reading().and_then(|r| r.find("Button", "go")).map(|n| n.0);
+            t.until("the button", |t| button(t).is_some());
+            t.settle();
+            let id = button(&t).unwrap();
+            match asks {
+                "list" => t.click(50.0, 25.0, Mods::default()),
+                "menu" => {
+                    t.b.pointer_moved(50.0, HEIGHT + 200.0);
+                    t.b.secondary(true, Mods::default(), Instant::now());
+                    t.b.secondary(false, Mods::default(), Instant::now());
+                }
+                _ => {}
+            }
+            t.b.pointer_moved(300.0, HEIGHT + 200.0);
+            t.slide(0.0, 0.0, Phase::Began);
+            for _ in 0..12 {
+                t.slide(-30.0, 2.0, Phase::Moved);
+            }
+            let begun = Instant::now();
+            while begun.elapsed() < Duration::from_millis(800) {
+                t.b.reader_wants(id, Touch::Press, Instant::now());
+                t.b.key(&Key::Down, Mods::default(), Instant::now());
+                t.b.key(&Key::Enter, Mods::default(), Instant::now());
+                t.click(50.0, 80.0, Mods::default());
+                t.step();
+                assert!(t.b.menu().is_none() && t.b.title() == "-", "{asks}: {}", t.b.title());
+            }
+            // It is seen again.
+            for _ in 0..12 {
+                t.slide(30.0, 0.0, Phase::Moved);
+            }
+            t.slide(0.0, 0.0, Phase::Ended);
+            t.settle();
+            assert!(t.b.url().ends_with("/lists") && t.b.title() == "-", "{asks}: {}", t.b.title());
+            t.b.reader_wants(id, Touch::Press, Instant::now());
+            t.titled("heard click");
+        }
+    }
+}

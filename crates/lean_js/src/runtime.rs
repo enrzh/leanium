@@ -288,7 +288,7 @@ impl JsRuntime {
 
     fn build(
         config: JsConfig,
-        host: Box<dyn JsHost>,
+        mut host: Box<dyn JsHost>,
         document: Document,
         url: &str,
         inside: Option<Rc<Inside>>,
@@ -310,6 +310,11 @@ impl JsRuntime {
             params = params.set_max_young_generation_size_in_bytes(bytes * 3);
         }
         let (mut isolate, from_snapshot) = crate::snapshot::new_isolate(config.mode, params);
+        // V8 and NetworkWatch can post mail even on a page that never creates
+        // a worker or a channel. Connect its mailbox before either can post.
+        if inside.is_none() {
+            link.0.set_waker(host.waker());
+        }
         platform::open_tasks(&isolate, &link.0);
         isolate.set_slot(buffers);
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);

@@ -752,11 +752,10 @@ pub trait JsHost {
         Err("workers are not supported".to_owned())
     }
 
-    /// Something to call when a message has arrived for the page from a worker
-    /// or from another page, for a host that sleeps while the page is idle. It
-    /// is called on other threads, and should only make the host's loop call
-    /// [`JsRuntime::run_until_idle`](crate::JsRuntime::run_until_idle) soon.
-    /// Asked when the page makes a worker or a `BroadcastChannel`.
+    /// Returns a callback for mail arriving while the page is idle, including
+    /// network changes and V8 tasks. It can run on other threads and should
+    /// only ask the host to call [`JsRuntime::run_until_idle`](crate::JsRuntime::run_until_idle) soon.
+    /// The page asks at runtime creation and again when it adds message sources.
     fn waker(&mut self) -> Option<Waker> {
         None
     }
