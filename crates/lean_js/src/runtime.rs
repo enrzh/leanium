@@ -958,6 +958,11 @@ impl JsRuntime {
         self.with_scope(|scope| scripts::run_javascript_url(scope, &from, &target, url))
     }
 
+    /// Releases an inserted classic script superseded by document.open().
+    pub fn discard_inserted_script(&mut self, node: NodeId) {
+        self.shared.state.borrow_mut().pinned.remove(&node);
+    }
+
     /// Reports the end of a resource: fires `load`, or `error` if it
     /// failed, at its element.
     pub fn resource_done(&mut self, node: NodeId, loaded: bool) {
@@ -1887,6 +1892,7 @@ pub(crate) fn clear(scope: &mut v8::PinScope, document: Document, url: &str) -> 
     state.running.clear();
     state.source_bytes = 0;
     state.started_scripts.clear();
+    state.force_async.clear();
     state.made_as.clear();
     state.decoders.clear();
     state.requests.clear();

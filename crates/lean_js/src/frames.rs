@@ -1241,6 +1241,9 @@ pub(crate) fn adopt(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Op
     from.hold_ids(source);
     // Before the source forgets the nodes.
     let started: std::collections::HashSet<NodeId> = nodes.iter().copied().filter(|n| source.started_scripts.contains(n)).collect();
+    let force_async: std::collections::HashMap<_, _> = nodes.iter()
+        .filter_map(|n| Some((*n, *source.force_async.get(n)?)))
+        .collect();
     let mut made_as: std::collections::HashMap<_, _> = nodes.iter().filter_map(|n| Some((*n, source.made_as.get(n)?.clone()))).collect();
     let held = |n: &NodeId| {
         source.pinned.contains(n)
@@ -1284,6 +1287,9 @@ pub(crate) fn adopt(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Op
         }
         if started.contains(&old) {
             target.started_scripts.insert(new);
+        }
+        if let Some(&force) = force_async.get(&old) {
+            target.force_async.insert(new, force);
         }
         if let Some(is) = made_as.remove(&old) {
             target.made_as.insert(new, is);

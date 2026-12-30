@@ -404,7 +404,7 @@ impl Driver {
     /// Sends for what new and changed links ask for.
     pub(super) fn mind_links(&mut self) {
         for (node, url) in std::mem::take(&mut self.links.late) {
-            self.send_for_sheet(lean_js::ResourceRequest { node, kind: lean_js::ResourceKind::Stylesheet, url });
+            self.send_for_sheet(lean_js::ResourceRequest { node, kind: lean_js::ResourceKind::Stylesheet, url, ordered: false });
         }
         // The parser may send for some of it first, see `look`.
         if self.parses || !self.links.has_due() {
@@ -431,7 +431,7 @@ impl Driver {
                 Next::Send(tag, job) => self.orders.send_preload(tag, job, &self.security),
                 Next::Sheet(_, request) => {
                     let url = request.url.to_string();
-                    self.send_for_sheet(lean_js::ResourceRequest { node: link, kind: lean_js::ResourceKind::Stylesheet, url });
+                    self.send_for_sheet(lean_js::ResourceRequest { node: link, kind: lean_js::ResourceKind::Stylesheet, url, ordered: false });
                 }
             }
         }

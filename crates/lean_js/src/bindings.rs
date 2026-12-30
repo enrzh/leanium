@@ -905,7 +905,7 @@ const RARE: &[(u32, &str)] = &[
         8,
         "player playing media imageSize imageSource fullscreen fontsLoading scriptFont fontsFor watchSight watchSize unwatch \
          watches pointer scrollIntoView elementsAt idleTime activation atob btoa \
-         random allowsTypes typesViolated setScriptText trustSource typesLevel isHandler adoptSheets linkSheet setLinkSheet isOf nameIs registerProperty windowContact openWindow dialog maySteer mayOpen historyGo historyPush \
+         random allowsTypes typesViolated forceAsync setScriptText trustSource typesLevel isHandler adoptSheets linkSheet setLinkSheet isOf nameIs registerProperty windowContact openWindow dialog maySteer mayOpen historyGo historyPush \
          historyLength permission compileNamed compilePiece compileEnd",
     ),
     (9, "preludeName"),
@@ -951,7 +951,7 @@ const ABOUT_A_NODE: &[&str] = &[
     "nodeList", "normalize", "position", "replaceData", "serializeXml", "splitText", "templateContent", "walk",
     // Text that becomes script or markup
     "attributeNS", "attributeUri", "fragment", "getHTML", "handler", "insertMarkup", "isOf", "nameIs", "nonce",
-    "prefix", "setAttributeNS", "setMarkup", "setScriptText", "setStyle", "sheetText", "linkSheet", "setLinkSheet",
+    "prefix", "setAttributeNS", "setMarkup", "forceAsync", "setScriptText", "setStyle", "sheetText", "linkSheet", "setLinkSheet",
     // Shadow trees
     "assignSlot", "assigned", "assignedSlot", "attachShadow", "composedEvent", "composedPath", "eventPath",
     "retarget", "rootInfo", "shadowRoot",
@@ -1067,6 +1067,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add(s, natives, "allowsTypes", policy::allows_types);
     add(s, natives, "typesLevel", policy::types_level);
     add(s, natives, "typesViolated", policy::types_violated);
+    add(s, natives, "forceAsync", force_async);
     add(s, natives, "setScriptText", set_script_text);
     add(s, natives, "isHandler", is_handler);
     add(s, natives, "handlerNames", handler_names);
@@ -1584,6 +1585,18 @@ fn text_content(scope: Scope, args: Args, mut rv: Ret) {
 fn set_text_content<'s>(scope: Scope<'_, 's, '_>, args: Args<'s>, _rv: Ret) {
     let Some(node) = this(&args) else { return };
     put_text(scope, node, args.this().into(), args.get(0), "HTMLScriptElement textContent");
+}
+
+/// The IDL setter clears force async even when there is no attribute to remove.
+fn force_async(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else { return };
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    if args.length() > 1 {
+        state.force_async.insert(node, false);
+    }
+    if let Some(&force) = state.force_async.get(&node) {
+        rv.set_bool(force);
+    }
 }
 
 /// `setScriptText(element, text, sink)`: for the other properties that set the

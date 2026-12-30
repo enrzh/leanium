@@ -312,7 +312,7 @@ pub(crate) struct Services {
     pub last_words: Option<String>,
     /// Script has opened the document anew: nothing of what the shell has loaded
     /// for it runs any more.
-    pub opened: bool,
+    pub opened: u64,
     /// What has the focus. A user does nothing in a captured page, but its
     /// scripts may.
     pub states: ElementStates,
@@ -591,7 +591,7 @@ impl Services {
             past: Past::default(),
             referrer: None,
             last_words: None,
-            opened: false,
+            opened: 0,
             states: ElementStates::new(),
             states_changed: Vec::new(),
             focused: None,
@@ -1683,7 +1683,7 @@ impl JsHost for ShellHost {
     }
 
     fn document_opened(&mut self) {
-        self.services.borrow_mut().opened = true;
+        self.services.borrow_mut().opened += 1;
     }
 
     fn draws_canvas(&mut self) -> bool {

@@ -28,6 +28,11 @@ fn slow(path: &'static str, body: &str, delay: u64) -> Route {
 }
 
 fn serve(routes: Vec<Route>) -> (String, Hits) {
+    serve_with(routes, |_| {})
+}
+
+fn serve_with(routes: Vec<Route>, before: impl Fn(&str) + Send + Sync + 'static) -> (String, Hits) {
+    let before = Arc::new(before);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let hits = Hits::default();
@@ -35,13 +40,14 @@ fn serve(routes: Vec<Route>) -> (String, Hits) {
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let (routes, hits) = (routes.clone(), counter.clone());
-            std::thread::spawn(move || answer(stream, &routes, &hits));
+            let before = before.clone();
+            std::thread::spawn(move || answer(stream, &routes, &hits, &*before));
         }
     });
     (origin, hits)
 }
 
-fn answer(mut stream: TcpStream, routes: &[Route], hits: &Hits) {
+fn answer(mut stream: TcpStream, routes: &[Route], hits: &Hits, before: &dyn Fn(&str)) {
     let (mut buf, mut chunk) = (Vec::new(), [0u8; 1024]);
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
         match stream.read(&mut chunk) {
@@ -63,6 +69,7 @@ fn answer(mut stream: TcpStream, routes: &[Route], hits: &Hits) {
     let head = String::from_utf8_lossy(&buf).into_owned();
     let path = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
     *hits.lock().unwrap().entry(path.clone()).or_default() += 1;
+    before(&path);
     let (status, mime, body) = match routes.iter().find(|r| r.0 == path) {
         Some((_, mime, body, delay)) => {
             std::thread::sleep(Duration::from_millis(*delay));
@@ -115,6 +122,98 @@ fn by_id(page: &LoadedPage, id: &str) -> NodeId {
 
 fn text(page: &LoadedPage, id: &str) -> String {
     page.document.text_content(by_id(page, id))
+}
+
+fn inserted_order(first_ok: bool) -> String {
+    let html = r#"<body><p id="log"></p><script>
+        function mark(s) { document.getElementById('log').textContent += s; }
+        function add(name, ordered) {
+            const s = document.createElement('script');
+            s.src = '/' + name;
+            if (ordered) s.async = false;
+            s.onload = () => {
+                mark(name + '-load ');
+                if (name === 'free') fetch('/release');
+            };
+            s.onerror = () => mark(name + '-error ');
+            document.head.appendChild(s);
+            s.async = ordered;
+        }
+        add('first', true);
+        add('second', true);
+        add('free', false);
+        window.addEventListener('load', () => mark('done'));
+    </script>"#;
+    let mut routes = vec![
+        route("/", "text/html", html),
+        route("/second", JS, "mark('2 ');"),
+        route("/free", JS, "mark('F ');"),
+        route("/release", "text/plain", "ok"),
+    ];
+    if first_ok {
+        routes.push(route("/first", JS, "mark('1 ');"));
+    }
+    hold_first(routes)
+}
+
+// With two workers, while one holds /first, the other must return /second
+// before it can even start /free. Only script can release /first.
+fn hold_first(routes: Vec<Route>) -> String {
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = Mutex::new(wait);
+    let (origin, hits) = serve_with(routes, move |path| match path {
+        "/first" => wait.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap(),
+        "/release" => release.send(()).unwrap(),
+        _ => {}
+    });
+    let opts = LoadOptions { workers: 2, ..options() };
+    let page = PageLoader::new().load(&format!("{origin}/"), &opts).unwrap();
+    assert_eq!(hits.lock().unwrap().get("/release"), Some(&1));
+    text(&page, "log")
+}
+
+#[test]
+fn inserted_classics_keep_the_order_chosen_at_insertion() {
+    assert_eq!(inserted_order(true), "F free-load 1 first-load 2 second-load done");
+}
+
+#[test]
+fn inserted_classics_advance_after_the_first_error() {
+    assert_eq!(inserted_order(false), "F free-load first-error 2 second-load done");
+}
+
+#[test]
+fn opening_a_document_drops_waiting_and_ready_ordered_scripts() {
+    let html = r#"<body><p id="log"></p><script>
+        function add(name, ordered) {
+            const s = document.createElement('script');
+            if (ordered) s.async = false;
+            s.src = '/' + name;
+            document.head.appendChild(s);
+        }
+        window.onload = () => {
+            add('first', true);
+            add('second', true);
+            add('free', false);
+        };
+    </script>"#;
+    let replace = r#"
+        const before = document.getElementById('log').textContent;
+        document.open();
+        document.write('<body><p id="log">' + before + '</p>');
+        document.close();
+        add('new', true);
+    "#;
+    let old = "document.getElementById('log').textContent += 'old';";
+    let routes = vec![
+        route("/", "text/html", html),
+        route("/first", JS, old),
+        route("/second", JS, old),
+        route("/free", JS, replace),
+        route("/new", JS, "document.getElementById('log').textContent += 'new'; fetch('/release');"),
+        route("/release", "text/plain", "ok"),
+    ];
+    assert_eq!(hold_first(routes), "new");
 }
 
 #[test]

@@ -566,11 +566,10 @@
       keyword(p, 'crossOrigin', shares, null, 'anonymous');
       bool(p, 'defer noModule');
       // Scripts made by script are async unless told otherwise.
-      const ordered = new WeakSet();
       define(p, {
-        get async() { return ownAttr(this, 'async') !== null || (!ordered.has(this) && !this.isConnected); },
+        get async() { return ownAttr(this, 'async') !== null || (rare(8).forceAsync(this) ?? !this.isConnected); },
         set async(v) {
-          if (!v) ordered.add(this);
+          rare(8).forceAsync(checkElement(this, XHTML, 'script'), false);
           flipAttr(this, 'async', !!v);
         },
         get text() { return this.textContent; },

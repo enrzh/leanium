@@ -258,6 +258,8 @@ pub(crate) enum Tag {
     Data(ModuleRequest),
     /// A script or style sheet that a script inserted.
     Inserted(lean_js::ResourceRequest),
+    /// Position on the document's ordered list and URL for diagnostics.
+    Ordered(u64, String),
     /// An import of a sheet fetched by the driver, by URL and depth.
     Import(String, usize),
     /// A script of a worker, by number of request and worker; whether it is the first.
@@ -380,12 +382,28 @@ fn module_answer(url: &str, result: Sourced) -> Answer {
 /// All that script learns about a request that failed.
 const NETWORK_ERROR: &str = "network error";
 
-/// Final URL and source of a module, or why there is none.
+/// Script text and final URL (reversed for modules), or why there is none.
 type Sourced = Result<(String, String), String>;
+
+/// HTML's list of scripts that will execute in order as soon as possible.
+/// Positions survive popping the front and are never reused after document.open().
+#[derive(Default)]
+struct OrderedScripts {
+    document: u64,
+    first: u64,
+    slots: VecDeque<(NodeId, Option<Sourced>)>,
+    bytes: usize,
+}
+
+fn source_bytes(source: &Sourced) -> usize {
+    source.as_ref().map_or(0, |(text, url)| text.capacity() + url.capacity())
+}
 
 /// Something to tell the runtime. Doing so runs script (event handlers,
 /// promise reactions), so it waits for its own turn under the watchdog.
 enum Answer {
+    /// The head of the ordered list is ready.
+    Ordered,
     Resource(NodeId, bool),
     Module(ModuleRequest, Result<ModuleSource, String>),
     /// The answer to a `fetch` as a whole, or in parts.
@@ -465,6 +483,7 @@ struct Driver {
     answers: VecDeque<Answer>,
     /// Requests under way that the `load` event waits for.
     blocking: usize,
+    ordered: OrderedScripts,
     /// How many were answered.
     received: usize,
     /// What styles depend on.
@@ -703,6 +722,7 @@ impl Driver {
             parses: false,
             answers,
             blocking: 0,
+            ordered: OrderedScripts::default(),
             received: 0,
             cx,
             minder: Minder::default(),
@@ -898,6 +918,20 @@ impl Driver {
         self.follow_policies();
         // First, so that a request for the same finds what the links have sent for.
         self.drain_mutations();
+        let opened = self.services.borrow().opened;
+        if self.ordered.document != opened {
+            let list = &mut self.ordered;
+            list.document = opened;
+            list.first += list.slots.len() as u64;
+            list.bytes = 0;
+            self.js.on(|js| {
+                for (node, _) in list.slots.drain(..) {
+                    js.discard_inserted_script(node);
+                }
+            });
+            list.slots.clear();
+            self.answers.retain(|a| !matches!(a, Answer::Ordered));
+        }
         let requests = self.js.take_resource_requests();
         let sheets = requests.iter().filter(|r| r.kind == lean_js::ResourceKind::Stylesheet);
         self.links.made.extend(sheets.map(|r| r.node));
@@ -940,8 +974,24 @@ impl Driver {
                 self.inserted_modules.extend(script.map(|s| (s, request.url)));
                 continue;
             }
+            let position = if request.ordered {
+                let list = &mut self.ordered;
+                if list.slots.len() >= self.opts.max_resources {
+                    self.answers.push_back(Answer::Resource(request.node, false));
+                    continue;
+                }
+                let position = list.first + list.slots.len() as u64;
+                list.slots.push_back((request.node, None));
+                Some(position)
+            } else {
+                None
+            };
             let Some(url) = url else {
-                self.answers.push_back(Answer::Resource(request.node, false));
+                if let Some(position) = position {
+                    self.ordered_ready(position, Err("invalid script URL".into()));
+                } else {
+                    self.answers.push_back(Answer::Resource(request.node, false));
+                }
                 continue;
             };
             let security = &self.security;
@@ -950,8 +1000,12 @@ impl Driver {
                 .with_document(|doc| SubresourceRequest::of_element(url, Destination::Script, doc, request.node).with_nonce(security, doc, request.node));
             wanted.parser_inserted = false;
             let job = script_job(wanted, &self.opts);
-            self.blocking += 1;
-            self.submit(Tag::Inserted(request), job);
+            if let Some(position) = position {
+                self.submit(Tag::Ordered(position, request.url), job);
+            } else {
+                self.blocking += 1;
+                self.submit(Tag::Inserted(request), job);
+            }
         }
         for module in self.js.take_module_requests() {
             if module.kind != ModuleType::JavaScript {
@@ -1044,11 +1098,48 @@ impl Driver {
         self.submit(Tag::Data(module), script_job(request, &self.opts));
     }
 
+    fn ordered_ready(&mut self, position: u64, source: Sourced) {
+        let list = &mut self.ordered;
+        let Some(index) = position.checked_sub(list.first) else { return };
+        let Some((_, slot)) = list.slots.get_mut(index as usize) else { return };
+        list.bytes += source_bytes(&source);
+        // The diagnostic has already been recorded.
+        *slot = Some(source.map_err(|_| String::new()));
+        if index == 0 {
+            self.answers.push_back(Answer::Ordered);
+        }
+    }
+
+    fn run_inserted(&mut self, node: NodeId, source: Sourced) -> bool {
+        let Ok((text, url)) = source else { return false };
+        self.report.executed += 1;
+        self.prime();
+        self.know_fonts(Some(&text));
+        self.enter(|js| js.run_script(node, &text, &url));
+        true
+    }
+
     /// Delivers answers until there are none, also those that arise on the way.
     fn deliver(&mut self) {
-        while let Some(mut answer) = self.answers.pop_front() {
-            if self.left.is_zero() {
-                return;
+        while !self.left.is_zero() {
+            let Some(mut answer) = self.answers.pop_front() else { break };
+            if let Answer::Ordered = answer {
+                let list = &mut self.ordered;
+                let Some((node, Some(source))) = list.slots.pop_front() else { continue };
+                list.first += 1;
+                list.bytes -= source_bytes(&source);
+                if matches!(list.slots.front(), Some((_, Some(_)))) {
+                    self.answers.push_front(Answer::Ordered);
+                }
+                let document = list.document;
+                let loaded = self.run_inserted(node, source);
+                // Even if the next source is here, fire load/error first.
+                if self.ordered.document == document {
+                    self.answers.push_front(Answer::Resource(node, loaded));
+                } else {
+                    self.js.on(|js| js.discard_inserted_script(node));
+                }
+                continue;
             }
             if let Answer::Picture(node, loaded) = &mut answer {
                 match self.services.borrow_mut().pictures.owes(*node) {
@@ -1084,7 +1175,7 @@ impl Driver {
                     }
                     Answer::Service(note) => js.service_note(note),
                     Answer::Violation(what) => js.policy_violated(None, &what),
-                    Answer::Letter(_) => {}
+                    Answer::Ordered | Answer::Letter(_) => {}
                 }
                 Ok(())
             });
@@ -1197,6 +1288,21 @@ impl Driver {
                     self.driver_sheet(url, depth, result);
                 }
             }
+            Tag::Ordered(position, url) => {
+                self.report.fetched += 1;
+                if position >= self.ordered.first {
+                    let mut source = decode_script(result);
+                    // Only later responses need storage while the head is missing.
+                    if position != self.ordered.first
+                        && source_bytes(&source) > self.opts.total_byte_budget.saturating_sub(self.ordered.bytes)
+                    {
+                        source = Err("ordered scripts exceed page byte budget".into());
+                    }
+                    self.note_failure(Some(url), &source);
+                    self.ordered_ready(position, source);
+                    self.deliver();
+                }
+            }
             Tag::Inserted(request) => {
                 self.blocking -= 1;
                 let node = request.node;
@@ -1206,16 +1312,7 @@ impl Driver {
                     self.report.fetched += 1;
                     let result = decode_script(result);
                     self.note_failure(Some(request.url), &result);
-                    match result {
-                        Ok((text, url)) => {
-                            self.report.executed += 1;
-                            self.prime();
-                            self.know_fonts(Some(&text));
-            self.enter(|js| js.run_script(node, &text, &url));
-                            true
-                        }
-                        Err(_) => false,
-                    }
+                    self.run_inserted(node, result)
                 };
                 self.answers.push_back(Answer::Resource(node, loaded));
                 self.deliver();
@@ -1532,7 +1629,7 @@ impl Driver {
 
     /// Runs a script of the page whose source is here.
     fn run(&mut self, i: usize) {
-        if self.services.borrow().opened {
+        if self.services.borrow().opened != 0 {
             // It belongs to what was there before.
             self.scripts[i].source = Source::Done;
             return;
@@ -1830,7 +1927,8 @@ impl Driver {
 
     fn pending_before_load(&self) -> bool {
         let waiting = |s: &Script| s.when == When::Async && !matches!(s.source, Source::Done);
-        self.loading.as_ref().is_some_and(Loading::is_busy)
+        !self.ordered.slots.is_empty()
+            || self.loading.as_ref().is_some_and(Loading::is_busy)
             || { let p = &self.services.borrow().pictures; p.is_waiting() || p.has_news() }
             || self.services.borrow().frames.is_loading()
             || self.answers.iter().any(|a| matches!(a, Answer::Frame(_) | Answer::Picture(..)))

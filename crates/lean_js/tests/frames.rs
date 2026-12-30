@@ -225,6 +225,48 @@ fn same_origin_documents_reach_each_other() {
 }
 
 #[test]
+fn adopted_classics_keep_their_async_mode_at_preparation() {
+    let (mut js, id, _) = framed(HOME, "<body>");
+    inside(&mut js, id, r#"
+        window.box = document.createElement('div');
+        for (const name of ['first', 'second', 'free']) {
+            const s = document.createElement('script');
+            if (name !== 'free') s.async = false;
+            s.src = '/' + name;
+            box.appendChild(s);
+        }
+    "#);
+    check(&mut js, &[
+        ("var box = document.adoptNode(inner.box); document.body.appendChild(box) === box", "true"),
+    ]);
+    let requests = js.take_resource_requests();
+    let modes: Vec<_> = requests.iter().map(|r| (r.url.as_str(), r.ordered)).collect();
+    assert_eq!(modes, [
+        ("https://example.com:8080/first", true),
+        ("https://example.com:8080/second", true),
+        ("https://example.com:8080/free", false),
+    ]);
+    check(&mut js, &[("Array.from(box.children, s => s.async).join()", "false,false,true")]);
+}
+
+#[test]
+fn connecting_a_dynamic_script_preserves_force_async() {
+    let (mut js, _) = page("<body><script id=parsed></script><script async id=attr></script>");
+    check(&mut js, &[
+        ("document.getElementById('parsed').async", "false"),
+        ("document.getElementById('attr').async", "true"),
+        ("var s = document.createElement('script'); s.async", "true"),
+        ("s.src = '/free'; document.body.appendChild(s); s.async", "true"),
+        ("s.async = false; s.async", "false"),
+        ("var n = document.createElementNS('http://www.w3.org/1999/xhtml', 'script'); document.body.appendChild(n); n.async", "true"),
+        ("n.async = true; n.removeAttribute('async'); n.async", "false"),
+    ]);
+    let requests = js.take_resource_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].ordered);
+}
+
+#[test]
 fn nodes_move_between_documents() {
     let (mut js, id, _) = framed(HOME, "<p id=q>inside<b>!</b></p>");
     check(

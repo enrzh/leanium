@@ -137,7 +137,7 @@ impl Orders {
         let what = match &tag {
             Tag::Script(_) => "script",
             Tag::Module(_) | Tag::Data(_) => "module",
-            Tag::Inserted(_) | Tag::Import(..) => "resource",
+            Tag::Inserted(_) | Tag::Ordered(..) | Tag::Import(..) => "resource",
             Tag::Ahead(..) => "guess",
             Tag::Worker(..) => "worker",
             Tag::Preload(..) => "preload",

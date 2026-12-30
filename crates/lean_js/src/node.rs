@@ -868,6 +868,7 @@ impl State {
             if !self.started_scripts.is_empty() {
                 self.started_scripts.remove(&node);
             }
+            self.force_async.remove(&node);
             if !self.made_as.is_empty() {
                 self.made_as.remove(&node);
             }
@@ -1277,6 +1278,9 @@ impl State {
     }
 
     fn attribute_changed(&mut self, el: NodeId, name: Atom, old_id: Option<Atom>, lists: u32) {
+        if name == atoms::ASYNC && self.doc.tag(el) == Some(atoms::SCRIPT) {
+            self.force_async.insert(el, false);
+        }
         if name == atoms::CLASS {
             let before = self.index.class_version;
             self.collections.class_changed(&self.doc, before, el, lists);
@@ -1410,6 +1414,10 @@ impl State {
     /// Notes which document a new node is for.
     #[inline]
     pub fn made_in(&mut self, document: NodeId, node: NodeId) {
+        // createElement and createElementNS come here, the parser does not.
+        if self.doc.tag(node) == Some(atoms::SCRIPT) && self.doc.is_html_element(node) {
+            self.force_async.insert(node, true);
+        }
         if !self.inert.is_empty() && self.inert.contains_key(&document) {
             self.made.insert(node, document);
         }

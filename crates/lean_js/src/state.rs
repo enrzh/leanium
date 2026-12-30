@@ -287,6 +287,9 @@ pub(crate) struct State {
     pub running: Vec<NodeId>,
     /// Script elements that ran or never will ("already started").
     pub started_scripts: HashSet<NodeId>,
+    /// HTML "force async" for scripts created by DOM calls or explicitly
+    /// configured. Parser-created scripts need no entry by default.
+    pub force_async: HashMap<NodeId, bool>,
     /// What elements were made with as `is`, where the attribute does not tell:
     /// because it was changed since, or because script named it.
     pub made_as: HashMap<NodeId, Option<Box<str>>>,
@@ -499,6 +502,7 @@ impl State {
             current_script: None,
             running: Vec::new(),
             started_scripts: HashSet::new(),
+            force_async: HashMap::new(),
             made_as: HashMap::new(),
             requests: Vec::new(),
             pinned: HashSet::new(),

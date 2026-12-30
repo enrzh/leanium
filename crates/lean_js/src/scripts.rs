@@ -87,6 +87,8 @@ pub struct ResourceRequest {
     pub node: NodeId,
     /// What it wants.
     pub kind: ResourceKind,
+    /// External classic on the list to execute in order as soon as possible.
+    pub ordered: bool,
     /// The absolute URL; empty for an inline module.
     pub url: String,
 }
@@ -265,7 +267,11 @@ fn prepare(scope: &mut v8::PinScope, node: NodeId) -> Option<String> {
         state.resolve(&reference).map(String::from)?
     };
     state.pinned.insert(node);
-    state.requests.push(ResourceRequest { node, kind, url });
+    // Capture this at preparation, before another script can change async.
+    let ordered = kind == ResourceKind::Script
+        && state.force_async.get(&node) == Some(&false)
+        && state.doc.attr(node, atoms::ASYNC).is_none();
+    state.requests.push(ResourceRequest { node, kind, url, ordered });
     None
 }
 
