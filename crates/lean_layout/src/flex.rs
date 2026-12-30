@@ -1444,7 +1444,10 @@ impl<'a> Engine<'a> {
         let ratio = ratio.filter(|_| !both && !fills);
         let align = |a: Align| (a != Align::Auto).then(|| items(a));
         let [justify, own] = self.own_sides(id, grid);
-        let field = b.kind == Kind::Control || b.kind == Kind::Replaced && natural.is_none();
+        // In a flex column, clipping a control does not zero its automatic
+        // minimum height (CSS Flexbox §4.5).
+        let field = (b.kind == Kind::Control && (grid || row))
+            || (b.kind == Kind::Replaced && natural.is_none());
         let mut s = Style {
             item_is_table: b.kind == Kind::Table,
             item_is_replaced: b.kind == Kind::Replaced,
@@ -1454,7 +1457,7 @@ impl<'a> Engine<'a> {
             },
             overflow: match b.has(CLIP) {
                 // Paint containment and overflow:clip preserve the automatic
-                // minimum. Fields and frames have a size to shrink from.
+                // minimum.
                 true if !field && !scrolls(st) => taffy::Point {
                     x: taffy::Overflow::Clip,
                     y: taffy::Overflow::Clip,
@@ -3032,4 +3035,23 @@ fn output(w: f32, h: f32, first: Option<f32>, last: Option<f32>) -> LayoutOutput
         taffy::ScrollableOverflow::ZERO,
         Baselines { first, last },
     )
+}
+
+#[test]
+fn flex_column_preserves_input_auto_min_height_when_message_wraps() {
+    let p = crate::tests::page(
+        "<style>
+         form { display:flex; flex-direction:column; width:50px; height:84px }
+         input { overflow:clip; font:16px/20px sans-serif; border:0; padding:0 }
+         button { flex:none; height:20px; box-sizing:border-box }
+         span { flex:none; font:10px/20px monospace }
+         </style>
+         <form><input id=before value=demo><button>Go</button></form>
+         <form><input id=after value=demo><button>Go</button><span id=msg>aaaaaa bbbbbb cccccc</span></form>
+         <form><input id=zero style='min-height:0' value=demo><button>Go</button><span>aaaaaa bbbbbb cccccc</span></form>",
+    );
+    assert_eq!(p.rect("msg").height, 60.0);
+    assert_eq!(p.rect("zero").height, 4.0);
+    assert!(p.rect("before").height > 4.0);
+    assert_eq!(p.rect("after").height, p.rect("before").height);
 }
