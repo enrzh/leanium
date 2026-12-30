@@ -2970,7 +2970,8 @@ impl<'a> PageSession<'a> {
                     return self.updates.push(Update::Console(why.into()));
                 }
                 if let Some(url) = resolve_link(&self.page_url, &self.base, &arg(0)) {
-                    self.navigate(url, None, true, false, None, false);
+                    let policy = (arg(1) == "noreferrer").then_some(ReferrerPolicy::NoReferrer);
+                    self.navigate(url, None, true, false, policy, false);
                 } else if let Some(url) = made::made_url(&arg(0)) {
                     self.go_to_made(url, m.made, true, false, None);
                 } else {

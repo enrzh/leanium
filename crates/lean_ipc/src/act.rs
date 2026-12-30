@@ -231,6 +231,8 @@ pub enum Tell {
         refresh: bool,
         /// The document that leads there, see [`crate::frame_want`].
         by: u32,
+        /// Suppress the referrer for the new tab. Never grants a permission.
+        no_referrer: bool,
     },
     /// Load the page again.
     Reload,
@@ -675,7 +677,7 @@ impl Tell {
             }
             // Addresses and bodies that are too long are not sent at all; see
             // `lean_window::hand`.
-            Tell::Navigate { url, post, form, new_tab, replace, refresh, by } => {
+            Tell::Navigate { url, post, form, new_tab, replace, refresh, by, no_referrer } => {
                 to.u8(10);
                 to.text(url);
                 to.option(post.as_ref(), |to, (kind, body)| {
@@ -687,6 +689,7 @@ impl Tell {
                 to.bool(*replace);
                 to.bool(*refresh);
                 to.u32(*by);
+                to.bool(*no_referrer);
             }
             Tell::Reload => to.u8(11),
             Tell::Travel(delta) => {
@@ -835,6 +838,7 @@ impl Tell {
                 replace: from.bool()?,
                 refresh: from.bool()?,
                 by: from.u32()?,
+                no_referrer: from.bool()?,
             },
             11 => Tell::Reload,
             12 => Tell::Travel(from.i32()?),

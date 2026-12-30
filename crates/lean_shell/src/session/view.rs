@@ -815,6 +815,33 @@ impl Scrolls for View {
     }
 }
 
+/// HTML window features use comma or ASCII whitespace between names.
+/// Only an equals sign starts a value, and the last occurrence wins.
+fn window_noreferrer(mut rest: &str) -> bool {
+    let space = |c: char| c.is_ascii_whitespace();
+    let separator = |c: char| space(c) || matches!(c, ',' | '=');
+    let mut hide = false;
+    loop {
+        rest = rest.trim_start_matches(separator);
+        if rest.is_empty() {
+            return hide;
+        }
+        let (name, after) = rest.split_at(rest.find(separator).unwrap_or(rest.len()));
+        rest = after.trim_start_matches(space);
+        let mut value = "";
+        if rest.starts_with('=') {
+            rest = rest.trim_start_matches(|c| space(c) || c == '=');
+            (value, rest) = rest.split_at(rest.find(separator).unwrap_or(rest.len()));
+        }
+        if name.eq_ignore_ascii_case("noreferrer") {
+            // A nonzero integer prefix counts, even if it would overflow.
+            let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+            hide = value.is_empty() || value.eq_ignore_ascii_case("yes") || value.eq_ignore_ascii_case("true")
+                || digits.bytes().take_while(u8::is_ascii_digit).any(|b| b != b'0');
+        }
+    }
+}
+
 impl JsHost for LiveHost {
     fn reports_performance(&mut self) -> bool {
         true
@@ -1619,9 +1646,13 @@ impl JsHost for LiveHost {
         true
     }
 
-    fn open_window(&mut self, url: &str, _: &str, _: &str) -> bool {
+    fn open_window(&mut self, url: &str, _: &str, features: &str) -> bool {
         if !url.is_empty() {
-            self.view.borrow_mut().note("open", vec![url.to_owned()], Vec::new());
+            let mut args = vec![url.to_owned()];
+            if window_noreferrer(features) {
+                args.push("noreferrer".into());
+            }
+            self.view.borrow_mut().note("open", args, Vec::new());
         }
         true
     }

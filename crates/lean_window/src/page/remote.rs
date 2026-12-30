@@ -1029,8 +1029,9 @@ impl Remote<'_> {
     fn weigh(&mut self, about: u64, tell: Tell) -> Option<Update> {
         Some(match tell {
             Tell::Listens(bits) => Update::Listens(hand::listens(bits)),
-            Tell::Navigate { url, post, form, new_tab, replace, refresh, by } => {
+            Tell::Navigate { url, post, form, new_tab, replace, refresh, by, no_referrer } => {
                 let mut to = self.process.documents.navigation(by, &url, post, form, new_tab)?;
+                hand::restrict_referrer(&mut to, new_tab && no_referrer);
                 to.touched = self.pressed.take().filter(|at| at.elapsed() < ACTIVATION);
                 if refresh {
                     to.refreshes = if self.process.used { 1 } else { self.refreshes.saturating_add(1) };

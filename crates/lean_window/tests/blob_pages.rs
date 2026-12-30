@@ -167,3 +167,56 @@ fn what_cannot_be_shown_is_saved() {
         assert_eq!(std::fs::read(&files[0]).unwrap(), b"PK bill");
     });
 }
+
+/// Check the actual request headers on both sides of the page-process boundary.
+#[test]
+fn popup_referrer_across_redirects() {
+    for processes in [false, true] {
+        for (features, hidden) in [("noreferrer", true), ("noopener", false), ("noreferrer=0", false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let shop = format!(r#"<!doctype html><title>shop</title><style>*{{margin:0}}</style>
+                <div style="height:80px" onclick="window.open('/go','_blank','{features}')">open</div>"#);
+            let server = std::thread::spawn(move || {
+                let mut seen = Vec::new();
+                for mut stream in listener.incoming().flatten() {
+                    let (mut head, mut chunk) = (Vec::new(), [0; 2048]);
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk) {
+                            Ok(n) if n > 0 => head.extend_from_slice(&chunk[..n]),
+                            _ => break,
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head);
+                    let path = head.split_whitespace().nth(1).unwrap_or("");
+                    let (status, body) = match path {
+                        "/shop" => ("200 OK", shop.as_str()),
+                        "/go" => ("302 Found\r\nLocation: /end\r\nReferrer-Policy: unsafe-url", ""),
+                        "/end" => ("200 OK", "<title>done</title>"),
+                        _ => ("404 Not Found", ""),
+                    };
+                    if matches!(path, "/go" | "/end") {
+                        let value = head.lines().filter_map(|line| line.split_once(':'))
+                            .find(|(name, _)| name.eq_ignore_ascii_case("referer")).map(|(_, v)| v.trim().to_owned());
+                        seen.push((path.to_owned(), value));
+                    }
+                    let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    if path == "/end" {
+                        break;
+                    }
+                }
+                seen
+            });
+            let mut t = Bench::new("popup-referrer", processes);
+            let url = format!("{base}/shop");
+            t.shop(&url);
+            t.click(0.0);
+            t.until("tab", |b| b.tab_count().0 == 2);
+            t.b.select_tab(1, Instant::now());
+            t.titled("done");
+            t.b.close();
+            let expected = (!hidden).then_some(url);
+            assert_eq!(server.join().unwrap(), [("/go".into(), expected.clone()), ("/end".into(), expected)], "{processes} {features}");
+        }
+    }
+}

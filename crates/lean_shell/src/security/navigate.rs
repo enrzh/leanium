@@ -175,6 +175,9 @@ pub(crate) fn fetch_document(
     let quiet = frame.filter(|f| !initiator.is_some_and(|i| !i.rewritten && f.is_led_by(&i.origin))).map(Embedding::silent);
     let frame = quiet.as_ref().or(frame);
     let mut policy = initiator.map(|i| i.referrer_policy).unwrap_or_default();
+    // A GET that starts without a referrer has no source for a redirect
+    // policy to recover. Keep the initiator for cookies and origin checks.
+    let referrer_source = from.as_ref().filter(|_| post.is_some() || policy != ReferrerPolicy::NoReferrer);
     let mut current = url.clone();
     let mut cross_site = false;
     let mut tainted_origin = false;
@@ -256,7 +259,7 @@ pub(crate) fn fetch_document(
             request.cookie_partition = None;
             frame.prepare(&mut request, &current, initiator.map(|i| i.space));
         }
-        let referer = from.as_ref().and_then(|(_, i)| policy.referer(&i.url, &current));
+        let referer = referrer_source.and_then(|(_, i)| policy.referer(&i.url, &current));
         ahead.refer(referer.as_deref());
         if let Some(body) = post {
             request.method = "POST".into();

@@ -3169,3 +3169,55 @@ fn link_prefetch_obeys_the_client_budget_and_csp() {
         assert_eq!(w.outside.take().iter().filter(|r| r.url.ends_with("/future")).count(), expected);
     }
 }
+
+fn popup_referers(features: &'static str, redirect_headers: &'static str) -> Vec<String> {
+    let w = world(move |r| match r.url.as_str() {
+        "http://a.test/shop" if features == "link" => html("", r#"<a id=popup rel=noreferrer target=_blank href="http://b.test/go">open</a><script>0</script>"#),
+        "http://a.test/shop" => html("", &format!(
+            r#"<button id=popup onclick="window.open('http://b.test/go', '_blank', '{features}')">open</button>"#
+        )),
+        "http://b.test/go" => (302, format!("location: /end\n{redirect_headers}"), String::new()),
+        _ => html("", "done"),
+    });
+    let to = visit(&w.client, &Navigation::to("http://a.test/shop"), |p| {
+        p.click("popup");
+        p.leaves().unwrap()
+    });
+    w.outside.take();
+    visit(&w.client, &to, |_| ());
+    let requests = w.outside.take();
+    assert_eq!(requests.iter().map(|r| r.url.as_str()).collect::<Vec<_>>(), ["http://b.test/go", "http://b.test/end"]);
+    requests.iter().map(|r| r.header("referer").to_owned()).collect()
+}
+
+#[test]
+fn popup_noreferrer() {
+    let cases = [
+        "noreferrer", "width=200, NoReFeRrEr = YES", "noopener noreferrer=1", "noreferrer=true",
+        "noreferrer=0,noreferrer", "noreferrer=-2", "noreferrer=,width=90", "noreferrer=001tail",
+    ];
+    let results = cases.map(|features| popup_referers(features, ""));
+    assert_eq!(results, [["-", "-"]; 8]);
+}
+
+#[test]
+fn popup_link_control() {
+    assert_eq!(popup_referers("link", ""), ["-", "-"]);
+}
+
+#[test]
+fn popup_link_redirect_policy() {
+    assert_eq!(popup_referers("link", "referrer-policy: unsafe-url"), ["-", "-"]);
+}
+
+#[test]
+fn popup_noreferrer_survives_redirect_policy() {
+    assert_eq!(popup_referers("noreferrer", "referrer-policy: unsafe-url"), ["-", "-"]);
+}
+
+#[test]
+fn popup_regular_referrer() {
+    for features in ["", "noopener", "noreferrer=false", "noreferrer=0", "noreferrer,noreferrer=no", "other=noreferrer", "noreferrer=off", "noreferrer=00"] {
+        assert_eq!(popup_referers(features, ""), ["http://a.test/"; 2], "{features}");
+    }
+}

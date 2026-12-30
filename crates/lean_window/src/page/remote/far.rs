@@ -1194,11 +1194,12 @@ impl Far {
             }
             Tell::Clipboard(text) => std::mem::take(&mut frame.copies).then_some(Update::Clipboard(text))?,
             Tell::Copied { text, html } => std::mem::take(&mut frame.copies).then(|| Update::Copied(Box::new((text, html))))?,
-            Tell::Navigate { url, post, form, new_tab, replace, by, .. } => {
+            Tell::Navigate { url, post, form, new_tab, replace, by, no_referrer, .. } => {
                 let judge = documents.get_in(frame.room, by)?;
                 let pressed = frame.is_pressed();
                 let may = if new_tab { pressed && judge.may_open_tabs() } else { judge.may_leave_page(pressed) };
                 let mut to = Some(()).filter(|()| may).and_then(|()| documents.navigation(by, &url, post, form, new_tab))?;
+                hand::restrict_referrer(&mut to, new_tab && no_referrer);
                 to.touched = frame.pressed.take().filter(|_| pressed);
                 Update::Navigate { to, new_tab, replace }
             }

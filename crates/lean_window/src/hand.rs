@@ -8,12 +8,21 @@ use lean_ipc::act::{Act, Field, Key as WireKey, Tell, MAX_PASTE, MAX_TITLE, MAX_
 use lean_ipc::fresh::NewField;
 use lean_ipc::frame_want::{FIRST, UNKNOWN};
 use lean_ipc::secret::{MAX_NAME, MAX_PASSWORD};
-use lean_shell::security::PermissionAsk;
+use lean_shell::security::{PermissionAsk, ReferrerPolicy};
 use lean_shell::session::{Command, Cursor, Key, Listens, LoginField, Mods, MouseKind, Navigation, PickedFile, Update};
 
 /// The number by which the browser knows the document that leads somewhere.
 pub(crate) fn led_by(to: &Navigation) -> u32 {
     to.initiator.as_ref().map_or(FIRST, |by| by.document.unwrap_or(UNKNOWN))
+}
+
+/// The browser has already decided who leads there. Only withhold more.
+pub(crate) fn restrict_referrer(to: &mut Navigation, no_referrer: bool) {
+    if no_referrer && to.post.is_none() {
+        if let Some(by) = &mut to.initiator {
+            by.referrer_policy = ReferrerPolicy::NoReferrer;
+        }
+    }
 }
 
 /// The pointers, in the order of [`Cursor`].
@@ -319,7 +328,8 @@ pub fn tell(update: Update) -> Option<Tell> {
                 body => body.map(|b| (b.kind, b.bytes)),
             };
             let form = to.initiator.as_ref().is_some_and(|by| by.form.is_some());
-            Tell::Navigate { url: to.url, post, form, new_tab, replace, refresh: to.refreshes > 0, by }
+            let no_referrer = new_tab && to.initiator.as_ref().is_some_and(|i| i.referrer_policy == ReferrerPolicy::NoReferrer);
+            Tell::Navigate { url: to.url, post, form, new_tab, replace, refresh: to.refreshes > 0, by, no_referrer }
         }
         Update::Reload(_) => Tell::Reload,
         Update::Travel(delta) => Tell::Travel(delta),
