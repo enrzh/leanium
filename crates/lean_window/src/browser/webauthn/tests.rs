@@ -157,7 +157,7 @@ fn webauthn_account_warning_and_embedded_client_data() {
     assert_eq!(data["origin"], ORIGIN);
     assert_eq!(data["crossOrigin"], true);
     assert_eq!(data["topOrigin"], "https://outer.test");
-    let prompt = r.prompt(ORIGIN);
+    let prompt = r.prompt(false);
     assert!(prompt.contains("“alice” (Alice)") && prompt.contains("permanently replace"));
 }
 
@@ -349,4 +349,203 @@ fn webauthn_batches_fit_the_message_and_stop_on_errors() {
         dev.sent.iter().map(|cmd| cmd[0]).collect::<Vec<_>>(),
         [4, 2, 2]
     );
+}
+
+#[test]
+fn webauthn_passkey_attachment_is_checked_in_browser() {
+    let mut o = options();
+    for attachment in ["platform", "cross-platform"] {
+        o["attachment"] = json!(attachment);
+        assert!(Request::parse(ORIGIN, true, &o.to_string()).is_ok());
+        assert!(Request::parse(ORIGIN, false, &o.to_string()).is_err());
+    }
+    for forged in ["usb", "hybrid", "authorized"] {
+        o["attachment"] = json!(forged);
+        assert!(Request::parse(ORIGIN, true, &o.to_string()).is_err());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn webauthn_passkey_offers_and_attachment_limits() {
+    use super::passkey::Offer;
+    use lean_sys::passkey::Access;
+    let allowed = Access::Allowed { configured: true };
+    let mut o = options();
+    let parse = |o: &serde_json::Value| Request::parse(ORIGIN, true, &o.to_string()).unwrap();
+    let any = parse(&o);
+    assert_eq!(any.offer(Access::None), Ok(Offer::Usb));
+    assert_eq!(any.offer(Access::Ask), Ok(Offer::Choice));
+    assert_eq!(any.offer(allowed), Ok(Offer::Choice));
+    assert!(any.hybrid());
+    assert_eq!(Offer::Choice.select_native("usb"), Ok(false));
+    assert_eq!(Offer::Choice.select_native(""), Ok(true));
+    assert_eq!(Offer::Platform.select_native("usb"), Err(DENIED));
+    o["attachment"] = json!("cross-platform");
+    assert_eq!(parse(&o).offer(allowed), Ok(Offer::Usb));
+    o["attachment"] = json!("platform");
+    let local = parse(&o);
+    assert_eq!(local.offer(Access::None), Err(DENIED));
+    assert_eq!(local.offer(allowed), Ok(Offer::Platform));
+    assert!(!local.hybrid());
+    o["algorithms"] = json!([-257]);
+    assert_eq!(parse(&o).offer(allowed), Err(DENIED));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn webauthn_passkey_assertion_checks_signed_data_and_allow_list() {
+    use lean_sys::passkey::Reply;
+    let mut o = options();
+    o["uv"] = json!("required");
+    let r = Request::parse(ORIGIN, false, &o.to_string()).unwrap();
+    let reply = || Reply {
+        client: format!("{} ", r.client).into_bytes(),
+        id: vec![2],
+        data: [sha(b"example.com"), vec![5, 0, 0, 0, 1]].concat(),
+        signature: vec![7],
+        user: vec![1],
+        remote: true,
+    };
+    let text = r.native_response(reply()).unwrap();
+    let result: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(result["attachment"], "cross-platform");
+    assert_eq!(result["client"], URL64.encode(reply().client));
+    for field in 0..6 {
+        let mut bad = reply();
+        match field {
+            0 => bad.id = vec![3],
+            1 => bad.data[32] = 1,
+            2 => bad.data[0] ^= 1,
+            3 => bad.client = r.client.replace(ORIGIN, "https://evil.test").into_bytes(),
+            4 => bad.client = r.client.replace("AAEC_f7_", "AQ").into_bytes(),
+            _ => bad.client = r.client.replace("false", "true").into_bytes(),
+        }
+        assert_eq!(r.native_response(bad), Err(DENIED));
+    }
+    o["hybrid"] = json!(false);
+    let no_hybrid = Request::parse(ORIGIN, false, &o.to_string()).unwrap();
+    assert_eq!(no_hybrid.native_response(reply()), Err(DENIED));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn webauthn_passkey_registration_checks_exclusions_and_id() {
+    use lean_sys::passkey::Reply;
+    let mut o = options();
+    o["attachment"] = json!("platform");
+    let r = Request::parse(ORIGIN, true, &o.to_string()).unwrap();
+    let reply = |id| {
+        let mut dev = Fake {
+            flags: 69,
+            id,
+            status: 0,
+            sent: vec![],
+        };
+        let raw = dev.exchange(&[1]).unwrap();
+        let data = Value::read(&mut &raw[1..]).unwrap();
+        let mut object = vec![];
+        M(vec![
+            (t("fmt"), t("none")),
+            (t("attStmt"), M(vec![])),
+            (t("authData"), data.at(2).unwrap().clone()),
+        ])
+        .encode(&mut object);
+        Reply {
+            client: r.client.as_bytes().to_vec(),
+            id: vec![id],
+            data: object,
+            signature: vec![],
+            user: vec![],
+            remote: false,
+        }
+    };
+    let text = r.native_response(reply(1)).unwrap();
+    let result: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(result["attachment"], "platform");
+    assert_eq!(result["rk"], true);
+    assert_eq!(result["alg"], -7);
+    assert_eq!(r.native_response(reply(2)), Err("InvalidStateError"));
+    assert_eq!(
+        r.native_response(Reply {
+            id: vec![3],
+            ..reply(1)
+        }),
+        Err(DENIED)
+    );
+    assert_eq!(
+        r.native_response(Reply {
+            remote: true,
+            ..reply(1)
+        }),
+        Err(DENIED)
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn webauthn_passkey_discouraged_registration_warns_before_consent() {
+    use lean_sys::passkey::Access;
+    let mut o = options();
+    o["rk"] = json!("discouraged");
+    o["username"] = json!("ali\nce");
+    o["display"] = json!("A\u{202e}lice");
+    for attachment in ["platform", ""] {
+        o["attachment"] = json!(attachment);
+        let r = Request::parse(ORIGIN, true, &o.to_string()).unwrap();
+        let offer = r.offer(Access::Ask).unwrap();
+        assert_ne!(offer, passkey::Offer::Usb);
+        let text = r.prompt(offer != passkey::Offer::Usb);
+        assert!(text.contains("“alice” (Alice)"));
+        assert!(
+            text.contains("permanently replace") && text.contains("even if registration fails")
+        );
+    }
+    o["attachment"] = json!("cross-platform");
+    let usb = Request::parse(ORIGIN, true, &o.to_string()).unwrap();
+    assert!(!usb.prompt(false).contains("Account"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn webauthn_passkey_client_extensions_preserve_bytes_and_reject_ambiguous_context() {
+    use lean_sys::passkey::Reply;
+    let r = Request::parse(ORIGIN, false, &options().to_string()).unwrap();
+    let reply = |extra: &str| Reply {
+        client: format!("{{ {extra}, {} \n", &r.client[1..]).into_bytes(),
+        id: vec![2],
+        data: [sha(b"example.com"), vec![5, 0, 0, 0, 1]].concat(),
+        signature: vec![7],
+        user: vec![1],
+        remote: false,
+    };
+    for extra in [
+        r#""topOrigin":null"#,
+        r#""topOrigin":"https://login.example.com:8443""#,
+        r#""payment":{}"#,
+        r#""tokenBinding":{}"#,
+        r#""androidPackageName":"example""#,
+        r#""origin":"https://login.example.com:8443""#,
+        r#""crossOrigin":false"#,
+        r#""challenge":"AAEC_f7_""#,
+        r#""type":"webauthn.get""#,
+        r#""future":1,"f\u0075ture":2"#,
+    ] {
+        assert_eq!(r.native_response(reply(extra)), Err(DENIED));
+    }
+    for invalid in [
+        r.client.replace("webauthn.get", "webauthn.create"),
+        r.client.replace(r#","crossOrigin":false"#, ""),
+        r.client.replace("false", "0"),
+        format!("{} {{}}", r.client),
+    ] {
+        let mut bad = reply(r#""future":1"#);
+        bad.client = invalid.into_bytes();
+        assert_eq!(r.native_response(bad), Err(DENIED));
+    }
+    let valid = reply(r#""future":{"items":[null,1,true]},"note":"ok""#);
+    let signed = URL64.encode(&valid.client);
+    let output: serde_json::Value =
+        serde_json::from_str(&r.native_response(valid).unwrap()).unwrap();
+    assert_eq!(output["client"], signed);
 }

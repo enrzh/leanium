@@ -384,3 +384,43 @@ fn webauthn_credential_id_boundary() {
     assert!(matches!(ask, PermissionAsk::SecurityKey { options: Some(_), .. }));
     js.permission_answered(number, None);
 }
+
+#[test]
+fn webauthn_passkey_platform_selection_and_native_response() {
+    let (mut js, host) = runtime(Permission::Denied);
+    eval(&mut js, r#"pk = PublicKeyCredential.parseCreationOptionsFromJSON({
+        challenge:'AP8',rp:{name:'Example'},user:{id:'AQ',name:'user',displayName:'User'},
+        pubKeyCredParams:[{type:'public-key',alg:-7}],
+        authenticatorSelection:{authenticatorAttachment:'platform',userVerification:'required'},
+        excludeCredentials:[{type:'public-key',id:'Ag'}]});
+        navigator.credentials.create({publicKey:pk}).then(v=>out=v,e=>out=e.name)"#);
+    let (number, what) = host.1.borrow_mut().pop().expect("platform request reaches browser");
+    assert!(matches!(what, PermissionAsk::SecurityKey { create: true, options: Some(s), .. }
+        if s.contains(r#""attachment":"platform""#) && s.contains(r#""ids":["Ag"]"#) && s.contains(r#""uv":"required""#)));
+    js.permission_answered(number, Some(r#"{"id":"AQ","auth":"Ag","object":"Aw","client":"BA","alg":-7,"attachment":"platform","transports":["internal","hybrid"]}"#));
+    check(&mut js, &[("[out.authenticatorAttachment,out.response.getTransports(),out.toJSON().authenticatorAttachment,out.toJSON().response.transports].join()", "platform,internal,hybrid,platform,internal,hybrid")]);
+    eval(&mut js, "navigator.credentials.get({publicKey:{challenge:pk.challenge}}).then(v=>out=v)");
+    let (number, _) = host.1.borrow_mut().pop().unwrap();
+    js.permission_answered(number, Some(r#"{"id":"AQ","auth":"Ag","signature":"Aw","client":"BA","attachment":"platform"}"#));
+    check(&mut js, &[("out.authenticatorAttachment", "platform")]);
+}
+
+#[test]
+fn webauthn_passkey_capabilities_and_cancel_are_separate() {
+    let (mut js, host) = runtime(Permission::Denied);
+    eval(&mut js, "PublicKeyCredential.getClientCapabilities().then(c=>out=[c.hybridTransport,c.passkeyPlatformAuthenticator,c.userVerifyingPlatformAuthenticator].join())");
+    let (id, what) = host.1.borrow_mut().pop().unwrap();
+    assert!(matches!(what, PermissionAsk::SecurityKey { create: false, options: Some(s), .. } if s == "passkey-capabilities"));
+    js.permission_answered(id, Some("authorized"));
+    check(&mut js, &[("out", "true,true,false")]);
+    eval(&mut js, "PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable().then(v=>out=v)");
+    let (id, _) = host.1.borrow_mut().pop().unwrap();
+    js.permission_answered(id, None);
+    check(&mut js, &[("out", "false")]);
+    eval(&mut js, "navigator.credentials.get({publicKey:{challenge:new Uint8Array([1]),allowCredentials:[{type:'public-key',id:new Uint8Array([2]),transports:['internal']}]}}).catch(e=>out=e.name)");
+    let (id, what) = host.1.borrow_mut().pop().unwrap();
+    assert!(matches!(what, PermissionAsk::SecurityKey { options: Some(s), .. } if s.contains(r#""hybrid":false"#)));
+    js.permission_answered(id, Some("NotAllowedError"));
+    check(&mut js, &[("out", "NotAllowedError")]);
+    assert!(host.1.borrow().is_empty());
+}

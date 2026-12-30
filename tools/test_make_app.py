@@ -1,5 +1,10 @@
 """Check the bundle manifest and macOS icon without running a compiler."""
+import io
 import math
+import os
+import plistlib
+import sys
+from unittest import mock
 import re
 import runpy
 import struct
@@ -22,6 +27,105 @@ class Bundle(unittest.TestCase):
         self.assertIn("leanium-translate", programs[1:])
         self.assertNotIn("leanium-translate", package["BINARIES"])
         self.assertTrue((tools / "translate.swift").is_file())
+
+
+class Signing(unittest.TestCase):
+    identity = "AB" * 20
+    team = "AB12345678"
+    signed = ["--developer-id", identity, "--team", team]
+
+    def setUp(self):
+        self.package = runpy.run_path(str(Path(__file__).with_name("make-app")))
+        tmp = tempfile.TemporaryDirectory(dir=".")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        for name in self.package["BINARIES"]:
+            (self.root / name).write_bytes(b"fixture")
+        self.old = self.root / "Leanium.app/Contents"
+        self.old.mkdir(parents=True)
+        (self.old / "Info.plist").write_bytes(plistlib.dumps(self.package["info"]("0")))
+        (self.old / "marker").touch()
+        self.calls = []
+        self.rights = {}
+
+    def package_with(self, args, fail=None):
+        def simulate(cmd, *, check):
+            self.assertTrue(check)
+            if Path(cmd[0]).name == "swiftc" or "swiftc" in cmd:
+                Path(cmd[cmd.index("-o") + 1]).touch()
+            elif Path(cmd[0]).name == "codesign":
+                self.assertTrue((self.old / "marker").exists())
+                self.calls.append(cmd)
+                if "--entitlements" in cmd:
+                    path = Path(cmd[cmd.index("--entitlements") + 1])
+                    self.rights[Path(cmd[-1]).name] = plistlib.loads(path.read_bytes())
+                if fail in cmd:
+                    raise subprocess.CalledProcessError(1, cmd)
+            else:
+                self.fail("unexpected tool")
+        main = self.package["main"]
+        argv = ["make-app", str(self.root), "--bin", str(self.root), *args]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(subprocess, "run", simulate), \
+                mock.patch.dict(main.__globals__, make_icns=lambda *_: None), \
+                mock.patch.dict(os.environ, {"LEANIUM_UPDATE_TEAM": self.team}):
+            main()
+
+    def test_local_developer_id(self):
+        self.package_with(self.signed)
+        signs = [c for c in self.calls if "--sign" in c]
+        checks = [c for c in self.calls if "--verify" in c]
+        helpers = self.package["PROGRAMS"][1:]
+        self.assertEqual([Path(c[-1]).name for c in signs], helpers + ["Leanium.app"])
+        for c in signs:
+            self.assertEqual(c[c.index("--sign") + 1], self.identity)
+            self.assertIn("runtime", c)
+            self.assertIn("--timestamp=none", c)
+            self.assertNotIn("--deep", c)
+            self.assertIn("designated =>", " ".join(c))
+        jit = {"com.apple.security.cs.allow-jit": True}
+        self.assertEqual(self.rights, {"leanium-page": jit, "Leanium.app": jit})
+        self.assertEqual({Path(c[-1]).name for c in checks}, set(self.package["PROGRAMS"] + ["Leanium.app"]))
+        for c in checks:
+            self.assertIn("--strict", c)
+            req = next(a for a in c if a.startswith("-R="))
+            for part in ["anchor apple generic", "100.6.2.6", "100.6.1.13", self.team, "de.aiity.leanium"]:
+                self.assertIn(part, req)
+        self.assertIn("--deep", self.calls[-1])
+        self.assertFalse((self.old / "marker").exists())
+
+    def test_signing_and_verification_fail_closed(self):
+        for fail in ["--sign", "--verify", "--deep"]:
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.package_with(self.signed, fail)
+            self.assertTrue((self.old / "marker").exists())
+            self.assertTrue(all("-" not in cmd for cmd in self.calls))
+
+    def test_reject_incomplete_or_unsafe_signing_options(self):
+        for args in [self.signed[:2], self.signed[2:], ["--developer-id", "-", "--team", self.team],
+                     self.signed[:-1] + ["bad"], self.signed[:-1] + ["XX12345678"],
+                     self.signed + ["--entitlements", "unexpected"]]:
+            with mock.patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit) as error:
+                self.package_with(args)
+            self.assertNotEqual(error.exception.code, 0)
+            self.assertFalse(self.calls)
+
+    def test_failed_publish_restores_previous_app(self):
+        rename = Path.rename
+        def fail_publish(source, dest):
+            if dest == self.old.parent and not (source / "Contents/marker").exists():
+                raise OSError("simulated rename failure")
+            return rename(source, dest)
+
+        with mock.patch.object(Path, "rename", fail_publish), self.assertRaises(OSError):
+            self.package_with(self.signed)
+        self.assertTrue((self.old / "marker").exists())
+
+    def test_default_is_still_ad_hoc(self):
+        self.package_with([])
+        signs = [c for c in self.calls if "--sign" in c]
+        self.assertEqual(len(signs), len(self.package["PROGRAMS"]))
+        self.assertTrue(all(c[c.index("--sign") + 1] == "-" for c in signs))
+        self.assertFalse(self.rights)
 
 
 class AppIcon(unittest.TestCase):

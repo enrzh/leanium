@@ -4,7 +4,9 @@
 Takes leanium-window, leanium-watch, leanium-page, leanium-decode, leanium-gpu and leanium-call from DIR (default: target/release, or
 $CARGO_TARGET_DIR/release), compiles leanium-translate with the macOS 26 SDK,
 draws the icon, takes the version from Cargo.toml
-and signs ad hoc (no identity, nothing from the keychain). It only writes into
+and signs ad hoc by default. For local Developer ID signing supply both
+--developer-id CERTIFICATE_SHA1 and --team TEAM_ID (see tools/UPDATES.md).
+There is no timestamp request or notarization. It only writes into
 OUTDIR: nothing is installed, registered or made the default browser.
 """
 
@@ -147,12 +149,58 @@ def is_ours(app):
         return False
 
 
+def requirement(team, identifier):
+    # Match lean_update::signature. Bind the designated requirement to the
+    # team and program across rebuilds, without pinning a specific cdhash.
+    return ('anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and '
+            'certificate leaf[field.1.2.840.113635.100.6.1.13] and '
+            f'certificate leaf[subject.OU] = "{team}" and identifier "{identifier}"')
+
+
+def sign_bundle(work, app, places, identity, team):
+    codesign = "/usr/bin/codesign"
+    main = PROGRAMS[0]
+    targets = [(name, places[name], IDENTIFIER + "." + name) for name in PROGRAMS[1:]]
+    targets.append((main, app, IDENTIFIER))
+    if identity is not None:
+        jit = work / "jit.plist"
+        jit.write_bytes(plistlib.dumps({"com.apple.security.cs.allow-jit": True}))
+
+    # Sign inside out. The app signature covers leanium-window.
+    for name, path, identifier in targets:
+        cmd = [codesign, "--force", "--sign", identity if identity is not None else "-"]
+        if identity is not None:
+            cmd += ["--options", "runtime", "--timestamp=none", "--identifier", identifier,
+                    "-r=designated => " + requirement(team, identifier)]
+            if name in (main, "leanium-page"):
+                cmd += ["--entitlements", str(jit)]
+        subprocess.run(cmd + [str(path)], check=True)
+
+    verify = [codesign, "--verify", "--strict", "--all-architectures"]
+    if identity is not None:
+        # A valid bundle seal alone does not establish who signed each helper.
+        for name, _, identifier in targets:
+            subprocess.run(verify + ["-R=" + requirement(team, identifier), str(places[name])], check=True)
+        verify.append("-R=" + requirement(team, IDENTIFIER))
+    subprocess.run(verify + ["--deep", str(app)], check=True)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("out", type=Path, help="folder that gets Leanium.app")
     target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target")
     parser.add_argument("--bin", type=Path, default=target / "release", help="folder with the built binaries")
+    parser.add_argument("--developer-id", help="full SHA-1 fingerprint of a local Developer ID Application certificate")
+    parser.add_argument("--team", help="expected ten-character Apple team ID")
     args = parser.parse_args()
+    if args.developer_id is not None or args.team is not None:
+        if not re.fullmatch(r"[A-Fa-f0-9]{40}", args.developer_id or ""):
+            parser.error("--developer-id requires a full certificate fingerprint")
+        if not re.fullmatch(r"[A-Z0-9]{10}", args.team or ""):
+            parser.error("--team requires a ten-character team ID")
+        if os.environ.get("LEANIUM_UPDATE_TEAM", args.team) != args.team:
+            parser.error("--team differs from LEANIUM_UPDATE_TEAM")
+    args.out = args.out.resolve()
     if sys.platform != "darwin":
         sys.exit("make-app: only on macOS")
     for name in BINARIES:
@@ -179,19 +227,26 @@ def main():
         with open(new / "Contents/Info.plist", "wb") as file:
             plistlib.dump(info(version()), file)
         make_icns(work, resources / "Leanium.icns")
-        # Inside out: the helpers first, then the bundle with its main program.
-        # leanium-page, leanium-decode, leanium-gpu and leanium-call fence themselves in and need no entitlement.
-        sign = ["codesign", "--force", "--sign", "-"]
         translate = places[TRANSLATE]
         subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-O", str(ROOT / "tools/translate.swift"),
                         "-o", str(translate)], check=True)
-        for name in PROGRAMS[1:]:
-            subprocess.run(sign + [str(places[name])], check=True)
-        subprocess.run(sign + [str(new)], check=True)
-        subprocess.run(["codesign", "--verify", "--deep", "--strict", str(new)], check=True)
+        sign_bundle(work, new, places, args.developer_id, args.team)
+        if app.is_symlink() or (app.exists() and not is_ours(app)):
+            sys.exit("make-app: destination changed during packaging")
         if app.exists():
-            app.rename(work / "old.app")
-        new.rename(app)
+            # Keep the backup outside temporary cleanup if rollback itself fails.
+            backup = Path(tempfile.mkdtemp(prefix=".make-app-old-", dir=args.out))
+            old = backup / app.name
+            app.rename(old)
+            try:
+                new.rename(app)
+            except OSError:
+                old.rename(app)
+                backup.rmdir()
+                raise
+            shutil.rmtree(backup)
+        else:
+            new.rename(app)
     print(app)
 
 

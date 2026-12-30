@@ -106,6 +106,9 @@ pub(super) fn run(r: &Request, device: &mut dyn Device) -> Result<String> {
 
 pub(super) fn run_selected(r: &Request, device: &mut dyn Device, info: Value) -> Result<String> {
     let o = &r.options;
+    if o.attachment == "platform" {
+        return Err(DENIED);
+    }
     let A(versions) = info.at(1)? else {
         return Err(DENIED);
     };
@@ -319,6 +322,18 @@ fn response(
     verified: bool,
     used: &[Vec<u8>],
 ) -> Result<String> {
+    checked_response(r, reply, rk, verified, used, r.client.as_bytes()).map(|v| v.to_string())
+}
+
+// Share RP, flags, ID, COSE and privacy checks with AuthenticationServices.
+pub(super) fn checked_response(
+    r: &Request,
+    reply: Value,
+    rk: bool,
+    verified: bool,
+    used: &[Vec<u8>],
+    client: &[u8],
+) -> Result<serde_json::Value> {
     let o = &r.options;
     let mut auth = reply.at(2)?.bytes()?.to_owned();
     if auth.len() < 37
@@ -330,7 +345,7 @@ fn response(
     {
         return Err(DENIED);
     }
-    let client = URL64.encode(&r.client);
+    let client = URL64.encode(client);
     if r.create {
         // Always convey "none": neither an identifying certificate nor the AAGUID leaves the browser.
         if auth.len() < 55 {
@@ -360,8 +375,10 @@ fn response(
             (t("authData"), b(&auth)),
         ])
         .encode(&mut object);
-        Ok(json!({"client":client,"auth":URL64.encode(&auth),"id":URL64.encode(id),"object":URL64.encode(object),
-            "alg":alg,"spki":URL64.encode(public),"rk":o.props.then_some(rk)}).to_string())
+        Ok(
+            json!({"client":client,"auth":URL64.encode(&auth),"id":URL64.encode(id),"object":URL64.encode(object),
+            "alg":alg,"spki":URL64.encode(public),"rk":o.props.then_some(rk)}),
+        )
     } else {
         check_extensions(auth[32], &auth[37..])?;
         let id = match reply.get(I(1)) {
@@ -387,8 +404,10 @@ fn response(
         if signature.is_empty() {
             return Err(DENIED);
         }
-        Ok(json!({"client":client,"auth":URL64.encode(&auth),"id":URL64.encode(id),"signature":URL64.encode(signature),
-            "user":user.map(|u|URL64.encode(u))}).to_string())
+        Ok(
+            json!({"client":client,"auth":URL64.encode(&auth),"id":URL64.encode(id),"signature":URL64.encode(signature),
+            "user":user.map(|u|URL64.encode(u))}),
+        )
     }
 }
 

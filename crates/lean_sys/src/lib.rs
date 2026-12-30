@@ -94,6 +94,8 @@ pub mod shader;
 mod share;
 #[cfg(target_os = "macos")]
 pub mod security_key;
+#[cfg(target_os = "macos")]
+pub mod passkey;
 #[cfg(unix)]
 mod sheet;
 pub mod sound;

@@ -25,3 +25,29 @@ A new version that does not run well goes back to the one before, after it may h
 * What a version writes into the profile, the version before it must be able to read without losing anything: new lines or fields that the old one passes over, never another first line or another meaning. A format is changed in two releases: the first one reads both, the next one writes the new one.
 * The same holds for `step` and `refused` beside the app: the guard is a program of the old version and reads what the new one writes.
 * Whoever changes a format adds a file of the last release to its test, as `the_version_before_can_read_it` in `lean_window/src/updates.rs` has it.
+
+## Local Developer ID builds and the profile key
+
+For a local build with an existing Developer ID Application identity, use
+`tools/make-app OUT --developer-id CERTIFICATE_SHA1 --team TEAM_ID`.
+Supply the full 40-digit hexadecimal certificate fingerprint and the ten-character
+Apple team ID. The fingerprint selects the signing identity locally. The stable
+designated requirement checks the Apple Developer ID chain, team and program
+identifier. Keep the team and bundle identifier stable across builds. When
+`LEANIUM_UPDATE_TEAM` is set it must match. Signing or verification failure
+stops packaging before replacement. Omitting both options selects ad hoc
+test signing, even if an update team is set. Use separate output folders.
+
+Local signing enables hardened runtime and grants only V8 JIT to the window
+and page process. It requests no timestamp and does no notarization. Follow
+the release steps above for distribution, including camera and microphone
+entitlements for calls. This tool accepts no custom entitlements or provisioning
+profiles. Browser passkeys need a separate Apple-approved profile and signing
+process that verifies the team and exact app ID `de.aiity.leanium`.
+
+An ad hoc build can acquire a different code hash on every rebuild. Switching
+identities can trigger a one-time macOS prompt for the existing profile key.
+Only the user may decide whether to choose “Always Allow”. The browser must
+not grant itself persistent access or change the item's access controls.
+A prompt on an unchanged build can also reflect a single-use approval or a
+locked keychain. A stable signature cannot guarantee silent access.

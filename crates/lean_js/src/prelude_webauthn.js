@@ -41,7 +41,7 @@
       #data; #object;
       constructor(key, data) { guard(key); super(heir, data); this.#data = data; this.#object = decode(data.object); }
       get attestationObject() { return this.#object; }
-      getTransports() { return ['usb']; }
+      getTransports() { return this.#data.transports?.slice() ?? ['usb']; }
       getAuthenticatorData() { return decode(this.#data.auth); }
       getPublicKeyAlgorithm() { return this.#data.alg; }
       getPublicKey() { return this.#data.spki ? decode(this.#data.spki) : null; }
@@ -58,6 +58,8 @@
       get signature() { return this.#signature; }
       get userHandle() { return this.#user; }
     }
+    // A read-only probe over the same document-policy channel as assertions.
+    const capabilities = () => permissions().ask(21, 'passkey-capabilities');
     class PublicKeyCredential extends Credential {
       #data; #raw; #response;
       constructor(key, data) {
@@ -70,26 +72,28 @@
       get id() { return this.#data.id; }
       get rawId() { return this.#raw; }
       get response() { return this.#response; }
-      get authenticatorAttachment() { return 'cross-platform'; }
+      get authenticatorAttachment() { return this.#data.attachment ?? 'cross-platform'; }
       getClientExtensionResults() { return this.#data.rk == null ? {} : { credProps: { rk: this.#data.rk } }; }
       toJSON() {
         const d = this.#data;
         const response = { clientDataJSON: d.client, authenticatorData: d.auth };
         if (d.object) {
-          assign(response, { attestationObject: d.object, transports: ['usb'], publicKeyAlgorithm: d.alg });
+          assign(response, { attestationObject: d.object, transports: this.#response.getTransports(), publicKeyAlgorithm: d.alg });
           if (d.spki) response.publicKey = d.spki;
         } else {
           response.signature = d.signature;
           if (d.user != null) response.userHandle = d.user;
         }
-        return { id: d.id, rawId: d.id, type: 'public-key', authenticatorAttachment: 'cross-platform',
+        return { id: d.id, rawId: d.id, type: 'public-key', authenticatorAttachment: this.authenticatorAttachment,
           clientExtensionResults: this.getClientExtensionResults(), response };
       }
-      static async isUserVerifyingPlatformAuthenticatorAvailable() { return false; }
+      static async isUserVerifyingPlatformAuthenticatorAvailable() { return await capabilities() === 'configured'; }
       static async isConditionalMediationAvailable() { return false; }
       static async getClientCapabilities() {
-        return { conditionalCreate: false, conditionalGet: false, hybridTransport: false, passkeyPlatformAuthenticator: false,
-          userVerifyingPlatformAuthenticator: false, relatedOrigins: false, 'extension:credProps': true };
+        const status = await capabilities();
+        const available = status === 'configured' || status === 'authorized';
+        return { conditionalCreate: false, conditionalGet: false, hybridTransport: available, passkeyPlatformAuthenticator: available,
+          userVerifyingPlatformAuthenticator: status === 'configured', relatedOrigins: false, 'extension:credProps': true };
       }
       static parseCreationOptionsFromJSON(o) { return parse(o, true); }
       static parseRequestOptionsFromJSON(o) { return parse(o, false); }
@@ -109,14 +113,20 @@
       const challenge = encode(p.challenge, 4096);
       if (!challenge) invalid();
       const timeout = Math.min(120000, Math.max(1, Math.trunc(Number(p.timeout) || 60000)));
+      let hybrid = false;
       const ids = sequence((create ? p.excludeCredentials : p.allowCredentials) ?? [], (v) => {
         if (v.type !== 'public-key') invalid();
+        if (!create) {
+          const hints = sequence(v.transports ?? [], String);
+          if (!hints.length || hints.includes('hybrid')) hybrid = true;
+        }
         const id = encode(v.id, 1023);
         return id || invalid();
       });
-      if (!create) return { challenge, timeout, ids, rp: rpId(p.rpId), uv: preference(p.userVerification ?? 'preferred') };
+      if (!create) return { challenge, timeout, ids, hybrid: !ids.length || hybrid, rp: rpId(p.rpId), uv: preference(p.userVerification ?? 'preferred') };
       const a = p.authenticatorSelection ?? {};
-      if (a.authenticatorAttachment === 'platform') throw fail();
+      const selected = a.authenticatorAttachment;
+      const attachment = selected === 'platform' || selected === 'cross-platform' ? selected : '';
       const extensions = p.extensions;
       if (extensions?.enforceCredentialProtectionPolicy && extensions.credentialProtectionPolicy !== undefined)
         throw fail('NotSupportedError');
@@ -129,7 +139,7 @@
       if (params.length && !algorithms.length) throw fail('NotSupportedError');
       const uid = encode(p.user.id, 64);
       if (!uid) invalid();
-      return { challenge, timeout, ids, rp: rpId(p.rp.id), name: text(p.rp.name),
+      return { challenge, timeout, ids, attachment, rp: rpId(p.rp.id), name: text(p.rp.name),
         uid, username: text(p.user.name), display: text(p.user.displayName),
         algorithms: algorithms.length ? algorithms : [-7, -257], props: !!extensions?.credProps,
         rk: preference(a.residentKey, a.requireResidentKey ? 'required' : 'discouraged'),

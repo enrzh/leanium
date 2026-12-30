@@ -2,9 +2,11 @@
 //! even while waiting for the user. Closing the job disconnects any PIN waiter.
 use super::{
     ctap::{self, Device},
+    passkey::{Native, Offer},
     Request, Result, DENIED,
 };
 use crate::browser::{Browser, PageId};
+use lean_sys::passkey::{access, Access};
 use lean_sys::security_key::{Prompt, Sheet, Usb};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::sync::{
@@ -133,6 +135,8 @@ pub(in crate::browser) struct Job {
     live: Arc<AtomicBool>,
     reservation: Arc<Reservation>,
     request: Option<Request>,
+    offer: Offer,
+    native: Option<Native>,
     sheet: Option<Sheet>,
     pin: Option<Sender<Pin>>,
     accounts: Option<Vec<String>>,
@@ -150,6 +154,9 @@ impl Job {
         if Instant::now() >= self.end {
             return Err(DENIED);
         }
+        if let Some(native) = &mut self.native {
+            return native.step(self.request.as_ref().ok_or(DENIED)?, window);
+        }
         if let Some(sheet) = &self.sheet {
             if let Some(answer) = sheet.poll() {
                 let value = answer.ok_or(DENIED)?;
@@ -157,6 +164,8 @@ impl Job {
                 if let Some(sender) = self.pin.take() {
                     self.accounts = None;
                     sender.send(value).map_err(|_| DENIED)?;
+                } else if self.offer.select_native(&value)? {
+                    self.native = Some(Native::default());
                 } else {
                     let request = self.request.take().ok_or(DENIED)?;
                     let (send, recv) = mpsc::channel();
@@ -198,7 +207,7 @@ impl Job {
         }
         if self.sheet.is_none() {
             let prompt = if self.request.is_some() {
-                Prompt::Allow
+                self.offer.prompt()
             } else if let Some(names) = &self.accounts {
                 Prompt::Account(names)
             } else if self.pin.is_some() {
@@ -243,20 +252,45 @@ impl Browser {
         let top = url.origin().ascii_serialization();
         if (!cross && top != origin)
             || (cross && create && self.is_at(index, loading, now).is_none())
-            || self.security_key.is_some()
         {
             return self.answer_wish(index, false, number, None);
         }
-        self.leave_fullscreen();
+        let available = || {
+            if cross
+                || self.is_private()
+                || self.options.local_only
+                || url.scheme() != "https"
+                || super::rp_id(&origin, "").is_err()
+            {
+                Access::None
+            } else {
+                access()
+            }
+        };
+        if !create && text == "passkey-capabilities" {
+            let status = match available() {
+                Access::Allowed { configured: true } => Some("configured".into()),
+                Access::Allowed { configured: false } => Some("authorized".into()),
+                _ => None,
+            };
+            return self.answer_wish(index, false, number, status);
+        }
+        if self.security_key.is_some() {
+            return self.answer_wish(index, false, number, None);
+        }
         let request =
             match Request::from_document(&origin, create, &text, cross.then_some(top.as_str())) {
                 Ok(r) => r,
                 Err(name) => return self.answer_wish(index, false, number, Some(name.into())),
             };
+        let Ok(offer) = request.offer(available()) else {
+            return self.answer_wish(index, false, number, None);
+        };
+        self.leave_fullscreen();
         if BUSY.swap(true, Ordering::AcqRel) {
             return self.answer_wish(index, false, number, None);
         }
-        let mut site = request.prompt(&origin);
+        let mut site = request.prompt(offer != Offer::Usb);
         if cross {
             site.push_str(&format!("\nEmbedded by {top}"));
         }
@@ -268,6 +302,8 @@ impl Browser {
             live: Arc::new(AtomicBool::new(true)),
             reservation: Arc::new(Reservation),
             request: Some(request),
+            offer,
+            native: None,
             sheet: None,
             pin: None,
             accounts: None,
@@ -275,7 +311,7 @@ impl Browser {
         });
     }
 
-    /// Drive the active window's native USB security key prompt.
+    /// Drive the active window's WebAuthn prompt.
     pub fn tend_security_key(&mut self, window: &winit::window::Window, now: Instant) {
         let Some(mut job) = self.security_key.take() else {
             return;
@@ -288,7 +324,12 @@ impl Browser {
             return;
         };
         let active = index == self.active && self.tabs[index].loading.is_none() && now < job.end;
-        let result = if active && (self.in_front || job.sheet.is_some() || job.request.is_none()) {
+        let result = if active
+            && (self.in_front
+                || job.sheet.is_some()
+                || job.request.is_none()
+                || job.native.is_some())
+        {
             job.step(window)
         } else {
             Err(DENIED)

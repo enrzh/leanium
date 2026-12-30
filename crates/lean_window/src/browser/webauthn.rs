@@ -1,7 +1,9 @@
 //! Top-level WebAuthn. Neither the RP scope nor the signed client data comes
-//! from the renderer. The device only receives the SHA-256 of the latter.
+//! from the renderer. USB receives its hash. macOS receives the validated inputs.
 mod cbor;
 mod ctap;
+#[cfg(target_os = "macos")]
+mod passkey;
 mod pin;
 #[cfg(target_os = "macos")]
 mod window;
@@ -27,6 +29,10 @@ struct Options {
     rp: String,
     uv: String,
     #[serde(default)]
+    attachment: String,
+    #[serde(default)]
+    hybrid: Option<bool>,
+    #[serde(default)]
     name: String,
     #[serde(default)]
     uid: String,
@@ -48,6 +54,7 @@ struct Request {
     ids: Vec<Vec<u8>>,
     user: Vec<u8>,
     client: String,
+    origin: String,
 }
 
 fn sha(data: &[u8]) -> Vec<u8> {
@@ -104,16 +111,27 @@ fn label(s: &str) -> String {
 
 impl Request {
     #[cfg(any(test, target_os = "macos"))]
-    fn prompt(&self, origin: &str) -> String {
+    fn prompt(&self, native_offered: bool) -> String {
         let o = &self.options;
         let action = if self.create {
             "Create a credential"
         } else {
             "Sign in"
         };
-        let mut text = format!("{action} for {}\nRequested by {origin}", o.rp);
-        if self.create && o.rk != "discouraged" {
-            text.push_str(&format!("\nAccount “{}” ({})\nContinuing may permanently replace this account’s existing passkey on the key, even if registration fails.",label(&o.username),label(&o.display)));
+        let mut text = format!("{action} for {}\nRequested by {}", o.rp, self.origin);
+        let usb_resident = o.attachment != "platform" && o.rk != "discouraged";
+        if self.create && (native_offered || usb_resident) {
+            text.push_str(&format!(
+                "\nAccount “{}” ({})",
+                label(&o.username),
+                label(&o.display)
+            ));
+            if native_offered {
+                text.push_str("\nYour passkey provider will save the new passkey. This may permanently replace this account’s existing passkey, even if registration fails.");
+            }
+            if usb_resident {
+                text.push_str("\nContinuing with a USB security key may permanently replace this account’s existing passkey on the key, even if registration fails.");
+            }
         }
         text
     }
@@ -132,6 +150,9 @@ impl Request {
         binary(&o.challenge, 4096)?;
         let pref = |s: &str| matches!(s, "preferred" | "required" | "discouraged");
         if !pref(&o.uv)
+            || !(o.attachment.is_empty()
+                || create && matches!(o.attachment.as_str(), "platform" | "cross-platform"))
+            || create && o.hybrid.is_some()
             || o.ids.len() > 64
             || o.algorithms.len() > 64
             || !(1..=120000).contains(&o.timeout)
@@ -161,7 +182,7 @@ impl Request {
         };
         // CollectedClientData: preserve the limited-verification prefix and member order.
         let kind = if create { "create" } else { "get" };
-        let origin = serde_json::to_string(origin).map_err(|_| SECURITY)?;
+        let quoted = serde_json::to_string(origin).map_err(|_| SECURITY)?;
         let context = match top {
             Some(top) => format!(
                 r#"true,"topOrigin":{}"#,
@@ -170,7 +191,7 @@ impl Request {
             None => "false".into(),
         };
         let client = format!(
-            r#"{{"type":"webauthn.{kind}","challenge":"{}","origin":{origin},"crossOrigin":{context}}}"#,
+            r#"{{"type":"webauthn.{kind}","challenge":"{}","origin":{quoted},"crossOrigin":{context}}}"#,
             o.challenge
         );
         Ok(Self {
@@ -179,6 +200,7 @@ impl Request {
             ids,
             user,
             client,
+            origin: origin.to_owned(),
         })
     }
 }

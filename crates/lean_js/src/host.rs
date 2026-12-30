@@ -1962,7 +1962,7 @@ pub enum PermissionAsk {
         cross: bool,
         /// Registration rather than assertion.
         create: bool,
-        /// Bounded JSON without an origin, or None to cancel.
+        /// Bounded JSON without an origin, the read-only `passkey-capabilities` probe, or None to cancel.
         options: Option<String>,
     },
     /// To know where the user is. The answer has the latitude, longitude, accuracy, altitude and

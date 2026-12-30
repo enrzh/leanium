@@ -171,6 +171,10 @@ pub enum Prompt<'a> {
     Account(&'a [String]),
     /// Ask before any device access.
     Allow,
+    /// Explicitly choose a provider before either is contacted.
+    Choose,
+    /// Only platform credentials are acceptable.
+    Platform,
     /// Enter the existing security key PIN.
     Pin,
     /// Wait for user presence, with a Cancel button.
@@ -221,6 +225,8 @@ impl Sheet {
                 let alert: Retained<AnyObject> = msg_send![AnyClass::get(c"NSAlert")?, new];
                 let title = match prompt {
                     Prompt::Account(_) => "Choose an account",
+                    Prompt::Choose => "Choose how to continue",
+                    Prompt::Platform => "Use a passkey on this Mac?",
                     Prompt::Allow => "Use a USB security key?",
                     Prompt::Pin => "Enter your security key PIN",
                     Prompt::Touch => "Insert and touch your USB security key",
@@ -228,10 +234,14 @@ impl Sheet {
                 let () = msg_send![&*alert, setMessageText:&*string(title)];
                 let () = msg_send![&*alert, setInformativeText:&*string(site)];
                 if prompt != Prompt::Touch {
-                    let _: *mut AnyObject =
-                        msg_send![&*alert, addButtonWithTitle:&*string("Continue")];
+                    let _: *mut AnyObject = msg_send![&*alert, addButtonWithTitle:&*string(if prompt == Prompt::Choose { "Passkey" } else { "Continue" })];
                 }
                 let _: *mut AnyObject = msg_send![&*alert, addButtonWithTitle:&*string("Cancel")];
+                let choose = prompt == Prompt::Choose;
+                if choose {
+                    let _: *mut AnyObject =
+                        msg_send![&*alert, addButtonWithTitle:&*string("USB Security Key")];
+                }
                 let field = if prompt == Prompt::Pin {
                     let field: Retained<AnyObject> =
                         msg_send![AnyClass::get(c"NSSecureTextField")?, new];
@@ -258,8 +268,15 @@ impl Sheet {
                 let touch = prompt == Prompt::Touch;
                 let answer = Rc::new(Cell::new(None));
                 let result = answer.clone();
-                let block =
-                    RcBlock::new(move |code: isize| result.set(Some(if touch { 0 } else { code })));
+                let block = RcBlock::new(move |code: isize| {
+                    result.set(Some(if touch {
+                        0
+                    } else if choose && code == 1002 {
+                        -2
+                    } else {
+                        code
+                    }));
+                });
                 let () = msg_send![&*alert, beginSheetModalForWindow:&*parent, completionHandler:&*block];
                 Some(Self {
                     alert,
@@ -271,13 +288,16 @@ impl Sheet {
         })
     }
 
-    /// Pending, cancelled, or confirmed (empty for consent, decimal index for a choice).
+    /// Pending, cancelled, or confirmed (empty for consent, "usb" for the USB alternative, decimal account index).
     pub fn poll(&self) -> Option<Option<Zeroizing<String>>> {
         autoreleasepool(|_| {
             // SAFETY: main-thread AppKit objects retained by this sheet. Never read a
             // cancelled field. Switching to another app or window cancels the ceremony.
             unsafe {
                 if let Some(code) = self.answer.get() {
+                    if code == -2 {
+                        return Some(Some(Zeroizing::new("usb".into())));
+                    }
                     if code != 1000 {
                         return Some(None);
                     }

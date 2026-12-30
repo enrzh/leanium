@@ -92,6 +92,8 @@ pub fn open(dir: &Path, keys: &dyn Keys) -> Result<Profile, String> {
         }
         drop(recovered);
         fs::rename(&next, dir).map_err(text)?;
+        // Reopen at the final path with the key just validated under this lock.
+        return open_profile(dir, Some(key)).map_err(failed);
     }
     let marked = dir.join(MARK).try_exists().map_err(text)?;
     let encrypted = marked || Profile::requires_key(dir).map_err(text)?;
@@ -248,6 +250,45 @@ mod tests {
         assert!(open(&at, &missing).is_err());
         assert!(missing.0.borrow().is_none() && !at.exists() && at.with_extension("new").exists());
         assert_eq!(cookies(&open(&at, &keys).unwrap()), kept);
+    }
+
+    #[test]
+    fn recovery_reads_once_per_open_and_never_replaces_a_key() {
+        use std::cell::Cell;
+
+        struct Counted(Cell<usize>, Result<Option<[u8; 32]>, String>);
+        impl Keys for Counted {
+            fn get(&self) -> Result<Option<[u8; 32]>, String> {
+                self.0.set(self.0.get() + 1);
+                self.1.clone()
+            }
+            fn set(&self, _: &[u8; 32]) -> Result<(), String> {
+                panic!("recovery must never replace a key")
+            }
+        }
+
+        let d = dir("recovery");
+        let at = d.0.join("Default");
+        let next = at.with_extension("new");
+        let key = [42; 32];
+        let p = open(&next, &Pocket(RefCell::new(Some(key)), false)).unwrap();
+        set(&p, "a=fiction; Max-Age=1000");
+        drop(p);
+        let before = fs::read(next.join("cookies")).unwrap();
+        for answer in [Err("denied".into()), Ok(None), Ok(Some([8; 32]))] {
+            let keys = Counted(Cell::new(0), answer);
+            assert!(open(&at, &keys).is_err());
+            assert_eq!(keys.0.get(), 1);
+            assert!(!at.exists() && next.join(MARK).exists());
+            assert_eq!(fs::read(next.join("cookies")).unwrap(), before);
+        }
+        let keys = Counted(Cell::new(0), Ok(Some(key)));
+        for expected in 1..=2 {
+            let p = open(&at, &keys).unwrap();
+            assert!(p.is_encrypted() && !next.exists());
+            assert_eq!(cookies(&p).len(), 1);
+            assert_eq!(keys.0.get(), expected);
+        }
     }
 
     #[test]
