@@ -235,6 +235,14 @@ impl Items {
     }
 }
 
+/// Measure stretched items on the last line for Taffy, but place their
+/// contents only once the shared edge and the remaining space are known.
+struct Deferred {
+    first: usize,
+    row: bool,
+    items: Vec<(u32, LayoutInput)>,
+}
+
 /// One container and its items, as `taffy` sees them. Node 0 is the
 /// container, node `i + 1` is item `i`.
 struct Container<'e, 'a> {
@@ -242,9 +250,10 @@ struct Container<'e, 'a> {
     /// The box of the container.
     id: u32,
     style: Style,
-    items: Items,
+    items: &'e Items,
     /// Where the tracks go if somebody wants to know.
     found: Option<Found>,
+    deferred: Option<&'e mut Deferred>,
 }
 
 fn node(i: usize) -> NodeId {
@@ -350,9 +359,8 @@ impl taffy::LayoutPartialTree for Container<'_, '_> {
     }
 
     fn compute_child_layout(&mut self, id: NodeId, input: LayoutInput) -> LayoutOutput {
-        let item = usize::from(id)
-            .checked_sub(1)
-            .and_then(|i| self.items.id(i));
+        let index = usize::from(id);
+        let item = index.checked_sub(1).and_then(|i| self.items.id(i));
         match item {
             Some(NONE) => output(0.0, SPECK, None, None),
             Some(id) if id >= GHOSTS => {
@@ -367,6 +375,23 @@ impl taffy::LayoutPartialTree for Container<'_, '_> {
                 output(w, h, None, None)
             }
             Some(id) if input.run_mode != RunMode::PerformHiddenLayout => {
+                if let Some(line) = &mut self.deferred {
+                    // Taffy numbers the items from one.
+                    if index > line.first && input.run_mode == RunMode::PerformLayout
+                        && self.engine.t.b(id).first != NONE
+                        && self.items.style(index - 1).is_some_and(|s| {
+                            self.engine.stretch_candidate(id, line.row, s)
+                        })
+                    {
+                        line.items.push((id, input));
+                        let dry = std::mem::replace(&mut self.engine.dry, true);
+                        self.engine.twice += 1;
+                        let out = self.engine.layout_item(id, &input);
+                        self.engine.twice -= 1;
+                        self.engine.dry = dry;
+                        return out;
+                    }
+                }
                 let takes = self.engine.takes(id);
                 if takes == [false; 2] {
                     return self.engine.layout_item(id, &input);
@@ -873,6 +898,14 @@ pub fn placement(l: &GridLine) -> GridPlacement<Name> {
         GridLine::Named(name, n) => GridPlacement::NamedLine(name.clone(), line(*n)),
         GridLine::SpanNamed(name, n) => GridPlacement::NamedSpan(name.clone(), span(*n)),
     }
+}
+
+struct LastLine {
+    first: usize,
+    start: f32,
+    extent: f32,
+    minimum: f64,
+    free: f64,
 }
 
 impl<'a> Engine<'a> {
@@ -1915,16 +1948,20 @@ impl<'a> Engine<'a> {
     }
 
     fn fills_side(&self, id: u32, side: usize) -> bool {
+        matches!(self.used_side(id, side), Align::Auto | Align::Normal | Align::Stretch)
+    }
+
+    // Legacy boxes ignore align-self and use -webkit-box-align on both axes.
+    fn used_side(&self, id: u32, side: usize) -> Align {
         let p = self.t.b(id).parent;
         let grid = p != NONE && self.t.b(p).kind == Kind::Grid;
         let across = usize::from(!grid || side == 1);
-        let side = match (self.own_sides(id, grid)[across], p) {
+        match (self.own_sides(id, grid)[across], p) {
             (Align::Auto, NONE) => Align::Auto,
             (Align::Auto, p) if across == 0 => self.st(p).rare.justify_items,
             (Align::Auto, p) => legacy_box::align(self.st(p)),
             (side, _) => side,
-        };
-        matches!(side, Align::Auto | Align::Normal | Align::Stretch)
+        }
     }
 
     /// A grid that `taffy` cannot number.
@@ -2076,6 +2113,112 @@ impl<'a> Engine<'a> {
         let laid = self.layout_flex_once(id, w, h, limits, basis, full);
         self.twice = around;
         laid
+    }
+
+    fn zero_cross_margins(&self, c: u32, row: bool) -> bool {
+        let m = self.st(c).margin();
+        let margins = if row { [m.top, m.bottom] } else { [m.left, m.right] };
+        margins.iter().all(|m| matches!(m, LengthOrAuto::Length(LengthPercentage::Px(0.0))))
+    }
+
+    fn stretch_candidate(&self, c: u32, row: bool, item: &Style) -> bool {
+        // Content can have resolved CSS auto to a definite size before
+        // Taffy sees the item (e.g. content taller than its aspect ratio).
+        let cross = if row { item.size.height } else { item.size.width };
+        if !cross.is_auto()
+            || item.align_self.is_some_and(|a| a != AlignItems::STRETCH && a != AlignItems::NORMAL)
+        {
+            return false;
+        }
+        let st = self.st(c);
+        let own = self.used_side(c, 1);
+        let size = if row { &st.layout.height } else { &st.layout.width };
+        matches!(own, Align::Normal | Align::Stretch)
+            && matches!(size, Dim::Auto)
+            && self.zero_cross_margins(c, row)
+    }
+
+    // Before distribution (Flexbox §9.4, §8.4), line sizes and mandatory
+    // gaps must leave positive space. Sum in f64 so a small overflow isn't
+    // lost at the container edge. Without a gap, zero-size lines can share
+    // the next line's start. They add nothing to either used space or extent.
+    fn lines_with_room(
+        &self,
+        list: &[u32],
+        row: bool,
+        available: f32,
+        gap: f32,
+    ) -> Option<LastLine> {
+        let mut used = 0.0;
+        let mut first = 0;
+        let mut start = 0.0;
+        let mut minimum = 0.0;
+        let mut extent = 0.0_f32;
+        for (i, &c) in list.iter().enumerate() {
+            let b = self.t.b(c);
+            let (pos, size) = if row { (b.y, b.h) } else { (b.x, b.w) };
+            let own = self.used_side(c, 1);
+            if !matches!(own, Align::Start | Align::FlexStart | Align::Normal | Align::Stretch)
+                || !self.zero_cross_margins(c, row)
+            {
+                return None;
+            }
+            if i == 0 {
+                start = pos;
+            } else if pos != start {
+                if pos < start {
+                    return None;
+                }
+                used += f64::from(extent) + f64::from(gap);
+                minimum = f64::from(start) + f64::from(extent) + f64::from(gap);
+                first = i;
+                start = pos;
+                extent = 0.0;
+            }
+            extent = extent.max(size);
+        }
+        let free = f64::from(available) - (used + f64::from(extent));
+        // A single group can hide more lines only if the first item
+        // has zero cross size and no gap separates the lines.
+        if first == 0 {
+            let b = self.t.b(*list.first()?);
+            if gap != 0.0 || (if row { b.h } else { b.w }) != 0.0 {
+                return None;
+            }
+        }
+        (free > 0.0).then_some(LastLine {
+            first, start, extent, minimum, free,
+        })
+    }
+
+    fn align_last_line(
+        &mut self,
+        list: &[u32],
+        row: bool,
+        end: f32,
+        tolerance: f32,
+        available: f32,
+        gap: f32,
+    ) {
+        let Some(LastLine { first, start, extent, minimum, .. }) =
+            self.lines_with_room(list, row, available, gap)
+        else {
+            return;
+        };
+        if first == 0 || f64::from(start) <= minimum || f64::from(end - extent) < minimum
+            || start <= tolerance || start >= end || extent <= tolerance
+            || (end - start - extent).abs() > tolerance
+        {
+            return;
+        }
+        for &c in &list[first..] {
+            let b = self.t.m(c);
+            if row {
+                b.y = end - extent;
+            } else {
+                b.x = end - extent;
+            }
+        }
     }
 
     fn layout_flex_once(
@@ -2230,6 +2373,33 @@ impl<'a> Engine<'a> {
         } else if let Some(axis) = cross.filter(|_| odd) {
             lead = self.align_odd_flex(id, axis, &style, &mut items, input);
         }
+        let row = self.lies(id);
+        let r = &self.st(id).rare;
+        let align = r.align_content;
+        let available = if row { ch.unwrap_or(0.0) } else { cw };
+        let gap = if row { &r.row_gap } else { &r.column_gap };
+        let gap = finite(gap.resolve(available)).max(0.0);
+        let wrapped = full && !grid && r.flex_wrap == FlexWrap::Wrap && list.len() > 1;
+        // A large padding or border can make the position step coarser
+        // than the local size step. Subtracting rounded positions would
+        // then lose real stretch, so keep Taffy's sizes without a second pass.
+        let cross_end = available + if row { e.top() } else { e.left() };
+        let natural_line = if wrapped && available > 0.0
+            && matches!(align, Align::Stretch | Align::Normal)
+            && cross_end.next_up() - cross_end <= available.next_up() - available
+            && items.iter().any(|(c, s)| self.stretch_candidate(c, row, s))
+            && self.may_repeat()
+        {
+            // Measure the lines without the space distributed by stretch.
+            let mut natural = style.clone();
+            natural.align_content = AlignContent::FLEX_START;
+            self.twice += 1;
+            self.measure_flex(id, natural, items.clone(), input);
+            self.twice -= 1;
+            self.lines_with_room(&list, row, available, gap)
+        } else {
+            None
+        };
         let dry = std::mem::replace(&mut self.dry, !full);
         let r = &self.st(id).rare;
         // `taffy` takes the first item even if that is at the other end.
@@ -2245,7 +2415,13 @@ impl<'a> Engine<'a> {
             std::mem::replace(&mut self.watched, if back { id } else { NONE }),
             std::mem::take(&mut self.seen),
         );
-        let out = self.run_taffy(id, style, items, grid, input);
+        // natural_line requires may_repeat(). Dry layouts never defer again.
+        let mut deferred = natural_line.as_ref().map(|line| Deferred {
+            first: line.first,
+            row,
+            items: Vec::new(),
+        });
+        let out = self.compute(id, style, &items, grid, input, None, deferred.as_mut()).0;
         self.watched = watched.0;
         let seen = std::mem::replace(&mut self.seen, watched.1);
         self.dry = dry;
@@ -2271,6 +2447,76 @@ impl<'a> Engine<'a> {
         if full {
             let cb = Cb { w: cw, h: ch };
             let high = finite(out.size.height);
+            // Taffy accumulates fractional line sizes and gaps in f32.
+            // Recover a shared cross-end edge before mirroring and relative
+            // offsets. Keep fixed sizes intact and never round to pixels.
+            if wrapped && (align == Align::SpaceBetween || natural_line.is_some()) {
+                let end = if row { high - e.bottom() } else { w - e.right() };
+                let tolerance = (2.0 * f32::EPSILON * end).min(1.0 / 1024.0);
+                if align == Align::SpaceBetween {
+                    self.align_last_line(&list, row, end, tolerance, available, gap);
+                } else if let Some(line) = natural_line {
+                    // Stretch separates coincident natural starts. Use the
+                    // final shared start to select every item on the last line.
+                    let cross_start = |c| {
+                        let b = self.t.b(c);
+                        if row { b.y } else { b.x }
+                    };
+                    let group = &list[line.first..];
+                    let start = cross_start(group[group.len() - 1]);
+                    let split = group.iter().rposition(|&c| cross_start(c) != start);
+                    let last = line.first + split.map_or(0, |i| i + 1);
+                    // Keep the shared edge and any gap. Only the final flexible
+                    // size rounds, even if a different size sums to end in f32.
+                    let target = end - start;
+                    if start > line.start && start < end && target >= line.extent
+                        && f64::from(target) <= f64::from(line.extent) + line.free
+                        && (gap == 0.0 || split.is_none())
+                    {
+                        // Allow for accumulated f32 additions, bounded even
+                        // for very long lists. Stretch must have actually
+                        // increased the natural cross extent.
+                        let drift = ((last + 2) as f32 * f32::EPSILON * end).min(1.0 / 512.0);
+                        for (c, item) in items.iter().skip(last) {
+                            let b = self.t.b(c);
+                            let size = if row { b.h } else { b.w };
+                            if size == target || size <= line.extent
+                                || (size - target).abs() > drift
+                                || !self.stretch_candidate(c, row, item)
+                            {
+                                continue;
+                            }
+                            // Stretch respects the item's cross-size limits (Flexbox §9.4).
+                            // If the edge is out of bounds, keep Taffy's used border box.
+                            let edges = self.edges(c, cw);
+                            if row {
+                                let (_, min, max) = self.heights(c, ch, &edges);
+                                if target >= min && target <= max {
+                                    self.t.m(c).h = target;
+                                }
+                            } else if self.clamp_width(c, target, Some(cw), cw, &edges) == target {
+                                self.t.m(c).w = target;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(line) = deferred {
+                // Keep Taffy's main size, percentage bases and definiteness.
+                self.probing += 1;
+                for (c, mut request) in line.items {
+                    let b = self.t.b(c);
+                    let (width, height) = (b.w, b.h);
+                    if row {
+                        request.known_dimensions.height = Some(height);
+                    } else {
+                        request.known_dimensions.width = Some(width);
+                    }
+                    self.layout_item(c, &request);
+                    self.set_size(c, width, height);
+                }
+                self.probing -= 1;
+            }
             for &c in list.iter().filter(|_| mx || my) {
                 let b = self.t.m(c);
                 b.x = if mx { w - b.x - b.w } else { b.x };
@@ -2297,14 +2543,14 @@ impl<'a> Engine<'a> {
         grid: bool,
         input: LayoutInput,
     ) -> LayoutOutput {
-        self.compute(id, style, items, grid, input, None).0
+        self.compute(id, style, &items, grid, input, None, None).0
     }
 
     /// Computes a grid only to find out where its items and tracks are.
     pub fn capture(&mut self, id: u32, style: Style, items: Items, input: LayoutInput) -> Found {
         let dry = std::mem::replace(&mut self.dry, true);
         let found = Some(Found::default());
-        let out = self.compute(id, style, items, true, input, found).1;
+        let out = self.compute(id, style, &items, true, input, found, None).1;
         self.dry = dry;
         out.unwrap_or_default()
     }
@@ -2312,7 +2558,7 @@ impl<'a> Engine<'a> {
     /// Runs `taffy` on a flex container for the sizes of its items.
     pub fn measure_flex(&mut self, id: u32, style: Style, items: Items, input: LayoutInput) {
         let dry = std::mem::replace(&mut self.dry, true);
-        self.compute(id, style, items, false, input, None);
+        self.compute(id, style, &items, false, input, None, None);
         self.dry = dry;
     }
 
@@ -2320,10 +2566,11 @@ impl<'a> Engine<'a> {
         &mut self,
         id: u32,
         style: Style,
-        items: Items,
+        items: &Items,
         grid: bool,
         input: LayoutInput,
         found: Option<Found>,
+        deferred: Option<&mut Deferred>,
     ) -> (LayoutOutput, Option<Found>) {
         self.probing += 1;
         let mut c = Container {
@@ -2332,6 +2579,7 @@ impl<'a> Engine<'a> {
             style,
             items,
             found,
+            deferred,
         };
         let out = if grid && c.style.display == taffy::Display::GridLanes {
             taffy::compute_grid_lanes_layout(&mut c, node(0), input)
