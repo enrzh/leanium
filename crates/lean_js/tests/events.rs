@@ -42,6 +42,41 @@ impl JsHost for Host {
     }
 }
 
+#[test]
+fn form_data_event_edits_are_copied_after_bubbling() {
+    let mut p = Page::new(
+        "<form id=f><input name=x value=a><input name=drop><button id=b name=go value=yes></button>
+         <button name=other></button><input form=g name=outside></form>
+         <form id=g><button id=foreign></button></form>",
+    );
+    p.run("let seen;
+        const form = $('f'), pairs = d => new URLSearchParams(d).toString();
+        form.addEventListener('formdata', e => {
+            seen = e.formData;
+            log.push(e instanceof FormDataEvent, e.target === form, e.bubbles, e.cancelable, pairs(seen));
+            seen.set('x', 'edited'); seen.delete('drop');
+        });
+        document.addEventListener('formdata', e => e.formData.append('end', '1'));
+        for (const b of [$('foreign'), form.querySelector('input')]) {
+            try { new FormData(form, b) } catch (e) { log.push(e.name) }
+        }
+        const result = new FormData(form, $('b')); log.push(pairs(result))");
+    assert_eq!(p.log(), "NotFoundError TypeError true true true false x=a&drop=&go=yes x=edited&go=yes&end=1");
+    assert_eq!(p.run("seen.append('later', '2'); result.delete('x'); [seen !== result, pairs(result), pairs(seen)].join()"),
+        "true,go=yes&end=1,x=edited&go=yes&end=1&later=2");
+}
+
+#[test]
+fn form_data_construction_guard_is_per_form_and_released() {
+    let mut p = Page::new("<form id=f><input name=x value=a></form><form id=g><input name=y value=b></form>");
+    p.run("$('f').addEventListener('formdata', () => {
+            try { new FormData($('f')) } catch (e) { log.push(e.name) }
+            log.push(new FormData($('g')).get('y'));
+        }, {once:true});
+        new FormData($('f')); log.push(new FormData($('f')).get('x'))");
+    assert_eq!(p.log(), "InvalidStateError b a");
+}
+
 struct Page {
     js: JsRuntime,
     host: Host,

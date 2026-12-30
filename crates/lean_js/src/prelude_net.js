@@ -580,8 +580,25 @@
           if (!image && type !== 'submit') throw new TypeError('the submitter is not a submit button');
           if (formOwner(submitter) !== form) throw new DOMException('the submitter is not of this form', 'NotFoundError');
         }
-        // Unlike form.elements, the entry list includes the chosen image in tree order.
+        // Constructors in different frames must see the same flag for this form.
         const owner = elsewhere(apply(ownerOfNode, form, [])) ?? internals;
+        const building = owner.constructingEntryLists ??= new WeakSet();
+        if (building.has(form)) throw new DOMException('already constructing the entry list', 'InvalidStateError');
+        building.add(form);
+        try {
+          // Collect through the subclass's append, then isolate the event's list.
+          this.#collect(owner, form, submitter, image, inputType);
+          const formData = new FormData();
+          formData.#list = copyOf(this.#list);
+          dispatch(form, new (the('FormDataEvent'))('formdata', { __proto__: null, bubbles: true, formData }), true);
+          // Listeners may keep the event's FormData. Only the values are shared.
+          this.#list = copyOf(formData.#list);
+        } finally {
+          building.delete(form);
+        }
+      }
+      #collect(owner, form, submitter, image, inputType) {
+        // Unlike form.elements, the entry list includes the chosen image in tree order.
         for (const e of each(owner.controlsOf(form, image))) {
           const tag = apply(localNameOf, e, []);
           if (apply(isOne, e, [':disabled'])) continue;

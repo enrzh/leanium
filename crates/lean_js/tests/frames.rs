@@ -130,6 +130,19 @@ fn form_data_in_a_frame_reads_the_parent_form_registry() {
 }
 
 #[test]
+fn form_data_guard_is_shared_with_the_forms_frame() {
+    let (mut js, id, _) = framed(HOME, "<form><input name=k value=inside></form>");
+    inside(&mut js, id, "const form = document.querySelector('form');
+        form.addEventListener('formdata', e => {
+            try { new FormData(form) } catch (err) { e.formData.append('nested', err.name) }
+        }, {once:true}); 0");
+    check(&mut js, &[
+        ("const form = f.contentDocument.querySelector('form'); new URLSearchParams(new FormData(form)).toString()", "k=inside&nested=InvalidStateError"),
+    ]);
+    assert_eq!(inside(&mut js, id, "new FormData(form).get('k')"), "inside");
+}
+
+#[test]
 fn form_data_uses_the_submitters_document_across_realms() {
     let (mut js, _, _) = framed(
         HOME,
