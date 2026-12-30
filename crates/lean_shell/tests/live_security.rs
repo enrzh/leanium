@@ -432,6 +432,66 @@ fn cookies_and_referrers_of_navigations() {
     assert_eq!((typed.header("cookie"), typed.header("referer")), (all, "-"));
 }
 
+fn enter_username_and_send(p: &mut Page) {
+    p.click("userField");
+    for c in "demo user+tag@example.test".chars() {
+        for down in [true, false] {
+            let key = lean_shell::session::Key::Text(c.to_string());
+            p.s.command(Command::Key { key, mods: Mods::default(), down, paste: None }, p.now);
+        }
+    }
+    p.click("sendButton");
+}
+
+#[test]
+fn username_submission_click_posts_encoded_field_once() {
+    let page = "<form method=post action=/next><input id=userField name=username>
+        <button id=sendButton>Send</button></form><script>0</script>";
+    let w = world(move |_| html("", page));
+    let to = visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        assert_eq!(w.outside.urls(), ["GET http://a.test/"]);
+        enter_username_and_send(p);
+        assert_eq!(p.updates.iter().filter(|u| matches!(u, Update::Navigate { .. })).count(), 1);
+        p.leaves().unwrap()
+    });
+    visit(&w.client, &to, |_| ());
+    let requests = w.outside.take();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let post = &requests[0];
+    assert_eq!(post.method, "POST");
+    assert_eq!(post.url, "http://a.test/next");
+    assert_eq!(post.header("content-type"), "application/x-www-form-urlencoded");
+    assert_eq!(post.body, "username=demo+user%2Btag%40example.test");
+}
+
+#[test]
+fn username_submission_prevent_default_posts_once_with_session_cookie() {
+    let page = "<form id=f method=post action=/fallback><input id=userField name=username>
+        <button id=sendButton>Send</button></form><p id=reply></p><script>
+        f.addEventListener('submit', event => {
+            event.preventDefault();
+            fetch('/next', {method: 'POST', body: 'username=' + encodeURIComponent(userField.value)})
+                .then(r => r.text()).then(text => reply.textContent = text);
+        });</script>";
+    let w = world(move |r| match r.url.as_str() {
+        "http://a.test/" => html("set-cookie: session=demo; Path=/; HttpOnly", page),
+        _ => (200, "content-type: text/plain".into(), "received".into()),
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        assert_eq!(w.outside.urls(), ["GET http://a.test/"]);
+        enter_username_and_send(p);
+        assert_eq!(p.eval("reply.textContent"), "received");
+        assert!(p.leaves().is_none());
+    });
+    let requests = w.outside.take();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let post = &requests[0];
+    assert_eq!(post.method, "POST");
+    assert_eq!(post.url, "http://a.test/next");
+    assert_eq!(post.header("cookie"), "session=demo");
+    assert_eq!(post.body, "username=demo%20user%2Btag%40example.test");
+}
+
 #[test]
 fn forms_go_only_where_the_policy_says() {
     let page = "<form action=/x><button id=own name=q>o</button></form>
