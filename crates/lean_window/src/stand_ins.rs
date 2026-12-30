@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use lean_net::Profile;
 
-use crate::{clipboard, Authenticator, Keeper, Locator, Notifier, Opener, Options, Pasteboard, Stage, StageTools};
+use lean_window::{keep_inside, Authenticator, Keeper, Locator, Notifier, Opener, Options, Pasteboard, Stage, StageTools};
 
 /// Says what the system would show of what plays.
 struct StandIn;
@@ -84,22 +84,20 @@ pub fn open(dir: &Path, users: Option<&Path>) -> Result<Profile, String> {
 /// Puts the rest in place. Only this machine is contacted, as passwords in such a profile are
 /// not safe. What the system would have shown is written to the standard error.
 pub fn equip(options: &mut Options) {
-    clipboard::keep_inside();
+    keep_inside();
     options.local_only = true;
-    options.pasteboard = Some(Pasteboard {
-        formats: Some(clipboard::formats),
-        put_formats: Some(clipboard::put_formats),
-        text: Arc::new(clipboard::read),
-        put_text: Arc::new(clipboard::put_text),
-        put_picture: Arc::new(|png| {
-            eprintln!("stand-in: a picture of {} bytes is copied", png.len());
-            clipboard::put_picture(png)
-        }),
-        put_secret: Arc::new(|text| {
-            eprintln!("stand-in: a password is {}", if text.is_empty() { "taken back" } else { "copied" });
-            clipboard::put_secret(text)
-        }),
+    let mut board = Pasteboard::of_system();
+    let picture = board.put_picture;
+    board.put_picture = Arc::new(move |png| {
+        eprintln!("stand-in: a picture of {} bytes is copied", png.len());
+        picture(png)
     });
+    let secret = board.put_secret;
+    board.put_secret = Arc::new(move |text| {
+        eprintln!("stand-in: a password is {}", if text.is_empty() { "taken back" } else { "copied" });
+        secret(text)
+    });
+    options.pasteboard = Some(board);
     options.notifier = Some(Notifier(Arc::new(|origin, title, body| eprintln!("stand-in: {origin} shows {title:?}: {body:?}"))));
     options.keeper = Some(Keeper(Arc::new(|page, on| {
         eprintln!("stand-in: the screen {} for page {page}", if on { "stays on" } else { "may go dark" });
@@ -118,7 +116,7 @@ pub fn equip(options: &mut Options) {
             true
         }),
     });
-    options.file_opener = Some(crate::downloads::FileOpener(Arc::new(|path| eprintln!("stand-in: opened: {}", path.display()))));
+    options.file_opener = Some(lean_window::downloads::FileOpener(Arc::new(|path| eprintln!("stand-in: opened: {}", path.display()))));
     options.authenticator = Some(Authenticator(Arc::new(|reason| {
         eprintln!("stand-in: the user agrees to {reason}");
         true

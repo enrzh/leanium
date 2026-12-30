@@ -67,7 +67,7 @@ fn dir(name: &str) -> Dir {
 fn run(dir: &Path, args: &[&str], script: &str) -> (bool, String) {
     let file = dir.join("script");
     std::fs::write(&file, script).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+    let out = Command::new(env!("CARGO_BIN_EXE_leanium-driver"))
         .args(["--offscreen", "--size", "900x400", "--script"])
         .arg(&file)
         .arg("--profile")
@@ -160,7 +160,7 @@ fn only_with_the_option_and_only_in_a_script() {
     let (ok, said) = run(&d.0, &["--stand-ins"], "quit");
     assert!(!ok && said.contains("was not made with --stand-ins"), "{said}");
     for args in [&["--stand-ins"][..], &["--stand-ins", "--profile", "x"], &["--stand-ins", "--script", "/dev/null"]] {
-        let out = Command::new(env!("CARGO_BIN_EXE_leanium-window")).current_dir(&d.0).args(args).output().unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_leanium-driver")).current_dir(&d.0).args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{args:?}");
     }
     assert!(!d.0.join("x").exists());

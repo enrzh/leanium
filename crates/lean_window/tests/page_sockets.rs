@@ -182,7 +182,7 @@ fn answer(mut stream: TcpStream, policy: &str, page: &str, seen: &Mutex<Vec<Stri
 fn shows(name: &str, url: &str, text: &str) {
     let file = std::env::temp_dir().join(format!("lean_window-page-sockets-{name}-{}.txt", std::process::id()));
     std::fs::write(&file, format!("open {url}\nwait-loaded\nwait-for {text}\nquit\n")).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+    let out = Command::new(env!("CARGO_BIN_EXE_leanium-driver"))
         .args(["--offscreen", "--page-processes", "--local-only", "--size", "640x480", "--script"])
         .arg(&file)
         .output()

@@ -21,7 +21,7 @@
 //! * Tabs in the background give up what they hold in steps; see [`TabState`].
 //! * After a crash, `leanium-watch` starts the window again with its tabs; see
 //!   [`recover`].
-//! * [`script`] drives a browser from a text file, with a window or without.
+//! * The separate leanium-driver binary drives a browser from a text file.
 //!
 //! The `leanium-window` binary adds the window (`winit`, `softbuffer`); it looks
 //! for `leanium-watch` next to itself.
@@ -56,7 +56,6 @@ pub mod outbox;
 pub mod pads;
 mod addresses;
 mod passwords;
-pub mod offscreen;
 pub mod moving;
 pub mod page;
 pub mod pages;
@@ -68,12 +67,12 @@ pub mod repeat;
 pub mod resting;
 pub mod scene;
 pub mod sheets;
-pub mod script;
+#[cfg(test)]
+mod screenshot;
 pub mod sealed;
 pub mod scroll;
 mod settings;
 mod shelved;
-pub mod stand_ins;
 pub mod stats;
 pub mod streams;
 mod strength;

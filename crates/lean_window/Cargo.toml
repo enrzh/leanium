@@ -1,10 +1,11 @@
 [package]
+autobins = false
 name = "lean_window"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Leanium's browser window: tabs, toolbar, tiled scrolling, input, scripted test mode"
+description = "Leanium's browser window: tabs, toolbar, tiled scrolling, input"
 
 [lib]
 name = "lean_window"
@@ -12,7 +13,12 @@ path = "src/lib.rs"
 
 [[bin]]
 name = "leanium-window"
-path = "src/main.rs"
+path = "src/window.rs"
+
+# For integration tests and measurements only. Never part of the app.
+[[bin]]
+name = "leanium-driver"
+path = "src/driver.rs"
 
 [[bin]]
 name = "leanium-page"

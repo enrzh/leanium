@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lean_window::input::{parse_key, Key};
-use lean_window::script::{parse, Runner, Step};
+#[path = "../src/script.rs"]
+mod script;
+use script::{parse, Runner, Step};
 use lean_window::{Browser, Options};
 
 const SIZE: (u32, u32) = (600, 400);

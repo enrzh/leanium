@@ -1,5 +1,5 @@
 //! A page in a fenced process of its own (`--page-processes`), from a server on
-//! this machine. Needs `leanium-page` next to `leanium-window`, as cargo builds
+//! this machine. Needs `leanium-page` next to `leanium-driver`, as cargo builds
 //! them.
 #![cfg(target_os = "macos")]
 
@@ -45,7 +45,7 @@ fn a_page_is_shown_from_its_own_process() {
     let script = format!("open {url}\nwait-loaded\nexpect-title loaded script ran\nclick 100 124\nwait-idle\nexpect-title clicked\nclick-link next\nwait-loaded\nwait-idle\nexpect-url {url}next\nback\nwait-loaded\nwait-idle\nexpect-title loaded script ran\nscreenshot {}\nquit\n", shot.display());
     std::fs::write(&file, script).unwrap();
     let shown = |mode: &str| {
-        let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+        let out = Command::new(env!("CARGO_BIN_EXE_leanium-driver"))
             .args(["--offscreen", mode, "--local-only", "--size", "640x480", "--script"])
             .arg(&file)
             .output()
@@ -79,7 +79,7 @@ fn a_long_page_is_shown() {
     });
     let file = std::env::temp_dir().join(format!("lean_window-long-{}.txt", std::process::id()));
     std::fs::write(&file, format!("open {url}\nwait-loaded\nwait-idle\nexpect-title end\nquit\n")).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+    let out = Command::new(env!("CARGO_BIN_EXE_leanium-driver"))
         .args(["--offscreen", "--page-processes", "--local-only", "--size", "640x480", "--script"])
         .arg(&file)
         .output()
@@ -105,7 +105,7 @@ fn an_early_dialog_does_not_hold_up_the_page() {
     });
     let file = std::env::temp_dir().join(format!("lean_window-early-{}.txt", std::process::id()));
     std::fs::write(&file, format!("open {url}\nexpect-dialog early\nwait-loaded\nexpect-title page\ndialog accept\nwait-for answered\nquit\n")).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+    let out = Command::new(env!("CARGO_BIN_EXE_leanium-driver"))
         .args(["--offscreen", "--page-processes", "--local-only", "--size", "640x480", "--script"])
         .arg(&file)
         .output()
@@ -155,7 +155,7 @@ fn the_policy_of_a_meta_holds_for_redirects() {
     let run = |name: &str, title: &str| {
         let file = std::env::temp_dir().join(format!("lean_window-meta-{name}-{}.txt", std::process::id()));
         std::fs::write(&file, format!("open {url}{name}\nwait-loaded\nwait-idle\nexpect-title {title}\nquit\n")).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+        let out = Command::new(env!("CARGO_BIN_EXE_leanium-driver"))
             .args(["--offscreen", "--page-processes", "--local-only", "--size", "640x480", "--script"])
             .arg(&file)
             .output()
@@ -191,7 +191,7 @@ fn scripts_have_the_same_fonts() {
         let shot = file.with_extension("png");
         let sizes = "[...document.querySelectorAll('span')].map(s => [s.getBoundingClientRect().width, s.offsetHeight]).join()";
         std::fs::write(&file, format!("open {url}\nwait-loaded\neval {sizes}\nscreenshot {}\nquit\n", shot.display())).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+        let out = Command::new(env!("CARGO_BIN_EXE_leanium-driver"))
             .args(["--offscreen", way, "--local-only", "--size", "640x480", "--script"])
             .arg(&file)
             .output()

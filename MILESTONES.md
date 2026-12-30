@@ -78,7 +78,7 @@ Frames and canvas are drawn, too. Older reference sets still show them empty (`t
 | Window, input, scrolling, navigation, tabs | done | `leanium-window` (`--help`); `crates/lean_window/tests/{browser,window}.rs` (`window.rs` is skipped where no window can open); address bar, history, tab strip in `lean_window/src/{urlbar,history,ui}.rs` |
 | Tab lifecycle: hidden, frozen, discarded, memory budget | done | `lean_window/src/lifecycle.rs`; script commands `freeze-tabs`, `discard-tabs`, `expect-tab` (`lean_window/src/script.rs`); `crates/lean_shell/src/session/freeze_tests.rs` |
 | GPU compositing | open | Only an experiment behind the cargo feature `gpu` (`--compositor gpu`, `lean_window/src/gpu.rs`). Software tiles on raster threads are what runs. |
-| 60 fps scrolling on the milestone pages; input-to-frame latency no worse than Chrome | open | Frame times are measured (`lean_window/src/stats.rs`, `--script` with `glide`, `--offscreen`); no comparison with Chrome is recorded. |
+| 60 fps scrolling on the milestone pages; input-to-frame latency no worse than Chrome | open | Frame times are measured (`lean_window/src/stats.rs`, `leanium-driver --script` with `glide`, `--offscreen`); no comparison with Chrome is recorded. |
 | Forms | done | `crates/lean_shell/src/session/forms.rs`, `tests/session.rs` |
 | Cookies | done | `lean_net` `MemoryCookieJar` and `Profile::cookie_jar`; `crates/lean_net/tests/cookies.rs` |
 | HTTP cache | done | memory and disk tiers, partitioned by site: `crates/lean_net/tests/{cache,cachemode,cachepass}.rs` |
@@ -133,7 +133,7 @@ proposals, not agreed.
 | Hostile and random input ends no process | open | `lean_dom/tests/hostile.rs`, `lean_js/tests/{fuzz,limits,security}.rs`, `lean_layout/src/{hostile,random}.rs`, `lean_net/tests/{hostile,random}.rs`. They exist, but see the findings below. No coverage-guided fuzzing |
 | A crash ends one tab, not the browser | open | Needs process isolation by default. Until then `leanium-watch` brings the tabs back (`lean_window/tests/recover.rs`) |
 | Process isolation: at most 8 MB more for a Wikipedia tab, 22 MB for the window at rest | open | Sum over all processes. `tools/lt bench run` reads the peak of one Leanium process only and has to be changed first |
-| Accessibility, permissions, page zoom, context menu, spell check | open | No tool yet; a window script (`leanium-window --script`) for most, VoiceOver for accessibility |
+| Accessibility, permissions, page zoom, context menu, spell check | open | No tool yet; a window script (`leanium-driver --script`) for most, VoiceOver for accessibility |
 | Password storage (assumed, see "Scope") | open | No tool yet |
 | Linux and Windows | open | Build and `cargo test` there |
 

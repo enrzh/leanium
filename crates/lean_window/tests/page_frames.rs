@@ -65,7 +65,7 @@ fn serve(page: String, policy: &'static str) -> (u16, Log) {
 fn shows(name: &str, port: u16, text: &str) -> String {
     let file = std::env::temp_dir().join(format!("lean_window-page-frames-{name}-{}.txt", std::process::id()));
     std::fs::write(&file, format!("open http://127.0.0.1:{port}/\nwait-loaded\nwait-for {text}\nquit\n")).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+    let out = Command::new(env!("CARGO_BIN_EXE_leanium-driver"))
         .args(["--offscreen", "--page-processes", "--local-only", "--size", "900x700", "--script"])
         .arg(&file)
         .output()

@@ -44,7 +44,7 @@ fn the_user_is_asked_before_another_program_opens() {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("script");
         std::fs::write(&file, &script).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+        let out = Command::new(env!("CARGO_BIN_EXE_leanium-driver"))
             .args(["--offscreen", "--local-only", "--stand-ins", "--size", "900x480", "--profile"])
             .arg(dir.join("profile"))
             .args(apart.then_some("--page-processes"))

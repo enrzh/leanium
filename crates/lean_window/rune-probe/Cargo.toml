@@ -7,13 +7,14 @@ debug = false
 incremental = false
 
 [package]
+autobins = false
 name = "lean_window"
 version = "0.0.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
 build = "../build.rs"
-description = "Leanium's browser window: tabs, toolbar, tiled scrolling, input, scripted test mode"
+description = "Leanium's browser window: tabs, toolbar, tiled scrolling, input"
 
 [lib]
 name = "lean_window"
@@ -21,7 +22,7 @@ path = "../src/lib.rs"
 
 [[bin]]
 name = "leanium-window"
-path = "../src/main.rs"
+path = "../src/window.rs"
 
 [[bin]]
 name = "leanium-page"

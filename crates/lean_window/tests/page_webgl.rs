@@ -1,5 +1,5 @@
 //! WebGL in a page in a process of its own (`--page-processes`) and in one without, from a server on this machine. `leanium-gpu`
-//! draws, and the browser stands between. Needs `leanium-page` and `leanium-gpu` next to `leanium-window`.
+//! draws, and the browser stands between. Needs `leanium-page` and `leanium-gpu` next to `leanium-driver`.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 use std::io::{BufRead, BufReader, Write};
@@ -41,7 +41,7 @@ fn serve() -> String {
 fn shows(name: &str, more: &[&str], text: &str) {
     let file = std::env::temp_dir().join(format!("lean_window-page-webgl-{name}-{}.txt", std::process::id()));
     std::fs::write(&file, format!("open {}\nwait-loaded\nwait-for {text}\nquit\n", serve())).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+    let out = Command::new(env!("CARGO_BIN_EXE_leanium-driver"))
         .args(["--offscreen", "--local-only", "--size", "640x480"])
         .args(more)
         .arg("--script")

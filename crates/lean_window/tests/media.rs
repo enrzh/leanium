@@ -49,7 +49,7 @@ fn shows(name: &str, page: &'static [u8], text: &str) {
     let file = std::env::temp_dir().join(format!("lean_window-media-{name}-{}.txt", std::process::id()));
     let script = format!("open {url}\nwait-loaded\nwait-for {text}\nquit\n");
     std::fs::write(&file, script).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+    let out = Command::new(env!("CARGO_BIN_EXE_leanium-driver"))
         .args(["--offscreen", "--local-only", "--size", "640x480", "--script"])
         .arg(&file)
         .output()

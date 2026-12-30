@@ -5284,7 +5284,7 @@ impl Browser {
             out.push(format!(
                 "{mark}{} {title}: {:.1} MB, {}",
                 i + 1,
-                mb(crate::script::total(&t.page) + t.tiles),
+                mb(t.page.total() + t.tiles),
                 t.state.name()
             ));
         }

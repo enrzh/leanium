@@ -67,15 +67,17 @@ use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use lean_ipc::access::Touch;
-use lean_paint::{encode_png, Pixmap};
+#[path = "screenshot.rs"]
+mod screenshot;
+use screenshot::screenshot;
 use lean_shell::JsonObject;
 
-use crate::browser::Browser;
-use crate::input::{parse_key, Key, Mods};
-use crate::lifecycle::{Return, TabState};
-use crate::stats::Spread;
-use crate::ui;
-use crate::urlbar::interpret;
+use lean_window::browser::Browser;
+use lean_window::input::{parse_key, Key, Mods};
+use lean_window::{Return, TabState};
+use lean_window::stats::Spread;
+use lean_window::ui;
+use lean_window::urlbar::interpret;
 
 /// Longest wait for a page.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -556,7 +558,7 @@ impl Runner {
                     peak: lean_sys::peak_footprint_bytes().unwrap_or(m.peak_resident_bytes),
                     resident: m.resident_bytes,
                     tiles: b.tile_usage().0,
-                    pages: b.tab_memory().iter().map(|t| total(&t.page)).sum(),
+                    pages: b.tab_memory().iter().map(|t| t.page.total()).sum(),
                 });
             }
             Command::ResetStats => {
@@ -591,7 +593,7 @@ impl Runner {
                 format!("over a link: {}", b.over_link()),
             )?,
             Command::ReadAloud(on) => b.read_aloud(*on),
-            Command::CheckWords(on) => b.set_checker(if *on { crate::Checker::of_system() } else { None }),
+            Command::CheckWords(on) => b.set_checker(if *on { lean_window::Checker::of_system() } else { None }),
             Command::ExpectNoQuestion => match b.question_text() {
                 Some(text) => return Err(format!("there is a question: {text}")),
                 None => {}
@@ -898,11 +900,6 @@ fn follow() -> Receiver<Result<(usize, Command), String>> {
     receive
 }
 
-/// Bytes of a page, all parts.
-pub(crate) fn total(m: &crate::page::PageMemory) -> usize {
-    m.total()
-}
-
 /// Where a saved login is in the list at a field.
 fn login_place(b: &Browser, name: &str) -> Option<(f32, f32)> {
     let (names, at) = b.password_offer()?;
@@ -915,21 +912,6 @@ fn click(b: &mut Browser, x: f32, y: f32, now: Instant) {
     b.pointer_moved(x, y);
     b.pointer_pressed(Mods::default(), now);
     b.pointer_released(false, now);
-}
-
-/// Composes the window contents once more and writes them as PNG.
-pub(crate) fn screenshot(b: &mut Browser, file: &Path, now: Instant) -> Result<(), String> {
-    let area = b.page_area();
-    let (w, h) = (area.w as u32, (area.y + area.h) as u32);
-    let mut pixels = vec![0u32; w as usize * h as usize];
-    b.draw(&mut pixels, now);
-    let mut p = Pixmap::new(w, h).ok_or("the window is too large")?;
-    for (out, c) in p.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(&pixels) {
-        let [_, r, g, b] = c.to_be_bytes();
-        *out = [r, g, b, 255];
-    }
-    std::fs::write(file, encode_png(&p))
-        .map_err(|e| format!("cannot write {}: {e}", file.display()))
 }
 
 #[cfg(test)]

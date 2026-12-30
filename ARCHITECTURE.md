@@ -34,7 +34,7 @@ reaches back. (`lean_mem` lists `lean_dom`, `lean_style`, `lean_layout` and
 | `lean_gpu` | WebGL in one fenced process for all pages (`leanium-gpu`), and the way there from the browser and from page processes | `Context`, `relay::Relay`, `far`, `serve` | `lean_ipc`, `lean_paint`, `lean_sys` |
 | `lean_update` | Newer versions of the app: the signed list, fetching, unpacking, code signature, the swap and the way back | `Source`, `look::Look`, `swap::begin`, `place::Room` | `lean_sys` |
 | `lean_shell` | Page loading and the security model; the headless `leanium` binary; live page sessions | `PageLoader::load`, `capture`, `stats_json`, `security`, `session::PageSession`, `relieve` | all of the above except `lean_window` |
-| `lean_window` | The window: tabs, input, scrolling, tiles, raster threads, tab lifecycle; the `leanium-window`, `leanium-watch` and `leanium-page` binaries | `Browser`, `Options`, `TabState`, `script` | `lean_shell` and the crates under it |
+| `lean_window` | The window: tabs, input, scrolling, tiles, raster threads, tab lifecycle; the `leanium-window`, `leanium-watch` and `leanium-page` binaries | `Browser`, `Options`, `TabState` | `lean_shell` and the crates under it |
 
 `lean_js` does not depend on style, layout or network: what it needs from them
 (geometry, requests, storage estimates) it asks of the embedder through `JsHost`.
@@ -291,7 +291,9 @@ mechanisms. Every request but the document itself goes through one gate
   user's data directory, with a key from the keychain (`lean_window::sealed`).
   A profile given with `--profile` is not encrypted. The headless
   binary keeps nothing without `--profile`. The window keeps a profile in the
-  user's data directory unless `--incognito` or `--script` is given.
+  user's data directory unless `--incognito` is given. The separate test driver
+  `leanium-driver` has no default profile. Only it includes the script interpreter,
+  offscreen loop and stand-ins. It is excluded from app and update packages.
 - Untrusted input: no `unsafe` outside `lean_sys` and the V8 FFI; parse errors
   are values; `lean_dom` and `lean_js` have hostile-input tests and a fuzz test.
 

@@ -19,7 +19,7 @@ use lean_window::ui::HEIGHT;
 use lean_window::{Browser, Options};
 
 const WATCHER: &str = env!("CARGO_BIN_EXE_leanium-watch");
-const WINDOW: &str = env!("CARGO_BIN_EXE_leanium-window");
+const WINDOW: &str = env!("CARGO_BIN_EXE_leanium-driver");
 
 // ----- a window that crashes -----
 

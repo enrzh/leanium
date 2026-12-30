@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use lean_window::recover::{Saved, SavedTab, Wake};
 
 const WATCHER: &str = env!("CARGO_BIN_EXE_leanium-watch");
-const WINDOW: &str = env!("CARGO_BIN_EXE_leanium-window");
+const WINDOW: &str = env!("CARGO_BIN_EXE_leanium-driver");
 
 /// A folder that goes away again. Its name is in the arguments of everything
 /// that is started, so that what is left of it can be found among the process
@@ -268,9 +268,9 @@ fn a_killed_watcher_is_gone_at_once() {
 #[test]
 fn it_works_without_a_watcher() {
     let dir = Dir::new("alone");
-    std::fs::copy(WINDOW, dir.at("leanium-window")).unwrap();
+    std::fs::copy(WINDOW, dir.at("leanium-driver")).unwrap();
     std::fs::write(dir.at("script"), "open data:text/html,<title>x</title>\nwait-loaded\nwait 500\nexpect-title x").unwrap();
-    let c = Command::new(dir.at("leanium-window"))
+    let c = Command::new(dir.at("leanium-driver"))
         .args(["--offscreen", "--recover", "/nowhere", "--script", dir.at("script").to_str().unwrap()])
         .stdin(Stdio::null())
         .status();

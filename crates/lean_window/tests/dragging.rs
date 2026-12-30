@@ -81,7 +81,7 @@ fn things_are_dragged_and_dropped() {
     let path = dir.join("script");
     std::fs::write(&path, &script).unwrap();
     for apart in [false, true] {
-        let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+        let out = Command::new(env!("CARGO_BIN_EXE_leanium-driver"))
             .args(["--offscreen", "--local-only", "--size", "640x480"])
             .args(apart.then_some("--page-processes"))
             .arg("--script")

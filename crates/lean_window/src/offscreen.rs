@@ -3,7 +3,7 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::browser::{Browser, Options};
+use lean_window::{Browser, Options};
 use crate::script::{Command, Runner, Step};
 
 /// So long before a frame the loop stays awake.

@@ -99,20 +99,23 @@ Window:
 Options: `--size WxH`, `--scale N`, `--search-url URL`, `--http-cache-mb N`,
 `--no-images`, `--local-only`, `--page-processes`, `--one-process`, `--console`, `--freeze-after S`, `--discard-after S`,
 `--memory-budget MB`, `--raster-threads N`, `--profile DIR`, `--downloads DIR`,
-`--incognito`, `--clear-data`, `--script FILE`, `--compositor cpu|gpu`,
-`--offscreen`, `--recover PROGRAM`. `leanium-window --help` is the reference.
+`--incognito`, `--clear-data`, `--clear-passwords`, `--compositor cpu|gpu`. `leanium-window --help` is the reference.
 `--page-processes` is an experiment and off by default; "Processes" in
 `ARCHITECTURE.md` says what does not work with it. `about:settings` can turn it on
 for good, and `--one-process` is the old way whatever the settings say.
 Tabs in the background are frozen and discarded in steps; see "Tab lifecycle"
-in `ARCHITECTURE.md`. `--script FILE` drives the browser from a text file
-(commands are listed in `crates/lean_window/src/script.rs`) and works with
-`--offscreen` without a window. `--compositor gpu` needs a build with the
+in `ARCHITECTURE.md`. `--compositor gpu` needs a build with the
 cargo feature `gpu`. By default the window keeps a profile in the user's data
 directory; `--incognito` keeps nothing.
 
+Tests and benchmarks use a separate program built by Cargo and excluded from
+the app. Run `leanium-driver --script FILE` with a window or add `--offscreen`.
+Only the driver accepts `--stand-ins` and `--recover PROGRAM`. See
+`leanium-driver --help` and `crates/lean_window/src/script.rs` for commands.
+After a crash the browser restarts itself through `leanium-watch`.
+
 As an app: `tools/make-app OUTDIR [--bin DIR]` makes `Leanium.app` from a release
-build of the four programs that belong to the window. It is signed ad hoc, for
+build of the programs that belong to the window. It is signed ad hoc, for
 this machine, and neither installed nor registered.
 
 ## Tools

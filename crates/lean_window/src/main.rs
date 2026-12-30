@@ -1,6 +1,4 @@
-//! `leanium-window`: opens the browser window, or runs a script in it.
-#![forbid(unsafe_code)]
-
+// Shared event loop and startup. Each binary supplies its own Controls type.
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::num::NonZeroU32;
@@ -14,11 +12,10 @@ use std::time::{Duration, Instant};
 use lean_net::{ClearWhat, Client, ClientConfig, Profile, ProfileMode};
 use lean_window::input::{Key, Mods};
 use lean_shell::session::Cursor;
-use lean_window::script::{self, Runner, Step};
 use lean_window::scroll::Phase;
 use lean_window::recover::{Saved, ARGUMENT};
 use lean_window::updates::{self, Stay, Trial};
-use lean_window::{offscreen, Browser, House, Options, Placement, Recovery, Thrown, Wish};
+use lean_window::{Browser, House, Options, Placement, Recovery, Thrown, Wish};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent};
@@ -59,25 +56,15 @@ usage: leanium-window [OPTIONS] [URL]
   --profile DIR       keep cookies and the HTTP cache there instead of in the
                       user's data directory
   --downloads DIR     save files there instead of in the user's folder for
-                      downloads; with --script nothing is saved without it
-  --incognito         only private windows, which keep nothing; with --script
-                      nothing is kept anyway
+                      downloads
+  --incognito         only private windows, which keep nothing
   --clear-data        delete cookies, caches and all else that sites have left in
                       the profile, then quit; saved passwords stay
   --clear-passwords   delete the saved passwords, then quit; with --clear-data both
-  --script FILE       run a script (see lean_window::script), then quit
-                      use 'scheme dark' or 'scheme light' (default light)
-  --stand-ins         with --script and --profile, for tests: passwords can be
-                      saved and pages can ask for permissions, but with a key
-                      that is no secret, a clipboard inside the process, and
-                      somebody who always says that he is the user. DIR has to be
-                      new or made this way; implies --local-only
   --compositor NAME   who puts tiles together: cpu, or gpu if it was built in
-  --offscreen         with --script: do not open a window
-  --recover PROGRAM   with --script: after a crash, PROGRAM is started with the
-                      tabs. Without --script the window itself is; private ones
-                      too, as the tabs are only kept in memory
 
+After a crash the browser restarts with its tabs, including private tabs
+kept only in memory.
 Cmd+N opens another window, Cmd+Shift+N a private one: that knows nothing of
 the others and keeps nothing.
 In the address bar: Cmd+D (Ctrl+D) keeps a bookmark or offers to edit it,
@@ -86,10 +73,25 @@ bookmarks file, about:settings shows the settings,
 about:passwords the saved passwords. Cmd++, Cmd+- and Cmd+0
 (Ctrl) make the pages of a site larger, smaller, or as they were.
 
-Exit codes: 0 success, 1 the script failed, 2 wrong usage, 3 no window possible.";
+Exit codes: 0 success, 1 operation failed, 2 wrong usage, 3 no window possible.";
 
 /// The program that starts the window again after a crash, next to this one.
 const WATCHER: &str = if cfg!(windows) { "leanium-watch.exe" } else { "leanium-watch" };
+
+// Defaults for the interactive binary. No runtime selection of a driver.
+trait Mode {
+    fn help() -> String { USAGE.into() }
+    fn option(&mut self, arg: &str, _: impl FnMut() -> Result<String, String>) -> Result<(), String> {
+        Err(format!("unknown option {arg}"))
+    }
+    const SCRIPTED: bool = false;
+    fn prepare(_: &mut Args, own: Option<PathBuf>) -> Result<Option<PathBuf>, String> { Ok(own) }
+    fn profile(&self, _: &std::path::Path) -> Option<Result<Profile, String>> { None }
+    fn start(_: &mut Args) -> Option<Result<(), String>> { None }
+    fn tick(&mut self, _: &mut Open, _: Option<f32>, _: &mut Instant, _: &mut Option<Instant>) -> Result<bool, String> {
+        Ok(true)
+    }
+}
 
 struct Args {
     options: Options,
@@ -98,11 +100,9 @@ struct Args {
     size_given: bool,
     scale: Option<f32>,
     url: Option<String>,
-    script: Option<Vec<(usize, script::Command)>>,
-    offscreen: bool,
+    controls: Controls,
     profile: Option<PathBuf>,
     incognito: bool,
-    stand_ins: bool,
     clear_data: bool,
     clear_passwords: bool,
     gpu: bool,
@@ -123,26 +123,22 @@ fn window_options() -> Options {
     Options { languages: lean_sys::languages(), page_processes: lean_window::PAGE_PROCESSES, ..Options::default() }
 }
 
-fn parse_args() -> Result<Args, String> {
+fn parse_args(all: &[String]) -> Result<Args, String> {
     let mut a = Args {
         options: window_options(),
         size: (1280, 800),
         size_given: false,
         scale: None,
         url: None,
-        script: None,
-        offscreen: false,
+        controls: Controls::default(),
         profile: None,
         incognito: false,
-        stand_ins: false,
         clear_data: false,
         clear_passwords: false,
         gpu: false,
         recovered: false,
         again: Vec::new(),
     };
-    let mut recover = None;
-    let all: Vec<String> = std::env::args().skip(1).collect();
     let mut args = all.iter().cloned();
     while let Some(arg) = args.next() {
         let at = all.len() - args.len() - 1;
@@ -203,22 +199,14 @@ fn parse_args() -> Result<Args, String> {
                 a.options.webgl_given = true;
             }
             "--no-images" => a.options.load_images = false,
-            "--script" => {
-                let file = value()?;
-                let text = std::fs::read_to_string(&file)
-                    .map_err(|e| format!("cannot read {file}: {e}"))?;
-                a.script = Some(script::parse(&text).map_err(|e| format!("{file}: {e}"))?);
-            }
             "--local-only" => a.options.local_only = true,
             "--page-processes" | "--one-process" => {
                 a.options.page_processes = arg == "--page-processes";
                 a.options.page_processes_given = true;
             }
-            "--offscreen" => a.offscreen = true,
             "--profile" => a.profile = Some(value()?.into()),
             "--downloads" => a.options.downloads = Some(value()?.into()),
             "--incognito" => a.incognito = true,
-            "--stand-ins" => a.stand_ins = true,
             "--compositor" => {
                 a.gpu = match value()?.as_str() {
                     "cpu" => false,
@@ -229,7 +217,6 @@ fn parse_args() -> Result<Args, String> {
             }
             "--clear-data" => a.clear_data = true,
             "--clear-passwords" => a.clear_passwords = true,
-            "--recover" => recover = Some(value()?.into()),
             ARGUMENT => {
                 a.recovered = true;
                 continue;
@@ -237,7 +224,7 @@ fn parse_args() -> Result<Args, String> {
             // Said by `updates::begin`, which looks for it itself.
             updates::EXCHANGED => continue,
             "--help" | "-h" => return Err(String::new()),
-            _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
+            _ if arg.starts_with('-') => a.controls.option(&arg, value)?,
             _ => {
                 a.url = Some(arg);
                 continue;
@@ -246,17 +233,17 @@ fn parse_args() -> Result<Args, String> {
         a.again.extend(all[at..all.len() - args.len()].iter().map(OsString::from));
     }
     let own = std::env::current_exe().ok();
-    let window = recover.or_else(|| own.clone().filter(|_| a.script.is_none()));
+    let window = Controls::prepare(&mut a, own.clone())?;
     if let (Some(window), Some(watcher)) = (window, own.map(|p| p.with_file_name(WATCHER))) {
         a.options.recovery = Some(Recovery { watcher, window, args: a.again.clone() });
     }
-    if a.options.search_url == lean_window::NO_SEARCH && a.script.is_none() {
+    if a.options.search_url == lean_window::NO_SEARCH && !Controls::SCRIPTED {
         a.options.search_url = "https://html.duckduckgo.com/html/?q=%s".into();
     }
-    if a.options.downloads.is_none() && a.script.is_none() {
+    if a.options.downloads.is_none() && !Controls::SCRIPTED {
         a.options.downloads = lean_window::downloads::default_dir();
     }
-    if a.script.is_none() {
+    if !Controls::SCRIPTED {
         a.options.chooser = lean_window::Chooser::of_system();
         a.options.saver = lean_window::Saver::of_system();
         a.options.folders = lean_window::FolderChooser::of_system();
@@ -270,30 +257,14 @@ fn parse_args() -> Result<Args, String> {
         a.options.pasteboard = Some(lean_window::Pasteboard::of_system());
         a.options.authenticator = lean_window::Authenticator::of_system();
     }
-    a.options.windows = a.script.is_none();
-    a.options.prints = cfg!(target_os = "macos") && a.script.is_none();
+    a.options.windows = !Controls::SCRIPTED;
+    a.options.prints = cfg!(target_os = "macos") && !Controls::SCRIPTED;
     a.options.shares = a.options.prints;
     a.options.private = a.incognito;
-    if a.script.is_some() {
-        // Whoever works at this computer has something else on it.
-        lean_window::keep_inside();
-    }
-    if a.stand_ins {
-        if a.script.is_none() || a.profile.is_none() {
-            return Err("--stand-ins needs --script and --profile".into());
-        }
-        lean_window::stand_ins::equip(&mut a.options);
-    }
-    if a.offscreen && a.script.is_none() {
-        return Err("--offscreen needs --script".into());
-    }
-    if a.offscreen && a.gpu {
-        return Err("the GPU compositor needs a window".into());
-    }
     if a.incognito && a.profile.is_some() {
         return Err("--incognito keeps nothing, so it takes no --profile".into());
     }
-    if (a.clear_data || a.clear_passwords) && (a.incognito || a.script.is_some() || a.url.is_some()) {
+    if (a.clear_data || a.clear_passwords) && (a.incognito || Controls::SCRIPTED || a.url.is_some()) {
         return Err("--clear-data and --clear-passwords only take --profile".into());
     }
     Ok(a)
@@ -317,11 +288,11 @@ fn open_profile(a: &Args) -> Result<Option<Profile>, String> {
     // the user's data alone.
     let dir = match &a.profile {
         Some(dir) => Some(dir.clone()),
-        None if a.incognito || a.script.is_some() => return Ok(None),
+        None if a.incognito || Controls::SCRIPTED => return Ok(None),
         None => default_profile(),
     };
-    if let Some(dir) = dir.as_ref().filter(|_| a.stand_ins) {
-        return lean_window::stand_ins::open(dir, default_profile().as_deref()).map(Some);
+    if let Some(profile) = dir.as_deref().and_then(|d| a.controls.profile(d)) {
+        return profile.map(Some);
     }
     let opened = dir.map(|dir| {
         #[cfg(target_os = "macos")]
@@ -511,7 +482,6 @@ struct App {
     drawn: Option<Instant>,
     /// The one whose pages are asked about that.
     asks: Option<WindowId>,
-    runner: Option<Runner>,
     mods: Mods,
     /// When the system was asked whether the user wants less motion.
     asked: Option<Instant>,
@@ -563,7 +533,7 @@ fn place_of(window: &Window) -> Option<Placement> {
 impl App {
     /// Notes where the window is, for the next time.
     fn keep_place(&mut self) {
-        if self.runner.is_some() {
+        if Controls::SCRIPTED {
             return;
         }
         let mut place = None;
@@ -597,7 +567,7 @@ impl App {
         let (w, h) = self.args.size;
         #[cfg(target_os = "macos")]
         let private = self.args.incognito || wish.as_ref().is_some_and(Wish::is_private);
-        let scripted = self.runner.is_some();
+        let scripted = Controls::SCRIPTED;
         let mut attributes = Window::default_attributes()
             .with_title("Leanium")
             // What reads the window has to be there before it is seen. Showing it later gives
@@ -873,7 +843,7 @@ impl App {
                     }
                 }
                 lean_sys::AppEvent::DefaultAnswered { check_http } => {
-                    if !cfg!(test) && check_http && self.runner.is_none() {
+                    if !cfg!(test) && check_http && !Controls::SCRIPTED {
                         lean_sys::request_default_browser(true);
                     }
                     for o in &mut self.windows {
@@ -978,7 +948,7 @@ impl App {
             self.keep_place();
         }
         #[cfg(target_os = "macos")]
-        if self.runner.is_none() {
+        if !Controls::SCRIPTED {
             self.serve(el, now);
             if el.exiting() {
                 return Ok(());
@@ -986,7 +956,7 @@ impl App {
         }
         // The window is awake already; nobody wakes it for this. Scripts say it
         // themselves.
-        if self.runner.is_none() && asking {
+        if !Controls::SCRIPTED && asking {
             self.asked = Some(now);
             let less = lean_sys::reduces_motion();
             for o in &mut self.windows {
@@ -1003,7 +973,7 @@ impl App {
         let (mut wake, mut wishes, mut thrown) = (None, Vec::new(), Vec::new());
         for id in ids {
             let Some(o) = self.windows.iter_mut().find(|o| o.window.id() == id) else { continue };
-            let mut own = Around { args: &self.args, proxy: &self.proxy, escape: &self.escape, runner: &mut self.runner, mods: self.mods, quitting: self.quitting };
+            let mut own = Around { args: &mut self.args, proxy: &self.proxy, escape: &self.escape, mods: self.mods, quitting: self.quitting };
             let (keep, at) = o.tick(&mut own)?;
             if o.browser.take_tab_focus() {
                 o.come_forward();
@@ -1019,8 +989,8 @@ impl App {
             }
         }
         #[cfg(target_os = "macos")]
-        lean_sys::ask_before_quitting(self.runner.is_none() && self.windows.iter().any(|o| o.browser.minds_quitting()));
-        if self.runner.is_none() && self.house.as_ref().is_some_and(|h| h.takes_restart()) {
+        lean_sys::ask_before_quitting(!Controls::SCRIPTED && self.windows.iter().any(|o| o.browser.minds_quitting()));
+        if !Controls::SCRIPTED && self.house.as_ref().is_some_and(|h| h.takes_restart()) {
             (self.quitting, self.restarts) = (true, true);
         }
         // All pages have agreed to the windows being closed.
@@ -1063,10 +1033,9 @@ impl App {
 
 /// What a window needs of the program.
 struct Around<'a> {
-    args: &'a Args,
+    args: &'a mut Args,
     proxy: &'a EventLoopProxy<Wake>,
     escape: &'a Arc<AtomicBool>,
-    runner: &'a mut Option<Runner>,
     mods: Mods,
     quitting: bool,
 }
@@ -1104,7 +1073,7 @@ impl Open {
         #[cfg(target_os = "macos")]
         if !cfg!(test)
             && o.browser.take_default_request()
-            && app.runner.is_none()
+            && !Controls::SCRIPTED
             && o.window.has_focus()
         {
             lean_sys::request_default_browser(false);
@@ -1121,29 +1090,8 @@ impl Open {
             return Ok((false, None));
         }
         let mut wake = hovering;
-        if let Some(r) = app.runner {
-            loop {
-                now = Instant::now();
-                match r.step(&mut o.browser, now, o.period)? {
-                    Step::Done => return Ok((false, None)),
-                    Step::Resize(w, h) => {
-                        let s = app.args.scale.map_or(o.window.scale_factor(), f64::from);
-                        let size =
-                            PhysicalSize::new((f64::from(w) * s) as u32, (f64::from(h) * s) as u32);
-                        if let Some(size) = o.window.request_inner_size(size) {
-                            o.browser.resize(
-                                (size.width, size.height),
-                                scale_of(&o.window, app.args.scale),
-                                now,
-                            );
-                        }
-                    }
-                    Step::Wait(at) => {
-                        wake = Some(at);
-                        break;
-                    }
-                }
-            }
+        if !app.args.controls.tick(o, app.args.scale, &mut now, &mut wake)? {
+            return Ok((false, None));
         }
         #[cfg(target_os = "macos")]
         if let Some(lean_window::Print { title, sheets }) = o.browser.take_print() {
@@ -1181,7 +1129,7 @@ impl Open {
             o.title = title;
         }
         #[cfg(target_os = "macos")]
-        if o.browser.fullscreen().is_none() || app.runner.is_some() {
+        if o.browser.fullscreen().is_none() || Controls::SCRIPTED {
             o.watch = None;
         } else if o.watch.is_none() {
             let (escape, proxy) = (app.escape.clone(), app.proxy.clone());
@@ -1202,7 +1150,7 @@ impl Open {
         }
         match (o.browser.fullscreen().is_some(), o.full) {
             // A script never takes the screen.
-            (true, Full::No) if app.runner.is_some() => {}
+            (true, Full::No) if Controls::SCRIPTED => {}
             (true, Full::No) if there => o.full = Full::Was,
             (true, Full::No) => {
                 o.window.set_fullscreen(Some(Fullscreen::Borderless(None)));
@@ -1240,7 +1188,7 @@ impl Open {
             o.cursor = cursor;
         }
         // A script never takes the pointer.
-        let holds = app.runner.is_none() && o.browser.holds_pointer();
+        let holds = !Controls::SCRIPTED && o.browser.holds_pointer();
         if holds != o.holds {
             let grab = if holds { CursorGrabMode::Locked } else { CursorGrabMode::None };
             if o.window.set_cursor_grab(grab).is_ok() || !holds {
@@ -1376,7 +1324,7 @@ impl ApplicationHandler<Wake> for App {
         }
         let Some(o) = self.windows.iter_mut().find(|o| o.window.id() == id) else { return };
         #[cfg(target_os = "macos")]
-        if self.runner.is_none()
+        if !Controls::SCRIPTED
             && matches!(event, WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. } | WindowEvent::Focused(_) | WindowEvent::Resized(_))
         {
             o.make_room();
@@ -1422,7 +1370,7 @@ impl ApplicationHandler<Wake> for App {
                 };
             }
             // While a script runs, only the script operates the browser.
-            _ if self.runner.is_some() => {}
+            _ if Controls::SCRIPTED => {}
             // A scripted window may well be behind others.
             WindowEvent::Occluded(on) => b.set_covered(on),
             // Of the system, so it is the same for all of them.
@@ -1555,20 +1503,22 @@ impl ApplicationHandler<Wake> for App {
 
 fn main() -> ExitCode {
     lean_sys::configure_allocator();
-    let args = match parse_args() {
+    let all: Vec<_> = std::env::args().skip(1).collect();
+    let args = match parse_args(&all) {
         Ok(a) => a,
         Err(e) if e.is_empty() => {
-            println!("{USAGE}");
+            println!("{}", Controls::help());
             return ExitCode::SUCCESS;
         }
         Err(e) => {
-            eprintln!("leanium-window: {e}\n\n{USAGE}");
+            eprintln!("leanium-window: {e}\n\n{}", Controls::help());
             return ExitCode::from(2);
         }
     };
+    drop(all);
     let mut args = args;
     // Before anything is opened: it may go on as another version. It is held until the end.
-    let plain = args.script.is_none() && !args.clear_data && !args.clear_passwords;
+    let plain = !Controls::SCRIPTED && !args.clear_data && !args.clear_passwords;
     let mut stay = match updates::begin(plain, &args.again) {
         Ok(stay) => stay,
         Err(e) => {
@@ -1601,7 +1551,7 @@ fn main() -> ExitCode {
     // Someone who starts it twice, or two versions of it, would lose what the
     // second one should have kept.
     #[cfg(target_os = "macos")]
-    if plain && !args.offscreen && args.profile.is_none() && args.options.profile.as_ref().is_some_and(|p| p.mode() == ProfileMode::ReadOnly) {
+    if plain && args.profile.is_none() && args.options.profile.as_ref().is_some_and(|p| p.mode() == ProfileMode::ReadOnly) {
         let goes_on = lean_sys::ask_early(
             "Leanium is already open",
             "Another copy of Leanium is using your profile. If you go on, this one keeps nothing: no history, no logins, no downloads list. To use this one, quit the other first.",
@@ -1635,9 +1585,8 @@ fn main() -> ExitCode {
             }
         };
     }
-    if args.offscreen {
-        let script = args.script.unwrap_or_default();
-        return match offscreen::run(args.options, args.size, args.scale.unwrap_or(1.0), script) {
+    if let Some(result) = Controls::start(&mut args) {
+        return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("leanium-window: {e}");
@@ -1646,13 +1595,13 @@ fn main() -> ExitCode {
         };
     }
     // A script drives the window in tests, which are not to be heard.
-    if args.script.is_none() {
+    if !Controls::SCRIPTED {
         lean_sys::desktop::enable();
         lean_shell::use_sound();
     }
     let mut builder = EventLoop::<Wake>::with_user_event();
     #[cfg(target_os = "macos")]
-    if args.script.is_some() {
+    if Controls::SCRIPTED {
         use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
         builder.with_activation_policy(ActivationPolicy::Accessory);
         builder.with_activate_ignoring_other_apps(false);
@@ -1665,7 +1614,7 @@ fn main() -> ExitCode {
         }
     };
     #[cfg(target_os = "macos")]
-    if args.script.is_none() {
+    if !Controls::SCRIPTED {
         let proxy = el.create_proxy();
         let wake = move || {
             // Fails only when the event loop has ended.
@@ -1679,7 +1628,6 @@ fn main() -> ExitCode {
         proxy: el.create_proxy(),
         held: HashMap::new(),
         escape: Arc::default(),
-        runner: args.script.take().map(Runner::new),
         args,
         windows: Vec::new(),
         house: None,

@@ -1,6 +1,6 @@
 //! Films in a page in a process of its own (`--page-processes`), from a server
 //! on this machine that sends parts of files. The decoders are started by the
-//! browser. Needs `leanium-page` and `leanium-decode` next to `leanium-window`.
+//! browser. Needs `leanium-page` and `leanium-decode` next to `leanium-driver`.
 #![cfg(target_os = "macos")]
 
 use std::io::{BufRead, BufReader, Write};
@@ -95,7 +95,7 @@ fn does(name: &str, page: &'static str, lines: &str) {
     for mode in ["--page-processes", "--one-process"] {
         let (url, asked) = serve(page);
         std::fs::write(&file, format!("open {url}\nwait-loaded\n{lines}\nquit\n")).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+        let out = Command::new(env!("CARGO_BIN_EXE_leanium-driver"))
             .args(["--offscreen", mode, "--local-only", "--size", "640x480", "--script"])
             .arg(&file)
             .output()

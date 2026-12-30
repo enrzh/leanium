@@ -33,7 +33,7 @@ fn a_mail_is_written_copied_and_taken_back() {
     for apart in [false, true] {
         let file = std::env::temp_dir().join(format!("lean_window-editable-{}-{apart}.txt", std::process::id()));
         std::fs::write(&file, &script).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+        let out = Command::new(env!("CARGO_BIN_EXE_leanium-driver"))
             .args(["--offscreen", "--local-only", "--size", "640x480"])
             .args(apart.then_some("--page-processes"))
             .arg("--script")

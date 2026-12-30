@@ -117,7 +117,7 @@ fn local_window_frames() {
                 let rss = lean_sys::memory().resident_bytes;
                 measurements.push_str(&format!("{width},{dark},{private},{elapsed},{rss}\n"));
                 let path = dir.join(format!("{width}-dark-{dark}-private-{private}.png"));
-                crate::script::screenshot(&mut b, &path, Instant::now()).unwrap();
+                crate::screenshot::screenshot(&mut b, &path, Instant::now()).unwrap();
                 assert!(path.metadata().unwrap().len() > 1000);
                 #[cfg(feature = "rune-ui")]
                 {
@@ -329,7 +329,7 @@ fn interactions(page: &str, index: &mut String) {
         let path = output().join(format!("360-{name}.png"));
         let baseline = reference_pixels(b);
         let before = b.toolbar.checked_rune_overlays();
-        crate::script::screenshot(b, &path, Instant::now()).unwrap();
+        crate::screenshot::screenshot(b, &path, Instant::now()).unwrap();
         let after = b.toolbar.checked_rune_overlays();
         assert_eq!(after > before, overlay, "{name}");
         compare(index, &path, b.size, &baseline, "live", overlay);

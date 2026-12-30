@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Allocator settings compared in the real browser.
 
-    window.py [--runs N] [--snapshots DIR] SETTINGS PAGE... -- BINARY
+    window.py [--runs N] [--snapshots DIR] SETTINGS PAGE... -- PATH/TO/leanium-driver
 
 SETTINGS is a comma-separated list of names from CONFIGS, PAGE the name of a
 snapshot (see tools/bench). Opens an empty tab, then the page in a second one,
@@ -68,7 +68,7 @@ def main():
     p.add_argument("pages", nargs="+")
     argv = sys.argv[1:]
     if "--" not in argv:
-        p.error("the binary comes after --")
+        p.error("the path to leanium-driver comes after --")
     cut = argv.index("--")
     args, binary = p.parse_args(argv[:cut]), argv[cut + 1]
     settings = args.settings.split(",")

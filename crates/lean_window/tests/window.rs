@@ -11,7 +11,7 @@ fn run(name: &str, extra: &[&str], script: &str) -> Option<String> {
         .replace("STATS", stats.to_str().unwrap())
         .replace("SHOT", shot.to_str().unwrap());
     std::fs::write(&file, script).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+    let out = Command::new(env!("CARGO_BIN_EXE_leanium-driver"))
         .args(["--size", "640x480", "--script"])
         .arg(&file)
         .args(extra)
@@ -98,7 +98,7 @@ fn failed_expectations_and_bad_scripts_are_reported() {
     let file = std::env::temp_dir().join(format!("lean_window-bad-{}.txt", std::process::id()));
     let status = |script: &str| {
         std::fs::write(&file, script).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+        let out = Command::new(env!("CARGO_BIN_EXE_leanium-driver"))
             .args(["--offscreen", "--script"])
             .arg(&file)
             .output()
@@ -124,7 +124,7 @@ fn nothing_is_kept_unless_asked() {
     let script = base.join("script.txt");
     std::fs::write(&script, "open data:text/html,<title>Test</title>\nwait-loaded\nexpect-title Test").unwrap();
     let run = |extra: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+        let out = Command::new(env!("CARGO_BIN_EXE_leanium-driver"))
             .env("HOME", &home)
             .env_remove("XDG_DATA_HOME")
             .args(["--offscreen", "--script"])
