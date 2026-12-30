@@ -49,6 +49,8 @@ pub(super) struct Beginning {
     pub languages: Vec<String>,
     /// It is a shared worker, and `about` its name.
     pub shared: bool,
+    /// The common security status of the owners. Always true for service workers.
+    pub secure_creator: bool,
 }
 
 /// What the browser tells it.
@@ -237,6 +239,7 @@ impl Order {
                 to.list(&b.about, |to, t| to.text(t));
                 to.list(&b.languages, |to, t| to.text(t));
                 to.bool(b.shared);
+                to.bool(b.secure_creator);
             }
             Order::Note(note) if is_crowded(&note) => return None,
             Order::Note(note) => {
@@ -297,6 +300,7 @@ impl Order {
                 about: from.list(MAX_ABOUT, "texts", |from| text(from, MAX_URL))?,
                 languages: from.list(2, "languages", |from| text(from, 35))?,
                 shared: from.bool()?,
+                secure_creator: from.bool()?,
             }),
             1 => match read_note(from, room)? {
                 Some(note) => Order::Note(note),
@@ -512,9 +516,13 @@ mod tests {
         let room = ParcelRoom::default();
         let back = |order: Order| Order::unpack(&order.pack(&room).unwrap().0, &room).unwrap().unwrap();
         let source = WorkerSource { url: "https://a.test/sw.js".into(), mime: "text/javascript".into(), source: "0".into(), allow_eval: true };
-        let begin = Beginning { jitless: true, module: false, source: source.clone(), about: vec!["1".into()], languages: vec!["de".into()], shared: true };
+        let begin = Beginning {
+            jitless: true, module: false, source: source.clone(), about: vec!["1".into()], languages: vec!["de".into()],
+            shared: true, secure_creator: false,
+        };
         let Order::Begin(b) = back(Order::Begin(begin)) else { panic!("something else") };
         assert!(b.shared);
+        assert!(!b.secure_creator);
         assert_eq!((b.jitless, b.module, b.source, b.about.len(), b.languages), (true, false, source.clone(), 1, vec!["de".to_owned()]));
         for event in [
             SocketEvent::Opened { protocol: "p".into(), extensions: String::new() },

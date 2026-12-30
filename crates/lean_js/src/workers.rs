@@ -172,6 +172,8 @@ pub(crate) enum Order {
 /// The part of a worker that both threads see.
 struct Common {
     cluster: Option<String>,
+    // A dedicated worker cannot be secure if its creator was insecure.
+    secure_creator: bool,
     worklet_rate: Option<f64>,
     id: u32,
     url: String,
@@ -433,6 +435,7 @@ pub(crate) fn create(
     credentials: FetchCredentials,
     source: Option<String>,
     worklet_rate: Option<f64>,
+    secure_creator: bool,
 ) -> Result<(u32, u32), String> {
     let kind = if worklet_rate.is_some() {
         WorkerScriptKind::AudioWorklet
@@ -494,6 +497,7 @@ pub(crate) fn create(
     };
     let handle = WorkerHandle(Arc::new(Common {
         cluster: Some(messages::cluster(shared)),
+        secure_creator,
         worklet_rate,
         id,
         url: url.to_owned(),
@@ -1066,6 +1070,10 @@ pub(crate) struct Inside {
 const SHARED_BLOBS: (usize, usize) = (64 << 20, 1000);
 
 impl Inside {
+    pub(crate) fn secure_creator(&self) -> bool {
+        self.handle.0.secure_creator
+    }
+
     pub(crate) fn worklet_rate(&self) -> Option<f64> {
         self.handle.0.worklet_rate
     }

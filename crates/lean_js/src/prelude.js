@@ -347,7 +347,7 @@
   } = window;
   const document = window.document;
   // `let`: a runtime made from a snapshot sets them again in `configure`.
-  let { 0: userAgent, 1: languages, 2: startUrl, 3: innerWidth, 4: innerHeight, 5: pixelRatio, 6: workerPort, 7: workerName, 8: ownOrigin, 9: takesSources, 10: services } = native.environment();
+  let { 0: userAgent, 1: languages, 2: startUrl, 3: innerWidth, 4: innerHeight, 5: pixelRatio, 6: workerPort, 7: workerName, 8: ownOrigin, 9: takesSources, 10: services, 11: secureCreator } = native.environment();
   let inWorker = false;
   let credentialsEnabled = false;
   // Always the same list; `configure` forgets it.

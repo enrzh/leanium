@@ -108,6 +108,8 @@ pub struct ServiceStart {
     pub group: Option<BroadcastGroup>,
     /// It is a shared worker, and `about` its name.
     pub shared: bool,
+    /// Whether the shared worker's owners are secure. True for service workers.
+    pub secure_creator: bool,
 }
 
 /// What a service worker wants or has done.
@@ -173,7 +175,7 @@ impl ServiceWorker {
     ///
     /// If there is no thread for it.
     pub fn start(start: ServiceStart) -> Result<ServiceWorker, String> {
-        let ServiceStart { mut config, module, source, about, databases, group, shared } = start;
+        let ServiceStart { mut config, module, source, about, databases, group, shared, secure_creator } = start;
         let heap = config.limits.worker_heap;
         config.max_old_space = Some(heap);
         config.semi_space = Some(1 << 20);
@@ -184,6 +186,7 @@ impl ServiceWorker {
         let (outer, inner) = Endpoint::pair(&family);
         let handle = WorkerHandle(Arc::new(Common {
             cluster: None,
+            secure_creator,
             worklet_rate: None,
             id: 1,
             url: source.url.clone(),

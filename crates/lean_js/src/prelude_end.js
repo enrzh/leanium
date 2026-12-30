@@ -191,7 +191,9 @@
   const finish = () => {
     settle();
     if (workerPort !== undefined) {
-      secureContext = parts.protocol !== 'http:' || localHost(parts.hostname);
+      // For shared workers the browser groups owners by security status and
+      // supplies their common status here, just as for a single creator.
+      secureContext = secureCreator && (parts.protocol !== 'http:' || localHost(parts.hostname));
       return work().enterWorker(workerPort, workerName);
     }
     settleServices();
@@ -224,7 +226,7 @@
     hideSharedMemory();
     heard = create(null);
     languageList = null;
-    [userAgent, languages, startUrl, innerWidth, innerHeight, pixelRatio, workerPort, workerName, ownOrigin, takesSources, services] = each(native.environment());
+    [userAgent, languages, startUrl, innerWidth, innerHeight, pixelRatio, workerPort, workerName, ownOrigin, takesSources, services, secureCreator] = each(native.environment());
     href = startUrl;
     splitUrl();
     followClock();

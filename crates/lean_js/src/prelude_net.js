@@ -312,8 +312,7 @@
   section('Crypto crypto', () => {
     class Crypto {
       constructor(key) { guard(key); }
-      // Only for pages that nobody on the way can change.
-      get subtle() { return parts.protocol === 'http:' ? undefined : cryptography().subtle; }
+      get subtle() { return secureContext ? cryptography().subtle : undefined; }
       getRandomValues(array) {
         if (!ArrayBuffer.isView(array)) throw new TypeError("parameter 1 is not of type 'ArrayBufferView'");
         if (array.byteLength > 65536) throw new DOMException('too many bytes requested', 'QuotaExceededError');

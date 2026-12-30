@@ -219,7 +219,7 @@ impl Running {
             source: script.text,
             allow_eval: page.allows_eval() && page.allows_wasm(),
         };
-        let begin = Beginning { jitless: JITLESS.load(Ordering::Relaxed), module: version.module, source, about, languages: net.languages().to_vec(), shared: false };
+        let begin = Beginning { jitless: JITLESS.load(Ordering::Relaxed), module: version.module, source, about, languages: net.languages().to_vec(), shared: false, secure_creator: true };
         let plan = Plan { begin, page: page.clone(), place: place.clone(), group, profile: net.profile().clone() };
         let running = Arc::new(Running {
             version: version.id,

@@ -3963,7 +3963,7 @@ fn environment(scope: Scope, _args: Args, mut rv: Ret) {
     let feeds = crate::media::feeds(ffi::shared(scope));
     let state = ffi::shared(scope).state.borrow();
     let services = workers::service::kind(ffi::shared(scope));
-    let values: [v8::Local<v8::Value>; 11] = [
+    let values: [v8::Local<v8::Value>; 12] = [
         js_str(scope, &state.user_agent).into(),
         js_str(scope, &state.languages).into(),
         js_str(scope, &state.url).into(),
@@ -3983,6 +3983,7 @@ fn environment(scope: Scope, _args: Args, mut rv: Ret) {
         v8::Boolean::new(scope, feeds).into(),
         // What it has to do with service workers.
         v8::Integer::new(scope, services).into(),
+        v8::Boolean::new(scope, inside.is_some_and(|i| i.secure_creator())).into(),
     ];
     rv.set(v8::Array::new_with_elements(scope, &values).into());
 }
@@ -4167,7 +4168,7 @@ fn broadcast(scope: Scope, args: Args, _rv: Ret) {
     messages::broadcast(scope, id, args.get(1));
 }
 
-/// `worker(url, module, name, credentials, source)`: the numbers of the worker
+/// `worker(url, module, name, credentials, source, rate, secureCreator)`: the numbers of the worker
 /// and of its port, or a text that says why there is none.
 fn create_worker(scope: Scope, args: Args, mut rv: Ret) {
     let (Some(url), Some(name)) = (to_text(scope, args.get(0)), to_text(scope, args.get(2))) else {
@@ -4184,7 +4185,8 @@ fn create_worker(scope: Scope, args: Args, mut rv: Ret) {
     };
     let module = args.get(1).is_true();
     let rate = args.get(5).number_value(scope).filter(|r| (3000.0..=384_000.0).contains(r));
-    match workers::create(ffi::shared(scope), &url, module, name, credentials, source, rate) {
+    let secure_creator = args.get(6).is_true();
+    match workers::create(ffi::shared(scope), &url, module, name, credentials, source, rate, secure_creator) {
         Ok((worker, port)) => {
             let ids = [worker, port].map(|id| v8::Integer::new_from_unsigned(scope, id).into());
             rv.set(v8::Array::new_with_elements(scope, &ids).into());

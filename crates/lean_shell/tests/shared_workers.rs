@@ -31,6 +31,18 @@ const WORKER: &str = "
 
 /// Path, headers and body.
 const FILES: &[(&str, &str, &str)] = &[
+    ("/middle", "content-type: text/html", "<iframe src='http://localhost/child'></iframe>"),
+    ("/child", "content-type: text/html", r#"<script>
+        const safe = isSecureContext;
+        Object.defineProperty(self, 'isSecureContext', {value: !safe});
+        const w = new SharedWorker('/context.js', 'same');
+        w.port.onmessage = e => top.postMessage([safe, e.data].join(), '*');
+        w.onerror = () => top.postMessage('worker error', '*');
+    </script>"#),
+    ("/context.js", "content-type: text/javascript", "
+        let count = 0;
+        onconnect = e => e.ports[0].postMessage([++count, isSecureContext, typeof crypto.subtle?.digest].join());
+    "),
     ("/w.js", "content-type: text/javascript", WORKER),
     ("/m.js", "content-type: text/javascript", "import { part } from '/module.js'; onconnect = (e) => e.ports[0].postMessage(part)"),
     ("/module.js", "content-type: text/javascript", "export const part = 'of a module'"),
@@ -112,6 +124,29 @@ impl Tab<'_> {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+}
+
+#[test]
+fn shared_workers_separate_secure_and_insecure_ancestors() {
+    let c = client();
+    on(&c, "http://a.localhost/", |tab| {
+        tab.eval("window.answers = []; onmessage = e => answers.push(e.data); 0");
+        // Same third-party origin and top-level site, with or without an insecure ancestor.
+        let direct = "http://localhost/child";
+        let nested = "http://b.test/middle";
+        for (i, url) in [direct, nested, nested, direct].iter().enumerate() {
+            tab.eval(&format!("document.body.appendChild(document.createElement('iframe')).src = '{url}'"));
+            let end = Instant::now() + Duration::from_secs(20);
+            while tab.eval("answers.length") == i.to_string() {
+                assert!(Instant::now() < end, "no reply from {url}, got {}", tab.eval("answers.join(';')"));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(
+            tab.eval("answers.join(';')"),
+            "true,1,true,function;false,1,false,undefined;false,2,false,undefined;true,2,true,function"
+        );
+    });
 }
 
 #[test]

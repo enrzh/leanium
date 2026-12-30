@@ -59,6 +59,7 @@ fn the_embedder_knows_ancestors_beyond_the_parent() {
     let id = js.create_frame(FrameId::MAIN, element, child).unwrap();
     check_inside(&mut js, id, &[
         ("isSecureContext", "false"),
+        ("typeof crypto.subtle", "undefined"),
         ("typeof Credential", "undefined"),
         ("location.ancestorOrigins[0]", "https://example.com:8080"),
     ]);
@@ -66,6 +67,47 @@ fn the_embedder_knows_ancestors_beyond_the_parent() {
     child.safe_ancestors = Some(true);
     js.navigate_frame(id, child).unwrap();
     check_inside(&mut js, id, &[("isSecureContext", "true")]);
+    check_inside(&mut js, id, &[("typeof crypto.subtle.digest", "function")]);
+}
+
+#[test]
+fn dedicated_workers_respect_frame_ancestors() {
+    use std::time::{Duration, Instant};
+
+    let mut results = Vec::new();
+    for url in [OTHER, "http://127.0.0.1:48671/inner"] {
+        for safe in [true, false] {
+            let (mut js, _) = page("<iframe></iframe>");
+            let element = elements(&js, "iframe")[0];
+            let (mut child, host) = init(url, "");
+            child.safe_ancestors = Some(safe);
+            host.0.borrow_mut().workers = true;
+            let id = js.create_frame(FrameId::MAIN, element, child).unwrap();
+            assert_eq!(inside(&mut js, id, "isSecureContext"), safe.to_string());
+            inside(&mut js, id, "
+                Object.defineProperty(self, 'isSecureContext', {value: !isSecureContext});
+                let result = '';
+                const worker = new Worker('/worker.js');
+                worker.onmessage = e => result = e.data;
+            ");
+            let request = host.0.borrow_mut().scripts.pop().unwrap();
+            js.in_frame(id, |js| {
+                js.complete_worker_script(request.id, Ok(lean_js::WorkerSource {
+                    url: request.url,
+                    mime: "text/javascript".into(),
+                    source: "postMessage([isSecureContext, typeof crypto.subtle?.digest].join())".into(),
+                    allow_eval: false,
+                }));
+                let start = Instant::now();
+                while run(js, "result").is_empty() && start.elapsed() < Duration::from_secs(10) {
+                    js.wait_for_messages(Duration::from_millis(10));
+                    js.run_until_idle(Duration::from_millis(100));
+                }
+                results.push(run(js, "result"));
+            }).unwrap();
+        }
+    }
+    assert_eq!(results, ["true,function", "false,undefined", "true,function", "false,undefined"]);
 }
 
 #[test]

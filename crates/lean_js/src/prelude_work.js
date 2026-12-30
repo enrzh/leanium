@@ -474,7 +474,7 @@
           let source = blob ? native.decode(internals.blobBytes(blob), 0, false) : undefined;
           if (blob && begins(source, '\ufeff')) source = apply(cut, source, [1]);
           const made = blob === undefined ? 'there is no such blob' : rare(6).worker(to, kind === 'module',
-            workerName, mode, source, key === only ? rate : undefined);
+            workerName, mode, source, key === only ? rate : undefined, secureContext);
           if (typeof made === 'string') {
             // As with connections, the object is there and reports that its
             // script cannot be loaded, so pages take the way they have for that.

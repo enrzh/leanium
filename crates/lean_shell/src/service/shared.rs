@@ -2,7 +2,7 @@
 //! ask for the same script with the same name. It ends when the last of them is gone.
 //!
 //! A document says `shared-connect` with a port ([`Guest::told`]). Which workers it may
-//! share follows from the [`Place`] of its guest, never from what it says. A worker runs
+//! share follows from its guest's [`Place`] and secure context, never from what it says. A worker runs
 //! where service workers do ([`Engine`]): here, or in a process of its own, which gets the
 //! port through the browser. Whoever has asked first says by which rules the script is
 //! fetched; after that the worker has the policies that came with the script, as a service
@@ -123,6 +123,7 @@ impl Rung {
 /// A shared worker, from the moment when somebody asks for it.
 pub(super) struct Shared {
     pub place: Place,
+    secure_creator: bool,
     url: String,
     name: String,
     module: bool,
@@ -187,7 +188,12 @@ impl Guest {
             _ => FetchCredentials::SameOrigin,
         };
         let state = &mut *lock(&self.hub.state);
-        for worker in state.shared.iter().filter(|w| w.place == self.place && w.url == *script && w.name == *name) {
+        // Use the browser's record of the document and all its ancestors, even
+        // when the connection request came from another process.
+        let secure_creator = super::is_eligible(&self.url, self.framing.as_deref());
+        for worker in state.shared.iter().filter(|w| {
+            w.place == self.place && w.secure_creator == secure_creator && w.url == *script && w.name == *name
+        }) {
             if !worker.takes(asker)? {
                 continue;
             }
@@ -210,6 +216,7 @@ impl Guest {
         state.make_room()?;
         let worker = Arc::new(Shared {
             place: self.place.clone(),
+            secure_creator,
             url: script.clone(),
             name: name.clone(),
             module,
@@ -369,6 +376,7 @@ impl Shared {
             about: vec![self.name.clone()],
             languages: net.languages().to_vec(),
             shared: true,
+            secure_creator: self.secure_creator,
         };
         let plan = Plan { begin, page: rules.clone(), place: self.place.clone(), group, profile: net.profile().clone() };
         let _ = self.rules.set(rules);

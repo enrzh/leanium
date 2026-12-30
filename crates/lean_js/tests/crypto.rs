@@ -141,6 +141,77 @@ fn a_page_cannot_open_a_key() {
 }
 
 #[test]
+fn loopback_digest() {
+    let (mut js, _) = page("");
+    js.replace_document(lean_dom::Document::new(), "http://127.0.0.1:48671/")
+        .unwrap();
+    assert_eq!(run(&mut js, "isSecureContext"), "true");
+    js.eval(HELPERS, "helpers").unwrap();
+    assert_eq!(
+        wait(&mut js, "return hex(await S.digest('SHA-256', text('abc')))"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
+#[test]
+fn subtle_uses_the_internal_context() {
+    let (mut js, _) = page("");
+    for (url, secure) in [
+        ("https://example.com/", true),
+        ("http://localhost.example/", false),
+        ("http://localhost:48671/", true),
+        ("http://127.0.0.2/", true),
+        ("http://[::1]/", true),
+    ] {
+        js.replace_document(lean_dom::Document::new(), url).unwrap();
+        assert_eq!(run(&mut js, "isSecureContext"), secure.to_string(), "{url}");
+        js.eval(
+            "Object.defineProperty(self, 'isSecureContext', {value: !isSecureContext})",
+            "page",
+        )
+        .unwrap();
+        assert_eq!(
+            run(&mut js, "typeof crypto.subtle?.digest"),
+            if secure { "function" } else { "undefined" },
+            "{url}"
+        );
+    }
+}
+
+#[test]
+fn subtle_in_workers() {
+    for (url, expected) in [
+        ("http://example.com/", "false,undefined"),
+        ("http://127.0.0.1:48671/", "true,function"),
+    ] {
+        let (mut js, host) = page("");
+        js.replace_document(lean_dom::Document::new(), url).unwrap();
+        host.0.borrow_mut().workers = true;
+        js.eval(
+            "let result = ''; const w = new Worker('/w.js'); w.onmessage = e => result = e.data",
+            "page",
+        )
+        .unwrap();
+        let request = host.0.borrow_mut().scripts.pop().unwrap();
+        js.complete_worker_script(
+            request.id,
+            Ok(lean_js::WorkerSource {
+                url: request.url,
+                mime: "text/javascript".into(),
+                source: "postMessage([isSecureContext, typeof crypto.subtle?.digest].join())".into(),
+                allow_eval: false,
+            }),
+        );
+        let start = std::time::Instant::now();
+        while run(&mut js, "result").is_empty() && start.elapsed() < Duration::from_secs(10) {
+            js.wait_for_messages(Duration::from_millis(10));
+            js.run_until_idle(Duration::from_millis(100));
+        }
+        assert_eq!(run(&mut js, "result"), expected, "{url}");
+    }
+}
+
+#[test]
 fn only_in_secure_contexts() {
     let (mut js, host) = page_with(JsConfig::default(), "");
     js.replace_document(lean_dom::Document::new(), "http://example.com/")
