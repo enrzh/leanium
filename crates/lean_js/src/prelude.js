@@ -1180,7 +1180,8 @@
 
   // `I` are the internals of the document that has made the event.
   // `around` is the way to the root for a target that is no node but has one.
-  const dispatch = (target, event, trusted, I = internals, around = undefined) => {
+  // HTML's legacy target override changes what listeners see, not the path.
+  const dispatch = (target, event, trusted, I = internals, around = undefined, targetOverride = target) => {
     const type = event.type;
     if (trusted && type === 'input' && target instanceof Element) userEdited.add(target);
     const name = onName(type);
@@ -1203,7 +1204,7 @@
         else nodes.length = end;
       } else if (global) listPush(nodes, global);
     }
-    I.begin(event, target, path, trusted);
+    I.begin(event, targetOverride, path, trusted);
     const outer = presentEvent();
     setPresent(event);
     for (let i = path.length - 1; i > 0 && !I.stopped(event); i--) {

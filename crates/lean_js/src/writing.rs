@@ -571,6 +571,9 @@ fn advance(
         let window = context.global(scope).into();
         fire(scope, Some(window), "load", false);
         if is_same() {
+            fire(scope, Some(window), "pageshow", true);
+        }
+        if is_same() {
             fire_at_frame(scope, shared);
         }
     });

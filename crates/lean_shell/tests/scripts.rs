@@ -124,6 +124,65 @@ fn text(page: &LoadedPage, id: &str) -> String {
     page.document.text_content(by_id(page, id))
 }
 
+fn local_log(html: &str) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let url = format!("data:text/html;base64,{}", STANDARD.encode(html));
+    let page = PageLoader::new().load(&url, &options()).unwrap();
+    text(&page, "log")
+}
+
+#[test]
+fn pageshow_follows_only_the_real_window_load() {
+    let log = local_log(r#"<p id=log></p><script>
+        const mark = s => document.getElementById('log').textContent += s;
+        const Transition = PageTransitionEvent;
+        window.PageTransitionEvent = function () { throw Error('replaced') };
+        document.addEventListener('pageshow', () => mark('document '));
+        window.addEventListener('pageshow', function (e) {
+            mark(e.type + ' ');
+            if (this === window && e.currentTarget === window && e.target === document &&
+                e instanceof Transition && e.persisted === false && e.isTrusted &&
+                e.bubbles && e.cancelable && e.composedPath()[0] === window) mark('ok ');
+        });
+        window.onload = e => {
+            if (!e.isTrusted) return mark('script ');
+            mark('load ');
+            setTimeout(() => { window.dispatchEvent(new Event('load')); location.hash = 'next' }, 0);
+        };
+        window.onhashchange = () => mark('hash');
+        window.dispatchEvent(new Event('load'));
+    </script>"#);
+    assert_eq!(log, "script load pageshow ok script hash");
+}
+
+#[test]
+fn opening_during_load_only_shows_the_replacement_after_its_load() {
+    let log = local_log(r#"<body><script>
+        window.onload = () => {
+            document.open();
+            document.write('<p id=log>old load </p>');
+            const mark = s => document.getElementById('log').textContent += s;
+            window.onload = () => mark('new load ');
+            window.onpageshow = () => mark('show');
+            document.close();
+        };
+    </script>"#);
+    assert_eq!(log, "old load new load show");
+}
+
+#[test]
+fn pageshow_in_a_frame_uses_its_own_window_and_document() {
+    let log = local_log(r#"<p id=log></p><script>
+        window.onmessage = e => document.getElementById('log').textContent += e.data;
+    </script><iframe srcdoc="<script>
+        const mark = s => parent.postMessage(s, '*');
+        window.onload = () => mark('load ');
+        window.onpageshow = e => mark(e.target === document && e.currentTarget === window &&
+            e instanceof PageTransitionEvent && e.persisted === false ? 'show' : 'wrong');
+    </script>"></iframe>"#);
+    assert_eq!(log, "load show");
+}
+
 fn inserted_order(first_ok: bool) -> String {
     let html = r#"<body><p id="log"></p><script>
         function mark(s) { document.getElementById('log').textContent += s; }

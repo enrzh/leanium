@@ -252,6 +252,12 @@
   native.hooks(
     (name, message) => new DOMException(message, name),
     (target, type, bubbles, cancelable) => {
+      if (target === window && type === 'pageshow') {
+        const event = new (the('PageTransitionEvent'))(type, {
+          __proto__: null, bubbles: true, cancelable: true, persisted: false,
+        });
+        return dispatch(window, event, true, internals, undefined, document);
+      }
       if (type === 'scroll' && heard.scrollend) scrollEnds(target, bubbles);
       return dispatch(target, new Event(type, { bubbles, cancelable, composed: composedTypes.test(type) }), true);
     },

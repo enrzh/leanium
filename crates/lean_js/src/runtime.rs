@@ -1096,7 +1096,7 @@ impl JsRuntime {
         self.mark("domContentLoadedEventEnd");
     }
 
-    /// Sets `readyState` to `complete` and fires `load` on the window. Call it
+    /// Sets `readyState` to `complete` and fires `load` then `pageshow` on the window. Call it
     /// when all sub-resources are there. Like the two before, it does nothing
     /// once script has opened the document, see [`JsHost::document_opened`].
     pub fn fire_load(&mut self) {
@@ -1112,6 +1112,10 @@ impl JsRuntime {
         self.mark("loadEventStart");
         self.fire(Target::Window, "load", false, false);
         self.mark("loadEventEnd");
+        // A load listener can open another document, which finishes in writing::advance.
+        if before != "complete" && !self.shared.written.borrow().is_opened() {
+            self.fire(Target::Window, "pageshow", true, true);
+        }
     }
 
     /// For `performance.timing`.
