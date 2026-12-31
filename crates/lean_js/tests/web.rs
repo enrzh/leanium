@@ -339,6 +339,65 @@ fn urls_and_encodings() {
 }
 
 #[test]
+fn form_data_append_requires_two_arguments_before_conversion() {
+    let (mut js, _) = page("");
+    check(
+        &mut js,
+        &[
+            (r#"const fd = new FormData();
+                fd.append('x', 'first');
+                let conversions = 0;
+                const key = { toString() { conversions++; return 'x' } };
+                function attempt(...args) {
+                    try { fd.append(...args); return false }
+                    catch (e) { return e instanceof TypeError }
+                }
+                [attempt(), attempt(key), conversions, ...fd].join()"#, "true,true,0,x,first"),
+            ("fd.append('x', undefined); fd.getAll('x')[1] === 'undefined'", "true"),
+            ("const file = new File(['a'], 'a.txt'); fd.append('f', file); fd.get('f') === file", "true"),
+            ("fd.append('b', new Blob(['ab']), 'b.txt'); const b = fd.get('b'); [b instanceof File, b.name, b.size].join()", "true,b.txt,2"),
+        ],
+    );
+}
+
+#[test]
+fn fetch_requires_one_argument_and_rejects_bad_requests() {
+    let (mut js, host) = page("");
+    host.0.borrow_mut().online = true;
+    check(
+        &mut js,
+        &[
+            ("fetch.length", "1"),
+            (r#"const errors = [];
+                const missing = fetch(), invalid = fetch('/bad', { method: 'TRACE' });
+                missing.catch(e => errors[0] = e instanceof TypeError);
+                invalid.catch(e => errors[1] = e instanceof TypeError);
+                missing instanceof Promise && invalid instanceof Promise"#, "true"),
+            ("errors.join()", "true,true"),
+        ],
+    );
+    assert!(host.0.borrow().fetches.is_empty());
+}
+
+#[test]
+fn fetch_is_an_ordinary_non_constructible_function() {
+    let (mut js, host) = page("");
+    host.0.borrow_mut().online = true;
+    check(
+        &mut js,
+        &[
+            ("Object.getPrototypeOf(fetch) === Function.prototype", "true"),
+            ("try { new fetch('/bad') } catch (e) { e instanceof TypeError }", "true"),
+            ("fetch('/send', { method: 'POST', body: 'payload' }) instanceof Promise", "true"),
+        ],
+    );
+    let sent = &host.0.borrow().fetches;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].method, "POST");
+    assert_eq!(sent[0].body.as_deref(), Some("payload"));
+}
+
+#[test]
 fn network_objects() {
     let (mut js, host) = page("");
     host.0.borrow_mut().online = true;

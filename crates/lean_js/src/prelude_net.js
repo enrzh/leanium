@@ -636,6 +636,7 @@
         }
       }
       append(k, v, name) {
+        need(arguments, 2);
         listPush(this.#list, [`${k}`, internals.isBlob(v) ? (internals.isFile(v) && name === undefined ? v : new (the('File'))(each([v]), name ?? 'blob', { type: v.type })) : `${v}`]);
       }
       set(k, v, name) {
@@ -663,7 +664,16 @@
   const pending = new Map();
   // What else is made with those interfaces.
   const net = () => values.fetchParts ?? (the('Request'), values.fetchParts);
-  const fetch = async (input, init) => net().fetch(input, init);
+  const { fetch } = {
+    fetch(input, init = undefined) {
+      try {
+        need(arguments, 1);
+        return net().fetch(input, init);
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    },
+  };
   section('Headers Request Response', () => {
     const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
     const FORBIDDEN_HEADER = new RegExp('^(?:accept-charset|accept-encoding|access-control-request-(?:headers|method'
