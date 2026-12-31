@@ -100,6 +100,24 @@ impl Drop for Dir {
 static ONE: Mutex<()> = Mutex::new(());
 
 #[test]
+fn storage_across_ports_and_tabs() {
+    let c = client(serve(), Profile::ephemeral());
+    let (a, b) = ("http://a.test:8080/", "http://a.test:8081/");
+    let tab = TabStorage::default();
+    let read = "sessionStorage.s + ' ' + localStorage.l";
+    assert_eq!(ask(&c, a, &tab, "sessionStorage.s = 'sa'; localStorage.l = 'la'"), "la");
+    on(&c, b, &tab, |page| {
+        assert_eq!(page.eval(read), "undefined undefined");
+        page.eval("sessionStorage.s = 'sb'; localStorage.l = 'lb'");
+        assert_eq!(page.eval(read), "sb lb");
+    });
+    assert_eq!(ask(&c, a, &tab, read), "sa la");
+    let fresh = TabStorage::default();
+    assert_eq!(ask(&c, a, &fresh, read), "undefined la");
+    assert_eq!(ask(&c, b, &fresh, read), "undefined lb");
+}
+
+#[test]
 fn tabs_share_what_is_local_and_hear_of_changes() {
     let server = serve();
     let c = client(server, Profile::ephemeral());

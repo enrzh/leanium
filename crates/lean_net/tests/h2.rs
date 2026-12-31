@@ -658,6 +658,33 @@ fn request_headers_cookies_redirects_and_content_decoding() {
 }
 
 #[test]
+fn h2_redirect_only_sends_host_cookies_with_a_path_attribute() {
+    let srv = start(Config::h2(|s| match s.path.as_str() {
+        "/start" => Reply {
+            status: 302,
+            headers: vec![
+                ("location".into(), "/next".into()),
+                ("set-cookie".into(), "__Host-bad=1; Secure".into()),
+                ("set-cookie".into(), "__Host-ok=1; Secure; Path=/".into()),
+                ("set-cookie".into(), "plain=1; Secure".into()),
+            ],
+            ..Reply::ok(b"")
+        },
+        "/next" => {
+            let cookies: Vec<_> = s.headers.iter().filter(|(k, _)| k == "cookie").map(|(_, v)| v.as_str()).collect();
+            Reply::ok(cookies.join("; ").as_bytes())
+        }
+        _ => Reply::ok(b"unexpected path"),
+    }));
+    let jar = Arc::new(lean_net::MemoryCookieJar::new());
+    let c = srv.client_with(ClientConfig { cookie_jar: Some(jar), ..ClientConfig::default() });
+    let f = c.fetch_detailed(&Request::get(srv.url("/start"))).unwrap();
+    assert_eq!(f.protocol, NetProtocol::Http2);
+    assert_eq!(f.response.final_url, srv.url("/next"));
+    assert_eq!(String::from_utf8_lossy(&f.response.body), "__Host-ok=1; plain=1");
+}
+
+#[test]
 fn cache_validation_works_over_h2() {
     let calls = Arc::new(AtomicUsize::new(0));
     let c2 = calls.clone();

@@ -752,7 +752,7 @@ fn parse_set_cookie(header: &str, url: &Url, now: SystemTime) -> Option<Parsed> 
         return None;
     }
     let mut domain_attr: Option<String> = None;
-    let mut path_attr: Option<String> = None;
+    let mut path_attr = None;
     let mut secure = false;
     let mut http_only = false;
     let mut partitioned = false;
@@ -796,7 +796,7 @@ fn parse_set_cookie(header: &str, url: &Url, now: SystemTime) -> Option<Parsed> 
                 let d = v.strip_prefix('.').unwrap_or(v).to_ascii_lowercase();
                 domain_attr = if d.is_empty() { None } else { Some(d) };
             }
-            "path" => path_attr = if v.starts_with('/') { Some(v.to_string()) } else { None },
+            "path" => path_attr = Some(v),
             "secure" => secure = true,
             "httponly" => http_only = true,
             "partitioned" => partitioned = true,
@@ -828,7 +828,10 @@ fn parse_set_cookie(header: &str, url: &Url, now: SystemTime) -> Option<Parsed> 
         }
         None => (host.clone(), true),
     };
-    let path = path_attr.unwrap_or_else(|| default_path(url.path()));
+    let path = match path_attr {
+        Some(v) if v.starts_with('/') => v.to_string(),
+        _ => default_path(url.path()),
+    };
     if (same_site == SameSite::None || partitioned) && !secure {
         return None;
     }
@@ -837,7 +840,8 @@ fn parse_set_cookie(header: &str, url: &Url, now: SystemTime) -> Option<Parsed> 
     if lower.starts_with("__secure-") && !secure {
         return None;
     }
-    if lower.starts_with("__host-") && (!secure || has_domain_attr || path != "/") {
+    // RFC 6265bis 5.7 step 21 requires both a Path attribute and an effective path of "/".
+    if lower.starts_with("__host-") && (!secure || has_domain_attr || path_attr.is_none() || path != "/") {
         return None;
     }
     Some(Parsed { name: name.to_string(), value: value.to_string(), domain, host_only, path, secure, http_only, same_site, expires, partitioned })
@@ -1052,6 +1056,52 @@ mod tests {
         assert!(jar.store_at(&https, "__Host-z=1; Secure; Path=/", false, t(NOW)));
         // Script-visible view excludes HttpOnly.
         assert_eq!(jar.cookies_for_script(&https).as_deref(), Some("__Secure-x=1; __Host-z=1"));
+    }
+
+    #[test]
+    fn host_prefix_requires_a_path_attribute() {
+        let jar = MemoryCookieJar::new();
+        let start = u("https://a.test/start");
+        assert!(jar.store_at(&start, "plain=1; Secure", false, t(NOW)));
+        assert_eq!(header(&jar, "https://a.test/").as_deref(), Some("plain=1"));
+        assert!(jar.store_at(&start, "__Host-a=1; Secure; Path=/", false, t(NOW)));
+        assert!(!jar.store_at(&start, "__Host-b=1; Secure; Path=/dir", false, t(NOW)));
+        assert!(jar.store_at(&start, "__Host-c=1; Secure; Path=/dir; pAtH=/", false, t(NOW)));
+        assert!(!jar.store_at(&start, "__Host-d=1; Secure; Path=/; Path=/dir", false, t(NOW)));
+        assert!(!jar.store_at(&u("https://a.test/"), "__Host-e=1; Secure", false, t(NOW)));
+        assert!(!jar.store_at(&start, "__hOsT-f=1; Secure", false, t(NOW)));
+    }
+
+    #[test]
+    fn host_prefix_uses_the_effective_value_of_a_present_path() {
+        let jar = MemoryCookieJar::new();
+        for line in ["__Host-a=1; Secure; Path=", "__Host-b=1; Secure; Path=relative"] {
+            assert!(jar.store_at(&u("https://a.test/start"), line, false, t(NOW)));
+            assert!(!jar.store_at(&u("https://a.test/dir/start"), line, false, t(NOW)));
+        }
+    }
+
+    #[test]
+    fn missing_path_cannot_replace_or_delete_a_host_cookie() {
+        let url = "https://a.test/start";
+        for line in ["__Host-id=new; Secure", "__Host-id=; Secure; Max-Age=0"] {
+            let jar = MemoryCookieJar::new();
+            assert!(jar.store_at(&u(url), "__Host-id=old; Secure; Path=/", false, t(NOW)));
+            let accepted = jar.store_at(&u(url), line, false, t(NOW));
+            assert_eq!(header(&jar, url).as_deref(), Some("__Host-id=old"), "{line}");
+            assert!(!accepted, "{line}");
+            assert!(jar.store_at(&u(url), "__Host-id=; Secure; Path=/; Max-Age=0", false, t(NOW)));
+            assert!(jar.snapshot().is_empty());
+        }
+    }
+
+    #[test]
+    fn scripts_also_need_a_path_attribute_for_host_cookies() {
+        let jar = MemoryCookieJar::new();
+        let start = u("https://a.test/start");
+        assert!(jar.set_from_script(&start, "__Host-ok=1; Secure; Path=/"));
+        assert!(!jar.set_from_script(&start, "__HOST-bad=1; Secure"));
+        assert_eq!(jar.cookies_for_script(&start).as_deref(), Some("__Host-ok=1"));
     }
 
     #[test]
