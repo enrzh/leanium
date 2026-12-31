@@ -1130,21 +1130,18 @@ impl PageSession<'_> {
     }
 
     /// Do not hold a document or services borrow across a page callback.
-    fn post_entries(&mut self, form: NodeId, by: Option<NodeId>) -> Option<String> {
-        if self.bridge.is_none() || !self.heard(&["formdata"]) || !self.engine.doc(|d| connected(d, form) && forms::posts(d, form, by)) {
-            return None;
-        }
+    fn post_entries(&mut self, form: NodeId, by: Option<NodeId>) -> Option<Vec<forms::Entry>> {
         self.input.building_form_data.push(form);
+        self.view.borrow_mut().post_files.push(None);
         self.point_at(form);
         if let Some(by) = by {
             self.point_at(by);
         }
         let result = self.call("postEntries()");
         self.input.building_form_data.pop();
-        match result {
-            Some(lean_js::JsValue::String(pairs)) => Some(pairs),
-            _ => None,
-        }
+        let files = self.view.borrow_mut().post_files.pop()??;
+        let lean_js::JsValue::String(pairs) = result? else { return None };
+        forms::edited_entries(&pairs, &files)
     }
 
     pub(super) fn submit(&mut self, form: NodeId, by: Option<NodeId>) {
@@ -1159,13 +1156,18 @@ impl PageSession<'_> {
             }
             return;
         }
-        let edited = self.post_entries(form, by);
+        let edited = if self.bridge.is_some() && self.heard(&["formdata"]) && self.engine.doc(|d| connected(d, form) && forms::posts(d, form, by)) {
+            let Some(entries) = self.post_entries(form, by) else { return };
+            Some(entries)
+        } else {
+            None
+        };
         let to = self.engine.doc(|d| {
             if !connected(d, form) {
                 return None;
             }
             let services = self.services.borrow();
-            forms::submission_with_entries(d, form, by, &self.url, &self.base, services.encoding, &services.files, edited.as_deref())
+            forms::submission_with_entries(d, form, by, &self.url, &self.base, services.encoding, &services.files, edited)
         });
         if let Some(Submission { url, body: post, window: name }) = to {
             if self.security.allows_form_action(&url) {

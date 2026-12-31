@@ -47,6 +47,7 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: Natives) {
     add_native(s, natives, "chosenFiles", chosen_files);
     add_native(s, natives, "readFile", read_file);
     add_native(s, natives, "filesSet", files_set);
+    add_native(s, natives, "postFiles", post_files);
 }
 
 /// Large numbers of files would only fill the heap.
@@ -113,7 +114,7 @@ fn files_set(scope: Scope, args: Args, _rv: Ret) {
     let Some(input) = node_arg(scope, args.get(0)) else {
         return;
     };
-    let Some(files) = read_list(scope, args.get(1)) else {
+    let Some(files) = read_list(scope, args.get(1), usize::MAX) else {
         return;
     };
     tell(scope, input, files);
@@ -126,7 +127,15 @@ fn tell(scope: Scope, input: NodeId, files: Vec<InputFile>) {
     host.files_set(&state.view(), input, files);
 }
 
-fn read_list(scope: Scope, list: v8::Local<v8::Value>) -> Option<Vec<InputFile>> {
+/// The bridge sends file objects separately from the editable field names.
+fn post_files(scope: Scope, args: Args, mut rv: Ret) {
+    rv.set_bool(false);
+    let Some(files) = read_list(scope, args.get(0), 256 << 20) else { return };
+    let shared = ffi::shared(scope);
+    rv.set_bool(shared.host.borrow_mut().post_files(files));
+}
+
+fn read_list(scope: Scope, list: v8::Local<v8::Value>, mut remaining: usize) -> Option<Vec<InputFile>> {
     let list = v8::Local::<v8::Array>::try_from(list).ok()?;
     let mut files = Vec::new();
     let mut at = 0;
@@ -140,6 +149,7 @@ fn read_list(scope: Scope, list: v8::Local<v8::Value>) -> Option<Vec<InputFile>>
         let mime = list.get_index(scope, at + 1)?;
         let data = list.get_index(scope, at + 2)?;
         let view = v8::Local::<v8::ArrayBufferView>::try_from(data).ok()?;
+        remaining = remaining.checked_sub(view.byte_length())?;
         let mut bytes = vec![0; view.byte_length()];
         view.copy_contents(&mut bytes);
         files.push(InputFile::Made {

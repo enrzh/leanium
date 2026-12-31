@@ -894,7 +894,7 @@ const RARE: &[(u32, &str)] = &[
     (
         6,
         "closePort startPort ports posted post broadcast join leave lockOrder worker terminate import \
-         isModule workletMode send close shareBlob chosenFiles filesSet readFile service",
+         isModule workletMode send close shareBlob chosenFiles filesSet postFiles readFile service",
     ),
     (
         7,

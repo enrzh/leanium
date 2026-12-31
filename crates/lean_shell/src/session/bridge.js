@@ -165,14 +165,23 @@
       // Escape only for transport. The host applies the document encoding.
       const data = new (the('FormData'))(form, by);
       const pairs = internals.formPairs(data);
+      const files = [];
       let result = '';
       for (const { 0: key, 1: value } of each(pairs)) {
-        // File uploads need the host's original file handles.
-        if (typeof value !== 'string') return;
         if (result) result += '&';
-        result += component(key) + '=' + component(value);
+        result += component(key);
+        if (typeof value === 'string') {
+          result += '=' + component(value);
+        } else {
+          // A colon after the key consumes the next file. Only a private File slot
+          // can supply a handle, never a field name or a filename.
+          result += ':';
+          const id = internals.fileId(value);
+          if (id !== undefined) listPush(files, id);
+          else listAdd(files, `${value.name}`, `${value.type}`, internals.blobBytes(value));
+        }
       }
-      return result;
+      return rare(6).postFiles(files) ? result : undefined;
     },
     reset() {
       const { first: form } = take();

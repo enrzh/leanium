@@ -268,6 +268,15 @@ pub(crate) struct Lent {
 }
 
 impl Lent {
+    /// An edited upload must resolve in this origin. A script-provided name is
+    /// only metadata, even if its bytes exceed the available storage.
+    pub(super) fn upload(&mut self, origin: &Origin, file: InputFile) -> Option<Held> {
+        match file {
+            InputFile::Chosen(id) => self.find(origin, id).map(Held::Picked),
+            InputFile::Made { name, mime, bytes } => self.made.put(name, mime, bytes).map(Held::Made),
+        }
+    }
+
     /// A file, if a document of this origin has it.
     pub fn find(&self, origin: &Origin, id: u64) -> Option<PickedFile> {
         let all = self.picks.iter().filter_map(Weak::upgrade);

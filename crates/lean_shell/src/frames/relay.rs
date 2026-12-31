@@ -168,6 +168,10 @@ impl JsHost for Relay {
         self.0.borrow_mut().files_set(view, input, files)
     }
 
+    fn post_files(&mut self, files: Vec<InputFile>) -> bool {
+        self.0.borrow_mut().post_files(files)
+    }
+
     fn log(&mut self, level: LogLevel, message: &str) {
         self.0.borrow_mut().log(level, message)
     }

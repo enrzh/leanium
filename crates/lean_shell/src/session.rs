@@ -1587,6 +1587,7 @@ impl<'a> PageSession<'a> {
             },
             scroll: (0.0, 0.0),
             messages: Vec::new(),
+            post_files: Vec::new(),
             wants: Vec::new(),
             page_moved: false,
             glides: glide::Glides::new(visible),

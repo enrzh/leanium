@@ -230,6 +230,8 @@ pub(crate) struct View {
     /// When the last frame began, if there will be another one.
     pub framed_at: Option<Instant>,
     pub messages: Vec<Message>,
+    /// One slot per nested formdata dispatch, consumed before navigation.
+    pub post_files: Vec<Option<Vec<super::files::Held>>>,
     /// What script wants that needs a word of the user.
     pub wants: Vec<WantsPermission>,
     pub console: Vec<(LogLevel, String)>,
@@ -1003,6 +1005,19 @@ impl JsHost for LiveHost {
 
     fn files_set(&mut self, view: &DomView, input: NodeId, files: Vec<InputFile>) {
         self.shell.files_set(view, input, files)
+    }
+
+    fn post_files(&mut self, files: Vec<InputFile>) -> bool {
+        let mut view = self.view.borrow_mut();
+        let Some(slot) = view.post_files.last_mut() else { return false };
+        if slot.is_some() {
+            return false;
+        }
+        let services = self.services.borrow();
+        let mut desk = services.frames.desk.borrow_mut();
+        let origin = services.page.security.origin();
+        *slot = files.into_iter().map(|file| desk.lent.upload(origin, file)).collect();
+        slot.is_some()
     }
 
     fn told(&mut self, dom: &DomView, name: &str, values: &[HostArg]) -> JsValue {

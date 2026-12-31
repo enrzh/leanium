@@ -876,6 +876,11 @@ pub trait JsHost {
         let _ = (view, input, files);
     }
 
+    /// Files in the edited entry list of the current form submission.
+    fn post_files(&mut self, _files: Vec<InputFile>) -> bool {
+        false
+    }
+
     /// Receives `console` output.
     fn log(&mut self, level: LogLevel, message: &str);
 

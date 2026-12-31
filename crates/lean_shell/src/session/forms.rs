@@ -119,6 +119,14 @@ enum Content {
 }
 
 impl Entry {
+    fn upload(name: String, file: &Held) -> Self {
+        let (value, mime, content) = match file {
+            Held::Picked(f) => (f.name(), known_type(&f.name()).unwrap_or_default().to_owned(), Content::Picked(f.clone())),
+            Held::Made(m) => (m.name.clone(), m.mime.clone(), Content::Made(m.clone())),
+        };
+        Entry { name, value, file: Some(Some(Upload { mime, content })) }
+    }
+
     fn text(name: String, value: String) -> Entry {
         Entry { name, value, file: None }
     }
@@ -377,11 +385,7 @@ fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>, files: &Chos
         if kind.as_deref() == Some("file") {
             let chosen = files.of(n);
             for file in chosen {
-                let (value, mime, content) = match file {
-                    Held::Picked(f) => (f.name(), known_type(&f.name()).unwrap_or_default().to_owned(), Content::Picked(f.clone())),
-                    Held::Made(m) => (m.name.clone(), m.mime.clone(), Content::Made(m.clone())),
-                };
-                out.push(Entry { name: name.clone(), value, file: Some(Some(Upload { mime, content })) });
+                out.push(Entry::upload(name.clone(), file));
             }
             if chosen.is_empty() {
                 out.push(Entry { name, value: String::new(), file: Some(None) });
@@ -509,12 +513,23 @@ pub(super) fn posts(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> 
         .is_some_and(|m| crate::urls::bare(m).trim().eq_ignore_ascii_case("post"))
 }
 
-fn edited_entries(pairs: &str) -> Vec<Entry> {
+/// Keys and values are escaped, so only a file marker can end in a colon.
+/// Reject incomplete lists rather than sending fields from the original form.
+pub(super) fn edited_entries(pairs: &str, files: &[Held]) -> Option<Vec<Entry>> {
     let field = |s: &str| super::decode(s, false).replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
-    pairs.split('&').filter_map(|pair| {
-        let (key, value) = pair.split_once('=')?;
-        Some(Entry::text(field(key), field(value)))
-    }).collect()
+    let mut files = files.iter();
+    let mut entries = Vec::new();
+    if !pairs.is_empty() {
+        for pair in pairs.split('&') {
+            if let Some(key) = pair.strip_suffix(':') {
+                entries.push(Entry::upload(field(key), files.next()?));
+            } else {
+                let (key, value) = pair.split_once('=')?;
+                entries.push(Entry::text(field(key), field(value)));
+            }
+        }
+    }
+    files.next().is_none().then_some(entries)
 }
 
 pub(super) fn submission_with_entries(
@@ -525,7 +540,7 @@ pub(super) fn submission_with_entries(
     base: &Url,
     encoding: &'static Encoding,
     files: &Chosen,
-    edited: Option<&str>,
+    edited: Option<Vec<Entry>>,
 ) -> Option<Submission> {
     let own = |name: &str| submitter.and_then(|s| doc.attr_by_name(s, &format!("form{name}")));
     let address = |name: &str| own(name).or_else(|| doc.attr_by_name(form, name)).map(crate::urls::bare);
@@ -542,7 +557,7 @@ pub(super) fn submission_with_entries(
     let named = named.split([' ', ',', '\t', '\n']).find_map(|l| Encoding::for_label(l.as_bytes()));
     let encoding = named.unwrap_or(encoding).output_encoding();
     let mut entries = match edited {
-        Some(pairs) => edited_entries(pairs),
+        Some(entries) => entries,
         None => entries(doc, form, submitter, files),
     };
     for Entry { name, value, .. } in &mut entries {
