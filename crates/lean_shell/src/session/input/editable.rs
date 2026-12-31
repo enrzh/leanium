@@ -15,6 +15,21 @@ use lean_paint::FontContext;
 use lean_style::{UserSelect, Visibility};
 
 use super::*;
+use crate::places::Scrolls;
+
+/// The part of a mark inside a clip, including a partially visible line.
+pub(super) fn clipped(r: Rect, clip: Rect) -> Rect {
+    let (x, y) = (r.x.max(clip.x), r.y.max(clip.y));
+    Rect::new(x, y, (r.right().min(clip.right()) - x).max(0.0), (r.bottom().min(clip.bottom()) - y).max(0.0))
+}
+
+/// Keep the visible fragments without moving hidden lines onto the edges.
+pub(super) fn clip_marks(marks: &mut Vec<Rect>, clip: Rect) {
+    marks.retain_mut(|r| {
+        *r = clipped(*r, clip);
+        r.width > 0.0 && r.height > 0.0
+    });
+}
 
 /// So many steps are taken at most to find the next line where no point leads to it.
 const MOST_STEPS: usize = 1500;
@@ -377,12 +392,35 @@ impl PageSession<'_> {
         Some(Rect::new(inner.x + side, inner.y + breaks.min(4096) as f32 * height, 1.0, height))
     }
 
+    /// Layout has already moved the lines by each inner scroll offset. Only
+    /// the clips need converting from viewport to page coordinates, and only
+    /// for hosts that move with the document. Visible overflow stays visible.
+    pub(super) fn host_clip(&self, host: NodeId, fixed: bool) -> Option<Rect> {
+        let v = self.view.borrow();
+        self.engine.doc(|d| v.look(d, |p| {
+            let mut clip = p.clipped_to(host);
+            let mut next = p.clipping_ancestor(host);
+            while let Some(node) = next {
+                if let Some(area) = p.clipped_to(node) {
+                    clip = Some(clip.map_or(area, |r| clipped(r, area)));
+                }
+                next = p.clipping_ancestor(node);
+            }
+            let mut r = clip?;
+            if !fixed {
+                r.x += p.scroll.0;
+                r.y += p.scroll.1;
+            }
+            Some(r)
+        }))?
+    }
+
     /// The caret of a host, and the lines below what is composed.
-    pub(super) fn host_marks(&self, host: NodeId) -> (Option<Rect>, Vec<Rect>) {
+    pub(super) fn host_marks(&self, host: NodeId, clip: Option<Rect>) -> (Option<Rect>, Vec<Rect>) {
         let Some(at) = self.chosen_in(host) else {
             let keeps = self.keeps_space(host);
             let start = self.engine.doc(|d| lean_dom::all_of(d, host, keeps).0);
-            return (self.caret_seen(host, start), Vec::new());
+            return (self.caret_seen(host, start, clip), Vec::new());
         };
         let mut lines = Vec::new();
         if let Some((node, from, to)) = self.input.hosted.composing {
@@ -399,16 +437,16 @@ impl PageSession<'_> {
         for r in &mut lines {
             (r.y, r.height) = (r.y + r.height - 1.0, 1.0);
         }
-        (self.caret_seen(host, at.1), lines)
+        if let Some(area) = clip {
+            clip_marks(&mut lines, area);
+        }
+        (self.caret_seen(host, at.1, clip), lines)
     }
 
     /// The caret, unless what is scrolled hides it.
-    fn caret_seen(&self, host: NodeId, at: Boundary) -> Option<Rect> {
+    fn caret_seen(&self, host: NodeId, at: Boundary, clip: Option<Rect>) -> Option<Rect> {
         let r = self.caret_rect(host, at)?;
-        if self.seen_of(host).is_none() {
-            return Some(r);
-        }
-        let (outer, _) = self.rect_of(host)?;
+        let Some(outer) = clip else { return Some(r) };
         let (top, bottom) = (r.y.max(outer.y), r.bottom().min(outer.bottom()));
         (bottom - top > 1.0 && r.x >= outer.x - 1.0 && r.x <= outer.right()).then(|| Rect::new(r.x, top, r.width, bottom - top))
     }

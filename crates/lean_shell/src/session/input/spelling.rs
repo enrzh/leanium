@@ -96,9 +96,8 @@ fn around(text: &str, caret: usize) -> std::ops::Range<usize> {
 
 /// The part of `r` that is in `within`, if that is any.
 fn seen(r: &Rect, within: &Rect) -> Option<[f32; 4]> {
-    let (left, top) = (r.x.max(within.x), r.y.max(within.y));
-    let (right, bottom) = (r.right().min(within.right()), r.bottom().min(within.bottom()));
-    (right - left > 0.5 && bottom - top > 0.5).then_some([left, top, right - left, bottom - top])
+    let r = editable::clipped(*r, *within);
+    (r.width > 0.5 && r.height > 0.5).then_some([r.x, r.y, r.width, r.height])
 }
 
 impl PageSession<'_> {
@@ -150,10 +149,14 @@ impl PageSession<'_> {
             (self.input.spelling.field, self.input.spelling.due) = (None, None);
             return;
         }
-        let (now, generation) = (Instant::now(), self.generation());
-        // The words may be elsewhere soon. Until then they stay, or on a page that always
-        // moves something they would come and go.
+        let now = Instant::now();
+        let generation = if self.input.edit.is_none() { self.view.borrow().geometry } else { self.generation() };
         if s.told.as_ref().is_some_and(|told| told.0 != generation) {
+            // A scrolled editor may now show entirely different words. Withdraw
+            // the old positions while waiting for movement to settle.
+            if self.input.edit.is_none() {
+                self.forget_words();
+            }
             self.input.spelling.due.get_or_insert(now + REST);
         }
         if self.input.spelling.due.is_none_or(|due| due > now) {
@@ -203,16 +206,11 @@ impl PageSession<'_> {
     /// The words in an element with `contenteditable`.
     fn words_in_host(&mut self, host: NodeId) -> Option<Words> {
         let (area, fixed) = self.rect_of(host)?;
+        let area = self.host_clip(host, fixed).map_or(area, |clip| editable::clipped(area, clip));
         let caret = self.host_text_caret().or(self.input.selection.map(|s| s.to));
         let v = &mut *self.view.borrow_mut();
         let fonts = v.fonts.get_or_insert_with(FontContext::new);
         let (layout, styles) = (v.layout.as_ref()?, v.styles.as_ref()?);
-        // SEAM: in one that is scrolled itself, or within something else, the places would
-        // be wrong, so nothing is marked.
-        let scrolled = self.engine.doc(|d| crate::places::shift(d, styles, &v.scrolls, host).0);
-        if scrolled != (0.0, 0.0) || v.scrolls.get(&host).is_some_and(|p| p.x != 0.0 || p.y != 0.0) {
-            return None;
-        }
         self.engine.doc(|d| {
             let mut text = String::new();
             // Where each node begins in it.
@@ -254,7 +252,7 @@ impl PageSession<'_> {
                 Some(((from, to), (place(from)?, end)))
             }).collect();
             let pieces: Vec<_> = all.iter().map(|w| w.1).collect();
-            let rects = layout.text_rects(d, fonts, &pieces, None);
+            let rects = layout.text_rects(d, fonts, &pieces, Some(area));
             let found = all.iter().zip(rects).filter_map(|(((from, to), _), rects)| {
                 let areas: Vec<_> = rects.iter().filter_map(|r| seen(r, &area)).collect();
                 (!areas.is_empty()).then_some(Word { from: *from as u32, to: *to as u32, areas })

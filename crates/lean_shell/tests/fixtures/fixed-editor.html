@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Scroll the article, then scroll and select all in the editor</title>
+<style>
+  body, p { margin: 0; font: 16px/20px sans-serif }
+  article { height: 1800px }
+  footer { position: fixed; bottom: 20px; left: 40px; width: 240px; height: 60px;
+           background: #eee; border-radius: 10px; overflow: hidden }
+  #editor { padding: 0 12px; height: 60px; overflow: auto }
+  textarea { position: fixed; bottom: 20px; left: 320px; width: 160px; height: 60px }
+</style>
+<article></article>
+<footer><div contenteditable id="editor"><p>Alpha</p><p>Bravo</p><p><span><span>Charlie</span></span></p><p>Delta</p><p>Echo</p><p>Foxtrot</p><p>Golf</p><p>Hotel</p><p>India</p><p>Juliet</p></div></footer>
+<textarea>Neighbour</textarea>
+<script>
+  const article = document.querySelector('article');
+  const box = document.getElementById('editor');
+  article.textContent = 'Outside the editor. A paragraph of unrelated text. '.repeat(120);
+</script>

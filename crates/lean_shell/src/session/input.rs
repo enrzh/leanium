@@ -2238,7 +2238,18 @@ impl PageSession<'_> {
             // The page paints those itself.
             out.selection = self.input.marks.plain.clone();
         }
-        let Some(focus) = self.input.focus.or(host).filter(|_| !selects) else { return out };
+        if selects {
+            // A host selection uses the same coordinate system as its caret.
+            // Clip only the overlay, keeping the whole range for copy and editing.
+            if let Some(host) = host {
+                out.fixed = self.rect_of(host).is_some_and(|(_, fixed)| fixed);
+                if let Some(area) = self.host_clip(host, out.fixed) {
+                    editable::clip_marks(&mut out.selection, area);
+                }
+            }
+            return out;
+        }
+        let Some(focus) = self.input.focus.or(host) else { return out };
         let Some((rect, fixed)) = self.rect_of(focus) else { return out };
         out.fixed = fixed;
         // Controls that the page has styled show the focus themselves, and what
@@ -2269,7 +2280,7 @@ impl PageSession<'_> {
             }
         }
         if let Some(host) = host {
-            (out.caret, out.composed) = self.host_marks(host);
+            (out.caret, out.composed) = self.host_marks(host, self.host_clip(host, fixed));
             return out;
         }
         let Some((stops, content)) = self.stops() else { return out };

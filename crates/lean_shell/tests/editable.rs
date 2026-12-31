@@ -635,3 +635,117 @@ fn clipboard_files_can_be_taken_or_inserted() {
         assert_eq!(p.eval("document.title"), "from a file");
     });
 }
+
+const FIXED_EDITOR: &str = include_str!("fixtures/fixed-editor.html");
+
+#[test]
+fn select_all_replaces_only_the_editor_after_a_page_selection() {
+    with(FIXED_EDITOR, |p| {
+        p.mouse(MouseKind::Down(0), 1.0, 10.0);
+        p.mouse(MouseKind::Move, 150.0, 10.0);
+        p.mouse(MouseKind::Up(0), 150.0, 10.0);
+        assert!(!p.s.overlay().selection.is_empty());
+        p.send(Command::Scroll(0.0, 180.0));
+        p.click(56.0, 330.0);
+        assert!(p.s.overlay().selection.is_empty());
+        p.letter("a", MAIN);
+        assert_eq!(p.eval("box.contains(getSelection().anchorNode) && box.contains(getSelection().focusNode)"), "true");
+        p.letter("c", MAIN);
+        assert_eq!(p.copied().unwrap().0.trim(), "Alpha\nBravo\nCharlie\nDelta\nEcho\nFoxtrot\nGolf\nHotel\nIndia\nJuliet");
+        p.write("R");
+        assert_eq!(p.eval("box.textContent"), "R");
+        assert_eq!(p.eval("article.textContent === 'Outside the editor. A paragraph of unrelated text. '.repeat(120)"), "true");
+        p.click(340.0, 340.0);
+        p.letter("a", MAIN);
+        p.letter("c", MAIN);
+        assert_eq!(p.copied().unwrap().0, "Neighbour");
+        let o = p.s.overlay();
+        assert!(o.fixed && !o.selection.is_empty() && o.selection.iter().all(|r| r.x >= 320.0));
+    });
+}
+
+#[test]
+fn selection_follows_the_inner_scroll_only() {
+    with(FIXED_EDITOR, |p| {
+        p.send(Command::Scroll(0.0, 180.0));
+        p.click(56.0, 330.0);
+        p.letter("a", MAIN);
+        assert_eq!(p.eval("box.scrollTop = 45; box.scrollTop"), "45");
+        let o = p.s.overlay();
+        let rows: Vec<_> = o.selection.iter().map(|r| (r.y, r.height)).collect();
+        assert_eq!(rows, [(320.0, 15.0), (335.0, 20.0), (355.0, 20.0), (375.0, 5.0)]);
+        assert!(o.fixed && o.caret.is_none());
+        assert!(o.selection.iter().all(|r| r.x == 52.0 && r.width > 0.0 && r.right() <= 280.0));
+        p.send(Command::Scroll(0.0, 260.0));
+        assert_eq!(p.s.overlay().selection, o.selection);
+        let delta = o.selection[1].width;
+        // The parent cuts off part of the editor as well.
+        p.eval("box.parentNode.style.height = '50px'; box.scrollTop = 60; 0");
+        let o = p.s.overlay();
+        assert!(o.fixed);
+        assert_eq!(o.selection.len(), 3);
+        assert_eq!((o.selection[0].y, o.selection[2].bottom()), (330.0, 380.0));
+        assert_eq!(o.selection[0].width, delta);
+    });
+}
+
+#[test]
+fn long_paste_and_spelling_stay_in_the_fixed_scrollport() {
+    with(FIXED_EDITOR, |p| {
+        p.send(Command::Spell(true));
+        p.click(56.0, 330.0);
+        p.letter("a", MAIN);
+        let text = (0..60).map(|i| format!("Wrod{i}")).collect::<Vec<_>>().join("\n");
+        p.paste(MAIN, &text);
+        p.letter("a", MAIN);
+        p.letter("c", MAIN);
+        assert_eq!(p.copied().unwrap().0.trim(), text);
+        assert_eq!(p.eval("box.scrollTop = 400; box.scrollTop"), "400");
+        std::thread::sleep(Duration::from_millis(450));
+        p.settle();
+        let words = p.updates.iter().rev().find_map(|u| match u {
+            Update::Words(Some(w)) => Some(w),
+            _ => None,
+        }).expect("visible words after scrolling");
+        assert!(words.fixed);
+        let visible: Vec<_> = words.words.iter().map(|w| &words.text[w.from as usize..w.to as usize]).collect();
+        assert_eq!(visible, ["Wrod20", "Wrod21", "Wrod22"]);
+        let o = p.s.overlay();
+        assert!(o.fixed);
+        assert_eq!(o.selection.len(), 3);
+        for (word, r) in words.words.iter().zip(o.selection) {
+            assert_eq!(word.areas, [[r.x, r.y, r.width, r.height]]);
+            assert!(r.y >= 320.0 && r.bottom() <= 380.0);
+        }
+
+        p.updates.clear();
+        p.eval("box.scrollTop = 500; 0");
+        assert!(p.updates.iter().any(|u| matches!(u, Update::Words(None))));
+        std::thread::sleep(Duration::from_millis(250));
+        p.settle();
+        let moved = p.updates.iter().rev().find_map(|u| match u {
+            Update::Words(Some(w)) => Some(w),
+            _ => None,
+        }).expect("new words after scrolling again");
+        let visible: Vec<_> = moved.words.iter().map(|w| &moved.text[w.from as usize..w.to as usize]).collect();
+        assert_eq!(visible, ["Wrod25", "Wrod26", "Wrod27"]);
+    });
+}
+
+#[test]
+fn an_editor_in_a_scrolling_parent_keeps_page_coordinates() {
+    with("<div style='height:500px'>Before</div>
+          <div id=port style='overflow:auto;width:120px;height:40px;border:2px solid'>
+          <div contenteditable style='white-space:pre;width:300px'>abcdefghijklmnopqrstuvwxyz<br>abcdefghijklmnopqrstuvwxyz<br>abcdefghijklmnopqrstuvwxyz</div>
+          </div><div style='height:800px'>After</div><script>0</script>", |p| {
+        p.send(Command::Scroll(0.0, 400.0));
+        p.click(12.0, 110.0);
+        p.letter("a", MAIN);
+        p.eval("port.scrollTop = 10; port.scrollLeft = 30; 0");
+        let o = p.s.overlay();
+        assert!(!o.fixed);
+        assert_eq!(o.selection.len(), 3);
+        assert_eq!((o.selection[0].y, o.selection[2].bottom()), (502.0, 542.0));
+        assert!(o.selection.iter().all(|r| r.x == 2.0 && r.right() == 122.0));
+    });
+}

@@ -350,7 +350,8 @@ impl Places<'_> {
         Some(ClipArea { area, scrolls: self.scroller(node).is_some() })
     }
 
-    fn clipped_to(&self, node: NodeId) -> Option<Rect> {
+    /// The padding box of a clipping element in viewport coordinates.
+    pub(crate) fn clipped_to(&self, node: NodeId) -> Option<Rect> {
         self.styles.get(node).filter(|s| self.clips(node, s))?;
         let (r, border) = (self.rect(node)?, self.border(node));
         Some(Rect::new(r.x + border[3], r.y + border[0], r.width - border[1] - border[3], r.height - border[0] - border[2]))
