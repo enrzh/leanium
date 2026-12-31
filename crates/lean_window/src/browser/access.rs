@@ -181,6 +181,8 @@ impl PartialEq for Reading {
 #[derive(Default)]
 pub(super) struct State {
     on: bool,
+    serial: u64,
+    snapshot: Option<Snapshot>,
     /// The page that has been told.
     told: Option<PageId>,
     /// What it has said last, and how often it did.
@@ -193,6 +195,20 @@ pub(super) struct State {
     next: Option<Instant>,
     /// It has to be looked at again then.
     due: bool,
+}
+
+/// References point to fixed node IDs in a single published tree.
+struct Snapshot {
+    tree: std::sync::Weak<Tree>,
+    nodes: Vec<u32>,
+    valid: Arc<std::sync::Mutex<bool>>,
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        // A timeout or page change cannot overtake a committed acknowledgement.
+        *self.valid.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
 }
 
 fn within(r: Rect) -> [f32; 4] {
@@ -248,7 +264,7 @@ impl Browser {
         }
         let told = self.access.told;
         // It is looked at with the next update, which is at once.
-        self.access = State { on, next: on.then(Instant::now), due: on, ..State::default() };
+        self.access = State { on, serial: self.access.serial, next: on.then(Instant::now), due: on, ..State::default() };
         if let Some(s) = self.tabs.iter().filter_map(|t| t.shown.as_ref()).find(|s| !on && Some(s.page.id) == told) {
             s.page.send(Command::Access(false));
         }
@@ -277,9 +293,12 @@ impl Browser {
         self.access.last.as_ref()
     }
 
-    /// Local test driver only. A pending reading is distinct from a page with no controls.
-    /// Even accessible names may contain form values, so no page strings cross this boundary.
-    pub fn agent_controls(&self) -> Result<Option<impl Iterator<Item = (Role, bool)> + '_>, &'static str> {
+    /// Cancel any outstanding local driver reference, including queued presses.
+    pub fn invalidate_agent(&mut self) {
+        self.access.snapshot = None;
+    }
+
+    fn agent_page(&self) -> Result<Option<&Below>, &'static str> {
         if self.is_private() {
             return Err("agent-snapshot is unavailable in private windows");
         }
@@ -293,15 +312,50 @@ impl Browser {
         if self.loading() || !self.is_page_read() || Some(page.page) != self.access.told || page.number != self.access.count {
             return Ok(None);
         }
-        Ok(Some(page.tree.nodes.iter()
+        Ok(Some(page))
+    }
+
+    /// Capture opaque references and metadata only. Names may contain field values.
+    pub fn agent_controls(&mut self) -> Result<Option<(u64, Vec<(Role, bool)>)>, &'static str> {
+        self.invalidate_agent();
+        let Some(page) = self.agent_page()? else { return Ok(None) };
+        let (nodes, controls) = page.tree.nodes.iter()
             .filter(|n| matches!(n.role, Role::Button | Role::Link | Role::CheckBox) && n.states & state::WRITABLE == 0)
             .take(200)
-            .map(|n| (n.role, n.states & state::DISABLED != 0))))
+            .map(|n| (n.id, (n.role, n.is(state::DISABLED))))
+            .unzip();
+        let snapshot = Snapshot { tree: Arc::downgrade(&page.tree), nodes, valid: Arc::new(std::sync::Mutex::new(true)) };
+        self.access.serial = self.access.serial.checked_add(1).ok_or("snapshot limit reached")?;
+        self.access.snapshot = Some(snapshot);
+        Ok(Some((self.access.serial, controls)))
+    }
+
+    /// The local page rechecks the exact tree. True means accepted for dispatch,
+    /// even if the click handler is still running or waiting for a dialog.
+    pub fn agent_press(&self, serial: u64, slot: usize) -> Result<std::sync::mpsc::Receiver<bool>, &'static str> {
+        let stale = "missing or stale agent reference";
+        let page = self.agent_page()?.ok_or(stale)?;
+        if self.shared.page_processes {
+            return Err("agent-press requires an in-process page");
+        }
+        let snapshot = self.access.snapshot.as_ref().filter(|s| self.access.serial == serial
+            && s.tree.ptr_eq(&Arc::downgrade(&page.tree))).ok_or(stale)?;
+        if !*snapshot.valid.lock().unwrap_or_else(|e| e.into_inner()) {
+            return Err(stale);
+        }
+        let node = *snapshot.nodes.get(slot.checked_sub(1).ok_or(stale)?).ok_or(stale)?;
+        let control = page.tree.nodes.iter().find(|n| n.id == node).ok_or(stale)?;
+        if control.is(state::DISABLED) {
+            return Err("disabled agent control");
+        }
+        let shown = self.shown().filter(|s| s.page.id == page.page).ok_or(stale)?;
+        Ok(shown.page.agent_press(node, snapshot.tree.clone(), Arc::downgrade(&snapshot.valid)))
     }
 
     /// The page in front has said what is in it.
     pub(super) fn heed_tree(&mut self, page: PageId, tree: Arc<Tree>) {
         if self.access.told == Some(page) {
+            self.invalidate_agent();
             self.access.count += 1;
             self.access.tree = Some((page, tree));
         }

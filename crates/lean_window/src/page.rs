@@ -262,6 +262,7 @@ pub struct Sharp {
 pub type Inbox = Arc<Mutex<VecDeque<(PageId, PageEvent)>>>;
 
 enum Request {
+    AgentPress(u32, std::sync::Weak<lean_ipc::access::Tree>, std::sync::Weak<Mutex<bool>>, std::sync::mpsc::Sender<bool>),
     ReadText((bool, std::sync::mpsc::Sender<Batch>)),
     Translate(Option<(Batch, Vec<String>)>),
     Session(Command),
@@ -440,6 +441,12 @@ impl PageHandle {
     /// Answers a [`PageEvent::Dialog`]. The script goes on.
     pub fn answer(&self, number: u32, answer: Answer) {
         self.dialogs.answer(number, answer);
+    }
+
+    pub(crate) fn agent_press(&self, node: u32, tree: std::sync::Weak<lean_ipc::access::Tree>, valid: std::sync::Weak<Mutex<bool>>) -> std::sync::mpsc::Receiver<bool> {
+        let (send, receive) = std::sync::mpsc::channel();
+        self.request(Request::AgentPress(node, tree, valid, send));
+        receive
     }
 
     pub(crate) fn read_text(&self, detect: bool) -> std::sync::mpsc::Receiver<Batch> {
@@ -1213,6 +1220,17 @@ impl Worker<'_, '_> {
                 }
                 let forms = self.session.form_values();
                 self.post.send(PageEvent::Parting(number, hold, forms));
+            }
+            Request::AgentPress(node, tree, valid, send) => {
+                // Serialize cancellation and acceptance, never hold the lock across script.
+                let accept = || {
+                    let Some(valid) = valid.upgrade() else { return false };
+                    let mut live = valid.lock().unwrap_or_else(|e| e.into_inner());
+                    std::mem::take(&mut *live) && send.send(true).is_ok()
+                };
+                if !self.session.agent_press(node, tree, accept) {
+                    let _ = send.send(false);
+                }
             }
             Request::ReadText((detect, send)) => {
                 let _ = send.send(if detect { self.session.language_sample() } else { self.session.translation_batch() });

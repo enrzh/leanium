@@ -1,0 +1,9 @@
+# leanium-driver --local-only --offscreen --script crates/lean_window/tests/agent-press.driver
+open data:text/html,<title>ready</title><button%20onclick="document.title='wrong'">Same</button><button%20onclick="document.title='second';this.textContent='chosen'">Same</button>
+wait-loaded
+read-aloud on
+agent-snapshot
+agent-press 1:2
+wait-for chosen
+expect-title second
+quit

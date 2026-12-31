@@ -55,6 +55,7 @@
 //! | `click-login NAME` | clicks it there |
 //! | `dialog accept`, `dialog dismiss`, `dialog stop` | answers it; `stop` dismisses and allows no more |
 //! | `agent-snapshot` | local ephemeral driver only, after `read-aloud on`: one JSON line of page control roles and disabled flags, without page text |
+//! | `agent-press REF` | press the exact enabled control in the latest snapshot and wait for acceptance by the local page |
 //! | `read-aloud on\|off` | has the browser tell what is in the window, as to VoiceOver |
 //! | `check-words on\|off` | has the checker of the system look for wrong words in the field in use; without it a script has none |
 //! | `expect-part ROLE TEXT` | waits for a part of the window or page with this role (`*` for any) and a name or value that contains TEXT |
@@ -62,20 +63,19 @@
 //! | `follow` | takes further commands from the standard input, one by one, until it ends; each is answered by a line `done` or `failed: WHY`, and a failure does not end the script |
 //! | `quit` | ends the script |
 //!
-//! Local check with a synthetic page: use `leanium-driver --local-only --offscreen --script FILE`
-//! without a profile or private window. Put these lines in FILE:
-//!
-//! ```text
-//! open about:settings
-//! wait-loaded
-//! read-aloud on
-//! agent-snapshot
-//! quit
-//! ```
+//! Local check from the workspace root, without a profile or private window:
+//! `leanium-driver --local-only --offscreen --script crates/lean_window/tests/agent-press.driver`.
+//! The example selects the second of two identically labelled buttons with `agent-press 1:2`.
 //!
 //! One JSON line lists up to 200 buttons, links and checkboxes in page order under
 //! `controls`. Each has a one-based `index` within this snapshot, a `role` and a `disabled`
-//! flag. No names, URLs, input values or checked states are printed. An empty list means
+//! flag. Use its `ref` (snapshot:entry) only in this window and with in-process pages.
+//! One press per snapshot. Acceptance precedes the click handler, which may still be
+//! running. Use `expect-dialog TEXT` and an explicit `dialog accept` or `dialog dismiss`
+//! for a dialog. Use `wait-for TEXT` to check a visible result.
+//! Take a fresh snapshot after switching tabs, navigation or tree changes. Invalid,
+//! missing or disabled references fail without searching for a replacement.
+//! No names, URLs, input values or checked states are printed. An empty list means
 //! the page has no matching controls. A missing page reading times out without a snapshot.
 
 use std::io::BufRead;
@@ -129,6 +129,7 @@ pub enum Command {
     CtrlClick(f32, f32),
     ExpectMenu(String),
     AgentSnapshot,
+    AgentPress(u64, usize),
     ReadAloud(bool),
     CheckWords(bool),
     /// With what is done to it then.
@@ -190,6 +191,13 @@ pub fn parse(text: &str) -> Result<Vec<(usize, Command)>, String> {
     Ok(out)
 }
 
+fn agent_reference(text: &str) -> Option<Command> {
+    let (serial, slot) = text.split_once(':')?;
+    let decimal = |s: &str| !s.starts_with('0') && s.bytes().all(|c| c.is_ascii_digit());
+    if !decimal(serial) || !decimal(slot) { return None; }
+    Some(Command::AgentPress(serial.parse().ok()?, slot.parse().ok().filter(|n| *n <= 200)?))
+}
+
 fn parse_line(line: &str) -> Option<Command> {
     let (name, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
     let rest = rest.trim();
@@ -237,6 +245,7 @@ fn parse_line(line: &str) -> Option<Command> {
         "ctrl-click" => pair().map(|(a, b)| Command::CtrlClick(a, b))?,
         "expect-menu" => Command::ExpectMenu(text()?),
         "menu" => Command::Menu(text()?),
+        "agent-press" => agent_reference(rest)?,
         "agent-snapshot" if rest.is_empty() => Command::AgentSnapshot,
         "read-aloud" => Command::ReadAloud(match rest {
             "on" => true,
@@ -362,6 +371,7 @@ pub struct Runner {
     live: Option<Receiver<Result<(usize, Command), String>>>,
     /// The command being waited for, since when, and its line.
     current: Option<(usize, Command, Instant)>,
+    pressing: Option<Receiver<bool>>,
     idle: Option<Idle>,
     idled: Option<IdleResult>,
     marks: Vec<Mark>,
@@ -373,16 +383,16 @@ pub struct Runner {
 }
 
 /// Write exactly one line when the active page has supplied its own tree.
-fn write_snapshot(b: &Browser, out: &mut impl std::io::Write) -> Result<bool, String> {
-    let Some(nodes) = b.agent_controls()? else { return Ok(false) };
-    let controls: Vec<_> = nodes.enumerate().map(|(i, (role, disabled))| {
-        serde_json::json!({"index": i + 1, "role": format!("{role:?}"), "disabled": disabled})
+fn write_snapshot(b: &mut Browser, out: &mut impl std::io::Write) -> Result<bool, String> {
+    let Some((serial, nodes)) = b.agent_controls()? else { return Ok(false) };
+    let controls: Vec<_> = nodes.into_iter().enumerate().map(|(i, (role, disabled))| {
+        serde_json::json!({"index": i + 1, "ref": format!("{serial}:{}", i + 1), "role": format!("{role:?}"), "disabled": disabled})
     }).collect();
     writeln!(out, "{}", serde_json::json!({"controls": controls})).map_err(|e| e.to_string())?;
     Ok(true)
 }
 
-fn snapshot_step(b: &Browser, elapsed: Duration, soon: Instant) -> Result<Option<Instant>, String> {
+fn snapshot_step(b: &mut Browser, elapsed: Duration, soon: Instant) -> Result<Option<Instant>, String> {
     if write_snapshot(b, &mut std::io::stdout().lock())? {
         Ok(None)
     } else if elapsed > SCRIPT_PATIENCE {
@@ -411,6 +421,7 @@ impl Runner {
             commands: commands.into_iter(),
             live: None,
             current: None,
+            pressing: None,
             idle: None,
             idled: None,
             marks: Vec::new(),
@@ -504,6 +515,26 @@ impl Runner {
                     return Ok(Step::Wait(at));
                 }
                 Err(e) => return Err(format!("line {line}: {e}")),
+            }
+        }
+    }
+
+    fn press_step(&mut self, b: &mut Browser, elapsed: Duration, soon: Instant) -> Result<Option<Instant>, String> {
+        let reply = self.pressing.take().ok_or("missing agent press")?;
+        // Close the gate before the final poll. If acceptance won the race, its
+        // reply is already in the channel and the click must not be retried.
+        if elapsed >= SCRIPT_PATIENCE {
+            b.invalidate_agent();
+        }
+        match reply.try_recv() {
+            Ok(true) => Ok(None),
+            Err(TryRecvError::Empty) if elapsed < SCRIPT_PATIENCE => {
+                self.pressing = Some(reply);
+                Ok(Some(soon))
+            }
+            _ => {
+                b.invalidate_agent();
+                Err("agent press rejected or expired".into())
             }
         }
     }
@@ -645,6 +676,7 @@ impl Runner {
                 let (x, y) = login_place(b, name).ok_or_else(|| format!("there is no login of {name:?}"))?;
                 click(b, x, y, now);
             }
+            Command::AgentPress(serial, slot) => self.pressing = Some(b.agent_press(*serial, *slot)?),
             Command::AgentSnapshot | Command::ExpectDialog(_) | Command::ExpectMenu(_) | Command::ExpectQuestion(_) | Command::ExpectLogin(_) | Command::Part(..) => {}
             Command::ExpectTabs(n) => {
                 expect(b.tab_count().0 == *n, format!("{} tabs", b.tab_count().0))?
@@ -692,6 +724,7 @@ impl Runner {
                 other if now - since > SCRIPT_PATIENCE => Err(format!("no menu has {text:?}, but {other:?}")),
                 _ => Ok(Some(soon)),
             },
+            Command::AgentPress(..) => self.press_step(b, now - since, soon),
             Command::AgentSnapshot => snapshot_step(b, now - since, soon),
             Command::Part(role, text, touch) => match b.reading().and_then(|r| r.find(role, text)).map(|p| p.0) {
                 Some(id) => {
@@ -1005,7 +1038,7 @@ mod tests {
         let mut b = synthetic(600, true, false);
         b.read_aloud(true);
         let mut out = Vec::new();
-        assert!(!write_snapshot(&b, &mut out).unwrap());
+        assert!(!write_snapshot(&mut b, &mut out).unwrap());
         let fixture = "data:text/html,<title>fixture</title><input value=sample><input type=password value=sample>\
             <button disabled aria-label=sample>sample</button><a href='about:blank'>sample</a>\
             <input type=checkbox checked aria-label=sample><textarea>sample</textarea>";
@@ -1013,15 +1046,15 @@ mod tests {
         pump(&mut b, 600, |b| write_snapshot(b, &mut out).unwrap());
         assert_eq!(out.iter().filter(|&&c| c == b'\n').count(), 1);
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&out).unwrap(), serde_json::json!({"controls": [
-            {"index": 1, "role": "Button", "disabled": true},
-            {"index": 2, "role": "Link", "disabled": false},
-            {"index": 3, "role": "CheckBox", "disabled": false}
+            {"index": 1, "ref": "1:1", "role": "Button", "disabled": true},
+            {"index": 2, "ref": "1:2", "role": "Link", "disabled": false},
+            {"index": 3, "ref": "1:3", "role": "CheckBox", "disabled": false}
         ]}));
         let mut runner = Runner::new(parse("agent-snapshot").unwrap());
         assert!(matches!(runner.step(&mut b, Instant::now(), Duration::from_millis(16)), Ok(Step::Done)));
         out.clear();
         b.navigate("data:text/html,<p>sample</p>", Instant::now());
-        assert!(!write_snapshot(&b, &mut out).unwrap());
+        assert!(!write_snapshot(&mut b, &mut out).unwrap());
         pump(&mut b, 600, |b| write_snapshot(b, &mut out).unwrap());
         assert_eq!(out, b"{\"controls\":[]}\n");
     }
@@ -1030,7 +1063,7 @@ mod tests {
     fn snapshot_waits_for_a_page_and_bounds_its_output() {
         let mut b = synthetic(600, true, false);
         b.read_aloud(true);
-        assert!(snapshot_step(&b, SCRIPT_PATIENCE + Duration::from_secs(1), Instant::now()).is_err());
+        assert!(snapshot_step(&mut b, SCRIPT_PATIENCE + Duration::from_secs(1), Instant::now()).is_err());
         let page = format!("data:text/html,{}", "<button>sample</button>".repeat(205));
         b.navigate(&page, Instant::now());
         let mut out = Vec::new();
@@ -1046,10 +1079,176 @@ mod tests {
             let mut b = synthetic(600, local, private);
             b.read_aloud(private || !local);
             let mut out = Vec::new();
-            assert!(write_snapshot(&b, &mut out).unwrap_err().contains(error));
+            assert!(write_snapshot(&mut b, &mut out).unwrap_err().contains(error));
             assert!(out.is_empty());
+            assert!(b.agent_press(1, 1).unwrap_err().contains(error));
             let mut runner = Runner::new(parse("agent-snapshot").unwrap());
             assert!(matches!(runner.step(&mut b, Instant::now(), Duration::from_millis(16)), Err(e) if e.contains(error)));
+        }
+    }
+
+    #[test]
+    fn agent_example_runs_offscreen() {
+        let commands = parse(include_str!("../tests/agent-press.driver")).unwrap();
+        let options = lean_window::Options { local_only: true, system_pressure: false, ..Default::default() };
+        crate::offscreen::run(options, (600, 720), 1.0, commands).unwrap();
+    }
+
+    #[test]
+    fn agent_rejects_an_old_reference_after_a_new_reading() {
+        let mut b = snapshot_page(r#"<button onclick="this.textContent='Changed'">Change</button><button>Same</button>"#);
+        let id = b.reading().unwrap().find("Button", "Change").unwrap().0;
+        assert!(b.reader_wants(id, Touch::Press, Instant::now()));
+        pump(&mut b, 600, |b| b.reading().is_some_and(|r| r.find("Button", "Changed").is_some()));
+        let mut runner = Runner::new(parse("agent-press 1:2").unwrap());
+        assert!(runner.step(&mut b, Instant::now(), Duration::from_millis(5)).is_err());
+    }
+
+    #[test]
+    fn agent_presses_only_the_referenced_duplicate() {
+        let mut b = synthetic(600, true, false);
+        b.navigate("data:text/html,<title>ready</title><button onclick=\"document.title='wrong'\">Same</button>\
+            <button onclick=\"document.title='second'\">Same</button>", Instant::now());
+        let mut runner = Runner::new(parse("wait-loaded\nread-aloud on\nagent-snapshot\nagent-press 1:2").unwrap());
+        pump(&mut b, 600, |b| matches!(runner.step(b, Instant::now(), Duration::from_millis(5)).unwrap(), Step::Done));
+        pump(&mut b, 600, |b| b.title() == "second");
+    }
+
+    fn snapshot_page(html: &str) -> Browser {
+        let mut b = synthetic(600, true, false);
+        b.read_aloud(true);
+        b.navigate(&format!("data:text/html,<title>ready</title>{html}"), Instant::now());
+        let mut out = Vec::new();
+        pump(&mut b, 600, |b| write_snapshot(b, &mut out).unwrap());
+        b
+    }
+
+    #[test]
+    fn agent_press_allows_the_script_to_answer_an_alert() {
+        let mut b = snapshot_page(r#"<button onclick="alert(1);document.title+='!';">Same</button>"#);
+        let mut runner = Runner::new(parse("agent-press 1:1\nexpect-dialog 1\ndialog accept").unwrap());
+        let tick = Duration::from_millis(5);
+        let start = Instant::now();
+        let _ = runner.step(&mut b, start, tick).unwrap();
+        pump(&mut b, 600, |b| b.dialog().is_some());
+        assert_eq!(b.dialog().unwrap().1, "1");
+        assert!(matches!(runner.step(&mut b, start + SCRIPT_PATIENCE + tick, tick).unwrap(), Step::Done));
+        pump(&mut b, 600, |b| b.settled() && b.title() == "ready!");
+        assert!(b.dialog().is_none());
+    }
+
+    #[test]
+    fn agent_press_is_accepted_while_a_slow_handler_is_still_running() {
+        // The confirmation is a synchronous barrier. Advance only the driver's clock.
+        let mut b = snapshot_page(r#"<button onclick="document.title+=confirm('pause')?'yes':'no'">Same</button>"#);
+        let mut runner = Runner::new(parse("agent-press 1:1").unwrap());
+        let tick = Duration::from_millis(5);
+        let start = Instant::now();
+        let _ = runner.step(&mut b, start, tick).unwrap();
+        pump(&mut b, 600, |b| b.dialog().is_some());
+        let late = start + SCRIPT_PATIENCE * 2;
+        for _ in 0..2 {
+            assert!(matches!(runner.step(&mut b, late, tick).unwrap(), Step::Done));
+            assert_eq!(b.dialog().unwrap().1, "pause");
+        }
+        let mut answer = Runner::new(parse("dialog dismiss").unwrap());
+        assert!(matches!(answer.step(&mut b, late, tick).unwrap(), Step::Done));
+        pump(&mut b, 600, |b| b.settled() && b.title() == "readyno");
+        assert!(b.dialog().is_none());
+    }
+
+    #[test]
+    fn agent_acceptance_consumes_the_snapshot_once() {
+        let b = snapshot_page("<button>Same</button>");
+        let first = b.agent_press(1, 1).unwrap();
+        let second = b.agent_press(1, 1);
+        assert_eq!(first.recv_timeout(SCRIPT_PATIENCE), Ok(true));
+        if let Ok(queued) = second {
+            assert_eq!(queued.recv_timeout(SCRIPT_PATIENCE), Ok(false));
+        }
+        assert!(b.agent_press(1, 1).is_err());
+    }
+
+    #[test]
+    fn agent_timeout_cancels_a_press_still_in_the_queue() {
+        let mut b = snapshot_page(r#"<button onclick="alert('hold')">Hold</button>
+            <button onclick="document.title='wrong'">Same</button>"#);
+        let id = b.reading().unwrap().find("Button", "Hold").unwrap().0;
+        assert!(b.reader_wants(id, Touch::Press, Instant::now()));
+        let mut runner = Runner::new(parse("agent-press 1:2").unwrap());
+        let tick = Duration::from_millis(5);
+        let start = Instant::now();
+        assert!(matches!(runner.step(&mut b, start, tick), Ok(Step::Wait(_))));
+        pump(&mut b, 600, |b| b.dialog().is_some());
+        assert!(runner.step(&mut b, start + SCRIPT_PATIENCE, tick).is_err());
+        assert_eq!(b.dialog().unwrap().1, "hold");
+        let mut answer = Runner::new(parse("dialog accept").unwrap());
+        assert!(matches!(answer.step(&mut b, Instant::now(), tick).unwrap(), Step::Done));
+        pump(&mut b, 600, |b| b.settled());
+        assert_eq!(b.title(), "ready");
+    }
+
+    #[test]
+    fn agent_respects_the_first_legend_of_a_disabled_fieldset() {
+        let mut b = snapshot_page(r#"<fieldset disabled><legend><button onclick="document.title='first'">A</button></legend>
+            <legend><button>B</button></legend><button>C</button></fieldset>"#);
+        assert!(b.agent_press(1, 2).unwrap_err().contains("disabled"));
+        assert!(b.agent_press(1, 3).unwrap_err().contains("disabled"));
+        let reply = b.agent_press(1, 1).unwrap();
+        pump(&mut b, 600, |b| b.title() == "first");
+        assert_eq!(reply.try_recv(), Ok(true));
+    }
+
+    #[test]
+    fn agent_rejects_missing_disabled_and_superseded_references() {
+        let mut b = snapshot_page("<button disabled>Same</button><button>Same</button>");
+        assert!(b.agent_press(1, 1).is_err());
+        assert!(b.agent_press(1, 3).is_err());
+        assert!(b.agent_press(2, 2).is_err());
+        assert!(write_snapshot(&mut b, &mut Vec::new()).unwrap());
+        assert!(b.agent_press(1, 2).is_err());
+        b.read_aloud(false);
+        b.read_aloud(true);
+        assert!(b.agent_press(2, 2).is_err());
+    }
+
+    #[test]
+    fn agent_rejects_a_tab_round_trip_and_document_replacement() {
+        let mut b = snapshot_page("<button>Same</button>");
+        b.open_tab("about:blank", true, Instant::now());
+        b.select_tab(1, Instant::now());
+        b.select_tab(0, Instant::now());
+        assert!(b.agent_press(1, 1).is_err());
+        pump(&mut b, 600, |b| write_snapshot(b, &mut Vec::new()).unwrap());
+        b.navigate("data:text/html,<title>new</title><button>Same</button>", Instant::now());
+        assert!(b.agent_press(2, 1).is_err());
+        pump(&mut b, 600, |b| b.title() == "new" && b.settled());
+        assert!(b.agent_press(2, 1).is_err());
+    }
+
+    #[test]
+    fn agent_rechecks_on_the_page_before_the_next_tree_arrives() {
+        for change in ["t.disabled=true", "t.replaceWith(t.cloneNode(true))", "t.parentNode.appendChild(t)", "t.textContent='Other'"] {
+            let mut b = snapshot_page(&format!(r#"<button onclick="const t=document.getElementById('target');{change}">Change</button>
+                <button id=target onclick="document.title='wrong'">Same</button><button>Same</button>"#));
+            // Queue both actions before the browser can consume another reading.
+            let id = b.reading().unwrap().find("Button", "Change").unwrap().0;
+            assert!(b.reader_wants(id, Touch::Press, Instant::now()));
+            let reply = b.agent_press(1, 2).unwrap();
+            pump(&mut b, 600, |_| match reply.try_recv() {
+                Ok(pressed) => { assert!(!pressed, "{change}"); true }
+                Err(TryRecvError::Empty) => false,
+                Err(_) => panic!("missing acknowledgement"),
+            });
+            assert_eq!(b.title(), "ready");
+        }
+    }
+
+    #[test]
+    fn agent_press_needs_an_exact_reference() {
+        assert!(parse("agent-press 1:2").is_ok());
+        for bad in ["", "2", "1:0", "0:1", "1:201", "1:2 extra", "1:2:3", "+1:2", "1:Same"] {
+            assert!(parse(&format!("agent-press {bad}")).is_err());
         }
     }
 

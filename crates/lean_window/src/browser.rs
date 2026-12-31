@@ -1826,6 +1826,7 @@ impl Browser {
     }
 
     fn leave_tab(&mut self, now: Instant) {
+        self.invalidate_agent();
         self.selection_request = None;
         self.leave_fullscreen();
         self.resized = (None, Vec::new());
@@ -1861,6 +1862,7 @@ impl Browser {
     }
 
     fn enter_tab(&mut self, now: Instant) {
+        self.invalidate_agent();
         self.enter_row();
         self.in_front_since = now;
         let viewport = self.viewport();
@@ -1918,6 +1920,7 @@ impl Browser {
             return true;
         }
         if index == self.active {
+            self.invalidate_agent();
             self.leave_fullscreen();
             self.tiles.clear();
             self.focused = false;
@@ -1966,6 +1969,7 @@ impl Browser {
             return;
         }
         if index == self.active {
+            self.invalidate_agent();
             self.leave_fullscreen();
         }
         // The user, or the page, is on the way elsewhere.

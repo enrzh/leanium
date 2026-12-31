@@ -41,6 +41,7 @@ pub(in crate::session) struct Reading {
     /// Something may have happened since the last one.
     stale: bool,
     told: Option<Arc<Tree>>,
+    revisions: (u64, u64),
 }
 
 /// Whether a role takes its name from what is in it.
@@ -784,7 +785,7 @@ impl<'a> Maker<'a> {
 impl PageSession<'_> {
     /// Someone reads the page, or not any more. The tree comes with the next updates.
     pub(in crate::session) fn read_aloud(&mut self, on: bool) {
-        self.input.reading = on.then(|| Reading { next: Instant::now(), stale: true, told: None });
+        self.input.reading = on.then(|| Reading { next: Instant::now(), stale: true, told: None, revisions: (0, 0) });
     }
 
     /// When a tree is to be made.
@@ -810,11 +811,15 @@ impl PageSession<'_> {
         let took = now.elapsed();
         let Some(reading) = &mut self.input.reading else { return };
         (reading.next, reading.stale) = (Instant::now() + GAP.max(took * SHARE), false);
-        if reading.told.as_deref() != Some(&tree) {
+        let revisions = self.engine.doc(|d| d.revisions());
+        // A driver reference can outlive a change that restores identical markup.
+        let referenced = reading.told.as_ref().is_some_and(|t| Arc::weak_count(t) != 0);
+        if reading.told.as_deref() != Some(&tree) || (referenced && reading.revisions != revisions) {
             let tree = Arc::new(tree);
             reading.told = Some(tree.clone());
             self.updates.push(Update::Access(tree));
         }
+        reading.revisions = revisions;
     }
 
     fn reading_tree(&self) -> Option<Tree> {
@@ -904,6 +909,39 @@ impl PageSession<'_> {
             t.select_all();
             t.insert(text);
         });
+    }
+
+    /// Local driver only. A queued press must still refer to the tree we published.
+    /// Check the live document too, since accessibility updates are rate limited.
+    /// Acceptance commits the press before a synchronous handler can block on a dialog.
+    pub fn agent_press(&mut self, number: u32, tree: std::sync::Weak<Tree>, accept: impl FnOnce() -> bool) -> bool {
+        if self.frozen || !self.visible || self.is_gone()
+            || self.view.borrow().transition.as_ref().is_some_and(|t| t.suppressed) {
+            return false;
+        }
+        self.refresh_now();
+        let Some(element) = self.agent_element(number, &tree) else { return false };
+        // Dispatch directly to that element. No focus handler or hit test can retarget it.
+        if !accept() { return false; }
+        self.click(element, Mods::default(), 1);
+        true
+    }
+
+    fn agent_element(&self, number: u32, tree: &std::sync::Weak<Tree>) -> Option<NodeId> {
+        let reading = self.input.reading.as_ref()?;
+        let told = reading.told.as_ref()?;
+        if !tree.ptr_eq(&Arc::downgrade(told)) || reading.revisions != self.engine.doc(|d| d.revisions())
+            || self.reading_tree().as_ref() != Some(told.as_ref()) {
+            return None;
+        }
+        let node = told.nodes.iter().find(|n| n.id == number)?;
+        if !matches!(node.role, Role::Button | Role::Link | Role::CheckBox)
+            || node.states & (state::DISABLED | state::WRITABLE) != 0 {
+            return None;
+        }
+        let element = self.read_element(number)?;
+        let disabled = self.engine.doc(|d| std::iter::once(element).chain(around(d, element)).any(|n| forms::is_disabled(d, n)));
+        (element.index() == number as usize && !disabled).then_some(element)
     }
 
     /// Does what someone wants with an element of the tree, as if the user did it there.
