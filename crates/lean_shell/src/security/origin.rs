@@ -158,13 +158,19 @@ impl ReferrerPolicy {
     /// The `Referer` header for a request from `page` to `target`. Never has a fragment or
     /// credentials.
     pub fn referer(self, page: &Url, target: &Url) -> Option<String> {
+        self.reduce(page.clone(), target).map(String::from)
+    }
+
+    /// Fetch main fetch writes this result back to the request. A later
+    /// redirect policy can only work with what the previous hop retained.
+    pub(super) fn reduce(self, mut page: Url, target: &Url) -> Option<Url> {
         use ReferrerPolicy::*;
         if !matches!(page.scheme(), "http" | "https") {
             return None;
         }
-        let from = self::Origin::of(page);
+        let from = self::Origin::of(&page);
         let same = from.is_origin_of(target);
-        let downgrade = is_trustworthy(page) && !is_trustworthy(target);
+        let downgrade = is_trustworthy(&page) && !is_trustworthy(target);
         let full = match self {
             NoReferrer => return None,
             SameOrigin if !same => return None,
@@ -175,18 +181,15 @@ impl ReferrerPolicy {
             OriginWhenCrossOrigin | StrictOriginWhenCrossOrigin => same,
             NoReferrerWhenDowngrade | SameOrigin | UnsafeUrl => true,
         };
-        if !full {
-            return Some(format!("{from}/"));
-        }
-        let mut url = page.clone();
-        url.set_fragment(None);
+        page.set_fragment(None);
         // These fail only for URLs without a host, which http(s) URLs have.
-        let _ = url.set_username("");
-        let _ = url.set_password(None);
-        if url.as_str().len() > 4096 {
-            return Some(format!("{from}/"));
+        let _ = page.set_username("");
+        let _ = page.set_password(None);
+        if !full || page.as_str().len() > 4096 {
+            page.set_query(None);
+            page.set_path("/");
         }
-        Some(url.into())
+        Some(page)
     }
 }
 

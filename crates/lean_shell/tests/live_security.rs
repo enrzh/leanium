@@ -409,7 +409,8 @@ fn cookies_and_referrers_of_navigations() {
         ("a", "popup", "GET", lax, a, "-"),
         // A form sent across sites takes neither.
         ("a", "post", "POST", "-", a, "http://a.test"),
-        ("a", "again", "POST", "-", a, "http://a.test"),
+        // Chrome sends Origin: null after a cross-origin 307 on a form POST.
+        ("a", "again", "POST", "-", a, "null"),
         ("b", "link", "GET", all, "http://b.test/", "-"),
         ("b", "post", "POST", all, "http://b.test/", "http://b.test"),
     ];
@@ -420,7 +421,16 @@ fn cookies_and_referrers_of_navigations() {
         });
         w.outside.take();
         visit(&w.client, &to, |_| ());
-        let last = w.outside.take().pop().unwrap();
+        let requests = w.outside.take();
+        if id == "again" {
+            assert_eq!(requests.len(), 2);
+            let first = &requests[0];
+            assert_eq!(first.url, "http://a.test/again");
+            assert_eq!(first.header("origin"), "http://a.test");
+            assert_eq!((first.method.as_str(), first.body.as_str()), ("POST", "q=1"));
+            assert_eq!(requests[1].url, "http://b.test/x");
+        }
+        let last = requests.last().unwrap();
         let got = (last.method.as_str(), last.header("cookie"), last.header("referer"), last.header("origin"));
         assert_eq!(got, (method, cookies, referer, origin), "{site} {id}");
         assert_eq!(last.body, if method == "POST" { "q=1" } else { "" }, "{site} {id}");

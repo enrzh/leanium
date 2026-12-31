@@ -156,13 +156,9 @@ pub(crate) fn ask(page: &PageSecurity, asked: &Asked) -> Result<Option<Reply>, S
         Some("empty") | None => "",
         Some(name) => name,
     };
-    let referrer = asked.referrer.map(|r| {
-        let mut r = r.clone();
-        r.set_fragment(None);
-        String::from(r)
-    });
+    let referrer = asked.referrer.map(Url::as_str).unwrap_or_default().to_owned();
     let mut texts: Vec<String> = [url.as_str(), asked.method, mode, credentials, redirect, cache, destination].map(str::to_owned).into();
-    texts.extend([referrer.unwrap_or_default(), options.referrer_policy.clone(), request.integrity.join(" "), guest.id.clone()]);
+    texts.extend([referrer, options.referrer_policy.clone(), request.integrity.join(" "), guest.id.clone()]);
     texts.extend([String::new(), String::new()]);
     if !asked.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")) {
         texts.extend(["accept".to_owned(), request.accept.to_owned()]);
@@ -206,6 +202,7 @@ pub(crate) fn ask_document(
     url: &Url,
     frame: Option<&Embedding>,
     by: Option<&Initiator>,
+    referrer: Option<&str>,
     navigation: crate::security::NavigationMetadata,
     cancel: &CancelHandle,
     until: Instant,
@@ -238,14 +235,10 @@ pub(crate) fn ask_document(
         hub.tend(&place);
     }
     let running = hub.awake(&place, version, until, Some(cancel))?;
-    let referrer = by.filter(|i| i.origin == origin).map(|i| {
-        let mut url = i.url.clone();
-        url.set_fragment(None);
-        String::from(url)
-    });
+    let referrer = referrer.filter(|_| by.is_some_and(|i| i.origin == origin));
     let destination = navigation.destination();
     let mut texts: Vec<String> = [bare.as_str(), "GET", "navigate", "include", "manual", "default", destination].map(str::to_owned).into();
-    texts.extend([referrer.unwrap_or_default(), String::new(), String::new(), String::new(), String::new(), String::new()]);
+    texts.extend([referrer.unwrap_or_default().to_owned(), String::new(), String::new(), String::new(), String::new(), String::new()]);
     texts.extend(["accept", DOCUMENT_ACCEPT].map(str::to_owned));
     let takes = |kind: &str, redirected: bool| kind != "opaque" && !redirected;
     match exchange(&hub, &running, ServiceNote::new("fetch", 0, texts), Forward::Navigation(navigation), &bare, (until, Some(cancel)), &takes) {

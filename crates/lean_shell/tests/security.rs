@@ -1626,3 +1626,115 @@ fn broker_wss_compares_against_https_not_http() {
         metadata(&requests[0], site, "websocket", "empty", false);
     }
 }
+
+fn redirect_ports() -> (Server, Server) {
+    let home = Arc::new(std::sync::OnceLock::<SocketAddr>::new());
+    let back = home.clone();
+    let cors = "Access-Control-Allow-Origin: *";
+    let b = Server::start(move |r| {
+        if r.url.ends_with("/direct") {
+            return reply("Content-Type: text/html", "done");
+        }
+        let a = back.get().unwrap();
+        let policy = if r.url.ends_with("/private") { "\nReferrer-Policy: unsafe-url" } else { "" };
+        (307, format!("Location: http://{a}/end\n{cors}{policy}"), vec![])
+    });
+    let other = b.addr;
+    let a = Server::start(move |r| match u(&r.url).path() {
+        "/same" => (307, "Location: /end".into(), vec![]),
+        "/private" => (307, format!("Location: http://{other}/private\nReferrer-Policy: no-referrer"), vec![]),
+        "/307" | "/308" => {
+            let status = if r.url.ends_with("/307") { 307 } else { 308 };
+            (status, format!("Location: http://{other}/middle"), vec![])
+        }
+        _ => reply(&format!("Content-Type: text/html\n{cors}"), "done"),
+    });
+    home.set(a.addr).unwrap();
+    (a, b)
+}
+
+fn send_form(a: &Server, target: &str) {
+    use lean_shell::session::{Arrived, FormBody, Navigation, SessionOptions};
+    let source = u(&format!("http://{}/path?query", a.addr));
+    let doc = PageSecurity::new(&source, &[], Some(AddressSpace::Loopback));
+    let mut to = Navigation::to(target);
+    to.initiator = Some(doc.as_form_initiator());
+    to.post = Some(FormBody {
+        kind: "application/x-www-form-urlencoded".into(), bytes: b"x=1".to_vec(), files: vec![],
+    });
+    Arrived::fetch(&Arc::new(Client::new(ClientConfig::default())), &to, SessionOptions::default()).unwrap();
+}
+
+#[test]
+fn form_origin_changes_only_on_a_cross_origin_redirect() {
+    let (a, b) = redirect_ports();
+    let origin = format!("http://{}", a.addr);
+    let check = |r: &Seen, want: &str| {
+        assert_eq!((r.method.as_str(), r.body.as_str()), ("POST", "x=1"));
+        assert_eq!(r.header("origin"), Some(want), "{}", r.url);
+    };
+    send_form(&a, &format!("http://{}/direct", b.addr));
+    check(&b.take()[0], &origin);
+    send_form(&a, &format!("{origin}/same"));
+    let same = a.take();
+    check(&same[0], &origin);
+    check(&same[1], &origin);
+    for code in [307, 308] {
+        send_form(&a, &format!("{origin}/{code}"));
+        let log = a.take();
+        check(&log[0], &origin);
+        check(&b.take()[0], "null");
+        check(&log[1], "null");
+    }
+}
+
+fn check_redirect_referrer(form: bool, path: &str, expected: Option<&str>) {
+    let (a, b) = redirect_ports();
+    let root = format!("http://{}/", a.addr);
+    let full = format!("{root}path?query");
+    let target = format!("{root}{path}");
+    if form {
+        send_form(&a, &target);
+    } else {
+        let doc = PageSecurity::new(&u(&full), &[], Some(AddressSpace::Loopback));
+        let mut req = SubresourceRequest::new(u(&target), Destination::Connect);
+        req.mode = RequestMode::Cors;
+        req.credentials = Credentials::Omit;
+        get(&Client::new(ClientConfig::default()), &doc, &req).unwrap();
+    }
+    let log = a.take();
+    assert_eq!(log[0].header("referer"), Some(full.as_str()));
+    let want = expected.map(|suffix| format!("{root}{suffix}"));
+    if path != "same" {
+        let middle = b.take();
+        assert_eq!(middle[0].header("referer"), want.as_deref());
+        if !form {
+            assert_eq!(middle[0].header("origin"), Some(root.trim_end_matches('/')));
+            assert_eq!(log[1].header("origin"), Some("null"));
+        }
+    }
+    assert_eq!(log[1].url, format!("{root}end"));
+    assert_eq!(log[1].header("referer"), want.as_deref());
+}
+
+#[test]
+fn fetch_keeps_the_reduced_referrer_on_return() {
+    check_redirect_referrer(false, "same", Some("path?query"));
+    check_redirect_referrer(false, "307", Some(""));
+}
+
+#[test]
+fn form_keeps_the_reduced_referrer_on_return() {
+    check_redirect_referrer(true, "same", Some("path?query"));
+    check_redirect_referrer(true, "307", Some(""));
+}
+
+#[test]
+fn unsafe_url_cannot_recover_a_removed_fetch_referrer() {
+    check_redirect_referrer(false, "private", None);
+}
+
+#[test]
+fn unsafe_url_cannot_recover_a_removed_form_referrer() {
+    check_redirect_referrer(true, "private", None);
+}

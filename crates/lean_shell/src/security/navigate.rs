@@ -167,7 +167,7 @@ pub(crate) fn fetch_document(
     sink: &mut dyn FnMut(Piece) -> bool,
 ) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
-    let from = initiator.map(|i| (origin_at(&i.url), i));
+    let from = initiator.map(|i| origin_at(&i.url));
     let web = |u: &Url| matches!(u.scheme(), "http" | "https");
     if frame.is_none() && initiator.is_some_and(|i| web(&i.url) || matches!(i.url.scheme(), "data" | "blob")) && !web(url) && url.as_str() != "about:blank" && !(saves && url.scheme() == "data") {
         return Err(format!("a web page may not open {}: URLs", url.scheme()));
@@ -176,9 +176,7 @@ pub(crate) fn fetch_document(
     let quiet = frame.filter(|f| !initiator.is_some_and(|i| !i.rewritten && f.is_led_by(&i.origin))).map(Embedding::silent);
     let frame = quiet.as_ref().or(frame);
     let mut policy = initiator.map(|i| i.referrer_policy).unwrap_or_default();
-    // A GET that starts without a referrer has no source for a redirect
-    // policy to recover. Keep the initiator for cookies and origin checks.
-    let referrer_source = from.as_ref().filter(|_| post.is_some() || policy != ReferrerPolicy::NoReferrer);
+    let mut referrer = initiator.map(|i| i.url.clone());
     let mut current = url.clone();
     let mut site = super::metadata::Site::SameOrigin;
     let mut cross_site = false;
@@ -199,14 +197,16 @@ pub(crate) fn fetch_document(
             site.visit(&by.origin, &current);
         }
         if let Some(here) = before.take() {
-            tainted_origin |= !here.is_origin_of(&current) && from.as_ref().is_some_and(|(origin, _)| here != *origin);
+            // Chromium compatibility for form POSTs: even the first redirect
+            // away from the initiator suppresses Origin for the rest of the chain.
+            tainted_origin |= !here.is_origin_of(&current);
         }
         if let Some(rules) = initiator.and_then(|i| i.form.as_ref()) {
             if !rules.policies.iter().all(|p| p.allows_form_action(&current, &rules.origin, hop > 0)) {
                 return Err("the content security policy of the page forbids sending the form there (form-action)".into());
             }
         }
-        cross_site |= from.as_ref().is_some_and(|(origin, _)| !origin.same_site(&Origin::of(&current)));
+        cross_site |= from.as_ref().is_some_and(|origin| !origin.same_site(&Origin::of(&current)));
         // Dropped before the end it says that nothing came.
         let seen = seen.get_or_insert_with(|| match frame {
             Some(frame) => frame.begin_request(client.profile(), &current, method),
@@ -220,9 +220,12 @@ pub(crate) fn fetch_document(
             (true, true) => CookieContext::CrossSiteSubresource,
         };
         let metadata = site.navigation(initiator.is_some(), frame.is_some(), activated, cookies);
+        referrer = referrer.and_then(|r| policy.reduce(r, &current));
+        let referer = referrer.as_ref().map(Url::as_str);
+        ahead.refer(referer);
         if served && post.is_none() && !saves && cache_mode != CacheMode::Reload {
             let until = deadline;
-            if let Some(answer) = crate::service::ask_document(client, &current, frame, initiator, metadata, cancel, until) {
+            if let Some(answer) = crate::service::ask_document(client, &current, frame, initiator, referer, metadata, cancel, until) {
                 let (mut reply, space) = answer?;
                 if let Some(next) = redirect_target(reply.head.status, reply.head.header("location"), &current) {
                     // The next one passes the checks above, and may have a worker too.
@@ -271,8 +274,6 @@ pub(crate) fn fetch_document(
         if let Some(frame) = frame.filter(|_| web(&current)) {
             frame.prepare(&mut request, &current, initiator.map(|i| i.space));
         }
-        let referer = referrer_source.and_then(|(_, i)| policy.referer(&i.url, &current));
-        ahead.refer(referer.as_deref());
         if let Some(body) = post {
             request.method = "POST".into();
             request.headers.push(("Content-Type".into(), body.kind.clone()));
@@ -283,14 +284,14 @@ pub(crate) fn fetch_document(
                 // As long as it takes; silence still ends it.
                 request.timeout = None;
             }
-            if let Some((origin, _)) = &from {
+            if let Some(origin) = &from {
                 // Told to nobody who may not have the referrer either.
                 let hide = tainted_origin || referer.is_none();
                 request.headers.push(("Origin".into(), if hide { "null".into() } else { origin.to_string() }));
             }
         }
         if let Some(referer) = referer {
-            request.headers.push(("Referer".into(), referer));
+            request.headers.push(("Referer".into(), referer.to_owned()));
         }
         let leads_on = std::cell::Cell::new(false);
         let sink = std::cell::RefCell::new(&mut *sink);

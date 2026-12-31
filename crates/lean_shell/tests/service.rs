@@ -735,3 +735,24 @@ fn forwarded_cross_site_navigation_does_not_reuse_a_strict_response() {
     assert_eq!(visits.len(), 2);
     assert!(visits[1].1.iter().any(|line| line == "cookie: lax=1"));
 }
+
+#[test]
+fn forwarded_navigation_and_document_keep_the_reduced_referrer() {
+    let (c, site) = forwarding_site();
+    let by = on(&c, "http://a.localhost/source?q", |t| t.0.security().as_initiator());
+    let mut to = Navigation::to("http://a.localhost/start");
+    to.initiator = Some(by);
+    let mut arrived = Arrived::fetch(&c, &to, SessionOptions::default()).unwrap();
+    assert_eq!(arrived.url(), "http://a.localhost/back");
+    let mut tab = Tab(PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap());
+    tab.wait("document.readyState", "complete");
+    let document = tab.eval("document.referrer");
+    let s = site.lock().unwrap();
+    let referer = |path: &str| {
+        let (_, lines) = s.heads.iter().find(|(p, _)| p == path).unwrap();
+        lines.iter().find_map(|line| line.strip_prefix("referer: "))
+    };
+    assert_eq!(referer("/start"), Some("http://a.localhost/source?q"));
+    let root = "http://a.localhost/";
+    assert_eq!((referer("/middle"), referer("/back"), document.as_str()), (Some(root), Some(root), root));
+}

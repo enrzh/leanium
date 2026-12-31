@@ -549,7 +549,7 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
         headers.retain(|(k, v)| !k.eq_ignore_ascii_case("range") && is_safelisted_header(k, v));
     }
     // `None` for no referrer at all.
-    let referrer = match options.referrer.as_deref() {
+    let mut referrer = match options.referrer.as_deref() {
         None => Some(page.url.clone()),
         // Script can only name URLs of its own origin.
         Some(url) => Url::parse(url).ok().filter(|u| own.is_origin_of(u)),
@@ -617,6 +617,7 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
             _ => return refuse("the URL is not allowed"),
         }
 
+        referrer = referrer.filter(|_| !page.is_of_extension()).and_then(|r| referrer_policy.reduce(r, &url));
         // A service worker gets a body as a whole, and none that is longer than it takes.
         let long = upload.as_ref().filter(|_| ours && redirects == 0);
         let may_ask = long.is_none_or(|u| crate::service::may_answer(page, u.len()));
@@ -649,11 +650,11 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
         };
         // For a server that the user has let an extension read, it asks like the user himself.
         cross_site |= !granted && !own.same_site(&Origin::of(&url));
-        let referer = referrer.as_ref().filter(|_| !page.is_of_extension()).and_then(|r| referrer_policy.referer(r, &url));
+        let referer = referrer.as_ref().map(Url::as_str);
         let cors = tainting == Tainting::Cors;
         if cors {
             let call = Preflight { url: &url, origin: &origin, method: &method, headers: &headers, include };
-            call.ensure(client, page, referer.as_deref(), left)?;
+            call.ensure(client, page, referer, left)?;
         }
 
         req.method.clone_from(&method);
@@ -673,7 +674,7 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
         if cors || !matches!(method.as_str(), "GET" | "HEAD") {
             req.headers.push(("Origin".into(), origin.clone()));
         }
-        req.headers.extend(referer.map(|r| ("Referer".into(), r)));
+        req.headers.extend(referer.map(|r| ("Referer".into(), r.to_owned())));
         // Ranges count the bytes of the file, not of a packed form of it.
         if request.destination == Destination::Media {
             req.headers.push(("Accept-Encoding".into(), "identity".into()));
