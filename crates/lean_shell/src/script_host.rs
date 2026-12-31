@@ -1253,7 +1253,7 @@ impl<F: FnOnce() -> Url> lean_layout::ImageResolver for Shown<'_, F> {
     fn element_image(&self, doc: &Document, node: NodeId) -> Option<lean_layout::ResolvedImage> {
         self.pictures.loader.as_ref()?;
         let (url, density, what) = images::shown(doc, node, &self.base, self.cx)?;
-        let key = pictures::key(url.as_str(), doc.attr(node, lean_dom::atoms::CROSSORIGIN).is_some(), what);
+        let key = pictures::element_key(doc, node, url.as_str(), what);
         let image = self.pictures.by_url.get(&key);
         if image.is_none() {
             self.without.borrow_mut().insert(node);

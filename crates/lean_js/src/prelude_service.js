@@ -348,7 +348,7 @@
       const pairs = [];
       for (let i = 0; i + 1 < headers.length; i += 2) listPush(pairs, [headers[i], headers[i + 1]]);
       the('Request');
-      const request = internals.asked(url, method, pairs, body, { mode, credentials, redirect, cache, destination, referrer, referrerPolicy, integrity });
+      const request = internals.asked(id, url, method, pairs, body, { mode, credentials, redirect, cache, destination, referrer, referrerPolicy, integrity });
       const event = new FetchEvent('fetch', { request, clientId, resultingClientId, isReload: isReload === '1', cancelable: true });
       respondsWith(event, (answer) => reply(id, answer));
       run(event, () => tell('settled', id, ['1']), () => {

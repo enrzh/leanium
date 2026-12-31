@@ -27,6 +27,22 @@ const DESTINATIONS: [Destination; 11] = [
     Destination::Script, Destination::Module, Destination::Style, Destination::Image, Destination::Font, Destination::Media,
     Destination::Object, Destination::Connect, Destination::Worker, Destination::WorkerImport, Destination::AudioWorklet,
 ];
+// Additional destination codes distinguish uses with the same policy.
+// The browser supplies the actual header values, never the page process.
+const DETAILS: &[(Destination, &str)] = &[
+    (Destination::Media, "audio"), (Destination::Media, "video"), (Destination::Media, "track"),
+    (Destination::Object, "object"), (Destination::Object, "embed"),
+    (Destination::Worker, "sharedworker"), (Destination::Connect, "json"),
+];
+
+fn destination_code(request: &SubresourceRequest) -> u8 {
+    let extra = DETAILS.iter().position(|&(d, name)| request.destination == d && request.detail == Some(name));
+    match extra {
+        Some(i) => (DESTINATIONS.len() + i) as u8,
+        None => code(&DESTINATIONS, &request.destination),
+    }
+}
+
 const MODES: [RequestMode; 3] = [RequestMode::NoCors, RequestMode::Cors, RequestMode::SameOrigin];
 const CREDENTIALS: [Credentials; 3] = [Credentials::Omit, Credentials::SameOrigin, Credentials::Include];
 const TAINTINGS: [Tainting; 3] = [Tainting::Basic, Tainting::Cors, Tainting::Opaque];
@@ -197,8 +213,15 @@ fn understood(want: Want, upload: Option<Upload>) -> Result<(SubresourceRequest,
     if want.length as usize != upload.as_ref().map_or(0, Upload::len) {
         return Err("a body that is not there".into());
     }
-    let destination = of(&DESTINATIONS, want.destination)?;
+    let (destination, detail) = match want.destination.checked_sub(DESTINATIONS.len() as u8) {
+        Some(i) => {
+            let (destination, name) = of(DETAILS, i)?;
+            (destination, Some(name))
+        }
+        None => (of(&DESTINATIONS, want.destination)?, None),
+    };
     let mut request = SubresourceRequest::new(url, destination);
+    request.detail = detail;
     request.mode = of(&MODES, want.mode)?;
     request.credentials = of(&CREDENTIALS, want.credentials)?;
     // What only `fetch` and `XMLHttpRequest` can choose. Elements ask with
@@ -398,7 +421,7 @@ pub(super) fn through(
     }
     let want = Want {
         url: url.to_string(),
-        destination: code(&DESTINATIONS, &request.destination),
+        destination: destination_code(request),
         mode: code(&MODES, &request.mode),
         credentials: code(&CREDENTIALS, &request.credentials),
         method: request.method.clone(),

@@ -47,10 +47,12 @@ impl PageSecurity {
         // Of the same site if a request over HTTP would be.
         let mut like = url.clone();
         let twin = if url.scheme() == "wss" { "https" } else { "http" };
-        let same_site = like.set_scheme(twin).is_ok() && self.origin.same_site(&Origin::of(&like));
+        like.set_scheme(twin).map_err(|()| "invalid WebSocket scheme")?;
+        let same_site = self.origin.same_site(&Origin::of(&like));
         let context = if same_site { CookieContext::SameSite } else { CookieContext::CrossSiteSubresource };
         let mut request = WsRequest::new(url);
         request.origin = Some(self.origin.to_string());
+        super::metadata::socket(&mut request.headers, &self.origin, &like);
         request.cookies = RequestCookies::Send(context);
         if let Some(third) = self.partition() {
             request.cookies = RequestCookies::Send(CookieContext::CrossSiteSubresource);

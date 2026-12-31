@@ -157,6 +157,8 @@ pub(crate) struct Ask<'a> {
     pub cache_mode: CacheMode,
     /// It is to be saved, whatever it is.
     pub saves: bool,
+    /// Transient activation at the start of this navigation.
+    pub activated: bool,
     /// Takes what the server announces before it answers.
     pub ahead: Ahead,
     /// Service workers may answer.
@@ -191,7 +193,7 @@ impl Incoming {
         let (frame, cancel, ahead) = (ask.frame.cloned(), ask.cancel, ask.ahead);
         let framed = frame.is_some();
         let (theirs_to_end, saves, flow) = (cancel.clone(), ask.saves, Arc::<Flow>::default());
-        let (served, page) = (ask.served, ask.page);
+        let (served, page, activated) = (ask.served, ask.page, ask.activated);
         let (max_bytes, mut until, their_flow) = (ask.max_bytes, Instant::now() + ask.timeout, flow.clone());
         let thread = threads::start("document", move || {
             let send = |m| {
@@ -220,7 +222,7 @@ impl Incoming {
                     }
                 }
             };
-            let mut end = fetch_document(&client, &url, initiator.as_ref(), frame.as_ref(), post.as_ref(), limits, saves, &theirs_to_end, &ahead, served, page, &mut sink);
+            let mut end = fetch_document(&client, &url, initiator.as_ref(), frame.as_ref(), post.as_ref(), limits, saves, activated, &theirs_to_end, &ahead, served, page, &mut sink);
             if let Some(why) = refused {
                 end = Err(why);
             }

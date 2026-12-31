@@ -139,7 +139,8 @@ impl PageSecurity {
             WorkerScriptKind::ModuleImport => (Destination::WorkerImport, RequestMode::Cors, credentials),
             WorkerScriptKind::JsonImport => (Destination::Connect, RequestMode::Cors, credentials),
         };
-        SubresourceRequest { mode, credentials, parser_inserted: false, ..SubresourceRequest::new(url, destination) }
+        let detail = matches!(request.kind, WorkerScriptKind::JsonImport).then_some("json");
+        SubresourceRequest { mode, credentials, detail, parser_inserted: false, ..SubresourceRequest::new(url, destination) }
     }
 
     /// Whether scripts have to ask about anything.

@@ -33,10 +33,24 @@ struct Slot {
     done: Condvar,
 }
 
-/// The files that were sent for before the document was here, by URL and by
-/// what else makes a difference for the answer (`Request::cache_partition`).
+// Early responses bypass HTTP Vary matching. Only hand one out to the
+// same origin, mode and destination (and never across a redirect).
+#[derive(PartialEq, Eq)]
+struct Context {
+    origin: Origin,
+    mode: RequestMode,
+    destination: Option<&'static str>,
+}
+
+impl Context {
+    fn new(page: &PageSecurity, request: &SubresourceRequest) -> Self {
+        Self { origin: page.origin().clone(), mode: request.mode, destination: request.fetch_destination() }
+    }
+}
+
+/// The files that were sent for before the document was here.
 #[derive(Clone, Default)]
-pub(crate) struct Ahead(Arc<Mutex<Vec<(String, String, Arc<Slot>)>>>, Arc<Mutex<Option<String>>>);
+pub(crate) struct Ahead(Arc<Mutex<Vec<(String, String, Context, Arc<Slot>)>>>, Arc<Mutex<Option<String>>>);
 
 impl std::fmt::Debug for Ahead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -62,11 +76,11 @@ impl Ahead {
 
     /// The answer to a request that was sent ahead. Waits for it if it is on
     /// its way. Each is used once.
-    pub(super) fn take(&self, url: &str, partition: &str, patience: Duration) -> Option<Response> {
+    pub(super) fn take(&self, url: &str, partition: &str, page: &PageSecurity, request: &SubresourceRequest, patience: Duration) -> Option<Response> {
         let slot = {
             let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            let at = all.iter().position(|(u, p, _)| u == url && p == partition)?;
-            all.swap_remove(at).2
+            let at = all.iter().position(|(u, p, context, _)| u == url && p == partition && *context == Context::new(page, request))?;
+            all.swap_remove(at).3
         };
         let end = Instant::now() + patience;
         let mut result = slot.result.lock().unwrap_or_else(PoisonError::into_inner);
@@ -86,10 +100,11 @@ impl Ahead {
         {
             let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             let (url, partition) = (request.url.to_string(), page.partition_of(&request));
-            if all.len() >= MAX_FILES || all.iter().any(|(u, p, _)| *u == url && *p == partition) {
+            let context = Context::new(page, &request);
+            if all.len() >= MAX_FILES || all.iter().any(|(u, p, c, _)| *u == url && *p == partition && *c == context) {
                 return;
             }
-            all.push((url, partition, slot.clone()));
+            all.push((url, partition, context, slot.clone()));
         }
         let (client, page) = (client.clone(), page.clone());
         let work = move || {

@@ -8,7 +8,7 @@ use lean_js::{FetchCache, FetchOptions, FetchRedirect, ServiceNote};
 use lean_net::{compute_mime, parse_content_type, AddressSpace, CancelHandle, Client, Response};
 use lean_style::Url;
 
-use super::keeper::Running;
+use super::keeper::{Forward, Running};
 use super::shelf::Veil;
 use super::{hub, is_eligible, lock, Hub, Phase, Place};
 use crate::security::{asks_for, Credentials, Destination, Embedding, Initiator, Origin, PageSecurity, RequestMode, SubresourceRequest, Tainting};
@@ -152,16 +152,9 @@ pub(crate) fn ask(page: &PageSecurity, asked: &Asked) -> Result<Option<Reply>, S
         FetchCache::ForceCache => "force-cache",
         FetchCache::OnlyIfCached => "only-if-cached",
     };
-    let destination = match request.destination {
-        Destination::Script | Destination::Module | Destination::WorkerImport => "script",
-        Destination::Style => "style",
-        Destination::Image => "image",
-        Destination::Font => "font",
-        Destination::Media => "video",
-        Destination::Object => "object",
-        Destination::Connect => "",
-        Destination::AudioWorklet => "audioworklet",
-        Destination::Worker => "worker",
+    let destination = match request.fetch_destination() {
+        Some("empty") | None => "",
+        Some(name) => name,
     };
     let referrer = asked.referrer.map(|r| {
         let mut r = r.clone();
@@ -187,7 +180,7 @@ pub(crate) fn ask(page: &PageSecurity, asked: &Asked) -> Result<Option<Reply>, S
         };
         typed && (!redirected || options.redirect == FetchRedirect::Follow)
     };
-    match exchange(&guest.hub, &running, note, &url, (asked.until, asked.cancel), &takes) {
+    match exchange(&guest.hub, &running, note, Forward::Resource(destination), &url, (asked.until, asked.cancel), &takes) {
         // A redirect that the document wants to see as such: this has no way to
         // tell it so, but the network has.
         End::Reply(r) if r.moved => match is_safe {
@@ -204,6 +197,8 @@ pub(crate) fn ask(page: &PageSecurity, asked: &Asked) -> Result<Option<Reply>, S
     }
 }
 
+pub(super) const DOCUMENT_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+
 /// Asks the service worker whose scope a document is in for that. `None` leads
 /// to the network, an error to no document.
 pub(crate) fn ask_document(
@@ -211,6 +206,7 @@ pub(crate) fn ask_document(
     url: &Url,
     frame: Option<&Embedding>,
     by: Option<&Initiator>,
+    navigation: crate::security::NavigationMetadata,
     cancel: &CancelHandle,
     until: Instant,
 ) -> Option<Result<(Reply, AddressSpace), String>> {
@@ -247,12 +243,12 @@ pub(crate) fn ask_document(
         url.set_fragment(None);
         String::from(url)
     });
-    let destination = if frame.is_some() { "iframe" } else { "document" };
+    let destination = navigation.destination();
     let mut texts: Vec<String> = [bare.as_str(), "GET", "navigate", "include", "manual", "default", destination].map(str::to_owned).into();
     texts.extend([referrer.unwrap_or_default(), String::new(), String::new(), String::new(), String::new(), String::new()]);
-    texts.extend(["accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"].map(str::to_owned));
+    texts.extend(["accept", DOCUMENT_ACCEPT].map(str::to_owned));
     let takes = |kind: &str, redirected: bool| kind != "opaque" && !redirected;
-    match exchange(&hub, &running, ServiceNote::new("fetch", 0, texts), &bare, (until, Some(cancel)), &takes) {
+    match exchange(&hub, &running, ServiceNote::new("fetch", 0, texts), Forward::Navigation(navigation), &bare, (until, Some(cancel)), &takes) {
         End::Reply(mut reply) => {
             // A redirect leads on from where it was found.
             let base = Url::parse(&reply.head.final_url).unwrap_or(bare);
@@ -300,12 +296,13 @@ fn exchange(
     hub: &Hub,
     running: &Arc<Running>,
     note: ServiceNote,
+    destination: Forward,
     url: &Url,
     (until, cancel): (Instant, Option<&CancelHandle>),
     takes: &dyn Fn(&str, bool) -> bool,
 ) -> End {
     // Without it, nothing has happened.
-    let Some(id) = running.begin(note, true) else { return End::Passed };
+    let Some(id) = running.begin_with_destination(note, true, Some(destination)) else { return End::Passed };
     let arriving = Arriving { running: running.clone(), id, cancel: cancel.cloned(), patience: 3 * PATIENCE };
     let Some(texts) = running.answer(id, until.min(Instant::now() + PATIENCE), cancel) else { return End::Lost };
     let Some(texts) = texts else { return End::Failed };

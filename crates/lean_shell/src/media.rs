@@ -378,6 +378,7 @@ impl PageMedia {
                     };
                 }
                 wanted.parser_inserted = false;
+                wanted.detail = Some(if film { "video" } else { "audio" });
                 wanted.accept = match film {
                     true => "video/*;q=0.9,audio/*;q=0.6,*/*;q=0.5",
                     false => "audio/*;q=0.9,*/*;q=0.5",

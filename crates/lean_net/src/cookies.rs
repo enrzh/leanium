@@ -60,7 +60,8 @@ pub enum SameSite {
 pub enum CookieContext {
     /// Same-site request (the default of the [`CookieJar`] trait path).
     SameSite,
-    /// Cross-site top-level navigation with a safe method: `Lax` cookies are sent.
+    /// Cross-site top-level navigation. For header retrieval the client narrows
+    /// this to `CrossSiteSubresource` on unsafe methods, withholding `Lax`.
     CrossSiteNavigation,
     /// Any other cross-site request: only `SameSite=None` cookies are sent.
     CrossSiteSubresource,

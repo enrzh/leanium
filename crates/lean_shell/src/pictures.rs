@@ -52,19 +52,32 @@ fn name_bytes(key: &str) -> usize {
 /// Another rule of the page decides about those of `<object>` and `<embed>`, so
 /// neither answers for the other.
 pub(crate) fn key(url: &str, cors: bool, what: Destination) -> String {
-    let object = if what == Destination::Object { "object " } else { "" };
+    picture_key(url, cors, what, false)
+}
+
+fn picture_key(url: &str, cors: bool, what: Destination, embed: bool) -> String {
+    let object = match what {
+        Destination::Object if embed && (url.starts_with("http:") || url.starts_with("https:")) => "embed ",
+        Destination::Object => "object ",
+        _ => "",
+    };
     let cors = if cors && !(url.starts_with("blob:") || url.starts_with("data:")) { "cors " } else { "" };
     format!("{object}{cors}{url}")
 }
 
+/// The same key for layout and for elements waiting for the response.
+pub(crate) fn element_key(doc: &Document, node: NodeId, url: &str, what: Destination) -> String {
+    picture_key(url, doc.attr(node, a::CROSSORIGIN).is_some(), what, doc.tag(node) == Some(a::EMBED))
+}
+
 /// The key of what a request brings.
 pub(crate) fn key_of(request: &SubresourceRequest) -> String {
-    key(request.url.as_str(), request.mode == RequestMode::Cors, request.destination)
+    picture_key(request.url.as_str(), request.mode == RequestMode::Cors, request.destination, request.detail == Some("embed"))
 }
 
 /// The URL in a key.
 pub(crate) fn url_of(key: &str) -> &str {
-    let key = key.strip_prefix("object ").unwrap_or(key);
+    let key = key.strip_prefix("object ").or_else(|| key.strip_prefix("embed ")).unwrap_or(key);
     key.strip_prefix("cors ").unwrap_or(key)
 }
 
@@ -246,7 +259,7 @@ impl Pictures {
         }
         let (lazy, how) = (is_lazy(doc, node), How::of(doc, node));
         let (key, density) = match shown {
-            Some((url, density, what)) => (key(url.as_str(), doc.attr(node, a::CROSSORIGIN).is_some(), what), density),
+            Some((url, density, what)) => (element_key(doc, node, url.as_str(), what), density),
             None => (String::new(), 1.0),
         };
         if let Some(old) = self.of.get_mut(&node).filter(|p| *p.key == *key) {
@@ -529,7 +542,11 @@ impl Pictures {
                 Some(url) => {
                     (file.stage, file.ours) = (Stage::Flying, true);
                     self.flying += 1;
-                    self.jobs.push(images::image_job(SubresourceRequest::of_element(url, Destination::Image, doc, node), opts));
+                    let what = match doc.tag(node) {
+                        Some(a::OBJECT | a::EMBED) => Destination::Object,
+                        _ => Destination::Image,
+                    };
+                    self.jobs.push(images::image_job(SubresourceRequest::of_element(url, what, doc, node), opts));
                 }
                 None => self.landed(&key, None),
             }
@@ -591,7 +608,7 @@ pub(crate) fn is_lazy(doc: &Document, node: NodeId) -> bool {
 /// The key of the picture that an element shows.
 pub(crate) fn shown(doc: &Document, node: NodeId, base: &Url, cx: &StyleContext) -> Option<String> {
     let (url, _, what) = images::shown(doc, node, base, cx)?;
-    Some(key(url.as_str(), doc.attr(node, a::CROSSORIGIN).is_some(), what))
+    Some(element_key(doc, node, url.as_str(), what))
 }
 
 fn is_in_picture(doc: &Document, node: NodeId) -> bool {

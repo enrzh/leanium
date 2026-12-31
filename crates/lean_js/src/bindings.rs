@@ -3663,6 +3663,7 @@ fn start_fetch(scope: Scope, args: Args, mut rv: Ret) {
         referrer: text(scope, given, 5),
         referrer_policy: text(scope, given, 6).unwrap_or_default(),
         keepalive: number(scope, 7) != 0,
+        fetch_event: number(scope, 8),
         body: bytes,
     };
     let id = {

@@ -168,6 +168,12 @@ fn wish(doc: &Document, link: NodeId, at: &Place) -> Wish {
         url.set_fragment(None);
     }
     let mut request = SubresourceRequest::of_element(url, destination, doc, link);
+    request.detail = match kind.as_str() {
+        "sharedworker" => Some("sharedworker"),
+        "track" => Some("track"),
+        "json" => Some("json"),
+        _ => None,
+    };
     // Whether the consent of the other side is needed is said by `crossorigin` alone, but
     // for modules.
     let said = doc.attr(link, a::CROSSORIGIN).is_some();

@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lean_net::{
-    AddressPolicy, AddressSpace, CacheMode, CancelHandle, Client, CookieContext, CookiePartition, IdleTimeout, NetError, Priority, RedirectMode,
-    Request, RequestCookies, Response, MAX_REDIRECTS,
+    AddressPolicy, AddressSpace, CacheMode, CancelHandle, Client, CookieContext, IdleTimeout, NetError, Priority, RedirectMode,
+    Request, Response, MAX_REDIRECTS,
 };
 use lean_style::Url;
 
@@ -159,6 +159,7 @@ pub(crate) fn fetch_document(
     mut post: Option<&FormBody>,
     (timeout, cache_mode): (Duration, CacheMode),
     saves: bool,
+    activated: bool,
     cancel: &CancelHandle,
     ahead: &Ahead,
     served: bool,
@@ -179,6 +180,7 @@ pub(crate) fn fetch_document(
     // policy to recover. Keep the initiator for cookies and origin checks.
     let referrer_source = from.as_ref().filter(|_| post.is_some() || policy != ReferrerPolicy::NoReferrer);
     let mut current = url.clone();
+    let mut site = super::metadata::Site::SameOrigin;
     let mut cross_site = false;
     let mut tainted_origin = false;
     let mut before: Option<Origin> = None;
@@ -190,6 +192,11 @@ pub(crate) fn fetch_document(
         match frame {
             Some(frame) => frame.admit(client.profile(), &mut current, (hop > 0).then_some(url))?,
             None => current = client.profile().hsts_upgrade(&current).unwrap_or(current),
+        }
+        // Include hops answered by a service worker, too. The URL used for
+        // cookies or referrers need not have the initiator's actual origin.
+        if let Some(by) = initiator {
+            site.visit(&by.origin, &current);
         }
         if let Some(here) = before.take() {
             tainted_origin |= !here.is_origin_of(&current) && from.as_ref().is_some_and(|(origin, _)| here != *origin);
@@ -205,9 +212,17 @@ pub(crate) fn fetch_document(
             Some(frame) => frame.begin_request(client.profile(), &current, method),
             None => Seen::begin_page(client.profile(), page, &current, method),
         });
+        // Decide before interception. Returning to the worker's own site
+        // does not reset the cookie context of the navigation.
+        let cookies = match (cross_site, frame.is_some()) {
+            (false, _) => CookieContext::SameSite,
+            (true, false) => CookieContext::CrossSiteNavigation,
+            (true, true) => CookieContext::CrossSiteSubresource,
+        };
+        let metadata = site.navigation(initiator.is_some(), frame.is_some(), activated, cookies);
         if served && post.is_none() && !saves && cache_mode != CacheMode::Reload {
             let until = deadline;
-            if let Some(answer) = crate::service::ask_document(client, &current, frame, initiator, cancel, until) {
+            if let Some(answer) = crate::service::ask_document(client, &current, frame, initiator, metadata, cancel, until) {
                 let (mut reply, space) = answer?;
                 if let Some(next) = redirect_target(reply.head.status, reply.head.header("location"), &current) {
                     // The next one passes the checks above, and may have a worker too.
@@ -239,6 +254,9 @@ pub(crate) fn fetch_document(
         request.priority = Priority::Document;
         request.cancel = Some(cancel.clone());
         if web(&current) {
+            if !saves {
+                metadata.apply(&mut request, &current);
+            }
             // What a frame may use of its site is known with the document.
             request.early_hints = Some(ahead.listen(client, &current, frame.is_none().then_some(cache_mode)));
         }
@@ -249,14 +267,8 @@ pub(crate) fn fetch_document(
         // may be without `SameSite=Strict` cookies.
         let from_where = if cross_site { "cross-site" } else { "same-site" };
         request.cache_partition = Some(format!("{}|document|{from_where}", Origin::of(&current).site()));
-        request.cookies = RequestCookies::Send(match (cross_site, post) {
-            (false, _) => CookieContext::SameSite,
-            (true, None) => CookieContext::CrossSiteNavigation,
-            (true, Some(_)) => CookieContext::CrossSiteSubresource,
-        });
-        request.cookie_partition = Some(CookiePartition::top_level());
+        metadata.apply_cookies(&mut request);
         if let Some(frame) = frame.filter(|_| web(&current)) {
-            request.cookie_partition = None;
             frame.prepare(&mut request, &current, initiator.map(|i| i.space));
         }
         let referer = referrer_source.and_then(|(_, i)| policy.referer(&i.url, &current));
@@ -302,7 +314,9 @@ pub(crate) fn fetch_document(
                 head.final_url = last.into();
             }
             // For going on with a file: for the URL and the rules of this answer.
-            let again = Request { cancel: None, early_hints: None, login: None, timeout: None, ..request.clone() };
+            let mut again = Request { cancel: None, early_hints: None, login: None, timeout: None, ..request.clone() };
+            // A resumed download is a separate request, without navigation activation.
+            again.headers.retain(|(name, _)| !name.starts_with("Sec-Fetch-"));
             (sink.borrow_mut())(Piece::Head { response: head, space, total, request: again })
         };
         let on_data = |data: &[u8]| leads_on.get() || (sink.borrow_mut())(Piece::Data(data));

@@ -168,6 +168,8 @@ pub struct FetchOptions {
     pub referrer_policy: String,
     /// Whether the request may outlive the page.
     pub keepalive: bool,
+    /// Service worker fetch event from which this Request was copied, or zero.
+    pub fetch_event: u32,
     /// The body, if it is not UTF-8. [`FetchRequest::body`] is then only an
     /// approximation of it.
     pub body: Option<Vec<u8>>,

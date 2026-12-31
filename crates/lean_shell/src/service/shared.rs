@@ -399,7 +399,11 @@ impl Shared {
             credentials: self.credentials,
             known: false,
         };
-        PageSecurity::worker_request(&request, url)
+        let mut wanted = PageSecurity::worker_request(&request, url);
+        if wanted.destination == Destination::Worker {
+            wanted.detail = Some("sharedworker");
+        }
+        wanted
     }
 
     /// Hears it until it ends. The error is why its script does not run.

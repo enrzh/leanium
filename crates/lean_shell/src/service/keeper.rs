@@ -65,8 +65,49 @@ pub(super) const MAX_IMPORTERS: usize = 6;
 const MAX_SOURCES: usize = 1000;
 const MAX_SOURCES_BYTES: usize = 1 << 20;
 
+/// Only the browser supplies the network metadata for a forwarded fetch.
+#[derive(Clone, Copy)]
+pub(super) enum Forward {
+    Resource(&'static str),
+    Navigation(crate::security::NavigationMetadata),
+}
+
+struct Intercepted {
+    url: String,
+    method: String,
+    context: Forward,
+    referrer: Option<String>,
+}
+
+impl Intercepted {
+    fn resolve(&self, (request, options): &(FetchRequest, FetchOptions)) -> Option<Forward> {
+        if self.url != request.url || self.method != request.method {
+            return None;
+        }
+        if let Forward::Navigation(_) = self.context {
+            // Match the GET made by ask_document, including the immutable
+            // headers. A clone can have been edited after construction.
+            let accept = matches!(request.headers.as_slice(), [(name, value)]
+                if name.eq_ignore_ascii_case("accept") && value == super::serve::DOCUMENT_ACCEPT);
+            if !accept || request.body.is_some() || options.body.is_some()
+                || options.mode != lean_js::FetchMode::Cors
+                || options.credentials != lean_js::FetchCredentials::Include
+                || options.redirect != lean_js::FetchRedirect::Manual
+                || options.cache != lean_js::FetchCache::Default
+                || options.referrer != self.referrer || !options.referrer_policy.is_empty()
+                || !options.integrity.is_empty() || options.keepalive
+            {
+                return None;
+            }
+        }
+        Some(self.context)
+    }
+}
+
 /// Something that the worker was told of, until it says that it is done.
 struct Event {
+    /// Browser-owned URL, method and destination of an intercepted fetch.
+    forwarded: Option<Intercepted>,
     // Only the browser can start a notification click.
     interaction: bool,
     began: Instant,
@@ -105,7 +146,7 @@ struct Desk {
     imports: VecDeque<(WorkerScriptKind, String)>,
     imported: usize,
     importers: usize,
-    queue: VecDeque<(FetchRequest, FetchOptions)>,
+    queue: VecDeque<((FetchRequest, FetchOptions), Option<Forward>)>,
     veils: VecDeque<(u32, Arc<Veil>)>,
     /// Where the answers came from that it can read, and redirects, by their
     /// requests.
@@ -318,9 +359,21 @@ impl Running {
 
     /// Begins an event. Its number, unless the worker takes no more. With `read`,
     /// the caller waits for an answer and has to call [`leave`](Self::leave).
-    pub fn begin(&self, mut note: ServiceNote, read: bool) -> Option<u32> {
+    pub fn begin(&self, note: ServiceNote, read: bool) -> Option<u32> {
+        self.begin_with_destination(note, read, None)
+    }
+
+    pub(super) fn begin_with_destination(&self, mut note: ServiceNote, read: bool, destination: Option<Forward>) -> Option<u32> {
         let desk = &mut *lock(&self.desk);
-        let carries = weight(&note);
+        let forwarded = destination.and_then(|context| {
+            let referrer = match context {
+                Forward::Resource("") => return None,
+                Forward::Resource(_) => None,
+                Forward::Navigation(_) => Some(note.texts.get(7)?.clone()),
+            };
+            Some(Intercepted { url: note.texts.first()?.clone(), method: note.texts.get(1)?.clone(), context, referrer })
+        });
+        let carries = weight(&note) + forwarded.as_ref().map_or(0, |r| r.url.len() + r.method.len() + r.referrer.as_ref().map_or(0, String::len));
         let all: usize = desk.events.values().map(|e| e.carries).sum();
         if desk.over || desk.events.len() >= MAX_EVENTS || carries > MAX_CARRIED.saturating_sub(all) {
             return None;
@@ -334,7 +387,7 @@ impl Running {
         desk.last = desk.last.wrapping_add(1).max(1);
         let id = desk.last;
         desk.used = Some(Instant::now());
-        let event = Event { interaction: note.what == "notificationclick", began: Instant::now(), read, head: None, piece: None, asked: false, carries, end: None, settled: None };
+        let event = Event { forwarded, interaction: note.what == "notificationclick", began: Instant::now(), read, head: None, piece: None, asked: false, carries, end: None, settled: None };
         desk.events.insert(id, event);
         note.id = id;
         match desk.ran {
@@ -509,7 +562,7 @@ impl Running {
             ServiceReport::Fetch(what) => self.fetch(*what),
             ServiceReport::Abort(id) => {
                 let desk = &mut *lock(&self.desk);
-                desk.queue.retain(|(request, _)| request.id != id);
+                desk.queue.retain(|((request, _), _)| request.id != id);
                 if let Some(cancel) = desk.fetches.get(&id) {
                     cancel.cancel();
                 }
@@ -665,19 +718,24 @@ impl Running {
 
     fn fetch(self: &Arc<Self>, what: (FetchRequest, FetchOptions)) {
         let id = what.0.id;
-        let cancel = {
+        let (forward, cancel) = {
             let desk = &mut *lock(&self.desk);
             if desk.over {
                 return;
             }
             // A worker does not use a number twice, but one that was taken over could.
-            if desk.fetches.contains_key(&id) || desk.queue.iter().any(|(request, _)| request.id == id) {
+            if desk.fetches.contains_key(&id) || desk.queue.iter().any(|((request, _), _)| request.id == id) {
                 return;
             }
+            // Resolve before queuing or spawning. The event may settle and
+            // be removed by tidy before the network thread becomes available.
+            let forward = desk.events.get(&what.1.fetch_event)
+                .and_then(|event| event.forwarded.as_ref())
+                .and_then(|original| original.resolve(&what));
             if desk.fetches.len() >= MAX_FETCHES {
-                let bytes: usize = desk.queue.iter().map(bytes_of).sum();
+                let bytes: usize = desk.queue.iter().map(|(what, _)| bytes_of(what)).sum();
                 if desk.queue.len() < MAX_WAITING && bytes_of(&what) <= MAX_CARRIED.saturating_sub(bytes) {
-                    desk.queue.push_back(what);
+                    desk.queue.push_back((what, forward));
                 } else {
                     self.worker.fetched(id, Err("network error".to_owned()), None, false);
                 }
@@ -685,21 +743,21 @@ impl Running {
             }
             let cancel = CancelHandle::new();
             desk.fetches.insert(id, cancel.clone());
-            cancel
+            (forward, cancel)
         };
         let own = self.clone();
         let thread = std::thread::Builder::new().name("service worker fetch".to_owned());
         let started = thread.spawn(lean_sys::same_job(move || {
-            let mut next = Some((what, cancel));
-            while let Some((what, cancel)) = next.take() {
+            let mut next = Some((what, forward, cancel));
+            while let Some((what, forward, cancel)) = next.take() {
                 let id = what.0.id;
-                own.fetch_now(what, cancel);
+                own.fetch_now(what, forward, cancel);
                 let desk = &mut *lock(&own.desk);
                 desk.fetches.remove(&id);
-                next = desk.queue.pop_front().filter(|_| !desk.over).map(|what| {
+                next = desk.queue.pop_front().filter(|_| !desk.over).map(|(what, forward)| {
                     let cancel = CancelHandle::new();
                     desk.fetches.insert(what.0.id, cancel.clone());
-                    (what, cancel)
+                    (what, forward, cancel)
                 });
             }
         }));
@@ -711,7 +769,7 @@ impl Running {
 
     /// Makes a request under the rules of the worker. What it may not see stays
     /// here, under the number of the request.
-    fn fetch_now(&self, (mut request, options): (FetchRequest, FetchOptions), cancel: CancelHandle) {
+    fn fetch_now(&self, (mut request, options): (FetchRequest, FetchOptions), forward: Option<Forward>, cancel: CancelHandle) {
         let id = request.id;
         let fail = || self.worker.fetched(id, Err("network error".to_owned()), None, false);
         let (Some(net), Ok(url)) = (self.net.upgrade(), Url::parse(&request.url)) else { return fail() };
@@ -719,6 +777,13 @@ impl Running {
             return fail();
         }
         let mut wanted = SubresourceRequest::new(url, Destination::Connect);
+        // The metadata never grants navigation privileges. Keep Connect,
+        // with the actual worker options for CORS and response filtering.
+        match forward {
+            Some(Forward::Resource(dest)) => wanted.detail = Some(dest),
+            Some(Forward::Navigation(nav)) => wanted.navigation = Some(nav),
+            None => {}
+        }
         wanted.method = request.method;
         wanted.headers = request.headers;
         wanted.body = request.body.map(String::into_bytes).unwrap_or_default();

@@ -118,6 +118,7 @@ impl PageLoader {
             cancel: lean_net::CancelHandle::new(),
             post: None,
             saves: false,
+            activated: false,
             timeout: opts.overall_deadline,
             max_bytes: opts.max_document_bytes,
             cache_mode: opts.cache_mode,

@@ -761,6 +761,7 @@ fn request_options_reach_the_host() {
             referrer: Some("https://example.com:8080/ref".into()),
             referrer_policy: "origin".into(),
             keepalive: true,
+            fetch_event: 0,
             body: Some(vec![255, 0]),
         }
     );

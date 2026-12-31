@@ -129,6 +129,10 @@ pub struct SubresourceRequest {
     pub url: Url,
     /// What it is for.
     pub destination: Destination,
+    /// More specific Fetch destination known to the loader (e.g. audio or video).
+    pub(crate) detail: Option<&'static str>,
+    /// Only for an unchanged navigation passed through a service worker.
+    pub(crate) navigation: Option<super::NavigationMetadata>,
     /// Its CORS mode.
     pub mode: RequestMode,
     /// Its credentials mode.
@@ -170,6 +174,8 @@ impl SubresourceRequest {
         SubresourceRequest {
             url,
             destination,
+            detail: None,
+            navigation: None,
             mode: if cors { RequestMode::Cors } else { RequestMode::NoCors },
             credentials: if cors { Credentials::SameOrigin } else { Credentials::Include },
             method: "GET".into(),
@@ -193,6 +199,13 @@ impl SubresourceRequest {
     /// its nonces; without it, the request has none.
     pub(crate) fn of_element(url: Url, destination: Destination, doc: &Document, node: NodeId) -> SubresourceRequest {
         let mut request = SubresourceRequest { of_sheet: false, ..SubresourceRequest::new(url, destination) };
+        if destination == Destination::Object {
+            request.detail = match doc.tag(node) {
+                Some(a::EMBED) => Some("embed"),
+                Some(a::OBJECT) => Some("object"),
+                _ => None,
+            };
+        }
         if let Some(value) = doc.attr(node, a::CROSSORIGIN) {
             request.mode = RequestMode::Cors;
             request.credentials = if value.trim().eq_ignore_ascii_case("use-credentials") {
@@ -222,7 +235,7 @@ impl SubresourceRequest {
 
     /// Whether both ask the network for the same and accept the same.
     pub(crate) fn is_like(&self, other: &SubresourceRequest) -> bool {
-        let what = |r: &SubresourceRequest| (r.destination, r.mode, r.credentials, r.referrer_policy, r.parser_inserted, r.of_sheet);
+        let what = |r: &SubresourceRequest| (r.destination, r.detail, r.mode, r.credentials, r.referrer_policy, r.parser_inserted, r.of_sheet);
         self.url == other.url
             && what(self) == what(other)
             && self.nonce == other.nonce
@@ -544,6 +557,7 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
     let mut referrer_policy = request.referrer_policy.unwrap_or(page.referrer_policy);
     let mut tainting = Tainting::Basic;
     let mut tainted_origin = false;
+    let mut site = super::metadata::Site::SameOrigin;
     let mut cross_site = false;
     let mut redirects = 0;
     let began = Instant::now();
@@ -644,6 +658,15 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
 
         req.method.clone_from(&method);
         req.headers.clone_from(&headers);
+        site.visit(own, &url);
+        // The worker still fetches under its own CORS and credential rules.
+        // Navigation redirects are manual and return to fetch_document.
+        let navigation = request.navigation.filter(|_| redirects == 0 && url == request.url);
+        if let Some(nav) = navigation {
+            nav.apply(&mut req, &url);
+        } else {
+            site.resource(&mut req, &url, request);
+        }
         if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")) {
             req.headers.push(("Accept".into(), request.accept.into()));
         }
@@ -664,13 +687,28 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
             (true, false) => RequestCookies::Send(CookieContext::SameSite),
             (true, true) => RequestCookies::Send(CookieContext::CrossSiteSubresource),
         };
+        // Only narrow a credentialed same-site worker fetch. Omission and
+        // third-party partitions still take precedence over the navigation.
+        if let Some(nav) = navigation.filter(|_| include && !cross_site) {
+            nav.apply_cookies(&mut req);
+        }
         if let Some(third) = page.partition() {
             third.apply(&mut req);
         }
         // The server of a password manager may be at home.
         req.addresses = if granted { AddressPolicy::Any } else { AddressPolicy::AtLeast(page.space) };
         // A copy fetched for one site, origin or credentials mode is not for another.
-        let partition = partition(page, cors.then_some(origin.as_str()), include);
+        let mut partition = partition(page, cors.then_some(origin.as_str()), include);
+        if navigation.is_some() {
+            // A cached response obtained with Strict cookies must not serve
+            // a cross-site navigation, even without Vary: Cookie.
+            partition.push_str(match req.cookies {
+                RequestCookies::Send(CookieContext::SameSite) => "|navigation|same-site",
+                RequestCookies::Send(CookieContext::CrossSiteNavigation) => "|navigation|lax",
+                RequestCookies::Send(CookieContext::CrossSiteSubresource) => "|navigation|restricted",
+                RequestCookies::Omit => "|navigation|omit",
+            });
+        }
         req.cache_partition = Some(partition.clone());
         // Nobody finds what is kept for an origin that ends with the page.
         req.disk_cache = !own.is_opaque();
@@ -714,7 +752,7 @@ fn ask(call: &Call, how: Option<&Carriage>, mut sink: Option<&mut dyn FnMut(Part
         let (response, verdict) = match sink.as_deref_mut().filter(|_| !checks_integrity(request)) {
             None => {
                 let plain = redirects == 0 && method == "GET" && request.headers.is_empty();
-                let early = plain.then(|| page.ahead().take(url.as_str(), &partition, left)).flatten();
+                let early = plain.then(|| page.ahead().take(url.as_str(), &partition, page, request, left)).flatten();
                 let response = match early {
                     Some(response) => response,
                     None => {

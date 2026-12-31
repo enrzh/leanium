@@ -288,6 +288,7 @@ impl Hub {
         let request = SubresourceRequest {
             mode: RequestMode::SameOrigin,
             credentials: crate::security::Credentials::SameOrigin,
+            detail: Some("serviceworker"),
             headers: vec![("Service-Worker".into(), "script".into())],
             parser_inserted: false,
             ..SubresourceRequest::new(job.url.clone(), Destination::Worker)

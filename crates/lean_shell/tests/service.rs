@@ -59,6 +59,8 @@ struct Site {
     asked: Vec<String>,
     /// Those for scripts of service workers that said so.
     marked: usize,
+    heads: Vec<(String, Vec<String>)>,
+    hold_fetches: bool,
 }
 
 type Shared = Arc<Mutex<Site>>;
@@ -110,10 +112,17 @@ fn serve() -> (SocketAddr, Shared) {
                 let (head, body) = {
                     let site = &mut *site.lock().unwrap();
                     site.asked.push(format!("{method} {path}"));
+                    site.heads.push((path.clone(), lines.clone()));
                     site.marked += usize::from(lines.iter().any(|l| l == "service-worker: script"));
                     let page = || ("Content-Type: text/html".to_owned(), "<!doctype html><title>online</title><script>0</script>".to_owned());
                     site.files.get(&path).cloned().unwrap_or_else(page)
                 };
+                if path.starts_with("/hold?") {
+                    let until = Instant::now() + Duration::from_secs(10);
+                    while site.lock().unwrap().hold_fetches && Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
                 let status = if head.starts_with("Location:") { "302 Found" } else { "200 OK" };
                 let _ = write!(stream, "HTTP/1.1 {status}\r\n{head}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
             });
@@ -122,13 +131,17 @@ fn serve() -> (SocketAddr, Shared) {
     (addr, site)
 }
 
-fn client(server: SocketAddr, profile: Profile) -> Arc<Client> {
-    Arc::new(Client::new(ClientConfig {
+fn config(server: SocketAddr, profile: Profile) -> ClientConfig {
+    ClientConfig {
         test_address_spaces: vec![(server, AddressSpace::Public)],
         test_resolver: Some(Arc::new(move |_, _| Some(vec![server]))),
         profile: Some(profile),
         ..ClientConfig::default()
-    }))
+    }
+}
+
+fn client(server: SocketAddr, profile: Profile) -> Arc<Client> {
+    Arc::new(Client::new(config(server, profile)))
 }
 
 struct Tab<'a>(PageSession<'a>);
@@ -480,4 +493,245 @@ fn a_cache_says_when_there_is_no_room_for_a_body() {
         assert_eq!(t.promised("await ask('/forget')"), "done");
         assert_eq!(t.promised("await ask('/put?3')"), "done");
     });
+}
+
+#[test]
+fn forwarding_a_request_preserves_only_the_real_destination() {
+    let (server, site) = serve();
+    let c = client(server, Profile::ephemeral());
+    let worker = r#"
+        addEventListener('activate', e => e.waitUntil(clients.claim()));
+        addEventListener('fetch', e => {
+            const r = e.request;
+            Object.defineProperty(r, 'destination', {value:'document'});
+            if (r.url.endsWith('/fresh')) {
+                const f = new Request('/fresh', { destination:'image', headers:{'Sec-Fetch-Dest':'iframe'} });
+                Object.defineProperty(f, 'destination', {value:'script'});
+                e.respondWith(fetch(f));
+            } else e.respondWith(fetch(r));
+        });
+    "#;
+    {
+        let mut s = site.lock().unwrap();
+        for (path, code) in [("/sw.js", worker), ("/forward.js", "window.forwarded=1")] {
+            s.files.insert(path.into(), ("Content-Type: text/javascript".into(), code.into()));
+        }
+    }
+    on(&c, "http://a.localhost/", |t| {
+        t.register();
+        t.eval("const el=document.createElement('script'); el.src='/forward.js'; document.head.appendChild(el); 0");
+        t.wait("window.forwarded", "1");
+        assert_eq!(t.promised("(await fetch('/fresh')).status"), "200");
+    });
+    let s = site.lock().unwrap();
+    for (path, dest) in [("/fresh", "empty"), ("/forward.js", "script")] {
+        let (_, lines) = s.heads.iter().find(|(p, _)| p == path).unwrap();
+        let found: Vec<_> = lines.iter().filter_map(|l| l.strip_prefix("sec-fetch-dest: ")).collect();
+        assert_eq!(found, [dest], "{path}");
+        assert!(!lines.iter().any(|l| l.starts_with("sec-fetch-user:")));
+    }
+}
+
+fn forwarding_site() -> (Arc<Client>, Shared) {
+    let (server, site) = serve();
+    let client = client(server, Profile::ephemeral());
+    install_forwarder(&client, &site);
+    (client, site)
+}
+
+fn install_forwarder(client: &Arc<Client>, site: &Shared) {
+    let worker = r#"
+        addEventListener('activate', e => e.waitUntil(clients.claim()));
+        addEventListener('fetch', e => {
+            const r = e.request;
+            const path = new URL(r.url).pathname;
+            if (path === '/queued') {
+                // Occupy all 16 worker fetch slots. Return a synthetic response
+                // so the event can end while the forwarded request waits.
+                for (let i = 0; i < 16; ++i) fetch('/hold?' + i);
+                fetch(r);
+                e.respondWith(new Response('<title>queued</title><script>0</script>', {headers:{'Content-Type':'text/html'}}));
+            } else if (path === '/changed') {
+                e.respondWith(fetch(r, {headers: {'X-Changed':'yes','Sec-Fetch-User':'?1'}}));
+            } else if (path === '/mode') {
+                e.respondWith(fetch(r, {mode:'cors'}));
+            } else if (path === '/copy') {
+                const copy = r.clone();
+                copy.headers.set('X-Changed', 'yes');
+                e.respondWith(fetch(copy));
+            } else if (path === '/fresh') {
+                const other = new Request(r.url, {credentials:'include',redirect:'manual',headers:r.headers});
+                Object.defineProperty(other,'mode',{value:'navigate'});
+                Object.defineProperty(other,'destination',{value:'document'});
+                e.respondWith(fetch(other));
+            } else e.respondWith(fetch(r));
+        });
+    "#;
+    {
+        let mut s = site.lock().unwrap();
+        s.files.insert("/sw.js".into(), ("Content-Type: text/javascript".into(), worker.into()));
+        s.files.insert("/start".into(), ("Location: http://b.localhost/middle".into(), String::new()));
+        s.files.insert("/middle".into(), ("Location: http://a.localhost/back".into(), String::new()));
+    }
+    on(client, "http://a.localhost/", |t| t.register());
+}
+
+fn check_forward(site: &Shared, path: &str, relation: &str, mode: &str, dest: &str, user: bool) {
+    let s = site.lock().unwrap();
+    let matches: Vec<_> = s.heads.iter().filter(|(p, _)| p == path).collect();
+    assert_eq!(matches.len(), 1, "{path} {:?}", s.asked);
+    let lines = &matches[0].1;
+    for (name, value) in [("mode", Some(mode)), ("site", Some(relation)), ("dest", Some(dest)), ("user", user.then_some("?1"))] {
+        let prefix = format!("sec-fetch-{name}: ");
+        let got: Vec<_> = lines.iter().filter_map(|line| line.strip_prefix(&prefix)).collect();
+        assert_eq!(got, value.into_iter().collect::<Vec<_>>(), "{path} {lines:?}");
+    }
+}
+
+#[test]
+fn forwarded_navigation_keeps_the_entire_redirect_chain() {
+    let (c, site) = forwarding_site();
+    let by = on(&c, "http://a.localhost/source", |t| t.0.security().as_initiator());
+    let mut to = Navigation::to("http://a.localhost/start");
+    to.initiator = Some(by);
+    to.touched = Some(Instant::now());
+    let page = Arrived::fetch(&c, &to, SessionOptions::default()).unwrap();
+    assert_eq!(page.url(), "http://a.localhost/back");
+    check_forward(&site, "/back", "cross-site", "navigate", "document", true);
+    check_forward(&site, "/start", "same-origin", "navigate", "document", true);
+    check_forward(&site, "/middle", "cross-site", "navigate", "document", true);
+}
+
+#[test]
+fn forwarded_direct_and_frame_navigations_have_no_invented_activation() {
+    let (c, site) = forwarding_site();
+    on(&c, "http://a.localhost/direct", |t| {
+        t.eval("const f=document.createElement('iframe'); f.src='/child'; document.body.appendChild(f); 0");
+        let until = Instant::now() + Duration::from_secs(10);
+        while times(&site, "get /child") == 0 {
+            assert!(Instant::now() < until, "frame did not arrive");
+            t.eval("0");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    check_forward(&site, "/child", "same-origin", "navigate", "iframe", false);
+    check_forward(&site, "/direct", "none", "navigate", "document", false);
+}
+
+#[test]
+fn modified_worker_fetches_cannot_claim_navigation() {
+    let (c, site) = forwarding_site();
+    for path in ["/mode", "/changed", "/copy", "/fresh"] {
+        let mut to = Navigation::to(format!("http://a.localhost{path}"));
+        to.touched = Some(Instant::now());
+        Arrived::fetch(&c, &to, SessionOptions::default()).unwrap();
+        check_forward(&site, path, "same-origin", "cors", "empty", false);
+    }
+}
+
+#[test]
+fn queued_forward_keeps_metadata_after_the_event_ends() {
+    let (c, site) = forwarding_site();
+    site.lock().unwrap().hold_fetches = true;
+    let title = on(&c, "http://a.localhost/queued", |t| t.eval("document.title"));
+    {
+        let mut s = site.lock().unwrap();
+        s.hold_fetches = false;
+        assert_eq!(title, "queued");
+        assert!(!s.asked.iter().any(|r| r == "get /queued"));
+    }
+    let until = Instant::now() + Duration::from_secs(10);
+    while times(&site, "get /queued") == 0 {
+        assert!(Instant::now() < until, "queued fetch did not arrive");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    check_forward(&site, "/queued", "none", "navigate", "document", false);
+}
+
+fn forwarding_with_cookies() -> (Arc<Client>, Shared) {
+    let (server, site) = serve();
+    let profile = Profile::ephemeral();
+    let client = Arc::new(Client::new(ClientConfig {
+        cookie_jar: Some(profile.cookie_jar()),
+        ..config(server, profile)
+    }));
+    install_forwarder(&client, &site);
+    let headers = "Content-Type: text/html\r\nSet-Cookie: strict=1; SameSite=Strict; Path=/; HttpOnly\r\nSet-Cookie: lax=1; SameSite=Lax; Path=/; HttpOnly";
+    site.lock().unwrap().files.insert("/seed".into(), (headers.into(), "seed".into()));
+    assert!(opens(&client, "http://a.localhost/seed"));
+    assert_eq!(client.profile().cookie_jar().len(), 2);
+    (client, site)
+}
+
+fn check_cookies(site: &Shared, path: &str, expected: &[&str]) {
+    let s = site.lock().unwrap();
+    let requests: Vec<_> = s.heads.iter().filter(|(p, _)| p == path).collect();
+    assert_eq!(requests.len(), 1, "{path} {:?}", s.asked);
+    let mut cookies: Vec<_> = requests[0].1.iter().filter_map(|line| line.strip_prefix("cookie: "))
+        .flat_map(|value| value.split("; ")).collect();
+    cookies.sort();
+    assert_eq!(cookies, expected, "{path}");
+}
+
+#[test]
+fn forwarded_return_to_the_original_site_withholds_strict() {
+    let (c, site) = forwarding_with_cookies();
+    let by = on(&c, "http://a.localhost/source", |t| t.0.security().as_initiator());
+    let mut to = Navigation::to("http://a.localhost/start");
+    to.initiator = Some(by);
+    let arrived = Arrived::fetch(&c, &to, SessionOptions::default()).unwrap();
+    assert_eq!(arrived.url(), "http://a.localhost/back");
+    check_cookies(&site, "/start", &["lax=1", "strict=1"]);
+    check_cookies(&site, "/middle", &[]);
+    check_forward(&site, "/back", "cross-site", "navigate", "document", false);
+    check_cookies(&site, "/back", &["lax=1"]);
+}
+
+#[test]
+fn only_unchanged_worker_navigation_inherits_cross_site_cookies() {
+    let (c, site) = forwarding_with_cookies();
+    let by = on(&c, "http://b.localhost/source", |t| t.0.security().as_initiator());
+    for path in ["/fresh", "/landing"] {
+        let mut to = Navigation::to(format!("http://a.localhost{path}"));
+        to.initiator = Some(by.clone());
+        Arrived::fetch(&c, &to, SessionOptions::default()).unwrap();
+    }
+    check_forward(&site, "/fresh", "same-origin", "cors", "empty", false);
+    check_cookies(&site, "/fresh", &["lax=1", "strict=1"]);
+    check_forward(&site, "/landing", "cross-site", "navigate", "document", false);
+    check_cookies(&site, "/landing", &["lax=1"]);
+}
+
+#[test]
+fn forwarded_frame_return_withholds_lax_too() {
+    let (c, site) = forwarding_with_cookies();
+    on(&c, "http://a.localhost/outer", |t| {
+        t.eval("const f=document.createElement('iframe'); f.src='/start'; document.body.appendChild(f); 0");
+        let until = Instant::now() + Duration::from_secs(10);
+        while times(&site, "get /back") == 0 {
+            assert!(Instant::now() < until, "frame did not return");
+            t.eval("0");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    check_cookies(&site, "/start", &["lax=1", "strict=1"]);
+    check_forward(&site, "/back", "cross-site", "navigate", "iframe", false);
+    check_cookies(&site, "/back", &[]);
+}
+
+#[test]
+fn forwarded_cross_site_navigation_does_not_reuse_a_strict_response() {
+    let (c, site) = forwarding_with_cookies();
+    let headers = "Content-Type: text/html\r\nCache-Control: max-age=600";
+    site.lock().unwrap().files.insert("/cached".into(), (headers.into(), "<script>0</script>".into()));
+    let url = "http://a.localhost/cached";
+    on(&c, url, |_| ());
+    check_cookies(&site, "/cached", &["lax=1", "strict=1"]);
+    let mut to = Navigation::to(url);
+    to.initiator = Some(on(&c, "http://b.localhost/from", |t| t.0.security().as_initiator()));
+    Arrived::fetch(&c, &to, SessionOptions::default()).unwrap();
+    let s = site.lock().unwrap();
+    let visits: Vec<_> = s.heads.iter().filter(|(p, _)| p == "/cached").collect();
+    assert_eq!(visits.len(), 2);
+    assert!(visits[1].1.iter().any(|line| line == "cookie: lax=1"));
 }

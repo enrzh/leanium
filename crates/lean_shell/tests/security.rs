@@ -3,7 +3,7 @@
 //! is, and an "outside" one, which plays the public internet.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -68,7 +68,7 @@ impl Server {
     }
 }
 
-fn answer(mut stream: TcpStream, handler: &dyn Fn(&Seen) -> Reply, log: &Mutex<Vec<Seen>>) {
+fn answer(mut stream: impl Read + Write, handler: &dyn Fn(&Seen) -> Reply, log: &Mutex<Vec<Seen>>) {
     let (mut buf, mut chunk) = (Vec::new(), [0u8; 2048]);
     let end = loop {
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -1325,5 +1325,304 @@ fn an_extension_lends_only_what_it_names() {
         // Its own pages have all of it, also those in a sandbox.
         assert!(ask(&page(&format!("{own}/x"), &[]), &kept, destination, mode).is_ok());
         assert!(ask(&page(&format!("{own}/x"), &[("content-security-policy", "sandbox allow-scripts")]), &kept, destination, mode).is_ok());
+    }
+}
+
+#[test]
+fn top_level_post_stores_same_site_cookies_but_frames_and_images_do_not() {
+    use lean_shell::session::{Arrived, FormBody, Navigation, SessionOptions};
+    let w = world(|r| {
+        let set = "Set-Cookie: d=1\nSet-Cookie: l=1; SameSite=Lax\nSet-Cookie: s=1; SameSite=Strict";
+        if r.url.ends_with("/post") {
+            (302, format!("Location: /done\n{set}"), vec![])
+        } else if r.url.ends_with("/outer") {
+            reply("Content-Type: text/html", "<iframe src=http://b.test/frame></iframe><img src=http://b.test/img>")
+        } else if r.url.ends_with("/done") {
+            reply("Content-Type: text/html", "done")
+        } else {
+            reply(&format!("Content-Type: text/html\n{set}"), "nested")
+        }
+    });
+    let jar = Arc::new(MemoryCookieJar::new());
+    let config = || ClientConfig { cookie_jar: Some(jar.clone()), ..w.config() };
+    PageLoader::with_config(config()).load("http://a.test/outer", &LoadOptions::default()).unwrap();
+    let nested = w.outside.urls();
+    for path in ["frame", "img"] {
+        assert!(nested.contains(&format!("GET http://b.test/{path}")), "{nested:?}");
+    }
+    assert_eq!(jar.len(), 0);
+    let mut to = Navigation::to("http://b.test/post");
+    to.initiator = Some(page("http://a.test/", &[]).as_form_initiator());
+    to.post = Some(FormBody { kind: "text/plain".into(), bytes: b"x".to_vec(), files: vec![] });
+    jar.store_in(&u(&to.url), &["old=1".into()], CookieContext::SameSite);
+    Arrived::fetch(&Arc::new(Client::new(config())), &to, SessionOptions::default()).unwrap();
+    let log = w.outside.take();
+    assert_eq!(log.len(), 2);
+    assert_eq!((log[0].method.as_str(), log[0].header("cookie")), ("POST", None));
+    assert_eq!((log[1].method.as_str(), log[1].header("cookie")), ("GET", Some("old=1; d=1; l=1")));
+    assert_eq!(jar.cookie_header(&u(&to.url), CookieContext::SameSite).as_deref(), Some("old=1; d=1; l=1; s=1"));
+    assert!(jar.snapshot().iter().all(|c| c.partition.is_none()));
+}
+
+fn metadata(r: &Seen, site: &str, mode: &str, dest: &str, activated: bool) {
+    for (name, value) in [("sec-fetch-site", Some(site)), ("sec-fetch-mode", Some(mode)),
+        ("sec-fetch-dest", Some(dest)), ("sec-fetch-user", activated.then_some("?1"))] {
+        let actual: Vec<_> = r.headers.iter().filter(|(k, _)| k == name).map(|(_, v)| v.as_str()).collect();
+        assert_eq!(actual, value.into_iter().collect::<Vec<_>>(), "{name} on {r:?}");
+    }
+}
+
+#[test]
+fn fetch_metadata_on_document_frame_fetch_and_xhr() {
+    let server = Server::start(|r| {
+        if r.url.ends_with("/main") {
+            reply("Content-Type: text/html", r#"<iframe src="/child"></iframe><script>
+                fetch('/api', {headers:{'Sec-Fetch-User':'?1', 'SEC-FETCH-SITE':'none'}});
+                let x = new XMLHttpRequest(); x.open('GET','/xhr'); x.send();
+            </script>"#)
+        } else {
+            reply("Content-Type: text/html", "ok")
+        }
+    });
+    PageLoader::with_config(ClientConfig::default()).load(&format!("http://{}/main", server.addr), &LoadOptions::default()).unwrap();
+    let log = server.take();
+    let at = |path: &str| log.iter().find(|r| r.url.ends_with(path)).unwrap_or_else(|| panic!("{path} in {log:?}"));
+    metadata(at("/main"), "none", "navigate", "document", false);
+    metadata(at("/child"), "same-origin", "navigate", "iframe", false);
+    for path in ["/api", "/xhr"] {
+        metadata(at(path), "same-origin", "cors", "empty", false);
+    }
+}
+
+#[test]
+fn fetch_metadata_keeps_cross_site_redirect_taint() {
+    use lean_shell::session::{Arrived, Navigation, SessionOptions};
+    let server = Server::start(|r| {
+        let port = u(&r.url).port().unwrap();
+        if r.url.ends_with("/a") {
+            (302, format!("Location: http://localhost:{port}/b"), vec![])
+        } else if r.url.ends_with("/b") {
+            (302, format!("Location: http://127.0.0.1:{port}/c"), vec![])
+        } else {
+            reply("Content-Type: text/html", "done")
+        }
+    });
+    let url = format!("http://{}/a", server.addr);
+    let mut me = page(&url, &[]).as_initiator();
+    me.space = AddressSpace::Loopback;
+    let client = Arc::new(Client::new(ClientConfig::default()));
+    let mut to = Navigation::to(&url);
+    to.initiator = Some(me);
+    to.touched = Some(std::time::Instant::now());
+    Arrived::fetch(&client, &to, SessionOptions::default()).unwrap();
+    let doc = PageSecurity::new(&u(&url), &[], Some(AddressSpace::Loopback));
+    get(&client, &doc, &SubresourceRequest::new(u(&url), Destination::Image)).unwrap();
+    let log = server.take();
+    assert_eq!(log.len(), 6);
+    for (i, r) in log.iter().enumerate() {
+        let site = if i % 3 == 0 { "same-origin" } else { "cross-site" };
+        if i < 3 {
+            metadata(r, site, "navigate", "document", true);
+        } else {
+            metadata(r, site, "no-cors", "image", false);
+        }
+    }
+}
+
+#[test]
+fn metadata_is_network_only_and_varies_in_the_cache() {
+    let w = world(|_| reply("", ""));
+    let mut req = SubresourceRequest::new(u("http://a.test/"), Destination::Connect);
+    req.headers.push(("Sec-Fetch-Dest".into(), "document".into()));
+    get(&w.client(), &page("http://a.test/", &[]), &req).unwrap();
+    assert!(!w.outside.take()[0].headers.iter().any(|(k, _)| k.starts_with("sec-fetch-")));
+
+    let server = Server::start(|_| reply("Cache-Control: max-age=600\nVary: Sec-Fetch-Dest", "ok"));
+    let url = u(&format!("http://{}/", server.addr));
+    let doc = PageSecurity::new(&url, &[], Some(AddressSpace::Loopback));
+    let client = Client::new(ClientConfig::default());
+    for dest in [Destination::Image, Destination::Image, Destination::Connect] {
+        let mut req = SubresourceRequest::new(url.clone(), dest);
+        req.mode = RequestMode::SameOrigin;
+        get(&client, &doc, &req).unwrap();
+    }
+    let log = server.take();
+    assert_eq!(log.len(), 2, "{log:?}");
+    metadata(&log[0], "same-origin", "same-origin", "image", false);
+    metadata(&log[1], "same-origin", "same-origin", "empty", false);
+}
+
+#[test]
+fn metadata_does_not_change_preflight_or_accept_script_values() {
+    let server = Server::start(|_| reply("Access-Control-Allow-Origin: *\nAccess-Control-Allow-Headers: x-test", "ok"));
+    let me = PageSecurity::new(&u("http://127.0.0.1:1/"), &[], Some(AddressSpace::Loopback));
+    let mut req = SubresourceRequest::new(u(&format!("http://{}/", server.addr)), Destination::Connect);
+    req.headers = vec![("X-Test".into(), "1".into()), ("sEc-Fetch-Mode".into(), "navigate".into())];
+    get(&Client::new(ClientConfig::default()), &me, &req).unwrap();
+    let log = server.take();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0].method, "OPTIONS");
+    assert_eq!(log[0].header("access-control-request-headers"), Some("x-test"));
+    assert!(!log[0].headers.iter().any(|(k, _)| k.starts_with("sec-fetch-")));
+    metadata(&log[1], "same-site", "cors", "empty", false);
+}
+
+#[test]
+fn metadata_for_worker_and_its_requests() {
+    let server = Server::start(|r| {
+        if r.url.ends_with("/main") {
+            reply("Content-Type: text/html", "<script>const worker = new Worker('/worker.js'); worker.onmessage = e => document.title = e.data</script>")
+        } else if r.url.ends_with("/worker.js") {
+            reply("Content-Type: text/javascript", "importScripts('/lib.js'); fetch('/data').then(r => r.text()).then(t => postMessage(t))")
+        } else if r.url.ends_with("/lib.js") {
+            reply("Content-Type: text/javascript", "void 0")
+        } else {
+            reply("Content-Type: text/plain", "done")
+        }
+    });
+    let p = PageLoader::with_config(ClientConfig::default()).load(&format!("http://{}/main", server.addr), &LoadOptions::default()).unwrap();
+    let log = server.take();
+    assert_eq!(title(&p), "done", "{log:?}");
+    for (path, mode, dest) in [("/worker.js", "same-origin", "worker"), ("/lib.js", "no-cors", "script"), ("/data", "cors", "empty")] {
+        metadata(log.iter().find(|r| r.url.ends_with(path)).unwrap(), "same-origin", mode, dest, false);
+    }
+}
+
+#[test]
+fn metadata_uses_the_actual_origin_and_omits_unknown_destination() {
+    use lean_shell::session::{Arrived, Navigation, SessionOptions};
+    let server = Server::start(|_| reply("Content-Type: text/html", "ok"));
+    let url = u(&format!("http://{}/", server.addr));
+    let client = Arc::new(Client::new(ClientConfig::default()));
+    let doc = PageSecurity::new(&url, &[], Some(AddressSpace::Loopback));
+    let mut by = doc.as_initiator();
+    by.origin = lean_shell::security::Origin::opaque();
+    let mut to = Navigation::to(url.as_str());
+    to.initiator = Some(by);
+    to.touched = Some(std::time::Instant::now() - Duration::from_secs(60));
+    Arrived::fetch(&client, &to, SessionOptions::default()).unwrap();
+    metadata(&server.take()[0], "cross-site", "navigate", "document", false);
+    get(&client, &doc, &SubresourceRequest::new(url, Destination::Media)).unwrap();
+    let r = &server.take()[0];
+    assert_eq!(r.header("sec-fetch-site"), Some("same-origin"));
+    assert_eq!(r.header("sec-fetch-mode"), Some("no-cors"));
+    assert_eq!(r.header("sec-fetch-dest"), None);
+    assert_eq!(r.header("sec-fetch-user"), None);
+}
+
+#[test]
+fn an_untrustworthy_hop_gets_no_metadata_but_counts_for_site() {
+    let w = world(|r| {
+        if r.url.ends_with("/start") {
+            (302, format!("Location: http://b.test/middle?{}", u(&r.url).port().unwrap()), vec![])
+        } else if let Some((_, port)) = r.url.split_once("/middle?") {
+            (302, format!("Location: http://127.0.0.1:{port}/end"), vec![])
+        } else {
+            reply("Content-Type: text/html", "done")
+        }
+    });
+    let url = format!("http://{}/start", w.inside.addr);
+    let doc = PageSecurity::new(&u(&url), &[], Some(AddressSpace::Loopback));
+    let opts = LoadOptions { initiator: Some(doc.as_initiator()), ..LoadOptions::default() };
+    PageLoader::with_config(w.config()).load(&url, &opts).unwrap();
+    let trusted = w.inside.take();
+    assert_eq!(trusted.len(), 2);
+    metadata(&trusted[0], "same-origin", "navigate", "document", false);
+    metadata(&trusted[1], "cross-site", "navigate", "document", false);
+    let middle = w.outside.take();
+    assert_eq!(middle.len(), 1);
+    assert!(!middle[0].headers.iter().any(|(k, _)| k.starts_with("sec-fetch-")));
+}
+
+#[test]
+fn object_and_embed_have_distinct_picture_keys_in_either_order() {
+    for reverse in [false, true] {
+        let server = Server::start(move |r| {
+            if r.url.ends_with("/shared.svg") {
+                return reply("Content-Type: image/svg+xml\nVary: Sec-Fetch-Dest", "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'/>");
+            }
+            let object = "<object data='/shared.svg' type='image/svg+xml'></object>";
+            let embed = "<embed src='/shared.svg' type='image/svg+xml'>";
+            let body = if reverse { format!("{embed}{object}") } else { format!("{object}{embed}") };
+            reply("Content-Type: text/html", &body)
+        });
+        PageLoader::with_config(ClientConfig::default()).load(&format!("http://{}/", server.addr), &LoadOptions::default()).unwrap();
+        let log = server.take();
+        let mut dest: Vec<_> = log.iter().filter(|r| r.url.ends_with("/shared.svg")).map(|r| r.header("sec-fetch-dest")).collect();
+        dest.sort();
+        assert_eq!(dest, [Some("embed"), Some("object")], "reverse={reverse}");
+    }
+}
+
+#[test]
+fn broker_socket_metadata_uses_http_equivalent_and_actual_origin() {
+    use lean_shell::session::{Arrived, Navigation, SessionOptions};
+    let server = Server::start(|_| reply("Content-Type: text/html", "ok"));
+    let client = Arc::new(Client::new(ClientConfig::default()));
+    let to = Navigation::to(format!("http://{}/", server.addr));
+    let judge = Arrived::fetch(&client, &to, SessionOptions::default()).unwrap().judge();
+    server.take();
+    let other = Server::start(|_| reply("", ""));
+    for (target, host, site) in [(&server, "127.0.0.1", "same-origin"), (&other, "127.0.0.1", "same-site"), (&other, "localhost", "cross-site")] {
+        let url = format!("ws://{host}:{}/ws", target.addr.port());
+        let socket = judge.socket(&url, vec![], Default::default(), Arc::new(|| ())).unwrap();
+        socket.recv_timeout(Duration::from_secs(5));
+        let log = target.take();
+        assert_eq!(log.len(), 1);
+        metadata(&log[0], site, "websocket", "empty", false);
+    }
+}
+
+#[test]
+fn page_websocket_only_sends_metadata_to_trustworthy_targets() {
+    let w = world(|_| reply("Content-Type: text/html", "<script>new WebSocket('ws://a.test/ws')</script>"));
+    w.load("http://a.test/");
+    let log = w.outside.take();
+    let ws = log.iter().find(|r| r.url.ends_with("/ws")).unwrap();
+    assert!(!ws.headers.iter().any(|(k, _)| k.starts_with("sec-fetch-")));
+    let server = Server::start(|_| reply("Content-Type: text/html", "<script>new WebSocket('ws://' + location.host + '/ws')</script>"));
+    PageLoader::with_config(ClientConfig::default()).load(&format!("http://{}/", server.addr), &LoadOptions::default()).unwrap();
+    let log = server.take();
+    metadata(log.iter().find(|r| r.url.ends_with("/ws")).unwrap(), "same-origin", "websocket", "empty", false);
+}
+
+#[test]
+fn broker_wss_compares_against_https_not_http() {
+    use lean_shell::session::{Arrived, Navigation, SessionOptions};
+    let key = rcgen::generate_simple_self_signed(vec!["socket.test".into()]).unwrap();
+    let cert = key.cert.der().clone();
+    let private = rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der());
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions().unwrap().with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], private.into()).unwrap();
+    let tls = Arc::new(tls);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let secure = listener.local_addr().unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let seen = log.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let conn = rustls::ServerConnection::new(tls.clone()).unwrap();
+            let mut socket = rustls::StreamOwned::new(conn, stream);
+            answer(&mut socket, &|_| reply("Content-Type: text/html", "ok"), &seen);
+            let _ = socket.flush();
+        }
+    });
+    let plain = Server::start(|_| reply("Content-Type: text/html", "ok")).addr;
+    let client = Arc::new(Client::new(ClientConfig {
+        test_root_certs: vec![cert.to_vec()],
+        test_resolver: Some(Arc::new(move |_, port| Some(vec![if port == 443 { secure } else { plain }]))),
+        ..ClientConfig::default()
+    }));
+    for (scheme, site) in [("https", "same-origin"), ("http", "cross-site")] {
+        let to = Navigation::to(format!("{scheme}://socket.test/"));
+        let judge = Arrived::fetch(&client, &to, SessionOptions::default()).unwrap().judge();
+        log.lock().unwrap().clear();
+        let ws = judge.socket("wss://socket.test/ws", vec![], Default::default(), Arc::new(|| ())).unwrap();
+        ws.recv_timeout(Duration::from_secs(5));
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].header("upgrade"), Some("websocket"));
+        metadata(&requests[0], site, "websocket", "empty", false);
     }
 }

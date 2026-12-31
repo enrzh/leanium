@@ -67,6 +67,7 @@ struct Entry {
     users: usize,
     url: Url,
     destination: Destination,
+    detail: Option<&'static str>,
     mode: RequestMode,
     credentials: Credentials,
     accept: Option<String>,
@@ -113,6 +114,7 @@ impl Entry {
         self.open
             && self.url == request.url
             && kind_of(self.destination) == kind_of(request.destination)
+            && self.detail == request.detail
             && self.mode == request.mode
             && self.credentials == request.credentials
             && self.accept.as_deref().is_some_and(|value| request.effective_accept() == Some(value))
@@ -183,6 +185,7 @@ impl Preloads {
             users: 1,
             url: request.url.clone(),
             destination: request.destination,
+            detail: request.detail,
             mode: request.mode,
             credentials: request.credentials,
             accept: request.effective_accept().map(str::to_owned),

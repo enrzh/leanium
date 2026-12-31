@@ -75,6 +75,8 @@ mod integrity;
 mod judge;
 mod made;
 mod meta;
+mod metadata;
+pub(crate) use metadata::NavigationMetadata;
 mod navigate;
 mod origin;
 mod page;

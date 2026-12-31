@@ -159,3 +159,25 @@ fn frames_on_two_sites_do_not_share_partitioned_cookies() {
     assert_eq!(c.fetch(&Request::get(srv.url("/echo"))).unwrap().body, b"-");
     assert_eq!(jar.snapshot()[0].partition.as_deref(), Some("https://a.example"));
 }
+
+#[test]
+fn cross_site_navigation_uses_the_method_of_each_hop_only_for_sending() {
+    let srv = serve(|r| match r.path.as_str() {
+        "/seed" => http(200, &[("Set-Cookie", "old=1")], b""),
+        "/post" if r.method == "POST" && r.header("cookie").is_none() => http(302, &[
+            ("Location", "/done"), ("Set-Cookie", "d=1"), ("Set-Cookie", "l=1; SameSite=Lax"),
+            ("Set-Cookie", "s=1; SameSite=Strict"),
+        ], b""),
+        "/done" if r.method == "GET" => echo_cookie(r),
+        _ => http(400, &[], b"unexpected method or cookie"),
+    });
+    let (client, jar) = client_with_jar();
+    client.fetch(&Request::get(srv.url("/seed"))).unwrap();
+    let mut post = Request::get(srv.url("/post"));
+    post.method = "POST".into();
+    post.cookies = RequestCookies::Send(CookieContext::CrossSiteNavigation);
+    post.cookie_partition = Some(CookiePartition::top_level());
+    assert_eq!(client.fetch(&post).unwrap().body, b"old=1; d=1; l=1");
+    assert_eq!(jar.len(), 4);
+    assert_eq!(client.fetch(&Request::get(srv.url("/done"))).unwrap().body, b"old=1; d=1; l=1; s=1");
+}

@@ -853,6 +853,7 @@ impl Arrived {
         crate::service::prepare(load.scripts.jitless);
         let ahead = Ahead::default();
         let began = Instant::now();
+        let clicked = to.touched.is_some_and(|at| began.saturating_duration_since(at) < crate::frames::ACTIVATION);
         let ask = Ask {
             url: &url,
             initiator: load.initiator.as_ref(),
@@ -860,6 +861,7 @@ impl Arrived {
             cancel,
             post: to.post.as_ref(),
             saves: to.download.is_some(),
+            activated: clicked,
             timeout: load.overall_deadline,
             max_bytes: load.max_document_bytes,
             cache_mode: load.cache_mode,
@@ -902,7 +904,6 @@ impl Arrived {
         }
         // The user wants to go there, or it is a page of the same origin. Never in
         // a frame, where the page around it could watch.
-        let clicked = to.touched.is_some_and(|at| began.saturating_duration_since(at) < crate::frames::ACTIVATION);
         let own = |by: &Initiator| by.origin == *security.origin();
         let may_seek = frame.is_none() && (clicked || load.initiator.as_ref().is_none_or(own));
         Ok(Reply::Page(Box::new(Arrived {

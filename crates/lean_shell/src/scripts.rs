@@ -1093,6 +1093,7 @@ impl Driver {
             nonce: self.nonce.clone(),
             parser_inserted: false,
             of_sheet: false,
+            detail: matches!(module.kind, ModuleType::Json).then_some("json"),
             ..SubresourceRequest::new(target, destination)
         };
         self.submit(Tag::Data(module), script_job(request, &self.opts));

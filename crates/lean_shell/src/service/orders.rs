@@ -365,6 +365,7 @@ impl Report {
                 to.option(options.referrer.as_deref(), Writer::text);
                 to.text(&options.referrer_policy);
                 to.bool(options.keepalive);
+                to.u32(options.fetch_event);
                 to.option(options.body.as_deref(), Writer::bytes);
             }
             Report::Service(ServiceReport::Abort(id)) => {
@@ -436,6 +437,7 @@ impl Report {
                     referrer: from.option(|from| text(from, MAX_URL))?,
                     referrer_policy: text(from, MAX_TEXT)?,
                     keepalive: from.bool()?,
+                    fetch_event: from.u32()?,
                     body: from.option(bytes)?,
                 };
                 if request.headers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > MAX_URL {
@@ -504,6 +506,7 @@ mod tests {
             referrer: Some(String::new()),
             referrer_policy: "origin".into(),
             keepalive: true,
+            fetch_event: 17,
             body: Some(vec![255]),
         };
         there(ServiceReport::Fetch(Box::new((request, options))));

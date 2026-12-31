@@ -901,9 +901,11 @@
     };
     class Request extends Body {
       #url; #method; #headers; #options;
+      #fetchEvent = 0;
       constructor(input, init = undefined) {
         if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
         const cloning = init === only;
+        const overrides = !cloning && init != null;
         init = cloning ? create(null) : init ?? {};
         const from = typeof input === 'object' && input !== null && #url in input ? input : null;
         const supplied = init.body;
@@ -917,8 +919,12 @@
         if (user || password) throw new TypeError(`the URL contains a user name or password: ${url}`);
         this.#url = url;
         const old = from?.#options ?? {};
+        // An explicit RequestInit can turn a navigation into an ordinary
+        // fetch even if its mode maps to the same native CORS checks.
+        if (from && !(overrides && old.mode === 'navigate')) this.#fetchEvent = from.#fetchEvent;
         const mode = oneOf('mode', MODES, init.mode, old.mode ?? 'cors');
         const options = this.#options = {
+          destination: from ? from.#options.destination : '',
           mode,
           credentials: oneOf('credentials', CREDENTIALS, init.credentials, old.credentials ?? 'same-origin'),
           redirect: oneOf('redirect', REDIRECTS, init.redirect, old.redirect ?? 'follow'),
@@ -960,10 +966,12 @@
       }
       static {
         internals.requestOptions = (r) => r.#options;
+        internals.fetchEvent = (r) => r.#fetchEvent;
         // For the event `fetch`: the request that a document has made, with what
         // script cannot ask for itself.
-        internals.asked = (url, method, headers, bytes, options) => {
+        internals.asked = (id, url, method, headers, bytes, options) => {
           const r = new Request(url, { method, body: method === 'GET' || method === 'HEAD' ? undefined : bytes ?? undefined });
+          r.#fetchEvent = id;
           assign(r.#options, options);
           r.#headers = internals.freeze(new Headers(walkPairs(headers)));
           return r;
@@ -1087,7 +1095,7 @@
     withBody(Response, internals.isResponse);
 
     // `options` are those of a Request, or the part of them that matters.
-    const send = (url, method, headers, bytes, options, callbacks) => {
+    const send = (url, method, headers, bytes, options, callbacks, fetchEvent = 0) => {
       const blob = objectUrls.get(beforeHash(url));
       if (blob !== undefined) {
         const h = new Headers({ 'content-type': blob.type, 'content-length': blob.size });
@@ -1102,7 +1110,7 @@
       const id = native.fetch(url, method, listFlat([...each(headers)]), bytes, [
         Math.max(0, MODES.indexOf(mode)), Math.max(0, CREDENTIALS.indexOf(credentials)),
         Math.max(0, REDIRECTS.indexOf(redirect)), Math.max(0, CACHES.indexOf(cache)), integrity ?? '',
-        referrer === 'about:client' ? undefined : referrer, referrerPolicy ?? '', keepalive ? 1 : 0,
+        referrer === 'about:client' ? undefined : referrer, referrerPolicy ?? '', keepalive ? 1 : 0, fetchEvent,
       ]);
       if (typeof id === 'string') queueMicrotask(() => callbacks.failed(id));
       else pending.set(id, callbacks);
@@ -1215,7 +1223,7 @@
             } else resolve(internals.received(status, url, headers, data, type, redirected, undefined, undefined, id));
           },
           failed: (why) => reject(new TypeError(`Failed to fetch: ${why}`)),
-        });
+        }, internals.fetchEvent(request));
         signal?.addEventListener('abort', abort, { once: true });
       });
     };

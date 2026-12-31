@@ -1608,14 +1608,22 @@ impl Client {
             "accept-encoding" => Some(ACCEPT_ENCODING.to_string()),
             "accept-language" => crate::languages::header(&self.config.languages),
             "user-agent" => Some(self.config.user_agent.clone()),
-            "cookie" => self.cookies(req, url),
+            "cookie" => self.cookies(req, url, &req.method),
             "referer" => req.referrer.as_deref().and_then(|r| referrer_header(r, url)),
             _ => None,
         }
     }
 
-    fn cookies(&self, req: &Request, url: &Url) -> Option<String> {
-        cookie_view(req).get(&self.config.cookie_jar, url)
+    fn cookies(&self, req: &Request, url: &Url, method: &str) -> Option<String> {
+        let mut view = cookie_view(req);
+        // RFC6265bis: only retrieval depends on the safety of this hop's
+        // method. The response still belongs to a top-level navigation.
+        if view.mode == RequestCookies::Send(CookieContext::CrossSiteNavigation)
+            && !matches!(method, "GET" | "HEAD" | "OPTIONS" | "TRACE")
+        {
+            view.mode = RequestCookies::Send(CookieContext::CrossSiteSubresource);
+        }
+        view.get(&self.config.cookie_jar, url)
     }
 
     /// What `Authorization` has to say for a server that has refused a request without it, if
@@ -2004,7 +2012,7 @@ impl Client {
             }
         }
         if !has("cookie") {
-            if let Some(c) = self.cookies(fetch, url) {
+            if let Some(c) = self.cookies(fetch, url, method) {
                 all.push(("Cookie".into(), c));
             }
         }
