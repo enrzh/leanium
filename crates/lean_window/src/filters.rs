@@ -256,11 +256,12 @@ impl Filters {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn keep(&self, profile: &Profile, state: &State) {
+    fn keep(&self, profile: &Profile, state: &State) -> bool {
         // What is not kept holds as long as the window.
-        let _ = profile.write_own(NAME, &state.to_bytes());
+        let kept = profile.write_own(NAME, &state.to_bytes()).is_ok();
         // Somebody looks soon.
         self.next.store(0, Ordering::Relaxed);
+        kept
     }
 
     /// Before the first page: pages wait a moment for the table if it is on.
@@ -417,8 +418,8 @@ impl Filters {
 
     // ----- what the user does -----
 
-    /// What a form of the settings says. `None` if it is about something else.
-    pub fn change(&self, profile: &Profile, key: &str, value: &str) -> Option<Result<(), String>> {
+    /// Whether a change was persisted. `None` if this is not a filter setting.
+    pub fn change(&self, profile: &Profile, key: &str, value: &str) -> Option<Result<bool, String>> {
         let mut state = self.lock();
         match key {
             "blocker" if matches!(value, "on" | "off") => {
@@ -459,8 +460,7 @@ impl Filters {
             }
             _ => return None,
         }
-        self.keep(profile, &state);
-        Some(Ok(()))
+        Some(Ok(self.keep(profile, &state)))
     }
 
     /// Has what was changed count.
@@ -523,7 +523,7 @@ impl Filters {
         let checked = |on: bool| if on { " checked" } else { "" };
         let mut out = format!(
             "<h2>Blocker</h2><p>{}</p>\
-             <form method=get action=\"{FORM}\"><p><input type=hidden name=blocker value=off>\
+             <div id=lists><p><input type=hidden name=blocker value=off>\
              <label><input type=checkbox name=blocker value=on{}> {}</label></p>",
             tr("Block ads and trackers using lists that refresh every few days while enabled.",
                "Bei aktivem Schutz lädt Leanium die Listen alle paar Tage von den angegebenen Adressen."),
@@ -548,8 +548,8 @@ impl Filters {
             ));
         }
         out.push_str(&format!(
-            "<p><label>{}<br><input name=filter-add placeholder=\"https://\"></label></p><p><button>{}</button></p></form>",
-            tr("Another list", "Weitere Liste"), tr("Save", "Speichern")
+            "</div><form method=get action=\"{FORM}\"><p><label>{}<br><input name=filter-add aria-describedby=list-error placeholder=\"https://\"></label><small class=danger id=list-error role=alert></small></p><p><button>{}</button></p></form>",
+            tr("Another list", "Weitere Liste"), tr("Add list", "Liste hinzufügen")
         ));
         let button = |key: &str, value: &str, label: &str| {
             format!("<form method=get action=\"{FORM}\"><input type=hidden name={key} value=\"{}\"><button>{label}</button></form>", escape(value))
@@ -558,9 +558,12 @@ impl Filters {
             out.push_str(&format!("<p>{}<br><small>{}</small></p>{}", escape(&l.from), standing(l, now()), button("filter-remove", &l.place.to_string(), tr("Remove", "Entfernen"))));
         }
         out.push_str(&button("filter-file", "open", tr("Take a list from a file", "Liste aus Datei laden")));
-        if state.on && state.lists.iter().any(|l| !l.is_file()) {
-            out.push_str(&button("filter-look", "now", tr("Fetch the lists now", "Listen jetzt aktualisieren")));
-        }
+        let custom = state.lists.iter().any(|l| !l.is_file() && KNOWN.iter().all(|k| k.1 != l.from));
+        let show = state.on && state.lists.iter().any(|l| !l.is_file());
+        out.push_str(&format!("<div id=refresh-lists{}{}>{}</div>",
+            if custom { " data-custom" } else { "" },
+            if show { "" } else { " style=\"display:none\"" },
+            button("filter-look", "now", tr("Fetch the lists now", "Listen jetzt aktualisieren"))));
         for site in &state.off {
             out.push_str(&format!("<p>{} {}</p>{}", tr("Off for", "Deaktiviert für"), escape(site), button("filter-site", site, tr("Turn on again", "Wieder aktivieren"))));
         }

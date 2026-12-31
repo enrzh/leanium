@@ -144,6 +144,7 @@ fn as_switch(value: &str) -> Option<bool> {
 #[derive(Default)]
 pub(crate) struct Store {
     pub settings: Settings,
+    pub temporary: bool,
     /// The client keeps its startup identity until the next launch.
     pub active_agent: lean_net::UserAgent,
     pub german: bool,
@@ -197,6 +198,7 @@ impl Store {
         let settings = settings::read(profile).map(|b| Settings::parse(&b));
         let marks = profile.read_own("bookmarks", bookmarks::MAX_FILE).map(|b| Bookmarks::parse(&b));
         Store {
+            temporary: profile.mode() != lean_net::ProfileMode::ReadWrite,
             active_agent: settings.as_ref().map(|s| s.user_agent).unwrap_or_default(),
             settings: settings.unwrap_or_default(),
             german: false,
@@ -308,10 +310,10 @@ impl Store {
             let selected = if s.user_agent == agent { " selected" } else { "" };
             agents.push_str(&format!("<option value={}{selected}>{label}</option>", agent.key()));
         }
-        agents.push_str(&format!("</select></label></p><p class=identity role=status>{}: <b>{}</b>",
-            tr("Active now", "Derzeit aktiv"), name(self.active_agent)));
+        agents.push_str(&format!("</select></label></p><p class=identity role=status data-active={}>{}: <b>{}</b>",
+            self.active_agent.key(), tr("Active now", "Derzeit aktiv"), name(self.active_agent)));
         if self.active_agent != s.user_agent {
-            agents.push_str(&format!("<br>{}: <b>{}</b><br>{}", tr("Saved", "Gespeichert"), name(s.user_agent),
+            agents.push_str(&format!("<span id=restart><br>{}: <b>{}</b><br>{}</span>", tr("Saved", "Gespeichert"), name(s.user_agent),
                 tr("Restart Leanium to use the saved identity.", "Leanium neu starten, um die gespeicherte Kennung zu verwenden.")));
         }
         agents.push_str("</p><p><small>");
@@ -321,12 +323,46 @@ impl Store {
         agents
     }
 
+    fn settings_header(&self) -> String {
+        let tr = |en, de| if self.german { de } else { en };
+        let title = tr("Settings", "Einstellungen");
+        let search = tr("Search settings", "Einstellungen suchen");
+        let note = if self.temporary {
+            tr("Changes apply only to this session.", "Änderungen gelten nur für diese Sitzung.")
+        } else {
+            tr("Changes are saved automatically.", "Änderungen werden automatisch gespeichert.")
+        };
+        let mut html = format!(
+            "<!doctype html><html lang={}><meta charset=utf-8><meta name=viewport content=\"width=device-width, initial-scale=1\"><title>{title}</title>{STYLE}<style>{}</style>\
+             <main><header><h1>{title}</h1><p><small>{note}</small></p><div id=tools>\
+             <input id=filter aria-label=\"{search}\" placeholder=\"{search}\" autocomplete=off>\
+             <button id=clear type=button>{}</button><nav aria-label=\"{title}\">",
+            tr("en", "de"), include_str!("settings.css"), tr("Clear search", "Suche löschen")
+        );
+        for (group, label) in [
+            ("all", tr("All", "Alle")),
+            ("general", tr("General", "Allgemein")),
+            ("privacy", tr("Privacy", "Datenschutz")),
+            ("data", tr("Saved data", "Daten")),
+            ("system", tr("Browser", "Browser")),
+        ] {
+            html.push_str(&format!("<button type=button data-group={group}>{label}</button>"));
+        }
+        html.push_str(&format!(
+            "</nav></div></header><div><div id=empty role=status style=\"display:none\"><h2>{}</h2><p>{}</p></div>\
+             <form id=preferences method=get action=\"{FORM}ignore\">",
+            tr("No settings found", "Keine Einstellungen gefunden"),
+            tr("Try another term or clear the search.", "Versuche einen anderen Begriff oder lösche die Suche.")
+        ));
+        html
+    }
+
     fn settings_html(&self, addresses: &str) -> String {
         let s = &self.settings;
         let tr = |en, de| if self.german { de } else { en };
         let field = |label: &str, name: &str, value: Option<&str>, hint: &str| {
             format!(
-                "<p><label><b>{label}</b><br><input name={name} value=\"{}\" placeholder=\"{}\"></label></p>",
+                "<p><label><b>{label}</b><br><input name={name} aria-describedby={name}-error value=\"{}\" placeholder=\"{}\"></label><small class=danger role=alert id={name}-error></small></p>",
                 escape(value.unwrap_or("")),
                 escape(hint)
             )
@@ -345,32 +381,8 @@ impl Store {
         }
         zoom.push_str("</select></label></p>");
 
-        let title = tr("Settings", "Einstellungen");
-        let search = tr("Search settings", "Einstellungen suchen");
-        let mut html = format!(
-            "<!doctype html><html lang={}><meta charset=utf-8><title>{title}</title>{STYLE}<style>{}</style>\
-             <main><header><h1>{title}</h1><div id=tools>\
-             <input id=filter aria-label=\"{search}\" placeholder=\"{search}\" autocomplete=off>\
-             <button id=clear type=button>{}</button><nav aria-label=\"{title}\">",
-            tr("en", "de"), include_str!("settings.css"), tr("Clear search", "Suche löschen")
-        );
-        for (group, label) in [
-            ("all", tr("All", "Alle")),
-            ("general", tr("General", "Allgemein")),
-            ("privacy", tr("Privacy", "Datenschutz")),
-            ("data", tr("Saved data", "Daten")),
-            ("system", tr("Browser", "Browser")),
-        ] {
-            html.push_str(&format!("<button type=button data-group={group}>{label}</button>"));
-        }
-        html.push_str(&format!(
-            "</nav></div></header><div><div id=empty role=status style=\"display:none\"><h2>{}</h2><p>{}</p></div>\
-             <form id=preferences method=get action=\"{FORM}\">",
-            tr("No settings found", "Keine Einstellungen gefunden"),
-            tr("Try another term or clear the search.", "Versuche einen anderen Begriff oder lösche die Suche.")
-        ));
-
-        // The preferences still submit together, with each 'off' immediately before its checkbox.
+        let mut html = self.settings_header();
+        // The page sends only the edited control. A plain Enter must never clear rules.
         let section = |group: &str, keywords: &str, content: &str| {
             if content.is_empty() {
                 String::new()
@@ -400,11 +412,12 @@ impl Store {
         html.push_str(&section("general", "user agent user-agent browser identity browserkennung kennung chrome safari", &self.identity_section()));
         let rules = s.translation_rules.len();
         html.push_str(&section("general", "language translation sprache übersetzen", &format!(
-            "<h2>{}</h2>{}<p><label><input type=checkbox name=forget-translations value=yes> {} ({rules})</label></p>",
+            "<h2>{}</h2>{}<p><label><input type=checkbox name=forget-translations value=yes> {} ({rules})</label> <button type=button class=danger id=forget>{}</button></p>",
             tr("Translation", "Übersetzung"),
             toggle("offers", !s.no_offers, tr("Offer on-device translation into my first Mac language (macOS 26+)",
                 "Lokale Übersetzung in meine erste Mac-Sprache anbieten (macOS 26+)")),
-            tr("Clear all always and never rules", "Alle Immer- und Nie-Regeln löschen")
+            tr("Clear all always and never rules", "Alle Immer- und Nie-Regeln löschen"),
+            tr("Delete rules", "Regeln löschen")
         )));
         html.push_str(&section("general", "webgl processes prozesse", &format!(
             "<h2>{}</h2><p><small>{}</small></p>{}{}",
@@ -413,7 +426,10 @@ impl Store {
                 tr("Use a separate process for each page (experiment)", "Jede Seite in einem eigenen Prozess öffnen (Experiment)")),
             toggle("webgl", s.webgl.unwrap_or(lean_shell::WEBGL_SUPPORTED), tr("WebGL on Apple silicon", "WebGL auf Apple Silicon"))
         )));
-        html.push_str(&format!("<button id=save>{}</button></form>", tr("Save preferences", "Einstellungen speichern")));
+        html.push_str(&format!(
+            "</form><form id=edit method=get action=\"{FORM}edit\"><input type=hidden id=setting></form>\
+             <form id=forget-rules method=get action=\"{FORM}\"><input type=hidden name=forget-translations value=yes></form>"
+        ));
 
         // Keep independently submitted forms outside the preferences form.
         html.push_str(&section("privacy", "permissions berechtigungen seitenrechte", &self.permissions.list()));
@@ -505,6 +521,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_apply_without_save_buttons() {
+        let mut store = Store::default();
+        for german in [false, true] {
+            store.german = german;
+            let page = crate::pages::percent_decode(&store.settings_page());
+            assert!(!page.contains("id=save"));
+            assert!(!page.contains(">Save</button>") && !page.contains(">Speichern</button>"));
+            assert!(page.contains("name=forget-translations") && page.contains("name=clear-history"));
+        }
+    }
+
+    #[test]
     fn settings_search_is_separate_from_the_complete_preferences_form() {
         let mut store = Store::default();
         store.settings.search = Some("https://example.test/?q=%s&x=\"><script>".into());
@@ -513,7 +541,9 @@ mod tests {
             let page = crate::pages::percent_decode(&store.settings_page());
             let (tools, rest) = page.split_once("<form id=preferences").unwrap();
             assert!(tools.contains(label) && tools.contains("id=filter"));
-            assert!(!tools.contains("name="));
+            let (head, controls) = tools.split_once("<main>").unwrap();
+            assert!(head.contains("<meta name=viewport content=\"width=device-width, initial-scale=1\">"));
+            assert!(!controls.contains("name="));
             assert!(rest.contains(if german { "Ordner auswählen" } else { "Choose a folder" }));
             assert!(rest.contains(if german { "Weitere Liste" } else { "Another list" }));
             let (form, _) = rest.split_once("</form>").unwrap();

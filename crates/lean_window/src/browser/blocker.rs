@@ -96,7 +96,10 @@ impl Browser {
         let (filters, client) = self.filters();
         match filters.change(client.profile(), key, value) {
             None => return false,
-            Some(Ok(())) => filters.apply(&client, &self.waker),
+            Some(Ok(kept)) => {
+                filters.apply(&client, &self.waker);
+                self.setting_notice(kept);
+            }
             Some(Err(why)) => self.tell(why),
         }
         (self.waker)();

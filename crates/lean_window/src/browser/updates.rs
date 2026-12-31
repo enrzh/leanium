@@ -75,7 +75,13 @@ impl Browser {
 
     /// Takes a part of a form of `about:settings`. False if it is about something else.
     pub(super) fn change_updates(&mut self, key: &str, value: &str) -> bool {
-        let done = self.updates().is_some_and(|u| u.change(self.home_profile(), key, value));
+        let Some(updates) = self.updates() else { return false };
+        let done = if key == "updates" && matches!(value, "on" | "off") {
+            self.setting_notice(updates.switch(self.home_profile(), value == "on"));
+            true
+        } else {
+            updates.change(self.home_profile(), key, value)
+        };
         if done {
             (self.waker)();
         }

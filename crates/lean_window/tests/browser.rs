@@ -2453,18 +2453,22 @@ fn settings_categories_show_only_the_selected_group() {
 }
 
 #[test]
-fn settings_filter_drops_hidden_deletion_before_keyboard_save() {
+fn settings_filter_drops_hidden_deletion_before_keyboard_change() {
     let dir = Site::new("filtered-preferences", &[]);
     let profile = Profile::open(&dir.0).unwrap();
     let rules = "translate-always language:de\ntranslate-never site:a.test\n";
     profile.write_own("settings", format!("{}\n{rules}", lean_shell::settings::HEAD).as_bytes()).unwrap();
     let mut t = Bench::with(Options { profile: Some(profile.clone()), ..Options::default() }, 1.0);
     t.open("about:settings");
-    t.eval("document.querySelector('[name=start-page]').value='about:newtab'");
+    t.key("Tab");
+    t.eval("document.querySelector('[name=start-page]').focus()");
+    t.b.composed("about:newtab", Instant::now());
+    t.settle();
+    t.eval("document.getElementById('filter').focus()");
     t.eval("document.querySelector('[name=forget-translations]').checked=true");
     let pending = "new FormData(document.getElementById('preferences')).has('forget-translations')";
     assert_eq!(t.eval(pending), "true");
-    t.key("Tab");
+    assert_eq!(t.eval("document.activeElement.id"), "filter");
     for key in ["z", "o", "o", "m"] {
         t.key(key);
     }
@@ -2472,8 +2476,13 @@ fn settings_filter_drops_hidden_deletion_before_keyboard_save() {
     assert_eq!(t.eval("document.querySelector('[name=forget-translations]').getBoundingClientRect().width"), "0");
     // Never submit a deletion, even when running this test on a broken build.
     assert_eq!(t.eval(pending), "false");
-    t.eval("document.querySelector('select').value='125'");
-    t.eval("document.getElementById('save').focus()");
+    t.eval("document.querySelector('select').focus()");
+    t.key("Down");
+    t.key("Down");
+    t.settle();
+    assert_eq!(t.b.zoom(), 125);
+    t.until("applied scale", |b| b.enlarged() == 1.25);
+    assert_eq!(t.eval("document.activeElement.name"), "default-zoom");
     t.key("Enter");
     t.settle();
     let saved = String::from_utf8(lean_shell::settings::read(&profile).unwrap()).unwrap();
@@ -2535,11 +2544,258 @@ fn settings_user_agent_can_be_found_saved_and_reopened() {
     t.settle();
     assert_eq!(t.eval("document.querySelector('[name=user-agent]').getBoundingClientRect().width > 0"), "true");
     assert_eq!(t.eval("document.querySelector('[name=search]').getBoundingClientRect().width"), "0");
-    t.eval("document.querySelector('[name=user-agent]').value='chrome'");
-    t.eval("document.getElementById('save').click()");
+    t.eval("document.querySelector('[name=user-agent]').focus()");
+    t.key("Down");
+    t.key("Down");
     t.settle();
+    assert_eq!(t.eval(value), "chrome");
+    assert_eq!(t.eval("document.getElementById('restart').textContent.includes('Chrome')"), "true");
+    assert_eq!(t.eval("document.getElementById('filter').value"), "chrome");
     let saved = String::from_utf8(lean_shell::settings::read(&profile).unwrap()).unwrap();
     assert!(saved.lines().any(|line| line == "user-agent chrome"));
     drop(t);
     assert_eq!(open().eval(value), "chrome");
+}
+
+#[test]
+fn settings_apply_in_place_and_survive_reopening_the_profile() {
+    let dir = Site::new("automatic-settings", &[]);
+    let open = || {
+        let profile = Profile::open(&dir.0).unwrap();
+        assert_eq!(profile.mode(), lean_net::ProfileMode::ReadWrite);
+        let mut t = Bench::with(Options { profile: Some(profile), ..Options::default() }, 1.0);
+        t.open("about:settings");
+        t
+    };
+    let mut t = open();
+    t.key("Tab");
+    t.eval("window.original=document; document.querySelector('input[type=checkbox][name=bookmark-bar]').focus()");
+    let top = t.b.top();
+    t.key("Space");
+    let (space, mods) = parse_key("Space").unwrap();
+    t.b.key_up(&space, mods);
+    t.settle();
+    assert_eq!(t.eval("document.activeElement.checked"), "true");
+    assert!(t.b.top() > top, "the bookmark bar must appear without submitting");
+    assert_eq!(t.eval("original===document && document.activeElement.name==='bookmark-bar'"), "true");
+    t.eval("window.homeField=document.querySelector('[name=start-page]'); homeField.focus()");
+    t.b.composed("https://example.test/one", Instant::now());
+    t.settle();
+    assert_eq!(t.b.start_page(), None);
+    t.until("automatic start page", |b| b.start_page().as_deref()==Some("https://example.test/one"));
+    assert_eq!(t.eval("original===document && document.activeElement===homeField && homeField.selectionStart===homeField.value.length"), "true");
+    t.b.composed("2", Instant::now());
+    t.key("Tab");
+    t.settle();
+    assert_eq!(t.b.start_page().as_deref(), Some("https://example.test/one2"));
+    drop(t);
+    let t = open();
+    assert!(t.b.top() > top);
+    assert_eq!(t.b.start_page().as_deref(), Some("https://example.test/one2"));
+    assert_eq!(Bench::new(1.0).b.start_page(), None);
+}
+
+#[test]
+fn settings_invalid_text_cancels_the_draft_and_composition_waits() {
+    let mut t = Bench::new(1.0);
+    t.open("about:settings");
+    t.key("Tab");
+    t.eval("window.homeField=document.querySelector('[name=start-page]'); homeField.focus()");
+    t.b.composed("https://example.test/", Instant::now());
+    t.b.composed(" bad", Instant::now());
+    t.settle();
+    assert_eq!(t.eval("homeField.getAttribute('aria-invalid')"), "true");
+    assert_eq!(t.eval("document.getElementById('start-page-error').textContent.length > 0"), "true");
+    t.key("Tab");
+    t.settle();
+    assert_eq!(t.b.start_page(), None);
+    t.eval("homeField.focus(); homeField.select()");
+    t.b.compose("https://example.test/draft", None, Instant::now());
+    t.settle();
+    t.b.update(Instant::now() + Duration::from_secs(1));
+    assert_eq!(t.b.start_page(), None);
+    t.b.composed("https://example.test/final", Instant::now());
+    t.settle();
+    assert_eq!(t.eval("homeField.getAttribute('aria-invalid')"), "false");
+    assert_eq!(t.eval("document.activeElement===homeField"), "true");
+    t.b.set_in_front(false);
+    assert_eq!(t.b.start_page().as_deref(), Some("https://example.test/final"));
+}
+
+#[test]
+fn settings_leave_flushes_queued_input_without_confirming_a_deletion() {
+    let dir = Site::new("leave-settings", &[]);
+    let profile = Profile::open(&dir.0).unwrap();
+    let rule = "translate-always language:de";
+    profile.write_own("settings", format!("{}\n{rule}\n", lean_shell::settings::HEAD).as_bytes()).unwrap();
+    let mut t = Bench::with(Options { profile: Some(profile.clone()), ..Options::default() }, 1.0);
+    t.open("about:settings");
+    t.key("Tab");
+    t.eval("document.querySelector('[name=forget-translations]').checked=true; document.querySelector('[name=search]').focus()");
+    t.b.composed("https://search.test/?q=%s&lang=de", Instant::now());
+    t.open("about:blank");
+    t.until("navigation", |b| b.url()=="about:blank");
+    let saved = String::from_utf8(lean_shell::settings::read(&profile).unwrap()).unwrap();
+    assert!(saved.lines().any(|s| s == rule));
+    assert!(saved.lines().any(|s| s == "search https://search.test/?q=%s&lang=de"));
+}
+
+#[test]
+fn settings_filter_switch_is_independent_of_other_drafts() {
+    let dir = Site::new("automatic-filter", &[]);
+    let profile = Profile::open(&dir.0).unwrap();
+    let mut t = Bench::with(Options { profile: Some(profile.clone()), ..Options::default() }, 1.0);
+    t.open("about:settings");
+    t.key("Tab");
+    t.eval("document.querySelector('[name=filter-add]').value='unfinished'; document.querySelector('input[type=checkbox][name=filter-list-0]').focus()");
+    let (space, mods) = parse_key("Space").unwrap();
+    t.key("Space");
+    t.b.key_up(&space, mods);
+    t.settle();
+    assert_eq!(t.eval("document.activeElement.checked"), "true");
+    assert_eq!(t.eval("document.querySelector('[name=filter-add]').value"), "unfinished");
+    assert!(lean_shell::settings::read(&profile).is_none());
+    assert!(profile.read_own("filters", 256 << 10).is_some());
+    t.open("about:settings");
+    assert_eq!(t.eval("document.querySelector('input[type=checkbox][name=filter-list-0]').checked"), "true");
+    assert_eq!(t.eval("document.querySelector('input[type=checkbox][name=blocker]').checked"), "false");
+}
+
+#[test]
+fn settings_read_only_profile_reports_session_only_and_keeps_disk_intact() {
+    let dir = Site::new("settings-read-only", &[]);
+    let writer = Profile::open(&dir.0).unwrap();
+    let reader = Profile::open(&dir.0).unwrap();
+    assert_eq!(reader.mode(), lean_net::ProfileMode::ReadOnly);
+    let mut t = Bench::with(Options { profile: Some(reader), ..Options::default() }, 1.0);
+    t.open("about:settings");
+    t.shows("Changes apply only to this session.");
+    t.key("Tab");
+    t.eval("document.querySelector('[name=start-page]').focus()");
+    t.b.composed("about:newtab", Instant::now());
+    t.key("Enter");
+    t.settle();
+    assert_eq!(t.b.start_page().as_deref(), Some("about:newtab"));
+    assert!(t.b.window_title().contains("Not saved"));
+    assert!(lean_shell::settings::read(&writer).is_none());
+}
+
+#[test]
+fn settings_invalid_list_and_search_stay_editable() {
+    let mut t = Bench::new(1.0);
+    t.open("about:settings");
+    t.key("Tab");
+    t.eval("window.original=document; document.querySelector('[name=search]').focus()");
+    t.b.composed("https://search.test/no-placeholder", Instant::now());
+    t.key("Enter");
+    t.settle();
+    assert_eq!(t.eval("document.getElementById('search-error').textContent.includes('%s')"), "true");
+    t.eval("document.querySelector('[name=filter-add]').focus()");
+    t.b.composed("bad", Instant::now());
+    t.key("Enter");
+    t.settle();
+    assert_eq!(t.eval("original===document && document.activeElement.value==='bad'"), "true");
+    assert_eq!(t.eval("document.getElementById('list-error').textContent.includes('HTTPS')"), "true");
+}
+
+#[test]
+fn settings_deletion_needs_both_the_checkbox_and_the_action() {
+    let dir = Site::new("settings-confirm", &[]);
+    let profile = Profile::open(&dir.0).unwrap();
+    let rule = "translate-always language:de";
+    profile.write_own("settings", format!("{}\n{rule}\n", lean_shell::settings::HEAD).as_bytes()).unwrap();
+    let mut t = Bench::with(Options { profile: Some(profile.clone()), ..Options::default() }, 1.0);
+    t.open("about:settings");
+    let has_rule = || String::from_utf8(lean_shell::settings::read(&profile).unwrap()).unwrap().lines().any(|s| s == rule);
+    t.key("Tab");
+    t.eval("document.getElementById('forget').focus()");
+    t.key("Enter");
+    t.settle();
+    assert!(has_rule());
+    t.eval("document.querySelector('[name=forget-translations]').focus()");
+    let (space, mods) = parse_key("Space").unwrap();
+    t.key("Space");
+    t.b.key_up(&space, mods);
+    t.settle();
+    assert_eq!(t.eval("document.activeElement.checked"), "true");
+    assert!(has_rule());
+    t.eval("document.getElementById('forget').focus()");
+    t.key("Enter");
+    t.settle();
+    assert!(!has_rule());
+}
+
+#[test]
+fn settings_tab_switch_and_close_keep_the_last_edit() {
+    let dir = Site::new("settings-tab-close", &[]);
+    let profile = Profile::open(&dir.0).unwrap();
+    let mut t = Bench::with(Options { profile: Some(profile.clone()), ..Options::default() }, 1.0);
+    t.open("about:settings");
+    t.key("Tab");
+    t.eval("document.querySelector('[name=start-page]').focus()");
+    t.b.composed("about:newtab", Instant::now());
+    t.settle();
+    t.b.open_tab("about:blank", false, Instant::now());
+    assert_eq!(t.b.start_page().as_deref(), Some("about:newtab"));
+    t.settle();
+    t.b.select_tab(0, Instant::now());
+    t.settle();
+    t.eval("document.querySelector('[name=search]').focus()");
+    t.b.composed("https://search.test/?q=%s", Instant::now());
+    t.b.close_tab(0, Instant::now());
+    t.until("settings tab closed", |b| b.tab_count().0 == 1);
+    let saved = String::from_utf8(lean_shell::settings::read(&profile).unwrap()).unwrap();
+    assert!(saved.lines().any(|s| s == "search https://search.test/?q=%s"));
+    assert!(saved.lines().any(|s| s == "start-page about:newtab"));
+}
+
+#[test]
+fn settings_switch_profiles_with_pending_text_and_reopen_both() {
+    let first = Site::new("settings-profile-a", &[]);
+    let second = Site::new("settings-profile-b", &[]);
+    let open = |dir: &Site| {
+        let profile = Profile::open(&dir.0).unwrap();
+        assert_eq!(profile.mode(), lean_net::ProfileMode::ReadWrite);
+        let mut t = Bench::with(Options { profile: Some(profile), local_only: true, ..Options::default() }, 1.0);
+        t.open("about:settings");
+        t
+    };
+    let mut a = open(&first);
+    let mut b = open(&second);
+    b.b.set_in_front(false);
+    let edit = |t: &mut Bench, value: &str| {
+        t.key("Tab");
+        t.eval("document.querySelector('[name=start-page]').focus()");
+        t.b.composed(value, Instant::now());
+        t.settle();
+        assert_eq!(t.eval("document.activeElement.value"), value);
+        assert_eq!(t.b.start_page(), None, "the edit must still be pending");
+    };
+    let switch = |from: &mut Bench, to: &mut Bench| {
+        from.b.set_in_front(false);
+        to.b.set_in_front(true);
+    };
+    let one = "https://a.test/first";
+    let two = "https://b.test/second";
+    edit(&mut a, one);
+    switch(&mut a, &mut b);
+    assert_eq!(a.b.start_page().as_deref(), Some(one));
+    assert_eq!(b.b.start_page(), None);
+    edit(&mut b, two);
+    switch(&mut b, &mut a);
+    assert_eq!(b.b.start_page().as_deref(), Some(two));
+    assert_eq!(a.eval("document.activeElement.value"), one);
+    a.b.composed("-continued", Instant::now());
+    switch(&mut a, &mut b);
+    a.settle();
+    let continued = "https://a.test/first-continued";
+    assert_eq!(a.b.start_page().as_deref(), Some(continued));
+    assert_eq!(b.eval("document.activeElement.value"), two);
+    drop((a, b));
+
+    for (dir, expected) in [(&second, two), (&first, continued)] {
+        let mut reopened = open(dir);
+        assert_eq!(reopened.b.start_page().as_deref(), Some(expected));
+        assert_eq!(reopened.eval("document.querySelector('[name=start-page]').value"), expected);
+    }
 }

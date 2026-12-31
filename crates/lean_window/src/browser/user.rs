@@ -18,6 +18,7 @@ use crate::ui;
 use crate::urlbar::interpret;
 use crate::visits::{Match, Visits};
 
+mod automatic;
 mod open_tabs;
 mod queries;
 
@@ -60,6 +61,7 @@ pub(super) struct State {
     whole: Option<(String, String)>,
     /// When the pages that were seen are written.
     keep_at: Option<Instant>,
+    draft: Option<automatic::Draft>,
 }
 
 impl State {
@@ -161,7 +163,7 @@ impl Browser {
     /// Changes one setting. Returns whether that was one.
     fn set(&mut self, key: &str, value: &str) -> bool {
         let search = self.search_url();
-        let web = |v: &str| v.starts_with("https://") || v.starts_with("http://");
+        let web = |v: &str| v.split_once("://").is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"));
         let kept = {
             let mut store = self.home_store();
             let done = match key {
@@ -200,8 +202,7 @@ impl Browser {
                     true
                 }
                 "page-processes" if matches!(value, "on" | "off") => {
-                    // Who takes what is there anyway goes along when that changes: the form
-                    // sends this with every other setting.
+                    // Following the default needs no override in the profile.
                     store.settings.page_processes = Some(value == "on").filter(|on| *on != crate::settings::PAGE_PROCESSES);
                     true
                 }
@@ -236,12 +237,23 @@ impl Browser {
         };
         if key == "default-zoom" {
             self.default_zoom = crate::zoom::percent(value);
+            self.follow_zoom(Instant::now());
         }
         if key == "search" && self.options.search_given && !value.is_empty() {
             self.options.search_url = value.to_owned();
         }
-        self.tell(if kept { "Setting saved".into() } else { "Set until this window closes".into() });
+        self.setting_notice(kept);
         true
+    }
+
+    pub(super) fn setting_notice(&mut self, kept: bool) {
+        let message = match (self.home_store().german, kept) {
+            (true, true) => "Einstellung gespeichert",
+            (true, false) => "Nicht gespeichert. Gilt nur für diese Sitzung.",
+            (false, true) => "Setting saved",
+            (false, false) => "Not saved. Applies only to this session.",
+        };
+        self.tell(message.into());
     }
 
     /// Consumed only by an interactive window.
@@ -265,16 +277,23 @@ impl Browser {
     /// made itself counts, and only after a click or a key: no web page can
     /// have that address with content of its own. Returns whether it was that.
     pub(super) fn from_settings(&mut self, index: usize, from_loading: bool, to: &Navigation, now: Instant) -> bool {
-        if from_loading || to.touched.is_none() || !to.url.starts_with(FORM) {
+        if from_loading || !to.url.starts_with(FORM) {
             return false;
         }
-        let history = self.tabs.get(index).is_some_and(|t| {
-            t.shown
-                .as_ref()
-                .is_some_and(|s| crate::visits::is_history(&s.info.url))
-                && t.history.current().is_some_and(|e| e.initiator.is_none())
-        });
-        if history && to.initiator.as_ref().is_some_and(|i| i.form.is_some()) {
+        let Some(tab) = self.tabs.get(index).filter(|t| t.history.current().is_some_and(|e| e.initiator.is_none())) else {
+            return false;
+        };
+        let Some(shown) = tab.shown.as_ref() else { return false };
+        let history = crate::visits::is_history(&shown.info.url);
+        let ours = shown.info.url == "about:settings";
+        let form = to.initiator.as_ref().is_some_and(|i| i.form.is_some());
+        if ours && self.handle_setting_edit(index, shown.page.id, to, form, now) {
+            return true;
+        }
+        if to.touched.is_none() {
+            return false;
+        }
+        if history && form {
             if let Ok(form) = Url::parse(&to.url) {
                 let (url, changed) = self.home_store().visits.submit(&form);
                 if changed {
@@ -285,15 +304,13 @@ impl Browser {
             }
             return true;
         }
-        let ours = self.tabs.get(index).is_some_and(|t| {
-            t.shown.as_ref().is_some_and(|s| s.info.url == "about:settings") && t.history.current().is_some_and(|e| e.initiator.is_none())
-        });
         let Some(url) = Url::parse(&to.url).ok().filter(|_| ours) else { return false };
+        self.finish_setting();
         #[cfg(target_os = "macos")]
         if to.url == format!("{FORM}?default-browser=yes") {
             if index == self.active
                 && self.in_front
-                && to.initiator.as_ref().is_some_and(|i| i.form.is_some())
+                && form
                 && self.home_store().default_browser == Some(false)
             {
                 self.user.requested_default = true;

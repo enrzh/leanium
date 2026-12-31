@@ -1013,12 +1013,12 @@ mod tests {
 
     #[test]
     fn settings_controls_fit_and_take_focus() {
-        for width in [390, 1440] {
+        for width in [360, 390, 1440] {
             let mut b = synthetic(width, true, false);
             b.navigate("about:settings", Instant::now());
             pump(&mut b, width, |b| b.settled());
             b.eval("(() => {
-                const controls = ['#filter','[name=default-zoom]','[name=user-agent]','#save'].map(s => document.querySelector(s));
+                const controls = ['#filter','[name=default-zoom]','[name=user-agent]','[name=start-page]','#forget'].map(s => document.querySelector(s));
                 return controls.map(c => {
                     c.focus();
                     const r = c.getBoundingClientRect();
@@ -1027,7 +1027,7 @@ mod tests {
             })()");
             pump(&mut b, width, |b| {
                 let Some(result) = b.take_evaluated() else { return false };
-                assert_eq!(result.unwrap(), "true,true,true,true", "width {width}");
+                assert_eq!(result.unwrap(), "true,true,true,true,true", "width {width}");
                 true
             });
         }

@@ -4,8 +4,8 @@ body {
     --muted: #565e6d;
     --accent: #145ac7;
     --active: #e4edff;
+    --error: #aa2633;
     --button: #f1f3f6;
-    --on-accent: white;
     color: #20242c;
     font-size: 15px;
 }
@@ -16,8 +16,8 @@ body {
         --muted: #bdc3cf;
         --accent: #a4c5ff;
         --active: #283e62;
+        --error: #ffabae;
         --button: #373b42;
-        --on-accent: #132646;
         color: #f0f2f6;
     }
 }
@@ -36,13 +36,11 @@ button, select, input:not([type=checkbox]) {
     border-radius: 8px; padding: 7px 10px; box-sizing: border-box; max-width: 100%;
 }
 input:not([type=checkbox]) { width: 100%; margin-top: 5px }
-input[type=checkbox] { width: 16px; height: 16px; margin: 0 6px 0 0; vertical-align: middle }
+input[type=checkbox] { width: 24px; height: 24px; margin: 0 6px 0 0; vertical-align: middle }
 select { margin-left: 8px; font-weight: 600 }
 button { background-color: var(--button); padding: 7px 14px; cursor: pointer; margin: 2px 4px 2px 0 }
 button:hover { background-color: var(--active); color: var(--accent) }
 button:focus, input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 2px }
-#save { background-color: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 600; margin: 0 0 24px }
-#save:hover { opacity: .88 }
 #tools { display: none }
 #tools.ready { display: block }
 #filter { margin: 0 0 12px }
@@ -62,8 +60,7 @@ nav button.selected { color: var(--accent); background: var(--active) }
     nav button { flex: 1 0 auto; font-size: 14px; padding: 6px 12px }
     #filter { margin-bottom: 8px }
 }
-.danger { color: #aa2633; background: transparent }
-@media (prefers-color-scheme: dark) { .danger { color: #ffabae } }
+.danger { color: var(--error); background: transparent }
 @media (max-height: 480px) { header { position: static } }
 .identity {
     padding: 10px 14px; background: var(--active); border-radius: 10px;
@@ -73,5 +70,5 @@ section:focus-within { border-color: var(--accent) }
 @media (max-width: 480px) {
     select { display: block; width: 100%; margin: 6px 0 0 }
     nav button { min-width: 0; flex: 1 1 auto; padding: 8px 10px }
-    #save { width: 100%; padding: 10px }
 }
+input[aria-invalid=true] { border-color: var(--error) }

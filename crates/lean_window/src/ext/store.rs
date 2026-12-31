@@ -553,9 +553,10 @@ impl Extensions {
                 }
             }
             out.push_str(&format!(
-                "<form method=get action=\"{FORM}\"><input type=hidden name=extension value=sites><input type=hidden name=extension-id value={}><p><label>Only on these sites (empty: all that it wants)<br><input name=extension-sites size=48 value=\"{}\"></label> <button>Save</button></p></form>",
+                "<form method=get action=\"{FORM}\"><input type=hidden name=extension value=sites><input type=hidden name=extension-id value={}><p><label>Only on these sites (empty: all that it wants)<br><input name=extension-sites size=48 value=\"{}\"></label> <button>{}</button></p></form>",
                 e.id,
-                escape(&e.sites.as_ref().map(|s| s.join(", ")).unwrap_or_default())
+                escape(&e.sites.as_ref().map(|s| s.join(", ")).unwrap_or_default()),
+                tr("Confirm site access", "Websitezugriff bestätigen")
             ));
             if !m.missing.is_empty() {
                 out.push_str(&format!("<p><small>It also wants what is not there, so parts of it will not work: {}.</small></p>", escape(&m.missing.join(", "))));

@@ -1534,6 +1534,7 @@ impl Browser {
             self.house.looks_at(self.window),
             self.user.notice().map(|n| n.1),
             self.user.keeps_at(),
+            self.setting_due(),
             self.user.query_at(),
             self.row.wake_at(),
             self.leave_at(),
@@ -1826,6 +1827,7 @@ impl Browser {
     }
 
     fn leave_tab(&mut self, now: Instant) {
+        self.finish_setting();
         self.invalidate_agent();
         self.selection_request = None;
         self.leave_fullscreen();
@@ -1912,6 +1914,7 @@ impl Browser {
         if index >= self.tabs.len() {
             return true;
         }
+        self.finish_tab_setting(index);
         // The window goes with the last one.
         if self.tabs.len() == 1 && self.holds_files(false, now) {
             return true;
@@ -1972,6 +1975,7 @@ impl Browser {
             self.invalidate_agent();
             self.leave_fullscreen();
         }
+        self.finish_tab_setting(index);
         // The user, or the page, is on the way elsewhere.
         self.dismiss_dialog(index);
         // The address bar shows this while the page loads.
@@ -2135,6 +2139,7 @@ impl Browser {
     /// Closes all tabs before the process ends. Their pages may send a last
     /// message, for which there is a moment. Blocks.
     pub fn close(&mut self) {
+        self.finish_setting();
         self.panes.close();
         if self.is_pane() {
             // The window goes on.
@@ -2380,6 +2385,7 @@ impl Browser {
         self.in_front_since = Instant::now();
         self.escaped.take_if(|_| !on);
         if !on {
+            self.finish_setting();
             // The releases go to others.
             self.down.clear();
             self.release_pointer();
@@ -2614,6 +2620,9 @@ impl Browser {
         self.house.look(self.window, now, self.tabs.iter().map(Tab::pages), || self.saved_window());
         self.keep_session(now);
         self.keep_visits(now);
+        if self.setting_due().is_some_and(|at| at <= now) {
+            self.finish_setting();
+        }
         self.tend_translation(now);
         self.tend_blocker();
         self.tend_extensions(now);
@@ -4291,6 +4300,7 @@ impl Browser {
     }
 
     fn focus_address(&mut self) {
+        self.finish_setting();
         self.leave_fullscreen();
         self.end_find();
         self.composing = None;

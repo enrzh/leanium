@@ -179,9 +179,10 @@ impl Updates {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn keep(&self, profile: &Profile, state: &State) {
-        let _ = profile.write_own(NAME, &state.to_bytes());
+    fn keep(&self, profile: &Profile, state: &State) -> bool {
+        let kept = profile.write_own(NAME, &state.to_bytes()).is_ok();
         self.next.store(0, Ordering::Relaxed);
+        kept
     }
 
     /// Whether the user has yet to be asked. Nobody is whose answer would not be kept.
@@ -190,7 +191,7 @@ impl Updates {
     }
 
     /// The user has said whether Leanium may look, here or in the settings.
-    pub fn switch(self: &Arc<Self>, profile: &Profile, on: bool) {
+    pub fn switch(self: &Arc<Self>, profile: &Profile, on: bool) -> bool {
         let mut state = self.lock();
         let was = std::mem::replace(&mut state.on, on);
         state.asked = true;
@@ -210,13 +211,13 @@ impl Updates {
                 }
             });
         }
-        self.keep(profile, &state);
+        self.keep(profile, &state)
     }
 
     /// Takes a part of a form of the settings. False if it is about something else.
     pub fn change(self: &Arc<Self>, profile: &Profile, key: &str, value: &str) -> bool {
         match (key, value) {
-            ("updates", "on" | "off") => self.switch(profile, value == "on"),
+            ("updates", "on" | "off") => { self.switch(profile, value == "on"); }
             ("update-look", "now") => {
                 self.lock().tried = 0;
                 self.next.store(0, Ordering::Relaxed);
@@ -349,16 +350,18 @@ impl Updates {
             Standing::Failed(why) => format!(" The last look failed: {}.", escape(why)),
         });
         out.push_str(&format!(
-            "</p><form method=get action=\"{FORM}\"><p><input type=hidden name=updates value=off>\
+            "</p><p><input type=hidden name=updates value=off>\
              <label><input type=checkbox name=updates value=on{}> Look for a newer version once a day, and fetch it</label><br>\
-             <small>The request says which version of Leanium and which system this is, and nothing else.</small></p><p><button>Save</button></p></form>",
+             <small>The request says which version of Leanium and which system this is, and nothing else.</small></p>",
             if state.on { " checked" } else { "" }
         ));
         if let Standing::Known(Found::Ready(_)) = state.standing {
             out.push_str("<p>The tabs come back after a restart. Private windows do not.</p>");
             out.push_str(&button("update-restart", "Restart now"));
-        } else if state.on && !state.busy {
-            out.push_str(&button("update-look", "Look now"));
+        } else if !state.busy {
+            let hidden = if state.on { "" } else { " style=\"display:none\"" };
+            let look = button("update-look", if state.on { "Look now" } else { "" });
+            out.push_str(&format!("<div id=check-updates{hidden}>{look}</div>"));
         }
         out
     }
@@ -689,6 +692,7 @@ mod tests {
     #[test]
     fn the_settings_say_how_it_stands() {
         let (u, profile) = (updates(), Profile::ephemeral());
+        assert!(!u.section().contains(">Save</button>"));
         assert!(!u.section().contains("checked") && !u.section().contains("Look now"));
         assert!(!u.change(&profile, "updates", "maybe") && !u.change(&profile, "webgl", "on"));
         assert!(u.change(&profile, "updates", "on"));
