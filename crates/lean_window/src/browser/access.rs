@@ -277,6 +277,28 @@ impl Browser {
         self.access.last.as_ref()
     }
 
+    /// Local test driver only. A pending reading is distinct from a page with no controls.
+    /// Even accessible names may contain form values, so no page strings cross this boundary.
+    pub fn agent_controls(&self) -> Result<Option<impl Iterator<Item = (Role, bool)> + '_>, &'static str> {
+        if self.is_private() {
+            return Err("agent-snapshot is unavailable in private windows");
+        }
+        if !self.options.local_only || self.shared.client.profile().mode() != lean_net::ProfileMode::Ephemeral {
+            return Err("agent-snapshot needs --local-only and an ephemeral profile");
+        }
+        if !self.is_read() {
+            return Err("use read-aloud on before agent-snapshot");
+        }
+        let Some(page) = self.reading().and_then(|r| r.page.as_ref()) else { return Ok(None) };
+        if self.loading() || !self.is_page_read() || Some(page.page) != self.access.told || page.number != self.access.count {
+            return Ok(None);
+        }
+        Ok(Some(page.tree.nodes.iter()
+            .filter(|n| matches!(n.role, Role::Button | Role::Link | Role::CheckBox) && n.states & state::WRITABLE == 0)
+            .take(200)
+            .map(|n| (n.role, n.states & state::DISABLED != 0))))
+    }
+
     /// The page in front has said what is in it.
     pub(super) fn heed_tree(&mut self, page: PageId, tree: Arc<Tree>) {
         if self.access.told == Some(page) {

@@ -65,3 +65,13 @@ nav button.selected { color: var(--accent); background: var(--active) }
 .danger { color: #aa2633; background: transparent }
 @media (prefers-color-scheme: dark) { .danger { color: #ffabae } }
 @media (max-height: 480px) { header { position: static } }
+.identity {
+    padding: 10px 14px; background: var(--active); border-radius: 10px;
+    line-height: 1.6;
+}
+section:focus-within { border-color: var(--accent) }
+@media (max-width: 480px) {
+    select { display: block; width: 100%; margin: 6px 0 0 }
+    nav button { min-width: 0; flex: 1 1 auto; padding: 8px 10px }
+    #save { width: 100%; padding: 10px }
+}

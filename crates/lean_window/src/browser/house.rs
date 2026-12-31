@@ -282,6 +282,9 @@ impl House {
         let profile = options.profile.clone().unwrap_or_else(Profile::ephemeral);
         let cookies = profile.cookie_jar();
         let mut store = Store::load(&profile);
+        if let Some(home) = &home {
+            store.active_agent = home.shared.store.lock().unwrap_or_else(PoisonError::into_inner).active_agent;
+        }
         store.german = options.languages.first().is_some_and(|s| {
             s.split(['-', '_'])
                 .next()
@@ -324,7 +327,7 @@ impl House {
             // Some sites set a cookie with every file.
             cache_set_cookie_responses: true,
             profile: Some(profile),
-            user_agent: home.as_ref().map_or_else(|| store.settings.user_agent.header(), |h| h.shared.client.user_agent().to_owned()),
+            user_agent: store.active_agent.header(),
             languages: if options.languages.is_empty() { vec!["en-US".into()] } else { options.languages.clone() },
             test_resolver: options.local_only.then(|| lean_shell::resolver(Vec::new(), true)),
             ..ClientConfig::default()

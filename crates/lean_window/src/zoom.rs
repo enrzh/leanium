@@ -13,7 +13,7 @@ const MAX_NAME: usize = 253;
 const MAX_FILE: usize = (MAX_SITES + 1) * (MAX_NAME + 30);
 
 /// The sizes there are, in percent.
-pub(crate) const STEPS: [u16; 17] = [25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400, 500];
+pub(crate) const STEPS: [u16; 20] = [25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 135, 150, 160, 175, 185, 200, 250, 300, 400, 500];
 /// The size of a page that nobody has changed.
 pub(crate) const USUAL: u16 = 100;
 

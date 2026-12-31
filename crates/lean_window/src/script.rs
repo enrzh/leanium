@@ -54,12 +54,29 @@
 //! | `expect-login NAME` | waits for the list of saved logins at a field, with this name |
 //! | `click-login NAME` | clicks it there |
 //! | `dialog accept`, `dialog dismiss`, `dialog stop` | answers it; `stop` dismisses and allows no more |
+//! | `agent-snapshot` | local ephemeral driver only, after `read-aloud on`: one JSON line of page control roles and disabled flags, without page text |
 //! | `read-aloud on\|off` | has the browser tell what is in the window, as to VoiceOver |
 //! | `check-words on\|off` | has the checker of the system look for wrong words in the field in use; without it a script has none |
 //! | `expect-part ROLE TEXT` | waits for a part of the window or page with this role (`*` for any) and a name or value that contains TEXT |
 //! | `press-part ROLE TEXT`, `focus-part ROLE TEXT` | the same, then presses it or gives it the keyboard as VoiceOver would |
 //! | `follow` | takes further commands from the standard input, one by one, until it ends; each is answered by a line `done` or `failed: WHY`, and a failure does not end the script |
 //! | `quit` | ends the script |
+//!
+//! Local check with a synthetic page: use `leanium-driver --local-only --offscreen --script FILE`
+//! without a profile or private window. Put these lines in FILE:
+//!
+//! ```text
+//! open about:settings
+//! wait-loaded
+//! read-aloud on
+//! agent-snapshot
+//! quit
+//! ```
+//!
+//! One JSON line lists up to 200 buttons, links and checkboxes in page order under
+//! `controls`. Each has a one-based `index` within this snapshot, a `role` and a `disabled`
+//! flag. No names, URLs, input values or checked states are printed. An empty list means
+//! the page has no matching controls. A missing page reading times out without a snapshot.
 
 use std::io::BufRead;
 use std::path::Path;
@@ -111,6 +128,7 @@ pub enum Command {
     RightClick(f32, f32, bool),
     CtrlClick(f32, f32),
     ExpectMenu(String),
+    AgentSnapshot,
     ReadAloud(bool),
     CheckWords(bool),
     /// With what is done to it then.
@@ -219,6 +237,7 @@ fn parse_line(line: &str) -> Option<Command> {
         "ctrl-click" => pair().map(|(a, b)| Command::CtrlClick(a, b))?,
         "expect-menu" => Command::ExpectMenu(text()?),
         "menu" => Command::Menu(text()?),
+        "agent-snapshot" if rest.is_empty() => Command::AgentSnapshot,
         "read-aloud" => Command::ReadAloud(match rest {
             "on" => true,
             "off" => false,
@@ -351,6 +370,26 @@ pub struct Runner {
     size_at: Option<Instant>,
     /// Since when, and the CPU time by then, for the statistics.
     reset: (Instant, Duration),
+}
+
+/// Write exactly one line when the active page has supplied its own tree.
+fn write_snapshot(b: &Browser, out: &mut impl std::io::Write) -> Result<bool, String> {
+    let Some(nodes) = b.agent_controls()? else { return Ok(false) };
+    let controls: Vec<_> = nodes.enumerate().map(|(i, (role, disabled))| {
+        serde_json::json!({"index": i + 1, "role": format!("{role:?}"), "disabled": disabled})
+    }).collect();
+    writeln!(out, "{}", serde_json::json!({"controls": controls})).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+fn snapshot_step(b: &Browser, elapsed: Duration, soon: Instant) -> Result<Option<Instant>, String> {
+    if write_snapshot(b, &mut std::io::stdout().lock())? {
+        Ok(None)
+    } else if elapsed > SCRIPT_PATIENCE {
+        Err("no current page reading for agent-snapshot".into())
+    } else {
+        Ok(Some(soon))
+    }
 }
 
 /// CPU time used by the process so far, all threads.
@@ -606,7 +645,7 @@ impl Runner {
                 let (x, y) = login_place(b, name).ok_or_else(|| format!("there is no login of {name:?}"))?;
                 click(b, x, y, now);
             }
-            Command::ExpectDialog(_) | Command::ExpectMenu(_) | Command::ExpectQuestion(_) | Command::ExpectLogin(_) | Command::Part(..) => {}
+            Command::AgentSnapshot | Command::ExpectDialog(_) | Command::ExpectMenu(_) | Command::ExpectQuestion(_) | Command::ExpectLogin(_) | Command::Part(..) => {}
             Command::ExpectTabs(n) => {
                 expect(b.tab_count().0 == *n, format!("{} tabs", b.tab_count().0))?
             }
@@ -653,6 +692,7 @@ impl Runner {
                 other if now - since > SCRIPT_PATIENCE => Err(format!("no menu has {text:?}, but {other:?}")),
                 _ => Ok(Some(soon)),
             },
+            Command::AgentSnapshot => snapshot_step(b, now - since, soon),
             Command::Part(role, text, touch) => match b.reading().and_then(|r| r.find(role, text)).map(|p| p.0) {
                 Some(id) => {
                     if let Some(touch) = touch {
@@ -917,6 +957,107 @@ fn click(b: &mut Browser, x: f32, y: f32, now: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn synthetic(width: u32, local_only: bool, private: bool) -> Browser {
+        let options = lean_window::Options { local_only, private, system_pressure: false, ..Default::default() };
+        Browser::new(options, (width, 720), 1.0, std::sync::Arc::new(|| {}))
+    }
+
+    fn pump(b: &mut Browser, width: u32, mut ready: impl FnMut(&mut Browser) -> bool) {
+        let mut pixels = vec![0; width as usize * 720];
+        let start = Instant::now();
+        loop {
+            let now = Instant::now();
+            b.update(now);
+            if b.needs_frame() {
+                b.draw(&mut pixels, now);
+            }
+            if ready(b) { break; }
+            assert!(start.elapsed() < SCRIPT_PATIENCE, "synthetic page timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn settings_controls_fit_and_take_focus() {
+        for width in [390, 1440] {
+            let mut b = synthetic(width, true, false);
+            b.navigate("about:settings", Instant::now());
+            pump(&mut b, width, |b| b.settled());
+            b.eval("(() => {
+                const controls = ['#filter','[name=default-zoom]','[name=user-agent]','#save'].map(s => document.querySelector(s));
+                return controls.map(c => {
+                    c.focus();
+                    const r = c.getBoundingClientRect();
+                    return document.activeElement === c && r.left >= 0 && r.width > 0 && r.right <= innerWidth;
+                }).join();
+            })()");
+            pump(&mut b, width, |b| {
+                let Some(result) = b.take_evaluated() else { return false };
+                assert_eq!(result.unwrap(), "true,true,true,true", "width {width}");
+                true
+            });
+        }
+    }
+
+    #[test]
+    fn snapshot_writes_only_current_page_control_metadata() {
+        let mut b = synthetic(600, true, false);
+        b.read_aloud(true);
+        let mut out = Vec::new();
+        assert!(!write_snapshot(&b, &mut out).unwrap());
+        let fixture = "data:text/html,<title>fixture</title><input value=sample><input type=password value=sample>\
+            <button disabled aria-label=sample>sample</button><a href='about:blank'>sample</a>\
+            <input type=checkbox checked aria-label=sample><textarea>sample</textarea>";
+        b.navigate(fixture, Instant::now());
+        pump(&mut b, 600, |b| write_snapshot(b, &mut out).unwrap());
+        assert_eq!(out.iter().filter(|&&c| c == b'\n').count(), 1);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&out).unwrap(), serde_json::json!({"controls": [
+            {"index": 1, "role": "Button", "disabled": true},
+            {"index": 2, "role": "Link", "disabled": false},
+            {"index": 3, "role": "CheckBox", "disabled": false}
+        ]}));
+        let mut runner = Runner::new(parse("agent-snapshot").unwrap());
+        assert!(matches!(runner.step(&mut b, Instant::now(), Duration::from_millis(16)), Ok(Step::Done)));
+        out.clear();
+        b.navigate("data:text/html,<p>sample</p>", Instant::now());
+        assert!(!write_snapshot(&b, &mut out).unwrap());
+        pump(&mut b, 600, |b| write_snapshot(b, &mut out).unwrap());
+        assert_eq!(out, b"{\"controls\":[]}\n");
+    }
+
+    #[test]
+    fn snapshot_waits_for_a_page_and_bounds_its_output() {
+        let mut b = synthetic(600, true, false);
+        b.read_aloud(true);
+        assert!(snapshot_step(&b, SCRIPT_PATIENCE + Duration::from_secs(1), Instant::now()).is_err());
+        let page = format!("data:text/html,{}", "<button>sample</button>".repeat(205));
+        b.navigate(&page, Instant::now());
+        let mut out = Vec::new();
+        pump(&mut b, 600, |b| write_snapshot(b, &mut out).unwrap());
+        let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(json["controls"].as_array().unwrap().len(), 200);
+        assert_eq!(json["controls"][199]["index"], 200);
+    }
+
+    #[test]
+    fn snapshot_refuses_unsafe_contexts_without_output() {
+        for (local, private, error) in [(true, true, "private"), (false, false, "--local-only"), (true, false, "read-aloud")] {
+            let mut b = synthetic(600, local, private);
+            b.read_aloud(private || !local);
+            let mut out = Vec::new();
+            assert!(write_snapshot(&b, &mut out).unwrap_err().contains(error));
+            assert!(out.is_empty());
+            let mut runner = Runner::new(parse("agent-snapshot").unwrap());
+            assert!(matches!(runner.step(&mut b, Instant::now(), Duration::from_millis(16)), Err(e) if e.contains(error)));
+        }
+    }
+
+    #[test]
+    fn snapshot_command_takes_no_arguments() {
+        assert_eq!(parse("agent-snapshot").unwrap(), [(1, Command::AgentSnapshot)]);
+        assert!(parse("agent-snapshot unexpected").is_err());
+    }
 
     #[test]
     fn parsing() {

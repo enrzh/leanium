@@ -144,6 +144,8 @@ fn as_switch(value: &str) -> Option<bool> {
 #[derive(Default)]
 pub(crate) struct Store {
     pub settings: Settings,
+    /// The client keeps its startup identity until the next launch.
+    pub active_agent: lean_net::UserAgent,
     pub german: bool,
     pub default_browser: Option<bool>,
     pub bookmarks: Bookmarks,
@@ -195,6 +197,7 @@ impl Store {
         let settings = settings::read(profile).map(|b| Settings::parse(&b));
         let marks = profile.read_own("bookmarks", bookmarks::MAX_FILE).map(|b| Bookmarks::parse(&b));
         Store {
+            active_agent: settings.as_ref().map(|s| s.user_agent).unwrap_or_default(),
             settings: settings.unwrap_or_default(),
             german: false,
             default_browser: None,
@@ -289,6 +292,35 @@ impl Store {
         self.settings_html(&self.address_list())
     }
 
+    fn identity_section(&self) -> String {
+        let s = &self.settings;
+        let tr = |en, de| if self.german { de } else { en };
+        let identity = tr("Browser identity", "Browserkennung");
+        use lean_net::UserAgent;
+        let name = |agent| match agent {
+            UserAgent::Leanium => "Leanium",
+            UserAgent::Safari => "Safari (macOS)",
+            UserAgent::Chrome => "Chrome (macOS)",
+        };
+        let mut agents = format!("<h2>{identity}</h2><p><label>User-Agent <select name=user-agent>");
+        for agent in [UserAgent::Leanium, UserAgent::Safari, UserAgent::Chrome] {
+            let label = if agent == UserAgent::Leanium { tr("Leanium (default)", "Leanium (Standard)") } else { name(agent) };
+            let selected = if s.user_agent == agent { " selected" } else { "" };
+            agents.push_str(&format!("<option value={}{selected}>{label}</option>", agent.key()));
+        }
+        agents.push_str(&format!("</select></label></p><p class=identity role=status>{}: <b>{}</b>",
+            tr("Active now", "Derzeit aktiv"), name(self.active_agent)));
+        if self.active_agent != s.user_agent {
+            agents.push_str(&format!("<br>{}: <b>{}</b><br>{}", tr("Saved", "Gespeichert"), name(s.user_agent),
+                tr("Restart Leanium to use the saved identity.", "Leanium neu starten, um die gespeicherte Kennung zu verwenden.")));
+        }
+        agents.push_str("</p><p><small>");
+        agents.push_str(tr("Websites see the active identity. Changes take effect after a restart.",
+            "Websites sehen die aktive Kennung. Änderungen gelten nach einem Neustart."));
+        agents.push_str("</small></p>");
+        agents
+    }
+
     fn settings_html(&self, addresses: &str) -> String {
         let s = &self.settings;
         let tr = |en, de| if self.german { de } else { en };
@@ -365,22 +397,7 @@ impl Store {
             "<h2>{}</h2>{zoom}{}", tr("Appearance", "Darstellung"),
             toggle("bookmark-bar", s.bookmark_bar, tr("Show bookmark bar", "Lesezeichenleiste anzeigen"))
         )));
-        let identity = tr("Browser identity", "Browserkennung");
-        let mut agents = format!("<h2>{identity}</h2><p><label>User-Agent <select name=user-agent>");
-        use lean_net::UserAgent;
-        for (agent, label) in [
-            (UserAgent::Leanium, tr("Leanium (default)", "Leanium (Standard)")),
-            (UserAgent::Safari, "Safari (macOS)"),
-            (UserAgent::Chrome, "Chrome (macOS)"),
-        ] {
-            let selected = if s.user_agent == agent { " selected" } else { "" };
-            agents.push_str(&format!("<option value={}{selected}>{label}</option>", agent.key()));
-        }
-        agents.push_str("</select></label></p><p><small>");
-        agents.push_str(tr("Websites see this identity. Changes take effect after you restart Leanium.",
-            "Websites sehen diese Kennung. Änderungen gelten nach einem Neustart von Leanium."));
-        agents.push_str("</small></p>");
-        html.push_str(&section("general", "user agent user-agent browser identity browserkennung kennung chrome safari", &agents));
+        html.push_str(&section("general", "user agent user-agent browser identity browserkennung kennung chrome safari", &self.identity_section()));
         let rules = s.translation_rules.len();
         html.push_str(&section("general", "language translation sprache übersetzen", &format!(
             "<h2>{}</h2>{}<p><label><input type=checkbox name=forget-translations value=yes> {} ({rules})</label></p>",
@@ -510,6 +527,53 @@ mod tests {
                 let on = form.find(&format!("name={name} value=on")).unwrap();
                 assert!(off < on);
             }
+        }
+    }
+
+    #[test]
+    fn settings_distinguish_active_and_saved_identity() {
+        let mut store = Store::default();
+        for (de, now, saved, restart) in [
+            (true, "Derzeit aktiv", "Gespeichert", "Leanium neu starten"),
+            (false, "Active now", "Saved", "Restart Leanium"),
+        ] {
+            store.german = de;
+            store.settings.user_agent = lean_net::UserAgent::Chrome;
+            let html = crate::pages::percent_decode(&store.settings_page());
+            assert!(html.contains(&format!("{now}: <b>Leanium</b>")));
+            assert!(html.contains(&format!("{saved}: <b>Chrome (macOS)</b>")));
+            assert!(html.contains(restart));
+            store.settings.user_agent = lean_net::UserAgent::Leanium;
+            assert!(!crate::pages::percent_decode(&store.settings_page()).contains(restart));
+        }
+    }
+
+    #[test]
+    fn saved_identity_becomes_active_when_the_store_reopens() {
+        let dir = std::env::temp_dir().join(format!("leanium-agent-start-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        {
+            let profile = Profile::open(&dir).unwrap();
+            let mut store = Store::load(&profile);
+            store.settings.user_agent = lean_net::UserAgent::Safari;
+            assert!(store.keep_settings(&profile));
+            assert_eq!(store.active_agent, lean_net::UserAgent::Leanium);
+            let reopened = Store::load(&profile);
+            assert_eq!(reopened.active_agent, lean_net::UserAgent::Safari);
+            assert!(reopened.identity_section().contains("Active now: <b>Safari (macOS)</b>"));
+            assert!(!reopened.identity_section().contains("Restart Leanium"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_zoom_intermediate_sizes_round_trip() {
+        let mut store = Store::default();
+        for step in [135, 160, 185] {
+            store.settings.default_zoom = Some(step);
+            let html = crate::pages::percent_decode(&store.settings_page());
+            assert!(html.contains(&format!("value={step} selected>{step}%")));
+            assert_eq!(Settings::parse(&store.settings.to_bytes()).default_zoom, Some(step));
         }
     }
 
