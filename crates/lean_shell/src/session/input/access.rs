@@ -22,6 +22,7 @@ use lean_js::ScrollAlign;
 use lean_style::Visibility;
 
 use super::*;
+use crate::session::AgentAction;
 
 /// The least time between two trees, and how many times as long as one took to make.
 const GAP: Duration = Duration::from_millis(200);
@@ -42,6 +43,14 @@ pub(in crate::session) struct Reading {
     stale: bool,
     told: Option<Arc<Tree>>,
     revisions: (u64, u64),
+}
+
+fn agent_pressable(node: &Node) -> bool {
+    matches!(node.role, Role::Button | Role::Link | Role::CheckBox) && !node.is(state::WRITABLE)
+}
+
+fn sample_text(text: &str) -> bool {
+    text.len() <= 32 && !text.trim().is_empty() && text.bytes().all(|c| c.is_ascii_alphabetic() || c == b' ')
 }
 
 /// Whether a role takes its name from what is in it.
@@ -911,23 +920,27 @@ impl PageSession<'_> {
         });
     }
 
-    /// Local driver only. A queued press must still refer to the tree we published.
+    /// Local controls only. A queued operation must still refer to the tree we published.
     /// Check the live document too, since accessibility updates are rate limited.
-    /// Acceptance commits the press before a synchronous handler can block on a dialog.
-    pub fn agent_press(&mut self, number: u32, tree: std::sync::Weak<Tree>, accept: impl FnOnce() -> bool) -> bool {
+    /// Acceptance commits the operation before a synchronous handler can block on a dialog.
+    pub fn agent_action(&mut self, action: AgentAction, number: u32, tree: std::sync::Weak<Tree>, accept: impl FnOnce() -> bool) -> bool {
         if self.frozen || !self.visible || self.is_gone()
             || self.view.borrow().transition.as_ref().is_some_and(|t| t.suppressed) {
             return false;
         }
         self.refresh_now();
-        let Some(element) = self.agent_element(number, &tree) else { return false };
+        let Some(element) = self.agent_element(&action, number, &tree) else { return false };
         // Dispatch directly to that element. No focus handler or hit test can retarget it.
         if !accept() { return false; }
-        self.click(element, Mods::default(), 1);
+        match action {
+            AgentAction::Press => self.click(element, Mods::default(), 1),
+            AgentAction::Focus => self.touch_node(number, Touch::Focus),
+            AgentAction::Fill(text) => self.enter_text(number, &text),
+        }
         true
     }
 
-    fn agent_element(&self, number: u32, tree: &std::sync::Weak<Tree>) -> Option<NodeId> {
+    fn agent_element(&self, action: &AgentAction, number: u32, tree: &std::sync::Weak<Tree>) -> Option<NodeId> {
         let reading = self.input.reading.as_ref()?;
         let told = reading.told.as_ref()?;
         if !tree.ptr_eq(&Arc::downgrade(told)) || reading.revisions != self.engine.doc(|d| d.revisions())
@@ -935,13 +948,25 @@ impl PageSession<'_> {
             return None;
         }
         let node = told.nodes.iter().find(|n| n.id == number)?;
-        if !matches!(node.role, Role::Button | Role::Link | Role::CheckBox)
-            || node.states & (state::DISABLED | state::WRITABLE) != 0 {
-            return None;
-        }
+        if node.is(state::DISABLED) { return None; }
         let element = self.read_element(number)?;
+        let allowed = match action {
+            AgentAction::Press => agent_pressable(node),
+            AgentAction::Focus => (agent_pressable(node) || self.sample_field(node, element))
+                && self.engine.doc(|d| forms::is_focusable(d, element)),
+            AgentAction::Fill(text) => self.sample_field(node, element) && sample_text(text),
+        };
+        if !allowed { return None; }
         let disabled = self.engine.doc(|d| std::iter::once(element).chain(around(d, element)).any(|n| forms::is_disabled(d, n)));
         (element.index() == number as usize && !disabled).then_some(element)
+    }
+
+    fn sample_field(&self, node: &Node, element: NodeId) -> bool {
+        node.role == Role::TextField && node.is(state::WRITABLE) && self.engine.doc(|d| {
+            d.tag(element) == Some(a::INPUT) && d.attr_by_name(element, "type") == Some("text")
+                && matches!(d.attr_by_name(element, "data-sample"), Some("colour" | "shape" | "animal"))
+                && d.attr_by_name(element, "autocomplete") == Some("off") && !d.holds_password(element)
+        })
     }
 
     /// Does what someone wants with an element of the tree, as if the user did it there.

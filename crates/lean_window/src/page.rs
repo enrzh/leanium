@@ -262,7 +262,7 @@ pub struct Sharp {
 pub type Inbox = Arc<Mutex<VecDeque<(PageId, PageEvent)>>>;
 
 enum Request {
-    AgentPress(u32, std::sync::Weak<lean_ipc::access::Tree>, std::sync::Weak<Mutex<bool>>, std::sync::mpsc::Sender<bool>),
+    AgentAction(lean_shell::session::AgentAction, u32, std::sync::Weak<lean_ipc::access::Tree>, std::sync::Weak<Mutex<bool>>, std::sync::mpsc::Sender<bool>),
     ReadText((bool, std::sync::mpsc::Sender<Batch>)),
     Translate(Option<(Batch, Vec<String>)>),
     Session(Command),
@@ -443,9 +443,9 @@ impl PageHandle {
         self.dialogs.answer(number, answer);
     }
 
-    pub(crate) fn agent_press(&self, node: u32, tree: std::sync::Weak<lean_ipc::access::Tree>, valid: std::sync::Weak<Mutex<bool>>) -> std::sync::mpsc::Receiver<bool> {
+    pub(crate) fn agent_action(&self, action: lean_shell::session::AgentAction, node: u32, tree: std::sync::Weak<lean_ipc::access::Tree>, valid: std::sync::Weak<Mutex<bool>>) -> std::sync::mpsc::Receiver<bool> {
         let (send, receive) = std::sync::mpsc::channel();
-        self.request(Request::AgentPress(node, tree, valid, send));
+        self.request(Request::AgentAction(action, node, tree, valid, send));
         receive
     }
 
@@ -1221,14 +1221,14 @@ impl Worker<'_, '_> {
                 let forms = self.session.form_values();
                 self.post.send(PageEvent::Parting(number, hold, forms));
             }
-            Request::AgentPress(node, tree, valid, send) => {
+            Request::AgentAction(action, node, tree, valid, send) => {
                 // Serialize cancellation and acceptance, never hold the lock across script.
                 let accept = || {
                     let Some(valid) = valid.upgrade() else { return false };
                     let mut live = valid.lock().unwrap_or_else(|e| e.into_inner());
                     std::mem::take(&mut *live) && send.send(true).is_ok()
                 };
-                if !self.session.agent_press(node, tree, accept) {
+                if !self.session.agent_action(action, node, tree, accept) {
                     let _ = send.send(false);
                 }
             }

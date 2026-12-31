@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use lean_ipc::access::{state, Live, Node, Role, Touch, Tree};
 use lean_paint::Rect;
-use lean_shell::session::Command;
+use lean_shell::session::{AgentAction, Command};
 
 use super::{panes, vault, zoom, Browser};
 use crate::input::Mods;
@@ -197,10 +197,53 @@ pub(super) struct State {
     due: bool,
 }
 
+/// A closed vocabulary of inert widgets. No markup, URLs or labels from the caller.
+pub struct SamplePage {
+    url: String,
+}
+
+impl SamplePage {
+    /// Build a small scriptless document. Only the order and subset are variable.
+    pub fn new(keys: &[&str]) -> Option<Self> {
+        if !(1..=9).contains(&keys.len()) { return None; }
+        let mut html = String::from("<!doctype html><meta charset=utf-8><title>Leanium local</title><main style='padding:32px;min-height:2400px'><h1>Local sample</h1>");
+        for (i, key) in keys.iter().copied().enumerate() {
+            if keys[..i].contains(&key) { return None; }
+            let attrs = match key {
+                "colour" | "shape" | "animal" => "type=text autocomplete=off",
+                "mark" | "flag" => "type=checkbox",
+                "button" => "type=button value=Apply",
+                "locked" => "type=button disabled value=Locked",
+                "protected" => "type=password autocomplete=off",
+                "contact" => "type=email autocomplete=off",
+                _ => return None,
+            };
+            html.push_str(&format!("<p><label>{key} <input {attrs} data-sample={key} aria-label={key}></label></p>"));
+        }
+        html.push_str("</main>");
+        use base64::Engine;
+        Some(Self { url: format!("data:text/html;base64,{}", base64::engine::general_purpose::STANDARD.encode(html)) })
+    }
+
+    /// The generated document only.
+    pub fn url(&self) -> &str { &self.url }
+}
+
+// A blocked reference has no node ID, even if an action guesses its slot.
+fn sample_blocked(node: &Node) -> Option<bool> {
+    let allowed = match (node.name.as_str(), node.role) {
+        ("colour" | "shape" | "animal", Role::TextField) => node.is(state::WRITABLE),
+        ("flag" | "mark", Role::CheckBox) | ("button", Role::Button) => true,
+        ("locked", Role::Button) | ("protected", Role::PasswordField) | ("contact", Role::TextField) => false,
+        _ => return None,
+    };
+    Some(!allowed || node.is(state::DISABLED))
+}
+
 /// References point to fixed node IDs in a single published tree.
 struct Snapshot {
     tree: std::sync::Weak<Tree>,
-    nodes: Vec<u32>,
+    nodes: Vec<Option<u32>>,
     valid: Arc<std::sync::Mutex<bool>>,
 }
 
@@ -322,7 +365,7 @@ impl Browser {
         let (nodes, controls) = page.tree.nodes.iter()
             .filter(|n| matches!(n.role, Role::Button | Role::Link | Role::CheckBox) && n.states & state::WRITABLE == 0)
             .take(200)
-            .map(|n| (n.id, (n.role, n.is(state::DISABLED))))
+            .map(|n| (Some(n.id), (n.role, n.is(state::DISABLED))))
             .unzip();
         let snapshot = Snapshot { tree: Arc::downgrade(&page.tree), nodes, valid: Arc::new(std::sync::Mutex::new(true)) };
         self.access.serial = self.access.serial.checked_add(1).ok_or("snapshot limit reached")?;
@@ -330,9 +373,42 @@ impl Browser {
         Ok(Some((self.access.serial, controls)))
     }
 
+    /// Sample metadata is available only for the exact generated document.
+    pub fn sample_snapshot(&mut self, sample: &SamplePage) -> Result<Option<serde_json::Value>, &'static str> {
+        self.invalidate_agent();
+        let Some(page) = self.agent_page()? else { return Ok(None) };
+        if self.url() != sample.url() { return Err("unavailable"); }
+        let serial = self.access.serial.checked_add(1).ok_or("snapshot limit")?;
+        let mut nodes = Vec::new();
+        let mut controls = Vec::new();
+        for n in &page.tree.nodes {
+            let Some(blocked) = sample_blocked(n) else { continue };
+            let key = n.name.as_str();
+            nodes.push((!blocked).then_some(n.id));
+            controls.push(serde_json::json!({"key": key, "ref": format!("{serial}:{}", nodes.len()),
+                "blocked": blocked, "focused": page.tree.focus == Some(n.id),
+                "checked": n.role == Role::CheckBox && n.is(state::CHECKED),
+                "filled": !blocked && n.role == Role::TextField && !n.value.is_empty()}));
+        }
+        self.access.snapshot = Some(Snapshot { tree: Arc::downgrade(&page.tree), nodes, valid: Arc::new(std::sync::Mutex::new(true)) });
+        self.access.serial = serial;
+        Ok(Some(serde_json::Value::Array(controls)))
+    }
+
+    /// Recheck document identity on each operation, including after a tab change.
+    pub fn sample_action(&self, sample: &SamplePage, serial: u64, slot: usize, action: AgentAction)
+        -> Result<std::sync::mpsc::Receiver<bool>, &'static str> {
+        if self.url() != sample.url() { return Err("unavailable"); }
+        self.dispatch_agent(serial, slot, action)
+    }
+
     /// The local page rechecks the exact tree. True means accepted for dispatch,
     /// even if the click handler is still running or waiting for a dialog.
     pub fn agent_press(&self, serial: u64, slot: usize) -> Result<std::sync::mpsc::Receiver<bool>, &'static str> {
+        self.dispatch_agent(serial, slot, AgentAction::Press)
+    }
+
+    fn dispatch_agent(&self, serial: u64, slot: usize, action: AgentAction) -> Result<std::sync::mpsc::Receiver<bool>, &'static str> {
         let stale = "missing or stale agent reference";
         let page = self.agent_page()?.ok_or(stale)?;
         if self.shared.page_processes {
@@ -343,13 +419,13 @@ impl Browser {
         if !*snapshot.valid.lock().unwrap_or_else(|e| e.into_inner()) {
             return Err(stale);
         }
-        let node = *snapshot.nodes.get(slot.checked_sub(1).ok_or(stale)?).ok_or(stale)?;
+        let node = snapshot.nodes.get(slot.checked_sub(1).ok_or(stale)?).copied().flatten().ok_or(stale)?;
         let control = page.tree.nodes.iter().find(|n| n.id == node).ok_or(stale)?;
         if control.is(state::DISABLED) {
             return Err("disabled agent control");
         }
         let shown = self.shown().filter(|s| s.page.id == page.page).ok_or(stale)?;
-        Ok(shown.page.agent_press(node, snapshot.tree.clone(), Arc::downgrade(&snapshot.valid)))
+        Ok(shown.page.agent_action(action, node, snapshot.tree.clone(), Arc::downgrade(&snapshot.valid)))
     }
 
     /// The page in front has said what is in it.

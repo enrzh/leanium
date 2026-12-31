@@ -316,6 +316,17 @@ impl Cancel {
     }
 }
 
+/// Operations on a validated local accessibility reference.
+#[derive(PartialEq, Eq)]
+pub enum AgentAction {
+    /// Activate a button, link or checkbox.
+    Press,
+    /// Focus a sample control.
+    Focus,
+    /// Short synthetic text for explicitly marked plain fields.
+    Fill(String),
+}
+
 /// What the page is told. Points and lengths are CSS px; points are relative
 /// to the viewport.
 #[derive(Clone, Debug)]

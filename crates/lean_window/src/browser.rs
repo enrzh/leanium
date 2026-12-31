@@ -49,7 +49,7 @@ use crate::zoom::Way;
 
 #[cfg(target_os = "macos")]
 pub use access::{wanted, ReaderWish};
-pub use access::Reading;
+pub use access::{Reading, SamplePage};
 pub use handles::FolderChooser;
 pub use passwords::{Answer, Authenticator};
 pub use permissions::{Keeper, Locator, Notifier};

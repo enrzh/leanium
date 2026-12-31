@@ -85,6 +85,9 @@ trait Mode {
         Err(format!("unknown option {arg}"))
     }
     const SCRIPTED: bool = false;
+    fn validate(_: &[String]) -> Result<(), String> { Ok(()) }
+    fn local_agent(&self) -> bool { false }
+    fn controlled(&self) -> bool { Self::SCRIPTED || self.local_agent() }
     fn prepare(_: &mut Args, own: Option<PathBuf>) -> Result<Option<PathBuf>, String> { Ok(own) }
     fn profile(&self, _: &std::path::Path) -> Option<Result<Profile, String>> { None }
     fn start(_: &mut Args) -> Option<Result<(), String>> { None }
@@ -124,6 +127,7 @@ fn window_options() -> Options {
 }
 
 fn parse_args(all: &[String]) -> Result<Args, String> {
+    Controls::validate(all)?;
     let mut a = Args {
         options: window_options(),
         size: (1280, 800),
@@ -237,13 +241,13 @@ fn parse_args(all: &[String]) -> Result<Args, String> {
     if let (Some(window), Some(watcher)) = (window, own.map(|p| p.with_file_name(WATCHER))) {
         a.options.recovery = Some(Recovery { watcher, window, args: a.again.clone() });
     }
-    if a.options.search_url == lean_window::NO_SEARCH && !Controls::SCRIPTED {
+    if a.options.search_url == lean_window::NO_SEARCH && !a.controls.controlled() {
         a.options.search_url = "https://html.duckduckgo.com/html/?q=%s".into();
     }
-    if a.options.downloads.is_none() && !Controls::SCRIPTED {
+    if a.options.downloads.is_none() && !a.controls.controlled() {
         a.options.downloads = lean_window::downloads::default_dir();
     }
-    if !Controls::SCRIPTED {
+    if !a.controls.controlled() {
         a.options.chooser = lean_window::Chooser::of_system();
         a.options.saver = lean_window::Saver::of_system();
         a.options.folders = lean_window::FolderChooser::of_system();
@@ -257,14 +261,14 @@ fn parse_args(all: &[String]) -> Result<Args, String> {
         a.options.pasteboard = Some(lean_window::Pasteboard::of_system());
         a.options.authenticator = lean_window::Authenticator::of_system();
     }
-    a.options.windows = !Controls::SCRIPTED;
-    a.options.prints = cfg!(target_os = "macos") && !Controls::SCRIPTED;
+    a.options.windows = !a.controls.controlled();
+    a.options.prints = cfg!(target_os = "macos") && !a.controls.controlled();
     a.options.shares = a.options.prints;
     a.options.private = a.incognito;
     if a.incognito && a.profile.is_some() {
         return Err("--incognito keeps nothing, so it takes no --profile".into());
     }
-    if (a.clear_data || a.clear_passwords) && (a.incognito || Controls::SCRIPTED || a.url.is_some()) {
+    if (a.clear_data || a.clear_passwords) && (a.incognito || a.controls.controlled() || a.url.is_some()) {
         return Err("--clear-data and --clear-passwords only take --profile".into());
     }
     Ok(a)
@@ -288,7 +292,7 @@ fn open_profile(a: &Args) -> Result<Option<Profile>, String> {
     // the user's data alone.
     let dir = match &a.profile {
         Some(dir) => Some(dir.clone()),
-        None if a.incognito || Controls::SCRIPTED => return Ok(None),
+        None if a.incognito || a.controls.controlled() => return Ok(None),
         None => default_profile(),
     };
     if let Some(profile) = dir.as_deref().and_then(|d| a.controls.profile(d)) {
@@ -533,7 +537,7 @@ fn place_of(window: &Window) -> Option<Placement> {
 impl App {
     /// Notes where the window is, for the next time.
     fn keep_place(&mut self) {
-        if Controls::SCRIPTED {
+        if self.args.controls.controlled() {
             return;
         }
         let mut place = None;
@@ -567,7 +571,7 @@ impl App {
         let (w, h) = self.args.size;
         #[cfg(target_os = "macos")]
         let private = self.args.incognito || wish.as_ref().is_some_and(Wish::is_private);
-        let scripted = Controls::SCRIPTED;
+        let scripted = self.args.controls.controlled();
         let mut attributes = Window::default_attributes()
             .with_title("Leanium")
             // What reads the window has to be there before it is seen. Showing it later gives
@@ -843,7 +847,7 @@ impl App {
                     }
                 }
                 lean_sys::AppEvent::DefaultAnswered { check_http } => {
-                    if !cfg!(test) && check_http && !Controls::SCRIPTED {
+                    if !cfg!(test) && check_http && !self.args.controls.controlled() {
                         lean_sys::request_default_browser(true);
                     }
                     for o in &mut self.windows {
@@ -948,7 +952,7 @@ impl App {
             self.keep_place();
         }
         #[cfg(target_os = "macos")]
-        if !Controls::SCRIPTED {
+        if !self.args.controls.controlled() {
             self.serve(el, now);
             if el.exiting() {
                 return Ok(());
@@ -956,7 +960,7 @@ impl App {
         }
         // The window is awake already; nobody wakes it for this. Scripts say it
         // themselves.
-        if !Controls::SCRIPTED && asking {
+        if !self.args.controls.controlled() && asking {
             self.asked = Some(now);
             let less = lean_sys::reduces_motion();
             for o in &mut self.windows {
@@ -989,8 +993,8 @@ impl App {
             }
         }
         #[cfg(target_os = "macos")]
-        lean_sys::ask_before_quitting(!Controls::SCRIPTED && self.windows.iter().any(|o| o.browser.minds_quitting()));
-        if !Controls::SCRIPTED && self.house.as_ref().is_some_and(|h| h.takes_restart()) {
+        lean_sys::ask_before_quitting(!self.args.controls.controlled() && self.windows.iter().any(|o| o.browser.minds_quitting()));
+        if !self.args.controls.controlled() && self.house.as_ref().is_some_and(|h| h.takes_restart()) {
             (self.quitting, self.restarts) = (true, true);
         }
         // All pages have agreed to the windows being closed.
@@ -1073,7 +1077,7 @@ impl Open {
         #[cfg(target_os = "macos")]
         if !cfg!(test)
             && o.browser.take_default_request()
-            && !Controls::SCRIPTED
+            && !app.args.controls.controlled()
             && o.window.has_focus()
         {
             lean_sys::request_default_browser(false);
@@ -1129,7 +1133,7 @@ impl Open {
             o.title = title;
         }
         #[cfg(target_os = "macos")]
-        if o.browser.fullscreen().is_none() || Controls::SCRIPTED {
+        if o.browser.fullscreen().is_none() || app.args.controls.controlled() {
             o.watch = None;
         } else if o.watch.is_none() {
             let (escape, proxy) = (app.escape.clone(), app.proxy.clone());
@@ -1150,7 +1154,7 @@ impl Open {
         }
         match (o.browser.fullscreen().is_some(), o.full) {
             // A script never takes the screen.
-            (true, Full::No) if Controls::SCRIPTED => {}
+            (true, Full::No) if app.args.controls.controlled() => {}
             (true, Full::No) if there => o.full = Full::Was,
             (true, Full::No) => {
                 o.window.set_fullscreen(Some(Fullscreen::Borderless(None)));
@@ -1188,7 +1192,7 @@ impl Open {
             o.cursor = cursor;
         }
         // A script never takes the pointer.
-        let holds = !Controls::SCRIPTED && o.browser.holds_pointer();
+        let holds = !app.args.controls.controlled() && o.browser.holds_pointer();
         if holds != o.holds {
             let grab = if holds { CursorGrabMode::Locked } else { CursorGrabMode::None };
             if o.window.set_cursor_grab(grab).is_ok() || !holds {
@@ -1324,7 +1328,7 @@ impl ApplicationHandler<Wake> for App {
         }
         let Some(o) = self.windows.iter_mut().find(|o| o.window.id() == id) else { return };
         #[cfg(target_os = "macos")]
-        if !Controls::SCRIPTED
+        if !self.args.controls.controlled()
             && matches!(event, WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. } | WindowEvent::Focused(_) | WindowEvent::Resized(_))
         {
             o.make_room();
@@ -1338,7 +1342,7 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::Focused(on) => {
                 b.set_in_front(on);
                 #[cfg(target_os = "macos")]
-                if on {
+                if on && !self.args.controls.local_agent() {
                     b.refresh_default_browser(now);
                 }
                 #[cfg(target_os = "macos")]
@@ -1370,7 +1374,7 @@ impl ApplicationHandler<Wake> for App {
                 };
             }
             // While a script runs, only the script operates the browser.
-            _ if Controls::SCRIPTED => {}
+            _ if self.args.controls.controlled() => {}
             // A scripted window may well be behind others.
             WindowEvent::Occluded(on) => b.set_covered(on),
             // Of the system, so it is the same for all of them.
@@ -1518,8 +1522,9 @@ fn main() -> ExitCode {
     drop(all);
     let mut args = args;
     // Before anything is opened: it may go on as another version. It is held until the end.
-    let plain = !Controls::SCRIPTED && !args.clear_data && !args.clear_passwords;
-    let mut stay = match updates::begin(plain, &args.again) {
+    let plain = !args.controls.controlled() && !args.clear_data && !args.clear_passwords;
+    let update = if args.controls.local_agent() { Ok(None) } else { updates::begin(plain, &args.again) };
+    let mut stay = match update {
         Ok(stay) => stay,
         Err(e) => {
             eprintln!("leanium-window: {e}");
@@ -1595,13 +1600,13 @@ fn main() -> ExitCode {
         };
     }
     // A script drives the window in tests, which are not to be heard.
-    if !Controls::SCRIPTED {
+    if !args.controls.controlled() {
         lean_sys::desktop::enable();
         lean_shell::use_sound();
     }
     let mut builder = EventLoop::<Wake>::with_user_event();
     #[cfg(target_os = "macos")]
-    if Controls::SCRIPTED {
+    if args.controls.controlled() {
         use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
         builder.with_activation_policy(ActivationPolicy::Accessory);
         builder.with_activate_ignoring_other_apps(false);
@@ -1614,7 +1619,7 @@ fn main() -> ExitCode {
         }
     };
     #[cfg(target_os = "macos")]
-    if !Controls::SCRIPTED {
+    if !args.controls.controlled() {
         let proxy = el.create_proxy();
         let wake = move || {
             // Fails only when the event loop has ended.
