@@ -182,6 +182,11 @@ impl Browser {
                     }
                     good
                 }
+                "user-agent" => {
+                    let Some(agent) = lean_net::UserAgent::parse(value) else { return false };
+                    store.settings.user_agent = agent;
+                    true
+                }
                 "default-zoom" => {
                     let Some(percent) = crate::zoom::percent(value) else {
                         return false;
@@ -296,7 +301,7 @@ impl Browser {
             return true;
         }
         let mut pairs: Vec<(String, String)> = Vec::new();
-        for (key, value) in url.query_pairs().take(16) {
+        for (key, value) in url.query_pairs().take(crate::settings::PREFERENCE_FIELDS) {
             // The checkbox comes after what says that it is off.
             pairs.retain(|p| p.0 != key);
             pairs.push((key.into_owned(), value.trim().to_owned()));

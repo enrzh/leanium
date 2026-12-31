@@ -1480,3 +1480,13 @@ fn names_are_resolved_over_https_when_asked_to() {
     let e = get(&Client::new(config(doh(format!("https://localhost:{dead}/"), true))), "a.invalid").unwrap_err();
     assert!(matches!(&e, NetError::Dns(m) if !m.contains("over HTTPS")), "{e:?}");
 }
+
+#[test]
+fn h2_sends_the_selected_user_agent() {
+    let srv = start(Config::h2(|s| Reply::ok(header(s, "user-agent").unwrap_or_default().as_bytes())));
+    let agent = lean_net::UserAgent::Safari.header();
+    let client = srv.client_with(ClientConfig { user_agent: agent.clone(), ..ClientConfig::default() });
+    let fetched = client.fetch_detailed(&Request::get(srv.url("/"))).unwrap();
+    assert_eq!(fetched.protocol, NetProtocol::Http2);
+    assert_eq!(fetched.response.body, agent.as_bytes());
+}

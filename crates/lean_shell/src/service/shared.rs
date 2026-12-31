@@ -374,6 +374,7 @@ impl Shared {
             module: self.module,
             source,
             about: vec![self.name.clone()],
+            user_agent: net.user_agent().to_owned(),
             languages: net.languages().to_vec(),
             shared: true,
             secure_creator: self.secure_creator,

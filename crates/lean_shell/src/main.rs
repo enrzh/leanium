@@ -160,13 +160,11 @@ fn loader(args: &Args) -> Result<PageLoader, String> {
     if profile.mode() == ProfileMode::ReadOnly {
         eprintln!("leanium: note: another process uses the profile, so nothing is written to it");
     }
-    let saved = || {
-        lean_shell::settings::read(&profile)
-            .and_then(|b| lean_shell::settings::webgl(&String::from_utf8_lossy(&b)))
-    };
+    let bytes = lean_shell::settings::read(&profile).unwrap_or_default();
+    let saved = String::from_utf8_lossy(&bytes);
     if args
         .webgl
-        .or_else(saved)
+        .or_else(|| lean_shell::settings::webgl(&saved))
         .unwrap_or(lean_shell::WEBGL_SUPPORTED)
     {
         lean_shell::allow_webgl();
@@ -184,6 +182,7 @@ fn loader(args: &Args) -> Result<PageLoader, String> {
         // Else hardly a page of some sites is kept. The cookies are not.
         cache_set_cookie_responses: args.profile.is_some(),
         profile: Some(profile),
+        user_agent: lean_shell::settings::user_agent(&saved).header(),
         // Not those of whoever takes the picture: it is to look the same everywhere.
         languages: vec!["en-US".into()],
         ..ClientConfig::default()

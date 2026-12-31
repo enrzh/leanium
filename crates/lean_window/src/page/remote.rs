@@ -258,7 +258,8 @@ pub(super) fn start_program(program: &PageProgram, instance: u32, wanted: impl F
     };
     let (said, errors) = std::io::pipe().map_err(told)?;
     let flag = program.webgl.then_some("--webgl");
-    let args: Vec<&str> = flag.into_iter().chain(program.languages.iter().map(String::as_str)).collect();
+    let agent = (!program.user_agent.is_empty()).then(|| format!("--user-agent={}", program.user_agent));
+    let args: Vec<&str> = flag.into_iter().chain(agent.as_deref()).chain(program.languages.iter().map(String::as_str)).collect();
     // Behind its fence it cannot look itself. Script may know it in any case.
     let zone = lean_sys::time_zone();
     let zone: Vec<_> = zone.iter().map(|name| ("TZ", name.as_str())).collect();

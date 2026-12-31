@@ -158,6 +158,8 @@ pub struct PageProgram {
     pub(crate) processes: processes::Processes,
     /// Where it is, if not next to this one.
     pub path: Option<std::path::PathBuf>,
+    /// The identity of the browser client, for scripts.
+    pub user_agent: String,
     /// The languages that requests name, for `navigator.languages`. The browser makes the
     /// requests, so what a page process does with them changes no header.
     pub languages: Vec<String>,

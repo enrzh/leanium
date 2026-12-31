@@ -304,9 +304,9 @@ impl Engine {
         if let Some(starter) = starter {
             return Far::start(plan, starter).map(Engine::Far);
         }
-        let Beginning { jitless, module, source, about, languages, shared, secure_creator } = plan.begin;
+        let Beginning { jitless, module, source, about, user_agent, languages, shared, secure_creator } = plan.begin;
         let databases = crate::databases::of(&plan.profile, &plan.place.origin, &plan.place.site);
-        let start = ServiceStart { config: keeper::config(jitless, &languages), module, source, about, databases, group: plan.group, shared, secure_creator };
+        let start = ServiceStart { config: keeper::config(jitless, user_agent, &languages), module, source, about, databases, group: plan.group, shared, secure_creator };
         ServiceWorker::start(start).map(Engine::Here)
     }
 
@@ -414,11 +414,11 @@ struct Here {
 
 impl Here {
     fn begin(begin: Beginning) -> Result<Here, String> {
-        let Beginning { jitless, module, source, about, languages, shared, secure_creator } = begin;
+        let Beginning { jitless, module, source, about, user_agent, languages, shared, secure_creator } = begin;
         // Both are with the browser, and go by its record.
         let databases = crate::far::databases::elsewhere(Some(FIRST));
         let group = BroadcastGroup::default().through(Arc::new(crate::far::casts::Casts(FIRST)));
-        let start = ServiceStart { config: keeper::config(jitless, &languages), module, source, about, databases, group: Some(group), shared, secure_creator };
+        let start = ServiceStart { config: keeper::config(jitless, user_agent, &languages), module, source, about, databases, group: Some(group), shared, secure_creator };
         Ok(Here { worker: ServiceWorker::start(start)?, bodies: Mutex::default() })
     }
 
@@ -566,7 +566,7 @@ mod tests {
         let page = PageSecurity::new(&url, &[], None);
         let source = WorkerSource { url: url.to_string(), mime: "text/javascript".into(), source: "0".into(), allow_eval: true };
         Plan {
-            begin: Beginning { jitless: true, module: false, source, about: Vec::new(), languages: Vec::new(), shared: false, secure_creator: true },
+            begin: Beginning { jitless: true, module: false, source, about: Vec::new(), user_agent: lean_net::user_agent(), languages: Vec::new(), shared: false, secure_creator: true },
             place: Place { origin: place.into(), site: page.cache_site() },
             page,
             group: None,

@@ -407,12 +407,18 @@ fn connect(judge: &Judge, port: &Port, requests: Arc<Requests>) {
 }
 
 /// Without a profile; behind the fence it reaches nothing but `data:` URLs. What is on the web
-/// is asked of the browser, which also says the languages to servers: here they are what
-/// scripts find. They are the arguments of the program, after [`WEBGL`] if that is there.
+/// is asked of the browser. Scripts see its identity and languages.
 fn client() -> Client {
-    let languages = std::env::args_os().skip(1).filter(|a| a != WEBGL).take(2).filter_map(|a| a.into_string().ok()).collect();
+    let mut config = ClientConfig::default();
+    for arg in std::env::args_os().skip(1).filter(|a| a != WEBGL).filter_map(|a| a.into_string().ok()) {
+        if let Some(agent) = arg.strip_prefix("--user-agent=").filter(|v| !v.is_empty()) {
+            config.user_agent = agent.to_owned();
+        } else if config.languages.len() < 2 {
+            config.languages.push(arg);
+        }
+    }
     // The helper has no window privacy state. Leave speculative requests to the browser.
-    Client::new(ClientConfig { languages, max_preconnect_origins: 0, ..ClientConfig::default() })
+    Client::new(ClientConfig { max_preconnect_origins: 0, ..config })
 }
 
 /// Runs a service worker until the browser ends this process. The worker asks for nothing

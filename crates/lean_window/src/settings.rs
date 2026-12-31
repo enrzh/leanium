@@ -31,6 +31,9 @@ const MAX_SESSION: usize = 4 << 20;
 /// the name leads nowhere, should it ever get to the network.
 pub(crate) const FORM: &str = "https://settings.leanium.invalid/";
 
+/// Maximum number of fields submitted together, including hidden checkbox defaults.
+pub(crate) const PREFERENCE_FIELDS: usize = 17;
+
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Settings {
     /// Search engine; `%s` stands for the search term.
@@ -40,6 +43,8 @@ pub(crate) struct Settings {
     /// Opened when the window starts without anything else to show.
     pub start_page: Option<String>,
     pub restore_tabs: bool,
+    /// Browser identity from the next start.
+    pub user_agent: lean_net::UserAgent,
     pub default_zoom: Option<u16>,
     /// Pages in processes of their own; `None` as [`PAGE_PROCESSES`] says. Counts from
     /// the next start.
@@ -59,6 +64,9 @@ impl Settings {
             if let Some(v) = value {
                 out.push_str(&format!("{key} {v}\n"));
             }
+        }
+        if self.user_agent != lean_net::UserAgent::Leanium {
+            out.push_str(&format!("user-agent {}\n", self.user_agent.key()));
         }
         if let Some(percent) = self.default_zoom {
             out.push_str(&format!("default-zoom {percent}\n"));
@@ -95,6 +103,7 @@ impl Settings {
         let text = String::from_utf8_lossy(bytes);
         let mut lines = text.lines();
         let mut s = Settings {
+            user_agent: settings::user_agent(&text),
             webgl: settings::webgl(&text),
             ..Settings::default()
         };
@@ -356,6 +365,22 @@ impl Store {
             "<h2>{}</h2>{zoom}{}", tr("Appearance", "Darstellung"),
             toggle("bookmark-bar", s.bookmark_bar, tr("Show bookmark bar", "Lesezeichenleiste anzeigen"))
         )));
+        let identity = tr("Browser identity", "Browserkennung");
+        let mut agents = format!("<h2>{identity}</h2><p><label>User-Agent <select name=user-agent>");
+        use lean_net::UserAgent;
+        for (agent, label) in [
+            (UserAgent::Leanium, tr("Leanium (default)", "Leanium (Standard)")),
+            (UserAgent::Safari, "Safari (macOS)"),
+            (UserAgent::Chrome, "Chrome (macOS)"),
+        ] {
+            let selected = if s.user_agent == agent { " selected" } else { "" };
+            agents.push_str(&format!("<option value={}{selected}>{label}</option>", agent.key()));
+        }
+        agents.push_str("</select></label></p><p><small>");
+        agents.push_str(tr("Websites see this identity. Changes take effect after you restart Leanium.",
+            "Websites sehen diese Kennung. Änderungen gelten nach einem Neustart von Leanium."));
+        agents.push_str("</small></p>");
+        html.push_str(&section("general", "user agent user-agent browser identity browserkennung kennung chrome safari", &agents));
         let rules = s.translation_rules.len();
         html.push_str(&section("general", "language translation sprache übersetzen", &format!(
             "<h2>{}</h2>{}<p><label><input type=checkbox name=forget-translations value=yes> {} ({rules})</label></p>",
@@ -477,7 +502,9 @@ mod tests {
             let (form, _) = rest.split_once("</form>").unwrap();
             assert!(form.contains("https://example.test/?q=%s&amp;x=&quot;&gt;&lt;script&gt;"));
             assert!(!form.contains("<form"));
-            assert_eq!(form.matches("name=").count(), 16);
+            assert_eq!(form.matches("name=").count(), PREFERENCE_FIELDS);
+            assert_eq!(form.matches("<select name=user-agent>").count(), 1);
+            assert!(form.contains(if german { "Leanium (Standard)" } else { "Leanium (default)" }));
             for name in ["suggestions", "restore-tabs", "bookmark-bar", "webgl", "page-processes", "offers"] {
                 let off = form.find(&format!("name={name} value=off")).unwrap();
                 let on = form.find(&format!("name={name} value=on")).unwrap();
@@ -522,6 +549,7 @@ mod tests {
             search: Some("https://s.test/?q=%s".into()),
             start_page: Some("https://a.test/".into()),
             restore_tabs: true,
+            user_agent: lean_net::UserAgent::Safari,
             default_zoom: Some(125),
             page_processes: None,
             webgl: Some(true),

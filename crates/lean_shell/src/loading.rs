@@ -386,9 +386,9 @@ pub(crate) struct Start<'s> {
 }
 
 impl Loading {
-    /// Those that the requests of the page name.
-    pub fn languages(&self) -> &[String] {
-        self.client.languages()
+    /// Identity and languages of the requests for this page.
+    pub fn client(&self) -> &Client {
+        &self.client
     }
 
     /// Begins to parse a document that arrives. For a page that is only

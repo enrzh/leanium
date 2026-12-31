@@ -314,7 +314,7 @@ mod upload;
 mod ws;
 mod ws_budget;
 
-pub use agent::user_agent;
+pub use agent::{user_agent, UserAgent};
 pub use body::{SharedBody, SharedFetched};
 pub use address::{AddressPolicy, AddressSpace};
 pub use client::{IdleTimeout, Priority, CacheMode, CacheOutcome, Client, ClientConfig, CookieJar, Fetched, NetProtocol, OwnAnswer, OwnHosts, OwnLends, OwnReach, OwnWorlds, OWN_POLICY, RedirectMode, Request, RequestCookies, Response, MAX_REDIRECTS};

@@ -20,3 +20,13 @@ pub fn webgl(text: &str) -> Option<bool> {
         _ => None,
     })
 }
+
+/// Browser identity for the next client. Older profiles use Leanium.
+pub fn user_agent(text: &str) -> lean_net::UserAgent {
+    let mut lines = text.lines();
+    if lines.next() != Some(HEAD) {
+        return lean_net::UserAgent::default();
+    }
+    lines.rev().find_map(|line| line.strip_prefix("user-agent "))
+        .and_then(lean_net::UserAgent::parse).unwrap_or_default()
+}

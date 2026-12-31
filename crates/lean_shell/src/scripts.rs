@@ -581,8 +581,8 @@ fn start_framed(
 
 /// With the `User-Agent` and the languages that the requests of the page name; without any
 /// languages it has its own.
-pub(crate) fn speaking(config: JsConfig, languages: &[String]) -> JsConfig {
-    let config = JsConfig { user_agent: lean_net::user_agent(), ..config };
+pub(crate) fn speaking(config: JsConfig, user_agent: String, languages: &[String]) -> JsConfig {
+    let config = JsConfig { user_agent, ..config };
     if languages.is_empty() {
         return config;
     }
@@ -609,7 +609,8 @@ impl Driver {
             device_pixel_ratio: f64::from(vp.device_pixel_ratio),
             ..JsConfig::default()
         };
-        let config = speaking(config, loading.languages());
+        let client = loading.client();
+        let config = speaking(config, client.user_agent().to_owned(), client.languages());
         services.borrow_mut().bell.wake = loading.wake.clone();
         {
             let services = &mut *services.borrow_mut();

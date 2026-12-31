@@ -227,3 +227,65 @@ fn the_system_is_named_as_in_every_browser() {
         }
     }
 }
+
+#[test]
+fn profile_user_agent_reaches_requests_frames_and_workers() {
+    let identity = "[navigator.userAgent, navigator.appVersion, navigator.platform].join('|')";
+    let page = r#"<!doctype html><script>
+        const worker = new Promise(r => new Worker('/w.js').onmessage = e => r(e.data));
+        const shared = new SharedWorker('/shared.js');
+        const reply = new Promise(r => shared.port.onmessage = e => r(e.data));
+        const frame = new Promise(r => onmessage = e => r(e.data));
+        const other = document.createElement('iframe');
+        other.src = 'http://localhost:' + location.port + '/frame';
+        document.documentElement.append(other);
+        const sw = navigator.serviceWorker;
+        const service = sw.register('/sw.js').then(() => sw.ready).then(reg => new Promise(r => {
+            sw.onmessage = e => r(e.data);
+            reg.active.postMessage('identity');
+        }));
+        Promise.all([worker, reply, frame, service, fetch('/data').then(() => IDENTITY)]).then(all => {
+            document.title = all.every(s => s === all[0]) ? all[0] : 'different: ' + all;
+        }).catch(e => document.title = String(e));
+        </script>"#.replace("IDENTITY", identity);
+    let js = "content-type: text/javascript\r\n";
+    let (at, heads) = serve(vec![
+        ("/", HTML, page.into()),
+        ("/w.js", js, format!("postMessage({identity})").into()),
+        ("/shared.js", js, format!("onconnect = e => e.ports[0].postMessage({identity})").into()),
+        ("/sw.js", js, format!("addEventListener('message', e => e.source.postMessage({identity}))").into()),
+        ("/frame", HTML, format!("<!doctype html><script>parent.postMessage({identity}, '*')</script>").into()),
+        ("/data", "", Vec::new()),
+    ]);
+    let default = lean_net::user_agent();
+    for (choice, agent) in [
+        ("chrome", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/161.0.0.0 Safari/537.36"),
+        ("safari", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15"),
+        ("unknown", default.as_str()),
+        ("leanium", default.as_str()),
+    ] {
+        for separate in [false, true] {
+            heads.lock().unwrap().clear();
+            let dir = std::env::temp_dir().join(format!("leanium-agent-{}-{choice}-{separate}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let profile = lean_net::Profile::open(&dir).unwrap();
+            profile.write_own("settings", format!("leanium-settings 1\nuser-agent {choice}\n").as_bytes()).unwrap();
+            let mut t = Bench::new(separate, Options { profile: Some(profile), ..Options::default() });
+            t.open(&at);
+            let start = Instant::now();
+            while !t.b.title().contains('|') && start.elapsed() < Duration::from_secs(20) {
+                t.step();
+            }
+            let title = t.b.title().to_owned();
+            drop(t);
+            std::fs::remove_dir_all(dir).unwrap();
+            let heads = heads.lock().unwrap();
+            for path in ["/", "/w.js", "/shared.js", "/sw.js", "/frame", "/data"] {
+                let head = heads.iter().find(|h| h.starts_with(&format!("GET {path} "))).unwrap_or_else(|| panic!("no request for {path}, {title}"));
+                let said: Vec<_> = head.lines().filter_map(|l| l.split_once(": ")).filter(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v).collect();
+                assert_eq!(said, [agent], "{path}, {separate}, {title}");
+            }
+            assert_eq!(title, format!("{agent}|{}|MacIntel", &agent[8..]), "{choice}, {separate}");
+        }
+    }
+}

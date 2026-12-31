@@ -2514,3 +2514,32 @@ fn settings_filter_cancels_destructive_choices_only_when_hidden() {
     assert_eq!(t.eval(checked), "false");
     assert_eq!(t.eval("document.querySelector('button.danger').disabled"), "false");
 }
+
+#[test]
+fn settings_user_agent_can_be_found_saved_and_reopened() {
+    let dir = Site::new("agent-preferences", &[]);
+    let profile = Profile::open(&dir.0).unwrap();
+    let open = || {
+        let mut t = Bench::with(Options { profile: Some(profile.clone()), ..Options::default() }, 1.0);
+        t.open("about:settings");
+        t
+    };
+    let mut t = open();
+    let value = "document.querySelector('[name=user-agent]').value";
+    assert_eq!(t.eval("Array.from(document.querySelectorAll('select[name=user-agent] option'), o => o.value).join()"), "leanium,safari,chrome");
+    assert_eq!(t.eval(value), "leanium");
+    t.key("Tab");
+    for key in ["c", "h", "r", "o", "m", "e"] {
+        t.key(key);
+    }
+    t.settle();
+    assert_eq!(t.eval("document.querySelector('[name=user-agent]').getBoundingClientRect().width > 0"), "true");
+    assert_eq!(t.eval("document.querySelector('[name=search]').getBoundingClientRect().width"), "0");
+    t.eval("document.querySelector('[name=user-agent]').value='chrome'");
+    t.eval("document.getElementById('save').click()");
+    t.settle();
+    let saved = String::from_utf8(lean_shell::settings::read(&profile).unwrap()).unwrap();
+    assert!(saved.lines().any(|line| line == "user-agent chrome"));
+    drop(t);
+    assert_eq!(open().eval(value), "chrome");
+}

@@ -1395,3 +1395,17 @@ fn sockets_go_through_proxies() {
         assert!(matches!(assert_failed(&c.websocket(r, None).unwrap()), NetError::Blocked(_)));
     }
 }
+
+#[test]
+fn handshake_sends_the_selected_user_agent() {
+    let (addr, srv) = serve1(|mut s| {
+        let head = accept(&mut s, "");
+        assert_eq!(header(&head, "user-agent"), Some(lean_net::UserAgent::Chrome.header().as_str()));
+        let _ = read_cframe(&mut s);
+    });
+    let client = Client::new(ClientConfig { user_agent: lean_net::UserAgent::Chrome.header(), ..ClientConfig::default() });
+    let ws = open(&client, addr);
+    expect_open(&ws);
+    drop(ws);
+    srv.join().unwrap();
+}

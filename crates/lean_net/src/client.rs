@@ -973,6 +973,11 @@ impl Client {
         Client { _reaper: Arc::new(reaper), agent, config, cache, profile, net, gate, spaces, swr_running: Arc::default(), preconnected: Arc::default(), watching: Default::default(), ws_runtime: crate::ws::WsRuntimeCell::new() }
     }
 
+    /// The identity sent to servers and exposed to scripts.
+    pub fn user_agent(&self) -> &str {
+        &self.config.user_agent
+    }
+
     /// The languages that requests name, at most two of [`ClientConfig::languages`]. What a page
     /// can ask for is to be the same.
     pub fn languages(&self) -> &[String] {

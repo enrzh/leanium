@@ -324,6 +324,7 @@ impl House {
             // Some sites set a cookie with every file.
             cache_set_cookie_responses: true,
             profile: Some(profile),
+            user_agent: home.as_ref().map_or_else(|| store.settings.user_agent.header(), |h| h.shared.client.user_agent().to_owned()),
             languages: if options.languages.is_empty() { vec!["en-US".into()] } else { options.languages.clone() },
             test_resolver: options.local_only.then(|| lean_shell::resolver(Vec::new(), true)),
             ..ClientConfig::default()
@@ -332,7 +333,7 @@ impl House {
         session.load.load_images = options.load_images;
         session.load.scripts.console = options.console;
         let processes = home.as_ref().map(|h| h.shared.page_program.processes.clone()).unwrap_or_default();
-        let page_program = PageProgram { processes, path: options.page_program.clone(), languages: client.languages().to_vec(), webgl: options.webgl };
+        let page_program = PageProgram { processes, path: options.page_program.clone(), user_agent: client.user_agent().to_owned(), languages: client.languages().to_vec(), webgl: options.webgl };
         let shared = Shared {
             private,
             client: Arc::new(client),
