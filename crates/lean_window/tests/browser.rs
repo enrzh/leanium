@@ -2799,3 +2799,106 @@ fn settings_switch_profiles_with_pending_text_and_reopen_both() {
         assert_eq!(reopened.eval("document.querySelector('[name=start-page]').value"), expected);
     }
 }
+
+fn formdata_server(form: &'static str, count: usize) -> (String, Receiver<String>, std::thread::JoinHandle<()>) {
+    use std::io::{BufRead, BufReader};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/form", listener.local_addr().unwrap());
+    let (send, received) = channel();
+    let server = std::thread::spawn(move || {
+        let mut posts = 0;
+        for mut socket in listener.incoming().flatten() {
+            let mut reader = BufReader::new(&socket);
+            let mut lines = reader.by_ref().lines().map(Result::unwrap);
+            let request = lines.next().unwrap();
+            let mut size = 0;
+            for line in lines.take_while(|line| !line.is_empty()) {
+                if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = len.trim().parse().unwrap();
+                }
+            }
+            let html = if request.starts_with("POST /sent ") {
+                let mut body = vec![0; size];
+                reader.read_exact(&mut body).unwrap();
+                send.send(String::from_utf8(body).unwrap()).unwrap();
+                posts += 1;
+                "<title>sent</title>"
+            } else if request.starts_with("GET /form ") {
+                form
+            } else {
+                ""
+            };
+            let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len());
+            if posts == count {
+                break;
+            }
+        }
+    });
+    (url, received, server)
+}
+
+#[test]
+fn formdata_changes_reach_post_on_click_enter_and_request_submit() {
+    let (url, received, server) = formdata_server(r#"<form method=post action=/sent><input name=x value=old><input type=hidden name=y value=drop>
+                <button name=go value=yes>Send</button></form>
+                <script>document.querySelector('form').addEventListener('formdata', e => {
+                    e.formData.set('x', 'new value');
+                    e.formData.delete('y');
+                    e.formData.append('z', 'a&b');
+                });</script>"#, 3);
+    let mut t = Bench::with(Options { local_only: true, ..Options::default() }, 1.0);
+    let mut bodies = Vec::new();
+    for action in ["click", "enter", "requestSubmit"] {
+        t.open(&url);
+        match action {
+            "click" => t.click_on("button"),
+            "enter" => {
+                t.click_on("input");
+                t.key("Enter");
+            }
+            _ => { t.eval("document.querySelector('form').requestSubmit(document.querySelector('button'))"); }
+        }
+        t.until(action, |b| b.title() == "sent");
+        bodies.push(received.recv_timeout(Duration::from_secs(2)).unwrap());
+    }
+    server.join().unwrap();
+    assert_eq!(bodies, ["x=new+value&go=yes&z=a%26b"; 3]);
+}
+
+#[test]
+fn formdata_multipart_keeps_the_file_and_omits_deleted_fields() {
+    let (url, received, server) = formdata_server(r#"
+        <form method=post action=/sent enctype=multipart/form-data>
+          <input name=discard value=removed-text>
+          <input name=upload type=file multiple>
+          <button>Send</button>
+        </form>
+        <script>
+          const transfer = new DataTransfer();
+          transfer.items.add(new File(['keep-bytes'], 'same.txt', {type:'text/plain'}));
+          transfer.items.add(new File(['removed-bytes'], 'same.txt', {type:'text/plain'}));
+          document.querySelector('[name=upload]').files = transfer.files;
+          document.querySelector('form').addEventListener('formdata', e => {
+            const data = e.formData;
+            data.delete('discard');
+            const keep = data.get('upload');
+            data.delete('upload');
+            data.append('retained', keep);
+            data.append('extra', new File(['extra-bytes'], 'added.txt'));
+            data.append('note', 'after-edit');
+          });
+        </script>"#, 1);
+    let mut t = Bench::with(Options { local_only: true, ..Options::default() }, 1.0);
+    t.open(&url);
+    t.click_on("button");
+    t.until("multipart response", |b| b.title() == "sent");
+    let body = received.recv_timeout(Duration::from_secs(2)).unwrap();
+    server.join().unwrap();
+    assert!(body.contains("keep-bytes"), "{body}");
+    assert!(!body.contains("removed-text") && !body.contains("discard"), "{body}");
+    assert!(!body.contains("removed-bytes") && !body.contains("name=\"upload\""), "{body}");
+    assert!(body.contains("name=\"retained\"; filename=\"same.txt\"\r\nContent-Type: text/plain\r\n\r\nkeep-bytes\r\n"), "{body}");
+    assert!(body.contains("name=\"extra\"; filename=\"added.txt\"") && body.contains("extra-bytes"), "{body}");
+    assert!(body.contains("name=\"note\"\r\n\r\nafter-edit\r\n"), "{body}");
+}

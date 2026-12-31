@@ -500,6 +500,33 @@ pub(crate) fn submission(
     encoding: &'static Encoding,
     files: &Chosen,
 ) -> Option<Submission> {
+    submission_with_entries(doc, form, submitter, page, base, encoding, files, None)
+}
+
+pub(super) fn posts(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> bool {
+    submitter.and_then(|s| doc.attr_by_name(s, "formmethod"))
+        .or_else(|| doc.attr_by_name(form, "method"))
+        .is_some_and(|m| crate::urls::bare(m).trim().eq_ignore_ascii_case("post"))
+}
+
+fn edited_entries(pairs: &str) -> Vec<Entry> {
+    let field = |s: &str| super::decode(s, false).replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
+    pairs.split('&').filter_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        Some(Entry::text(field(key), field(value)))
+    }).collect()
+}
+
+pub(super) fn submission_with_entries(
+    doc: &Document,
+    form: NodeId,
+    submitter: Option<NodeId>,
+    page: &Url,
+    base: &Url,
+    encoding: &'static Encoding,
+    files: &Chosen,
+    edited: Option<&str>,
+) -> Option<Submission> {
     let own = |name: &str| submitter.and_then(|s| doc.attr_by_name(s, &format!("form{name}")));
     let address = |name: &str| own(name).or_else(|| doc.attr_by_name(form, name)).map(crate::urls::bare);
     let of = |name: &str| address(name).map(str::trim);
@@ -514,7 +541,10 @@ pub(crate) fn submission(
     let named = doc.attr_by_name(form, "accept-charset").unwrap_or("");
     let named = named.split([' ', ',', '\t', '\n']).find_map(|l| Encoding::for_label(l.as_bytes()));
     let encoding = named.unwrap_or(encoding).output_encoding();
-    let mut entries = entries(doc, form, submitter, files);
+    let mut entries = match edited {
+        Some(pairs) => edited_entries(pairs),
+        None => entries(doc, form, submitter, files),
+    };
     for Entry { name, value, .. } in &mut entries {
         if name.eq_ignore_ascii_case("_charset_") {
             let hidden = |n: &NodeId| doc.attr(*n, a::NAME) == Some(name) && input_type(doc, *n).as_deref() == Some("hidden");

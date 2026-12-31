@@ -109,6 +109,9 @@
 
   const F = window.HTMLFormElement.prototype;
   const request = F.requestSubmit;
+  const { encodeURIComponent } = window;
+  const wellFormed = String.prototype.toWellFormed;
+  const component = value => encodeURIComponent(apply(wellFormed, value, []));
   let submitter = null;
   method(F, 'submit', function submit() {
     if (internals.closesDialog(this, submitter)) return;
@@ -154,6 +157,22 @@
     submit() {
       const { first: form, second: by } = take();
       if (form) apply(submitBy, form, [by ?? null]);
+    },
+    postEntries() {
+      const { first: form, second: by } = take();
+      if (!form) return;
+      // The constructor dispatches formdata and snapshots the edited list.
+      // Escape only for transport. The host applies the document encoding.
+      const data = new (the('FormData'))(form, by);
+      const pairs = internals.formPairs(data);
+      let result = '';
+      for (const { 0: key, 1: value } of each(pairs)) {
+        // File uploads need the host's original file handles.
+        if (typeof value !== 'string') return;
+        if (result) result += '&';
+        result += component(key) + '=' + component(value);
+      }
+      return result;
     },
     reset() {
       const { first: form } = take();

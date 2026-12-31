@@ -138,6 +138,7 @@ pub(super) struct Edit {
 /// The state of pointer and keyboard.
 #[derive(Default)]
 pub(super) struct Input {
+    building_form_data: Vec<NodeId>,
     video_menu: Option<(u32, NodeId)>,
     /// What frames wait for.
     pub(super) asks: super::asks::Asks,
@@ -1128,8 +1129,27 @@ impl PageSession<'_> {
         self.acquit(&all);
     }
 
+    /// Do not hold a document or services borrow across a page callback.
+    fn post_entries(&mut self, form: NodeId, by: Option<NodeId>) -> Option<String> {
+        if self.bridge.is_none() || !self.heard(&["formdata"]) || !self.engine.doc(|d| connected(d, form) && forms::posts(d, form, by)) {
+            return None;
+        }
+        self.input.building_form_data.push(form);
+        self.point_at(form);
+        if let Some(by) = by {
+            self.point_at(by);
+        }
+        let result = self.call("postEntries()");
+        self.input.building_form_data.pop();
+        match result {
+            Some(lean_js::JsValue::String(pairs)) => Some(pairs),
+            _ => None,
+        }
+    }
+
     pub(super) fn submit(&mut self, form: NodeId, by: Option<NodeId>) {
-        if self.sandboxed("allow-forms") {
+        // A formdata listener can submit another form, but not recursively construct this one.
+        if self.sandboxed("allow-forms") || self.input.building_form_data.contains(&form) || self.input.building_form_data.len() >= 16 {
             return;
         }
         let code = self.engine.doc(|d| connected(d, form).then(|| forms::code(d, form, by, &self.base)).flatten());
@@ -1139,9 +1159,13 @@ impl PageSession<'_> {
             }
             return;
         }
+        let edited = self.post_entries(form, by);
         let to = self.engine.doc(|d| {
-            let (base, encoding) = (&self.base, self.services.borrow().encoding);
-            connected(d, form).then(|| forms::submission(d, form, by, &self.url, base, encoding, &self.services.borrow().files)).flatten()
+            if !connected(d, form) {
+                return None;
+            }
+            let services = self.services.borrow();
+            forms::submission_with_entries(d, form, by, &self.url, &self.base, services.encoding, &services.files, edited.as_deref())
         });
         if let Some(Submission { url, body: post, window: name }) = to {
             if self.security.allows_form_action(&url) {
