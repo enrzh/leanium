@@ -429,6 +429,8 @@ enum End {
     AtPopup,
     /// The page on its way in the popup isolates itself.
     PopupIsolated,
+    /// The same with a policy that allows popups.
+    PopupAllowsPopups,
     /// The page on its way at the opener does.
     OpenerIsolated,
 }
@@ -443,15 +445,19 @@ fn strangers(end: End, remote: bool, empty: bool) -> Vec<String> {
         <script>let h; onmessage = (e) => {{ document.title = 'shop heard ' + e.data; }}</script>"
     );
     let form = "<title>form</title><script>const kept = opener; onmessage = (e) => { document.title = 'form heard ' + e.data; }</script>";
-    let serve = |listener, page: String, isolated: bool| {
+    let serve = |listener, page: String, isolated: Option<&'static str>| {
         Site::serve(listener, move |path| match path {
             "/none" => ("204 No Content".into(), String::new()),
-            "/endless" if isolated => ("200 OK\r\nCross-Origin-Opener-Policy: same-origin".into(), String::new()),
+            "/endless" if isolated.is_some() => (format!("200 OK\r\nCross-Origin-Opener-Policy: {}", isolated.unwrap_or("")), String::new()),
             _ => ok(page.clone()),
         })
     };
-    let _own = serve(a, page, end == End::OpenerIsolated);
-    let _other = serve(b, form.into(), end == End::PopupIsolated);
+    let _own = serve(a, page, (end == End::OpenerIsolated).then_some("same-origin"));
+    let _other = serve(b, form.into(), match end {
+        End::PopupIsolated => Some("same-origin"),
+        End::PopupAllowsPopups => Some("same-origin-allow-popups"),
+        _ => None,
+    });
     let mut t = Bench::new(remote);
     t.shop(&format!("{site}/shop"));
     t.click();
@@ -469,7 +475,7 @@ fn strangers(end: End, remote: bool, empty: bool) -> Vec<String> {
     let typed = match end {
         End::AtOpener | End::AtOpenerOfBusyPopup => Some((0, &site)),
         End::AtPopup => Some((1, &provider)),
-        End::PopupIsolated | End::OpenerIsolated => None,
+        End::PopupIsolated | End::PopupAllowsPopups | End::OpenerIsolated => None,
     };
     let (tab, origin) = typed.unwrap_or((busy, if busy == 0 { &site } else { &provider }));
     t.b.select_tab(tab, Instant::now());
@@ -543,6 +549,90 @@ fn isolation_of_a_popup_that_is_given_up_ends_the_link_for_good() {
 #[test]
 fn isolation_of_an_opener_that_is_given_up_ends_the_link_for_good() {
     stays_cut(End::OpenerIsolated);
+}
+
+/// A page that allows popups but wants no opener, with a popup that signs in, leads on to a page
+/// that arrives with `policy`, at the other origin if `away`. Nothing comes of it: it is stopped, or
+/// gives way to an empty answer. Returns what is wrong if the popup is then not linked as `kept` says.
+fn given_up(shown: &str, policy: &str, away: bool, remote: bool, empty: bool, kept: bool) -> Option<String> {
+    let (a, site) = Site::listen();
+    let (b, provider) = Site::listen();
+    let page = format!(
+        "<!doctype html><title>shop</title><style>*{{margin:0}}</style><div style='height:80px' onclick=\"h = window.open('{provider}/form', 'x', 'width=300')\">x</div>
+        <script>let h; onmessage = (e) => {{ document.title = 'shop heard ' + e.data; }}</script>"
+    );
+    let form = "<title>form</title><script>const kept = opener; onmessage = (e) => { document.title = 'form heard ' + e.data; }</script>";
+    let serve = |listener, page: String, shown: &str| {
+        let (shown, policy) = (shown.to_owned(), policy.to_owned());
+        Site::serve(listener, move |path| match path {
+            "/none" => ("204 No Content".into(), String::new()),
+            "/endless" => (format!("200 OK\r\nCross-Origin-Opener-Policy: {policy}"), String::new()),
+            _ => (format!("200 OK\r\nCross-Origin-Opener-Policy: {shown}"), page.clone()),
+        })
+    };
+    let _own = serve(a, page, shown);
+    let _other = serve(b, form.into(), "unsafe-none");
+    let mut t = Bench::new(remote);
+    t.shop(&format!("{site}/shop"));
+    t.click();
+    t.until("popup", |b| b.tab_count().0 == 2);
+    t.titled("form");
+    t.b.select_tab(0, Instant::now());
+    t.b.eval(&format!("location.href = '{}/endless'", if away { &provider } else { &site }));
+    t.until("on its way", |b| b.loading());
+    t.wait(500);
+    assert!(t.b.loading());
+    if empty {
+        t.b.eval("location.href = '/none'");
+    } else {
+        t.b.stop();
+    }
+    t.until("nothing came", |b| !b.loading());
+
+    t.b.eval(&format!("h.postMessage('hello', '{provider}'); document.title = h.closed ? 'is closed' : 'is open'"));
+    t.until("an answer", |b| b.title().starts_with("is "));
+    let open = t.b.title().to_owned();
+    t.b.select_tab(1, Instant::now());
+    t.wait(300);
+    let popup = t.b.title().to_owned();
+    t.b.eval(&format!("kept.postMessage('token', '{site}'); document.title = opener === null ? 'is alone' : 'is linked'"));
+    t.until("an answer", |b| b.title().starts_with("is "));
+    let linked = t.b.title().to_owned();
+    t.b.select_tab(0, Instant::now());
+    t.wait(300);
+    let found = [open.as_str(), &popup, &linked, t.b.title()].join(", ");
+    t.b.close();
+    let want = if kept { "is open, form heard hello, is linked, shop heard token" } else { "is closed, form, is alone, is closed" };
+    (found != want).then(|| format!("{shown} to {policy} away={away} remote={remote} empty={empty}: {found}"))
+}
+
+fn all_given_up(cases: &[(&str, &str, bool)], kept: bool) {
+    let mut wrong = Vec::new();
+    for (shown, policy, away) in cases {
+        for (remote, empty) in [(false, false), (false, true), (true, false), (true, true)] {
+            wrong.extend(given_up(shown, policy, *away, remote, empty, kept));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// `same-origin-allow-popups` is about who has opened the page, not about what it has opened.
+#[test]
+fn a_page_that_allows_popups_keeps_its_own_if_the_next_is_given_up() {
+    all_given_up(&[("same-origin-allow-popups", "same-origin-allow-popups", false)], true);
+}
+
+/// Another policy or another origin is isolation, whatever the page itself allows.
+#[test]
+fn isolation_after_a_page_that_allows_popups_ends_its_links() {
+    let allows = "same-origin-allow-popups";
+    all_given_up(&[(allows, "same-origin", false), (allows, allows, true), ("unsafe-none", allows, false)], false);
+}
+
+/// The page keeps the popups of its own, but not who has opened it.
+#[test]
+fn a_popup_that_allows_popups_loses_its_opener_also_if_it_is_given_up() {
+    stays_cut(End::PopupAllowsPopups);
 }
 
 /// Without a popup: typed in, Enter in the password, and either the form goes to another origin and

@@ -7,8 +7,10 @@
 //! page that isolates itself, an error, or an address that the user enters
 //! ends it, the last one even if it fails. So does everything that replaces
 //! the document of the opener. An ended link stays so: where nothing comes of
-//! the load, the document that remains is not linked again. HTTP redirects
-//! precede arrive().
+//! the load, the document that remains is not linked again. A page that may
+//! have popups but no opener loses only its opener if the one shown is of the
+//! same origin and may do the same: if nothing comes of it, that one still has
+//! the popups it opened. HTTP redirects precede arrive().
 use super::{again, Browser, CacheMode, Instant, Kind, Navigation, PageId, Tab, ACTIVATION};
 use crate::page::Reach;
 use lean_ipc::favor::Contact;
@@ -21,6 +23,8 @@ pub(super) struct Endpoint {
     /// How its opener knows the window: the first document that it had.
     key: PageId,
     origin: Option<String>,
+    /// It may have windows of its own but no opener.
+    alone: bool,
     opener: Option<PageId>,
     popup: bool,
     /// Nothing has arrived yet.
@@ -30,6 +34,15 @@ pub(super) struct Endpoint {
     references: u8,
     /// Of the document still shown while the one above has arrived and not replaced it.
     last: Option<Box<Endpoint>>,
+}
+
+/// Which links of a tab a page on its way ends.
+enum Ends {
+    Nothing,
+    /// That with the page that has opened the tab.
+    Opener,
+    /// Those with the windows that the tab has opened as well.
+    All,
 }
 
 impl Endpoint {
@@ -51,8 +64,8 @@ impl Endpoint {
         }
     }
 
-    /// `shown` is the document that this one is to replace. Returns whether the links of the tab end.
-    fn arrive(&mut self, id: PageId, reach: Reach, shown: Option<PageId>) -> bool {
+    /// `shown` is the document that this one is to replace.
+    fn arrive(&mut self, id: PageId, reach: Reach, shown: Option<PageId>) -> Ends {
         if self.document != id {
             if shown == Some(self.document) {
                 self.last = Some(Box::new(Self { last: None, origin: self.origin.clone(), ..*self }));
@@ -62,15 +75,20 @@ impl Endpoint {
         }
         self.pending = false;
         if let (true, Reach::Blank) = (self.blank, &reach) {
-            return false;
+            return Ends::Nothing;
         }
         self.blank = false;
-        let (origin, alone) = match reach {
+        (self.origin, self.alone) = match reach {
             Reach::Origin(origin, alone) => (Some(origin), alone),
-            Reach::Blank | Reach::Cut => (None, true),
+            Reach::Blank | Reach::Cut => (None, false),
         };
-        self.origin = origin;
-        alone
+        // Popups are those of the document shown. They stay with it only if the two would share them.
+        let before = self.last.as_ref().filter(|l| shown == Some(l.document));
+        match (&self.origin, self.alone) {
+            (Some(_), false) => Ends::Nothing,
+            (Some(origin), true) if before.is_some_and(|l| l.alone && l.origin.as_ref() == Some(origin)) => Ends::Opener,
+            _ => Ends::All,
+        }
     }
 }
 
@@ -103,8 +121,10 @@ impl Browser {
     /// A page on its way in this tab has come so far that its origin is known.
     pub(super) fn arrive_contact(&mut self, index: usize, id: PageId, reach: Reach) {
         let Some(tab) = self.tabs.get_mut(index) else { return };
-        if tab.contact.arrive(id, reach, tab.shown.as_ref().map(|s| s.page.id)) {
-            self.end_contacts(index);
+        match tab.contact.arrive(id, reach, tab.shown.as_ref().map(|s| s.page.id)) {
+            Ends::Nothing => {}
+            Ends::Opener => tab.contact.forget_opener(|_| true),
+            Ends::All => self.end_contacts(index),
         }
     }
 
