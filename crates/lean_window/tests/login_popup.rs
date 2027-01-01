@@ -619,7 +619,7 @@ fn all_given_up(cases: &[(&str, &str, bool)], kept: bool) {
 /// `same-origin-allow-popups` is about who has opened the page, not about what it has opened.
 #[test]
 fn a_page_that_allows_popups_keeps_its_own_if_the_next_is_given_up() {
-    all_given_up(&[("same-origin-allow-popups", "same-origin-allow-popups", false)], true);
+    all_given_up(&["same-origin-allow-popups", "noopener-allow-popups"].map(|p| (p, p, false)), true);
 }
 
 /// Another policy or another origin is isolation, whatever the page itself allows.
@@ -627,6 +627,20 @@ fn a_page_that_allows_popups_keeps_its_own_if_the_next_is_given_up() {
 fn isolation_after_a_page_that_allows_popups_ends_its_links() {
     let allows = "same-origin-allow-popups";
     all_given_up(&[(allows, "same-origin", false), (allows, allows, true), ("unsafe-none", allows, false)], false);
+}
+
+/// A page that says nothing of openers does not share popups with one that does.
+#[test]
+fn giving_up_the_policy_that_allows_popups_ends_its_links() {
+    let allows = "same-origin-allow-popups";
+    all_given_up(&[(allows, "unsafe-none", false), (allows, "unsafe-none", true)], false);
+}
+
+/// Both allow popups, but they are two policies.
+#[test]
+fn the_two_policies_that_allow_popups_are_not_the_same() {
+    let (allows, never) = ("same-origin-allow-popups", "noopener-allow-popups");
+    all_given_up(&[(allows, never, false), (never, allows, false), (never, "unsafe-none", false)], false);
 }
 
 /// The page keeps the popups of its own, but not who has opened it.

@@ -9,12 +9,14 @@
 //! the document of the opener. An ended link stays so: where nothing comes of
 //! the load, the document that remains is not linked again. A page that may
 //! have popups but no opener loses only its opener if the one shown is of the
-//! same origin and may do the same: if nothing comes of it, that one still has
-//! the popups it opened. HTTP redirects precede arrive().
+//! same origin and has the same policy: if nothing comes of it, that one still
+//! has the popups it opened. Any other change of policy ends them, also one to
+//! none at all. HTTP redirects precede arrive().
 use super::{again, Browser, CacheMode, Instant, Kind, Navigation, PageId, Tab, ACTIVATION};
 use crate::page::Reach;
 use lean_ipc::favor::Contact;
 use lean_shell::security::ReferrerPolicy;
+use lean_shell::session::OpenerPolicy;
 use lean_shell::session::window_restrictions as restrictions;
 
 #[derive(Default)]
@@ -23,8 +25,7 @@ pub(super) struct Endpoint {
     /// How its opener knows the window: the first document that it had.
     key: PageId,
     origin: Option<String>,
-    /// It may have windows of its own but no opener.
-    alone: bool,
+    policy: OpenerPolicy,
     opener: Option<PageId>,
     popup: bool,
     /// Nothing has arrived yet.
@@ -78,15 +79,18 @@ impl Endpoint {
             return Ends::Nothing;
         }
         self.blank = false;
-        (self.origin, self.alone) = match reach {
-            Reach::Origin(origin, alone) => (Some(origin), alone),
-            Reach::Blank | Reach::Cut => (None, false),
+        let Reach::Origin(origin, policy) = reach else {
+            (self.origin, self.policy) = (None, OpenerPolicy::default());
+            return Ends::All;
         };
+        (self.origin, self.policy) = (Some(origin), policy);
         // Popups are those of the document shown. They stay with it only if the two would share them.
         let before = self.last.as_ref().filter(|l| shown == Some(l.document));
-        match (&self.origin, self.alone) {
-            (Some(_), false) => Ends::Nothing,
-            (Some(origin), true) if before.is_some_and(|l| l.alone && l.origin.as_ref() == Some(origin)) => Ends::Opener,
+        let none = OpenerPolicy::UnsafeNone;
+        match before {
+            // Without a policy on either side the origin does not matter.
+            _ if policy == none && before.is_none_or(|l| l.policy == none) => Ends::Nothing,
+            Some(l) if l.policy == policy && l.origin == self.origin => Ends::Opener,
             _ => Ends::All,
         }
     }

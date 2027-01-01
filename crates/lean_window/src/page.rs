@@ -36,6 +36,7 @@ use lean_layout::{Apart, Moving, StickyBox, View};
 use lean_paint::{DeviceRect, DisplayList, RasterAssets, Rect};
 use lean_shell::session::translation::Batch;
 use lean_shell::session::{
+    OpenerPolicy,
     Arrived, Cancel, Command, FormValue, Hold, MouseKind, Navigation, Overlay, PageSession, Reply, SessionMemory, SessionOptions, Update,
 };
 use lean_shell::blocker::Tally;
@@ -207,8 +208,8 @@ pub enum Reach {
     Cut,
     /// The empty document.
     Blank,
-    /// This origin has the page, and whether it may have no opener.
-    Origin(String, bool),
+    /// This origin has the page, with this policy.
+    Origin(String, OpenerPolicy),
 }
 
 /// What a page reports.
@@ -696,7 +697,7 @@ fn run(
     }
     let reach = match arrived.contact_origin() {
         _ if failed || own => Reach::Cut,
-        Some((origin, alone)) => Reach::Origin(origin, alone),
+        Some((origin, policy)) => Reach::Origin(origin, policy),
         None if to.url == "about:blank" => Reach::Blank,
         None => Reach::Cut,
     };

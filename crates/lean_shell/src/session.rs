@@ -777,6 +777,17 @@ pub enum Reply {
     Nothing,
 }
 
+/// `Cross-Origin-Opener-Policy` of a page that is not isolated by it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OpenerPolicy {
+    #[default]
+    UnsafeNone,
+    /// It has windows of its own but no opener from elsewhere.
+    SameOriginAllowPopups,
+    /// The same, and no opener of its origin either.
+    NoopenerAllowPopups,
+}
+
 /// A document whose head has arrived; its body may still be on the way. The session borrows
 /// from it.
 pub struct Arrived {
@@ -1002,8 +1013,8 @@ impl Arrived {
     }
 
     /// Only actual HTTP documents without an isolating opener policy may be linked. Returns the
-    /// origin, and whether the page may have windows of its own but no opener.
-    pub fn contact_origin(&self) -> Option<(String, bool)> {
+    /// origin, and what the policy allows.
+    pub fn contact_origin(&self) -> Option<(String, OpenerPolicy)> {
         let origin = self.judge().origin();
         // Parameters such as `report-to` change nothing. What is no value counts as none.
         let policies = || {
@@ -1011,10 +1022,16 @@ impl Arrived {
                 .flat_map(|(_, value)| value.split(',')).filter_map(|v| v.split(';').next()).map(str::trim)
         };
         let isolated = policies().any(|v| matches!(v, "same-origin" | "same-origin-plus-COEP"));
-        let alone = policies().any(|v| matches!(v, "same-origin-allow-popups" | "noopener-allow-popups"));
+        let policy = if policies().any(|v| v == "noopener-allow-popups") {
+            OpenerPolicy::NoopenerAllowPopups
+        } else if policies().any(|v| v == "same-origin-allow-popups") {
+            OpenerPolicy::SameOriginAllowPopups
+        } else {
+            OpenerPolicy::UnsafeNone
+        };
         (!isolated && !self.framed && self.security.made_url().is_none()
             && matches!(self.url.scheme(), "http" | "https") && origin == self.url.origin().ascii_serialization()
-            && origin.len() <= lean_ipc::act::MAX_URL).then_some((origin, alone))
+            && origin.len() <= lean_ipc::act::MAX_URL).then_some((origin, policy))
     }
 
     /// The URL after redirects.
