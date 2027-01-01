@@ -357,7 +357,7 @@ pub(super) fn radio_groups(doc: &Document, root: NodeId) -> Vec<Vec<NodeId>> {
 
 /// Names and values a form sends, after "constructing the entry list" of the
 /// HTML standard.
-fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>, files: &Chosen) -> Vec<Entry> {
+fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>, files: &Chosen, encoding: &'static Encoding) -> Vec<Entry> {
     let mut out = Vec::new();
     for n in controls(doc, form) {
         if is_disabled(doc, n) {
@@ -380,6 +380,10 @@ fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>, files: &Chos
             continue;
         }
         if name.is_empty() {
+            continue;
+        }
+        if kind.as_deref() == Some("hidden") && name.eq_ignore_ascii_case("_charset_") {
+            out.push(Entry::text(name, encoding.name().to_owned()));
             continue;
         }
         if kind.as_deref() == Some("file") {
@@ -532,6 +536,13 @@ pub(super) fn edited_entries(pairs: &str, files: &[Held]) -> Option<Vec<Entry>> 
     files.next().is_none().then_some(entries)
 }
 
+pub(super) fn form_encoding(doc: &Document, form: NodeId, encoding: &'static Encoding) -> &'static Encoding {
+    // What it names itself comes first. In UTF-16 nothing is sent.
+    let named = doc.attr_by_name(form, "accept-charset").unwrap_or("");
+    let named = named.split([' ', ',', '\t', '\n']).find_map(|l| Encoding::for_label(l.as_bytes()));
+    named.unwrap_or(encoding).output_encoding()
+}
+
 pub(super) fn submission_with_entries(
     doc: &Document,
     form: NodeId,
@@ -540,7 +551,7 @@ pub(super) fn submission_with_entries(
     base: &Url,
     encoding: &'static Encoding,
     files: &Chosen,
-    edited: Option<Vec<Entry>>,
+    edited: Option<(Vec<Entry>, &'static Encoding)>,
 ) -> Option<Submission> {
     let own = |name: &str| submitter.and_then(|s| doc.attr_by_name(s, &format!("form{name}")));
     let address = |name: &str| own(name).or_else(|| doc.attr_by_name(form, name)).map(crate::urls::bare);
@@ -552,22 +563,10 @@ pub(super) fn submission_with_entries(
     };
     url.set_fragment(None);
     let window = of("target").unwrap_or("").to_owned();
-    // What it names itself comes first. In UTF-16 nothing is sent.
-    let named = doc.attr_by_name(form, "accept-charset").unwrap_or("");
-    let named = named.split([' ', ',', '\t', '\n']).find_map(|l| Encoding::for_label(l.as_bytes()));
-    let encoding = named.unwrap_or(encoding).output_encoding();
-    let mut entries = match edited {
-        Some(entries) => entries,
-        None => entries(doc, form, submitter, files),
-    };
-    for Entry { name, value, .. } in &mut entries {
-        if name.eq_ignore_ascii_case("_charset_") {
-            let hidden = |n: &NodeId| doc.attr(*n, a::NAME) == Some(name) && input_type(doc, *n).as_deref() == Some("hidden");
-            if controls(doc, form).iter().any(hidden) {
-                *value = encoding.name().to_owned();
-            }
-        }
-    }
+    let (entries, encoding) = edited.unwrap_or_else(|| {
+        let encoding = form_encoding(doc, form, encoding);
+        (entries(doc, form, submitter, files, encoding), encoding)
+    });
     let method = of("method").unwrap_or("get").to_ascii_lowercase();
     match method.as_str() {
         "dialog" => None,

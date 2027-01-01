@@ -112,17 +112,11 @@
   const { encodeURIComponent } = window;
   const wellFormed = String.prototype.toWellFormed;
   const component = value => encodeURIComponent(apply(wellFormed, value, []));
-  let submitter = null;
+  // Direct submit() has no submitter, even inside another submit event.
   method(F, 'submit', function submit() {
-    if (internals.closesDialog(this, submitter)) return;
-    tellHost('submit', this, submitter);
+    if (internals.closesDialog(this, null)) return;
+    tellHost('submit', this);
   });
-  // A control of the form can have the name of one of these.
-  const submitBy = function requestSubmit(by = null) {
-    submitter = by;
-    try { apply(request, this, [by]); } finally { submitter = null; }
-  };
-  method(F, 'requestSubmit', submitBy);
   const reset = function reset() {
     if (!apply(send, this, [new Event('reset', { bubbles: true, cancelable: true })])) return;
     internals.forgetEdits(this);
@@ -156,14 +150,14 @@
   const api = {
     submit() {
       const { first: form, second: by } = take();
-      if (form) apply(submitBy, form, [by ?? null]);
+      if (form) apply(request, form, [by ?? null]);
     },
-    postEntries() {
+    postEntries(encoding) {
       const { first: form, second: by } = take();
       if (!form) return;
       // The constructor dispatches formdata and snapshots the edited list.
       // Escape only for transport. The host applies the document encoding.
-      const data = new (the('FormData'))(form, by);
+      const data = new (the('FormData'))(form, by, only, encoding);
       const pairs = internals.formPairs(data);
       const files = [];
       let result = '';

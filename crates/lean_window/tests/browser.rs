@@ -2902,3 +2902,87 @@ fn formdata_multipart_keeps_the_file_and_omits_deleted_fields() {
     assert!(body.contains("name=\"extra\"; filename=\"added.txt\"") && body.contains("extra-bytes"), "{body}");
     assert!(body.contains("name=\"note\"\r\n\r\nafter-edit\r\n"), "{body}");
 }
+
+fn formdata_post_after_handler(html: &'static str) -> String {
+    let (url, received, server) = formdata_server(html, 1);
+    let mut t = Bench::with(Options { local_only: true, ..Options::default() }, 1.0);
+    t.open(&url);
+    t.eval("document.querySelector('form').requestSubmit(document.querySelector('button'))");
+    t.settle();
+    let body = received.recv_timeout(Duration::from_secs(2)).expect("POST /sent");
+    server.join().unwrap();
+    body
+}
+
+#[test]
+fn formdata_direct_submit_does_not_inherit_the_cancelled_submitter() {
+    let body = formdata_post_after_handler(r#"
+        <form id=a method=post action=/sent><input name=wrong value=A><button name=go value=A>Go</button></form>
+        <form id=b method=post action=/sent><input name=right value=B><button name=go value=B>Go</button></form>
+        <script>
+          const other = document.getElementById('b');
+          other.addEventListener('formdata', e => e.formData.append('edited', 'yes'));
+          document.getElementById('a').onsubmit = e => { e.preventDefault(); other.submit(); };
+        </script>"#);
+    assert_eq!(body, "right=B&edited=yes");
+}
+
+#[test]
+fn formdata_reassigned_button_is_not_sent_with_the_old_form() {
+    let body = formdata_post_after_handler(r#"
+        <form method=post action=/sent><input name=x value=1><button name=wrong value=A>Go</button></form>
+        <form id=other><input name=wrong value=B></form>
+        <script>
+          const f = document.querySelector('form');
+          f.addEventListener('formdata', e => e.formData.append('checked', f.dataset.error));
+          f.onsubmit = e => {
+            e.submitter.setAttribute('form', 'other');
+            try { new FormData(f, e.submitter); } catch (err) { f.dataset.error = err.name; }
+          };
+        </script>"#);
+    assert_eq!(body, "x=1&checked=NotFoundError");
+}
+
+#[test]
+fn formdata_retyped_button_is_not_a_submit_control() {
+    let body = formdata_post_after_handler(r#"
+        <form method=post action=/sent><input name=x value=1><button name=wrong value=A>Go</button></form>
+        <script>
+          const f = document.querySelector('form');
+          f.addEventListener('formdata', e => e.formData.append('checked', f.dataset.error));
+          f.onsubmit = e => {
+            e.submitter.type = 'button';
+            try { new FormData(f, e.submitter); } catch (err) { f.dataset.error = err.name; }
+          };
+        </script>"#);
+    assert_eq!(body, "x=1&checked=TypeError");
+}
+
+#[test]
+fn formdata_charset_is_set_before_the_listener_and_preserves_edits() {
+    let body = formdata_post_after_handler(r#"
+        <form method=post action=/sent accept-charset=UTF-8>
+          <input type=hidden name=_charset_ value=original><input name=_charset_ value=text>
+          <button name=go value=yes>Go</button>
+        </form>
+        <script>
+          document.querySelector('form').addEventListener('formdata', e => {
+            const data = e.formData;
+            data.append('seen', data.getAll('_charset_').join('-'));
+            data.set('_charset_', 'edited');
+          });
+        </script>"#);
+    assert_eq!(body, "_charset_=edited&go=yes&seen=UTF-8-text");
+}
+
+#[test]
+fn formdata_direct_submit_on_the_same_form_has_no_button() {
+    let body = formdata_post_after_handler(r#"
+        <form method=post action=/sent><input name=x value=1><button name=wrong value=A>Go</button></form>
+        <script>
+          const f = document.querySelector('form');
+          f.addEventListener('formdata', e => e.formData.append('edited', 'yes'));
+          f.onsubmit = e => { e.preventDefault(); f.submit(); };
+        </script>"#);
+    assert_eq!(body, "x=1&edited=yes");
+}

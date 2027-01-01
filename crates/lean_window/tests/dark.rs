@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lean_window::input::{parse_key, Key};
+#[path = "../src/offscreen.rs"]
+mod offscreen;
 #[path = "../src/script.rs"]
 mod script;
 use script::{parse, Runner, Step};

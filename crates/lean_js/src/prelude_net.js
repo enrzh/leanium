@@ -567,7 +567,7 @@
         // An overridden append can add entries to the source during construction.
         internals.formPairs = (value) => #list in value ? copyOf(value.#list) : undefined;
       }
-      constructor(form, submitter) {
+      constructor(form, submitter, key = null, encoding) {
         if (form === undefined) return;
         checkElement(form, XHTML, 'form');
         const inputType = (e) => apply(toLowerCase, ownAttr(e, 'type') ?? '', []);
@@ -586,7 +586,7 @@
         building.add(form);
         try {
           // Collect through the subclass's append, then isolate the event's list.
-          this.#collect(owner, form, submitter, image, inputType);
+          this.#collect(owner, form, submitter, image, inputType, key === only ? encoding : 'UTF-8');
           const formData = new FormData();
           formData.#list = copyOf(this.#list);
           dispatch(form, new (the('FormDataEvent'))('formdata', { __proto__: null, bubbles: true, formData }), true);
@@ -596,7 +596,7 @@
           building.delete(form);
         }
       }
-      #collect(owner, form, submitter, image, inputType) {
+      #collect(owner, form, submitter, image, inputType, encoding) {
         // Unlike form.elements, the entry list includes the chosen image in tree order.
         for (const e of each(owner.controlsOf(form, image))) {
           const tag = apply(localNameOf, e, []);
@@ -631,7 +631,8 @@
               continue;
             }
             if (/^(checkbox|radio)$/.test(type) && !e.checked) continue;
-            this.append(name, e.value);
+            const charset = type === 'hidden' && apply(toLowerCase, name, []) === '_charset_';
+            this.append(name, charset ? encoding : e.value);
           } else this.append(name, e.value);
         }
       }

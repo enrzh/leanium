@@ -33,9 +33,11 @@ pub(crate) enum Way {
 impl Way {
     /// The next size from this one, which stays at the ends.
     pub fn from(self, percent: u16) -> u16 {
+        // Settings offer finer defaults between the regular keyboard steps.
+        let mut steps = STEPS.into_iter().filter(|&step| !matches!(step, 135 | 160 | 185));
         match self {
-            Way::Larger => STEPS.into_iter().find(|s| *s > percent).unwrap_or(STEPS[STEPS.len() - 1]),
-            Way::Smaller => STEPS.into_iter().rev().find(|s| *s < percent).unwrap_or(STEPS[0]),
+            Way::Larger => steps.find(|s| *s > percent).unwrap_or(STEPS[STEPS.len() - 1]),
+            Way::Smaller => steps.rfind(|s| *s < percent).unwrap_or(STEPS[0]),
             Way::Usual => USUAL,
         }
     }
@@ -166,6 +168,17 @@ mod tests {
         assert_eq!((Way::Larger.from(100), Way::Smaller.from(100), Way::Usual.from(300)), (110, 90, 100));
         assert_eq!((Way::Larger.from(500), Way::Smaller.from(25)), (500, 25));
         assert_eq!((Way::Larger.from(120), Way::Smaller.from(120)), (125, 110));
+    }
+
+    #[test]
+    fn shortcuts_step_across_intermediate_defaults_in_both_directions() {
+        for (lower, default, upper) in [(125, 135, 150), (150, 160, 175), (175, 185, 200)] {
+            assert_eq!(percent(&default.to_string()), Some(default));
+            assert_eq!(Way::Larger.from(lower), upper);
+            assert_eq!(Way::Smaller.from(upper), lower);
+            assert_eq!(Way::Larger.from(default), upper);
+            assert_eq!(Way::Smaller.from(default), lower);
+        }
     }
 
     #[test]

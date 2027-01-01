@@ -1130,14 +1130,14 @@ impl PageSession<'_> {
     }
 
     /// Do not hold a document or services borrow across a page callback.
-    fn post_entries(&mut self, form: NodeId, by: Option<NodeId>) -> Option<Vec<forms::Entry>> {
+    fn post_entries(&mut self, form: NodeId, by: Option<NodeId>, encoding: &str) -> Option<Vec<forms::Entry>> {
         self.input.building_form_data.push(form);
         self.view.borrow_mut().post_files.push(None);
         self.point_at(form);
         if let Some(by) = by {
             self.point_at(by);
         }
-        let result = self.call("postEntries()");
+        let result = self.call(&format!("postEntries({})", super::js_string(encoding)));
         self.input.building_form_data.pop();
         let files = self.view.borrow_mut().post_files.pop()??;
         let lean_js::JsValue::String(pairs) = result? else { return None };
@@ -1149,6 +1149,9 @@ impl PageSession<'_> {
         if self.sandboxed("allow-forms") || self.input.building_form_data.contains(&form) || self.input.building_form_data.len() >= 16 {
             return;
         }
+        // A submit handler can move the button or change its type before
+        // the queued submission is processed. Ignore stale overrides too.
+        let by = by.filter(|&n| self.engine.doc(|d| forms::is_submit(d, n) && forms::form_of(d, n) == Some(form)));
         let code = self.engine.doc(|d| connected(d, form).then(|| forms::code(d, form, by, &self.base)).flatten());
         if let Some((code, name)) = code {
             if self.security.allows_form_action(&code) {
@@ -1157,8 +1160,9 @@ impl PageSession<'_> {
             return;
         }
         let edited = if self.bridge.is_some() && self.heard(&["formdata"]) && self.engine.doc(|d| connected(d, form) && forms::posts(d, form, by)) {
-            let Some(entries) = self.post_entries(form, by) else { return };
-            Some(entries)
+            let encoding = self.engine.doc(|d| forms::form_encoding(d, form, self.services.borrow().encoding));
+            let Some(entries) = self.post_entries(form, by, encoding.name()) else { return };
+            Some((entries, encoding))
         } else {
             None
         };
