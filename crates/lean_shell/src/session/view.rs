@@ -818,18 +818,14 @@ impl Scrolls for View {
 }
 
 /// HTML window features use comma or ASCII whitespace between names.
-/// Only an equals sign starts a value. Returns (detach opener, hide referrer).
-/// The last noreferrer wins. Keep explicit noopener restrictions even if
-/// another occurrence follows, and treat unknown noopener values as restrictive.
-pub fn window_restrictions(mut rest: &str) -> (bool, bool) {
+/// Only an equals sign starts a value.
+fn window_features(mut rest: &str) -> impl Iterator<Item = (&str, &str)> {
     let space = |c: char| c.is_ascii_whitespace();
-    let separator = |c: char| space(c) || matches!(c, ',' | '=');
-    let mut detach = false;
-    let mut hide = false;
-    loop {
+    let separator = move |c: char| space(c) || matches!(c, ',' | '=');
+    std::iter::from_fn(move || {
         rest = rest.trim_start_matches(separator);
         if rest.is_empty() {
-            return (detach || hide, hide);
+            return None;
         }
         let (name, after) = rest.split_at(rest.find(separator).unwrap_or(rest.len()));
         rest = after.trim_start_matches(space);
@@ -838,15 +834,44 @@ pub fn window_restrictions(mut rest: &str) -> (bool, bool) {
             rest = rest.trim_start_matches(|c| space(c) || c == '=');
             (value, rest) = rest.split_at(rest.find(separator).unwrap_or(rest.len()));
         }
+        Some((name, value))
+    })
+}
+
+/// Whether the value of a feature turns it on.
+fn is_on(value: &str) -> bool {
+    // A nonzero integer prefix counts, even if it would overflow.
+    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+    value.is_empty() || value.eq_ignore_ascii_case("yes") || value.eq_ignore_ascii_case("true")
+        || digits.bytes().take_while(u8::is_ascii_digit).any(|b| b != b'0')
+}
+
+/// What window features take away. Returns (detach opener, hide referrer).
+/// The last noreferrer wins. Keep explicit noopener restrictions even if
+/// another occurrence follows, and treat unknown noopener values as restrictive.
+pub fn window_restrictions(features: &str) -> (bool, bool) {
+    let mut detach = false;
+    let mut hide = false;
+    for (name, value) in window_features(features) {
         if name.eq_ignore_ascii_case("noreferrer") {
-            // A nonzero integer prefix counts, even if it would overflow.
-            let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
-            hide = value.is_empty() || value.eq_ignore_ascii_case("yes") || value.eq_ignore_ascii_case("true")
-                || digits.bytes().take_while(u8::is_ascii_digit).any(|b| b != b'0');
+            hide = is_on(value);
         } else if name.eq_ignore_ascii_case("noopener") {
             detach |= value != "0" && !value.eq_ignore_ascii_case("no") && !value.eq_ignore_ascii_case("false");
         }
     }
+    (detach || hide, hide)
+}
+
+/// Whether window features ask for a window of its own to look at now: by name, or with a size.
+pub fn window_is_popup(features: &str) -> bool {
+    let (mut said, mut sized) = (None, false);
+    for (name, value) in window_features(features) {
+        if name.eq_ignore_ascii_case("popup") {
+            said = Some(is_on(value));
+        }
+        sized |= ["width", "height", "innerwidth", "innerheight"].iter().any(|n| name.eq_ignore_ascii_case(n));
+    }
+    said.unwrap_or(sized)
 }
 
 impl JsHost for LiveHost {
@@ -1669,12 +1694,15 @@ impl JsHost for LiveHost {
     fn window_contact(&mut self, action: &str, key: &str, target: &str, data: &str) -> Option<String> {
         let route = self.services.borrow().windows.0.clone()?;
         // Parse the full feature list before applying the message limit.
-        // Only opener and referrer restrictions cross the process boundary.
+        // Only opener and referrer restrictions and the kind of window cross the process boundary.
         let data = if action == "open" {
-            match window_restrictions(data) {
-                (_, true) => "noreferrer",
-                (true, false) => "noopener",
-                (false, false) => "",
+            match (window_restrictions(data), window_is_popup(data)) {
+                ((_, true), false) => "noreferrer",
+                ((_, true), true) => "noreferrer popup",
+                ((true, false), false) => "noopener",
+                ((true, false), true) => "noopener popup",
+                ((false, false), false) => "",
+                ((false, false), true) => "popup",
             }
         } else {
             data
@@ -1692,6 +1720,11 @@ impl JsHost for LiveHost {
             let mut by = security.as_initiator();
             by.sandbox = security.sandbox_of_popups();
             to = Some(super::Navigation { url: target.into(), initiator: Some(by), touched, ..Default::default() });
+        } else if matches!(action, "go" | "reload") {
+            let security = self.page_now();
+            let mut by = security.as_initiator();
+            by.sandbox = security.sandbox_of_popups();
+            to = Some(super::Navigation { url: target.into(), initiator: Some(by), ..Default::default() });
         }
         let request = lean_ipc::favor::Contact {
             command: self.services.borrow().window_command,

@@ -201,10 +201,20 @@ pub struct LayoutInfo {
     pub time: Duration,
 }
 
+/// Who a page is for other windows that are linked with its own.
+pub enum Reach {
+    /// Out of reach.
+    Cut,
+    /// The empty document.
+    Blank,
+    /// This origin has the page, and whether it may have no opener.
+    Origin(String, bool),
+}
+
 /// What a page reports.
 pub enum PageEvent {
     /// Origin from the fetched response, never supplied by a page process.
-    ContactOrigin(Option<String>),
+    ContactOrigin(Reach),
     /// A synchronous question on the sending document's own channel.
     Contact(Instant, lean_ipc::favor::Contact, Option<Box<Navigation>>, std::sync::mpsc::SyncSender<String>),
     /// Current address and typed text for encrypted session recovery.
@@ -684,8 +694,13 @@ fn run(
     if let Some(id) = arrived.service_client_id().filter(|_| !failed) {
         let _ = mailbox.service_client.set(id);
     }
-    let origin = arrived.contact_origin().filter(|_| !failed && !own);
-    post.send(PageEvent::ContactOrigin(origin));
+    let reach = match arrived.contact_origin() {
+        _ if failed || own => Reach::Cut,
+        Some((origin, alone)) => Reach::Origin(origin, alone),
+        None if to.url == "about:blank" => Reach::Blank,
+        None => Reach::Cut,
+    };
+    post.send(PageEvent::ContactOrigin(reach));
     let _ = mailbox.contact.set(post.clone());
     arrived.judge().tally().set_page(post.id);
     let asks_as = arrived.judge().asks_as(&PermissionAsk::Notifications);

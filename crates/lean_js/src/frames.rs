@@ -2110,9 +2110,10 @@ fn open_window(scope: Scope, args: Args, mut rv: Ret) {
         return rv.set_bool(true);
     }
     if Rc::ptr_eq(&shared, &home) && home.place.id == home.place.parent && is_there(&home)
-        && (url.starts_with("https://") || url.starts_with("http://"))
+        && (url.is_empty() || url == "about:blank" || url.starts_with("https://") || url.starts_with("http://"))
     {
-        let reply = shared.host.borrow_mut().window_contact("open", &name, &url, &features);
+        let to = if url.is_empty() { "about:blank" } else { &url };
+        let reply = shared.host.borrow_mut().window_contact("open", &name, to, &features);
         if let Some(key) = reply {
             use_activation(&shared);
             return rv.set(js_str(scope, &key).into());

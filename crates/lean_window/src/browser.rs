@@ -1989,7 +1989,10 @@ impl Browser {
         }
         let viewport = self.viewport_for(&to.url);
         let visible = index == self.active;
-        self.revoke_contacts(index);
+        // Only the user ends what links two windows. Signing in leads a popup over several pages.
+        if to.initiator.is_none() {
+            self.revoke_contacts(index);
+        }
         let Some(t) = self.tabs.get_mut(index) else {
             return;
         };
@@ -2891,7 +2894,7 @@ impl Browser {
         };
         let from_loading = t.loading.as_ref().is_some_and(|l| l.page.id == id);
         match event {
-            PageEvent::ContactOrigin(origin) if from_loading => t.contact.arrive(id, origin),
+            PageEvent::ContactOrigin(reach) if from_loading => t.contact.arrive(id, reach),
             PageEvent::Contact(until, request, to, reply) if Instant::now() < until => {
                 let answer = self.window_contact(index, id, request, to, now);
                 let _ = reply.send(answer.unwrap_or_default());

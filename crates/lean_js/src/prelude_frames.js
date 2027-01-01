@@ -286,16 +286,51 @@
   // other's global object, even when the two origins happen to match.
   const contacts = new Map();
   const contact = (op, key = '', target = '', data = '') => rare(8).windowContact(op, key, target, data);
-  const contactView = (key) => {
+  // Any page may lead the window elsewhere that it has opened, and one of the
+  // same origin its opener. Only for the same origin is there something to read.
+  const contactPlace = (key) => {
+    const go = (to, how) => {
+      const url = native.resolveFor(`${to}`);
+      if (url === null) throw new DOMException(`'${to}' is not a valid URL`, 'SyntaxError');
+      contact('go', key, url, how);
+    };
+    const read = (part) => native.url(contact('href', key) || refuse())[part];
+    return freeze({
+      __proto__: null,
+      get href() { return read(0); },
+      set href(to) { go(to, ''); },
+      get protocol() { return read(1); },
+      get host() { return read(4); },
+      get hostname() { return read(5); },
+      get port() { return read(6); },
+      get pathname() { return read(7); },
+      get search() { return read(8); },
+      get hash() { return read(9); },
+      get origin() { return read(10); },
+      assign(to) { go(to, ''); },
+      replace(to) { go(to, 'replace'); },
+      reload() { contact('reload', key, read(0)); },
+      toString() { return read(0); },
+    });
+  };
+  // A window opened empty belongs to whoever has opened it, who sends it to its
+  // address later. That and the opener have a `location`.
+  const contactView = (key, blank = false) => {
     if (!key) return null;
     if (contacts.has(key)) return contacts.get(key);
+    const place = blank || key === 'up' ? contactPlace(key) : undefined;
     const proxy = freeze({
       __proto__: null,
+      get location() { return place; },
+      set location(to) { if (place) place.href = to; },
+      focus() { contact('focus', key); },
+      blur() {},
       get closed() { return contact('live', key) !== 'yes'; },
       close() { contact('close', key); },
       postMessage(data, options, transfer) {
-        const { 0: target, 1: ports } = targetOf(options, transfer, arguments.length);
-        if (!target || target === '*' || target === '/') return;
+        const { 0: wanted, 1: ports } = targetOf(options, transfer, arguments.length);
+        const target = wanted === '/' ? ownOrigin : wanted;
+        if (!target || target === '*') return;
         if (ports.length) throw new DOMException('Transfers between windows are unavailable', 'DataCloneError');
         const text = JSON.stringify(data);
         if (typeof text !== 'string' || text.length > 16384) throw new DOMException('Unsupported window message', 'DataCloneError');
@@ -322,7 +357,7 @@
       return viewOf(id);
     }
     const opened = rare(8).openWindow(to, target, `${features}`);
-    if (typeof opened === 'string') return contactView(opened);
+    if (typeof opened === 'string') return contactView(opened, to === '' || to === 'about:blank');
     if (!opened) native.log(3, 'window.open is not supported here');
     return null;
   };

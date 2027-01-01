@@ -436,6 +436,8 @@ impl Process {
             let mut to = self.documents.navigation(lean_ipc::frame_want::FIRST, &request.target, None, false, true)?;
             to.touched = Some(pressed);
             Some(to)
+        } else if matches!(request.action.as_str(), "go" | "reload") {
+            Some(self.documents.navigation(lean_ipc::frame_want::FIRST, &request.target, None, false, true)?)
         } else { None };
         Some(route.contact(request, to))
     }

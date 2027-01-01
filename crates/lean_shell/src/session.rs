@@ -61,7 +61,7 @@ mod states;
 mod transition;
 mod undo;
 pub(crate) mod view;
-pub use view::window_restrictions;
+pub use view::{window_is_popup, window_restrictions};
 mod worlds;
 mod whole;
 pub use whole::{PageBody, Whole};
@@ -1001,15 +1001,20 @@ impl Arrived {
         self.options.load.viewport = viewport;
     }
 
-    /// Only actual HTTP documents without an isolating opener policy may be linked.
-    pub fn contact_origin(&self) -> Option<String> {
+    /// Only actual HTTP documents without an isolating opener policy may be linked. Returns the
+    /// origin, and whether the page may have windows of its own but no opener.
+    pub fn contact_origin(&self) -> Option<(String, bool)> {
         let origin = self.judge().origin();
-        let isolated = self.headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("cross-origin-opener-policy") && value.trim() != "unsafe-none"
-        });
+        // Parameters such as `report-to` change nothing. What is no value counts as none.
+        let policies = || {
+            self.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("cross-origin-opener-policy"))
+                .flat_map(|(_, value)| value.split(',')).filter_map(|v| v.split(';').next()).map(str::trim)
+        };
+        let isolated = policies().any(|v| matches!(v, "same-origin" | "same-origin-plus-COEP"));
+        let alone = policies().any(|v| matches!(v, "same-origin-allow-popups" | "noopener-allow-popups"));
         (!isolated && !self.framed && self.security.made_url().is_none()
             && matches!(self.url.scheme(), "http" | "https") && origin == self.url.origin().ascii_serialization()
-            && origin.len() <= lean_ipc::act::MAX_URL).then_some(origin)
+            && origin.len() <= lean_ipc::act::MAX_URL).then_some((origin, alone))
     }
 
     /// The URL after redirects.
