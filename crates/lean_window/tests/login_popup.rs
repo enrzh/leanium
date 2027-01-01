@@ -119,7 +119,8 @@ impl Site {
                 log.lock().unwrap().push(format!("{head}{}", String::from_utf8_lossy(&body)));
                 let (status, page) = answer(&path);
                 if path == "/endless" {
-                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 9999\r\n\r\n<title>");
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                    let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: 9999\r\n\r\n<title>");
                     let _ = s.read(&mut byte);
                     continue;
                 }
@@ -397,6 +398,151 @@ fn a_page_that_is_stopped_leaves_the_link() {
         t.titled("token 3 from provider");
         t.b.close();
     }
+}
+
+impl Bench {
+    fn wait(&mut self, millis: u64) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(millis) {
+            self.step();
+        }
+    }
+
+    /// The page shown in this tab goes to one that arrives and never ends.
+    fn lead_on(&mut self, tab: usize) {
+        self.b.select_tab(tab, Instant::now());
+        self.b.eval("location.href = '/endless'");
+        self.until("on its way", |b| b.loading());
+        self.wait(500);
+        assert!(self.b.loading());
+    }
+}
+
+/// What ends the link while a page is on its way in one of the two windows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    /// The user enters an address at the opener, where the page is on its way.
+    AtOpener,
+    /// The same, with the page on its way in the popup.
+    AtOpenerOfBusyPopup,
+    /// The user enters an address at the popup, where the page is on its way.
+    AtPopup,
+    /// The page on its way in the popup isolates itself.
+    PopupIsolated,
+    /// The page on its way at the opener does.
+    OpenerIsolated,
+}
+
+/// Nothing comes of the load, so both documents stay. They are strangers nevertheless. Returns what
+/// went wrong.
+fn strangers(end: End, remote: bool, empty: bool) -> Vec<String> {
+    let (a, site) = Site::listen();
+    let (b, provider) = Site::listen();
+    let page = format!(
+        "<!doctype html><title>shop</title><style>*{{margin:0}}</style><div style='height:80px' onclick=\"h = window.open('{provider}/form', 'x', 'width=300')\">x</div>
+        <script>let h; onmessage = (e) => {{ document.title = 'shop heard ' + e.data; }}</script>"
+    );
+    let form = "<title>form</title><script>const kept = opener; onmessage = (e) => { document.title = 'form heard ' + e.data; }</script>";
+    let serve = |listener, page: String, isolated: bool| {
+        Site::serve(listener, move |path| match path {
+            "/none" => ("204 No Content".into(), String::new()),
+            "/endless" if isolated => ("200 OK\r\nCross-Origin-Opener-Policy: same-origin".into(), String::new()),
+            _ => ok(page.clone()),
+        })
+    };
+    let _own = serve(a, page, end == End::OpenerIsolated);
+    let _other = serve(b, form.into(), end == End::PopupIsolated);
+    let mut t = Bench::new(remote);
+    t.shop(&format!("{site}/shop"));
+    t.click();
+    t.until("popup", |b| b.tab_count().0 == 2);
+    t.titled("form");
+    // They hear each other before.
+    t.b.eval(&format!("kept.postMessage('hello', '{site}')"));
+    t.b.select_tab(0, Instant::now());
+    t.titled("shop heard hello");
+    t.b.eval("document.title = 'shop'");
+    t.titled("shop");
+
+    let busy = usize::from(!matches!(end, End::AtOpener | End::OpenerIsolated));
+    t.lead_on(busy);
+    let typed = match end {
+        End::AtOpener | End::AtOpenerOfBusyPopup => Some((0, &site)),
+        End::AtPopup => Some((1, &provider)),
+        End::PopupIsolated | End::OpenerIsolated => None,
+    };
+    let (tab, origin) = typed.unwrap_or((busy, if busy == 0 { &site } else { &provider }));
+    t.b.select_tab(tab, Instant::now());
+    match (typed.is_some(), empty) {
+        (true, true) => t.b.navigate(&format!("{origin}/none"), Instant::now()),
+        (true, false) => {
+            t.b.navigate(&format!("{origin}/endless"), Instant::now());
+            t.wait(500);
+            t.b.stop();
+        }
+        (false, true) => t.b.eval("location.href = '/none'"),
+        (false, false) => t.b.stop(),
+    }
+    t.until("nothing came", |b| !b.loading());
+    if tab != busy {
+        t.b.select_tab(busy, Instant::now());
+        t.b.stop();
+    }
+
+    let mut wrong = Vec::new();
+    let mut look = |t: &mut Bench, tab: usize, script: String, heard: &str, want: &str| {
+        t.b.select_tab(tab, Instant::now());
+        t.b.eval(&script);
+        t.until("an answer", |b| b.title().starts_with("is "));
+        if t.b.title() != want {
+            wrong.push(format!("{end:?} remote={remote} empty={empty}: {} instead of {want}", t.b.title()));
+        }
+        // What was sent is to be heard over there, or not.
+        t.b.select_tab(1 - tab, Instant::now());
+        t.wait(300);
+        if t.b.title().contains("heard") {
+            wrong.push(format!("{end:?} remote={remote} empty={empty}: {heard} {:?}", t.b.title()));
+        }
+    };
+    look(&mut t, 1, format!("kept.postMessage('leak', '{site}'); document.title = opener === null ? 'is alone' : 'is linked'"), "opener", "is alone");
+    look(&mut t, 0, format!("h.postMessage('leak', '{provider}'); document.title = h.closed ? 'is closed' : 'is open'"), "popup", "is closed");
+    t.b.close();
+    wrong
+}
+
+fn stays_cut(end: End) {
+    let mut wrong = Vec::new();
+    for remote in [false, true] {
+        for empty in [false, true] {
+            wrong.extend(strangers(end, remote, empty));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn an_address_at_a_busy_opener_ends_the_link_for_good() {
+    stays_cut(End::AtOpener);
+}
+
+#[test]
+fn an_address_at_the_opener_ends_the_link_of_a_busy_popup_for_good() {
+    stays_cut(End::AtOpenerOfBusyPopup);
+}
+
+#[test]
+fn an_address_at_a_busy_popup_ends_the_link_for_good() {
+    stays_cut(End::AtPopup);
+}
+
+#[test]
+fn isolation_of_a_popup_that_is_given_up_ends_the_link_for_good() {
+    stays_cut(End::PopupIsolated);
+}
+
+#[test]
+fn isolation_of_an_opener_that_is_given_up_ends_the_link_for_good() {
+    stays_cut(End::OpenerIsolated);
 }
 
 /// Without a popup: typed in, Enter in the password, and either the form goes to another origin and

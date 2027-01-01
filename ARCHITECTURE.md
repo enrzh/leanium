@@ -313,7 +313,8 @@ Merged with wave37 and *not built yet*:
 
 `window.open` gives a page a handle on the tab, and that tab an `opener` (`browser/contact.rs`). The link lasts while
 pages lead from one to the next, as they do when somebody signs in with the account of another site. It ends when the
-user enters an address, when the opener is replaced, and at a page that `Cross-Origin-Opener-Policy` isolates. Messages
+user enters an address, when the opener is replaced, and at a page that `Cross-Origin-Opener-Policy` isolates,
+and stays ended if nothing comes of that load (204, stopped). Messages
 are JSON of at most 16 KB and need an exact target origin; `*` is dropped. Only an opener, and a window that was
 opened empty, has a `location`. A window with a size comes to the front.
 

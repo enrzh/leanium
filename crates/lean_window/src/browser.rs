@@ -2895,7 +2895,7 @@ impl Browser {
         };
         let from_loading = t.loading.as_ref().is_some_and(|l| l.page.id == id);
         match event {
-            PageEvent::ContactOrigin(reach) if from_loading => t.contact.arrive(id, reach, t.shown.as_ref().map(|s| s.page.id)),
+            PageEvent::ContactOrigin(reach) if from_loading => self.arrive_contact(index, id, reach),
             PageEvent::Contact(until, request, to, reply) if Instant::now() < until => {
                 let answer = self.window_contact(index, id, request, to, now);
                 let _ = reply.send(answer.unwrap_or_default());

@@ -6,7 +6,9 @@
 //! Going back to such a page, or loading it again, keeps the link as well. A
 //! page that isolates itself, an error, or an address that the user enters
 //! ends it, the last one even if it fails. So does everything that replaces
-//! the document of the opener. HTTP redirects precede arrive().
+//! the document of the opener. An ended link stays so: where nothing comes of
+//! the load, the document that remains is not linked again. HTTP redirects
+//! precede arrive().
 use super::{again, Browser, CacheMode, Instant, Kind, Navigation, PageId, Tab, ACTIVATION};
 use crate::page::Reach;
 use lean_ipc::favor::Contact;
@@ -41,8 +43,16 @@ impl Endpoint {
         }
     }
 
-    /// `shown` is the document that this one is to replace.
-    pub(super) fn arrive(&mut self, id: PageId, reach: Reach, shown: Option<PageId>) {
+    /// Ends the link with the opener if `which` says so of it, also for the document that is
+    /// back if nothing comes of the one on its way.
+    fn forget_opener(&mut self, which: impl Fn(PageId) -> bool) {
+        for opener in std::iter::once(&mut self.opener).chain(self.last.as_mut().map(|l| &mut l.opener)) {
+            opener.take_if(|id| which(*id));
+        }
+    }
+
+    /// `shown` is the document that this one is to replace. Returns whether the links of the tab end.
+    fn arrive(&mut self, id: PageId, reach: Reach, shown: Option<PageId>) -> bool {
         if self.document != id {
             if shown == Some(self.document) {
                 self.last = Some(Box::new(Self { last: None, origin: self.origin.clone(), ..*self }));
@@ -52,7 +62,7 @@ impl Endpoint {
         }
         self.pending = false;
         if let (true, Reach::Blank) = (self.blank, &reach) {
-            return;
+            return false;
         }
         self.blank = false;
         let (origin, alone) = match reach {
@@ -60,9 +70,7 @@ impl Endpoint {
             Reach::Blank | Reach::Cut => (None, true),
         };
         self.origin = origin;
-        if alone {
-            self.opener = None;
-        }
+        alone
     }
 }
 
@@ -92,6 +100,25 @@ impl Tab {
 }
 
 impl Browser {
+    /// A page on its way in this tab has come so far that its origin is known.
+    pub(super) fn arrive_contact(&mut self, index: usize, id: PageId, reach: Reach) {
+        let Some(tab) = self.tabs.get_mut(index) else { return };
+        if tab.contact.arrive(id, reach, tab.shown.as_ref().map(|s| s.page.id)) {
+            self.end_contacts(index);
+        }
+    }
+
+    /// Ends the links of a tab in both directions, those of the document shown and those of the
+    /// one on its way.
+    fn end_contacts(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get_mut(index) else { return };
+        tab.contact.forget_opener(|_| true);
+        let ends = [Some(tab.contact.document), tab.contact.last.as_ref().map(|l| l.document)];
+        for other in &mut self.tabs {
+            other.contact.forget_opener(|id| ends.contains(&Some(id)));
+        }
+    }
+
     /// Revoke both directions before a load that the user asks for. A 204/205
     /// leaves the same document, verified origin and reference budget available
     /// for new opens. Revoked is revoked, also if nothing comes of the load.
@@ -100,19 +127,10 @@ impl Browser {
         tab.recall_contact();
         let endpoint = &mut tab.contact;
         if let Some(last) = &mut endpoint.last {
-            last.opener = None;
             last.popup = false;
         }
-        endpoint.opener = None;
         endpoint.popup = false;
-        if endpoint.references != 0 {
-            let id = endpoint.document;
-            for other in &mut self.tabs {
-                if other.contact.opener == Some(id) {
-                    other.contact.opener = None;
-                }
-            }
-        }
+        self.end_contacts(index);
     }
 
     pub(super) fn window_contact(
