@@ -1989,7 +1989,8 @@ impl Browser {
         }
         let viewport = self.viewport_for(&to.url);
         let visible = index == self.active;
-        // Only the user ends what links two windows. Signing in leads a popup over several pages.
+        // An address that the user enters ends what links two windows. Pages that lead on, as in
+        // signing in, do not.
         if to.initiator.is_none() {
             self.revoke_contacts(index);
         }
@@ -2894,7 +2895,7 @@ impl Browser {
         };
         let from_loading = t.loading.as_ref().is_some_and(|l| l.page.id == id);
         match event {
-            PageEvent::ContactOrigin(reach) if from_loading => t.contact.arrive(id, reach),
+            PageEvent::ContactOrigin(reach) if from_loading => t.contact.arrive(id, reach, t.shown.as_ref().map(|s| s.page.id)),
             PageEvent::Contact(until, request, to, reply) if Instant::now() < until => {
                 let answer = self.window_contact(index, id, request, to, now);
                 let _ = reply.send(answer.unwrap_or_default());

@@ -118,6 +118,11 @@ impl Site {
                 let path = head.split_whitespace().nth(1).unwrap_or("").to_owned();
                 log.lock().unwrap().push(format!("{head}{}", String::from_utf8_lossy(&body)));
                 let (status, page) = answer(&path);
+                if path == "/endless" {
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 9999\r\n\r\n<title>");
+                    let _ = s.read(&mut byte);
+                    continue;
+                }
                 let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
             }
         });
@@ -362,6 +367,35 @@ fn isolation_on_the_way_cuts_the_link() {
             t.titled("cancelled");
             t.b.close();
         }
+    }
+}
+
+/// A page that has begun to arrive and is stopped leaves the popup with the one it had.
+#[test]
+fn a_page_that_is_stopped_leaves_the_link() {
+    for remote in [false, true] {
+        let (a, site) = Site::listen();
+        let (b, provider) = Site::listen();
+        let page = shop(&provider, &format!("h = window.open('{provider}/form', 'x', 'width=300')"));
+        let _own = Site::serve(a, move |_| ok(page.clone()));
+        let _other = Site::serve(b, move |_| ok("<title>form</title><script>0</script>"));
+        let mut t = Bench::new(remote);
+        t.shop(&format!("{site}/shop"));
+        t.click();
+        t.until("popup", |b| b.tab_count().0 == 2);
+        t.titled("form");
+        t.b.eval("location.href = '/endless'");
+        t.until("on its way", |b| b.loading());
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(500) {
+            t.step();
+        }
+        assert!(t.b.loading());
+        t.b.stop();
+        t.b.eval(&format!("opener.postMessage({{ code: 3 }}, '{site}')"));
+        t.b.select_tab(0, Instant::now());
+        t.titled("token 3 from provider");
+        t.b.close();
     }
 }
 

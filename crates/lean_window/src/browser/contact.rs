@@ -2,8 +2,9 @@
 //! in this Browser. It is not a tab number, URL, name, or something restored
 //! from history. The window keeps it while pages lead from one to the next, as
 //! they do when somebody signs in there; each message goes to the document
-//! that is there at the time, and only if its origin is the one asked for. A
-//! page that isolates itself, an error, or a load that the user has asked for
+//! that is there at the time, and only if its origin is the one asked for.
+//! Going back to such a page, or loading it again, keeps the link as well. A
+//! page that isolates itself, an error, or an address that the user enters
 //! ends it, the last one even if it fails. So does everything that replaces
 //! the document of the opener. HTTP redirects precede arrive().
 use super::{again, Browser, CacheMode, Instant, Kind, Navigation, PageId, Tab, ACTIVATION};
@@ -25,6 +26,8 @@ pub(super) struct Endpoint {
     /// It was opened without an address, and has led nowhere yet.
     blank: bool,
     references: u8,
+    /// Of the document still shown while the one above has arrived and not replaced it.
+    last: Option<Box<Endpoint>>,
 }
 
 impl Endpoint {
@@ -33,10 +36,17 @@ impl Endpoint {
         if moved.contains(&self.document) || self.opener.is_some_and(|id| moved.contains(&id)) {
             self.opener = None;
         }
+        if let Some(last) = &mut self.last {
+            last.disconnect(moved);
+        }
     }
 
-    pub(super) fn arrive(&mut self, id: PageId, reach: Reach) {
+    /// `shown` is the document that this one is to replace.
+    pub(super) fn arrive(&mut self, id: PageId, reach: Reach, shown: Option<PageId>) {
         if self.document != id {
+            if shown == Some(self.document) {
+                self.last = Some(Box::new(Self { last: None, origin: self.origin.clone(), ..*self }));
+            }
             self.document = id;
             self.references = 0;
         }
@@ -65,6 +75,15 @@ impl Tab {
             && self.contact_page().is_some()
     }
 
+    /// A page that had arrived was given up, for instance stopped by the user. The one that
+    /// stays is as it was.
+    fn recall_contact(&mut self) {
+        let shown = self.shown.as_ref().map(|s| s.page.id);
+        if self.contact_page().is_none() && self.contact.last.as_ref().is_some_and(|l| shown == Some(l.document)) {
+            self.contact = *self.contact.last.take().unwrap_or_default();
+        }
+    }
+
     /// The page of the document that is linked. It may still load, and another may be on its way.
     fn contact_page(&self) -> Option<&crate::page::PageHandle> {
         let pages = [self.loading.as_ref().map(|l| &l.page), self.shown.as_ref().map(|s| &s.page)];
@@ -78,7 +97,12 @@ impl Browser {
     /// for new opens. Revoked is revoked, also if nothing comes of the load.
     pub(super) fn revoke_contacts(&mut self, index: usize) {
         let Some(tab) = self.tabs.get_mut(index) else { return };
+        tab.recall_contact();
         let endpoint = &mut tab.contact;
+        if let Some(last) = &mut endpoint.last {
+            last.opener = None;
+            last.popup = false;
+        }
         endpoint.opener = None;
         endpoint.popup = false;
         if endpoint.references != 0 {
@@ -99,6 +123,7 @@ impl Browser {
         to: Option<Box<Navigation>>,
         now: Instant,
     ) -> Option<String> {
+        self.tabs.iter_mut().for_each(Tab::recall_contact);
         let tab = self.tabs.get_mut(index)?;
         if !tab.current_contact(id) {
             return None;
