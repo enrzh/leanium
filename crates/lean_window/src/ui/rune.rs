@@ -778,7 +778,7 @@ mod tests {
         assert!(bar.pixels().pixels.contains(&0xff6ca8ff));
         let menu = [("Fragen".into(), true), ("✓ Blockieren".into(), true)];
         let (pixels, size) = bar.rune_list(&menu, (1, 0), 2, 280.0, 1.0).unwrap();
-        assert_eq!(size, (280, 44));
+        assert_eq!(size, (280, 2 * ROW as u32));
         assert!(pixels.contains(&0xff6ca8ff));
         let download = Row {
             name: "Leseliste.pdf".into(),
