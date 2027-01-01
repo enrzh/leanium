@@ -192,6 +192,30 @@ fn scripts_bring_fonts() {
     }
 }
 
+/// The browser shows PDF files itself on a Mac and says so, whatever its name: a list without plugins
+/// says that it cannot. Google refuses to sign in with a browser that says that. The names are those
+/// of the HTML standard, "PDF viewing support".
+#[test]
+fn a_browser_that_shows_pdf_files_says_so() {
+    let page = "<!doctype html><script>
+        const { plugins: p, mimeTypes: m } = navigator;
+        document.title = [navigator.pdfViewerEnabled, p.length, [...p].map((x) => x.name), [...m].map((x) => x.type),
+            p[0]?.[0] === m[0], m[1]?.enabledPlugin === p[0], !navigator.userAgent.includes('Chrome')].join('|');
+        </script>";
+    let (at, _) = serve(vec![("/", HTML, page.into())]);
+    let names = "PDF Viewer,Chrome PDF Viewer,Chromium PDF Viewer,Microsoft Edge PDF Viewer,WebKit built-in PDF";
+    let want = if cfg!(target_os = "macos") {
+        format!("true|5|{names}|application/pdf,text/pdf|true|true|true")
+    } else {
+        "false|0|||false|false|true".to_owned()
+    };
+    for page_processes in [false, true] {
+        let mut t = Bench::new(page_processes, Options::default());
+        t.open(&at);
+        t.titled(&want);
+    }
+}
+
 /// The same words on every Mac, for servers and for all scripts.
 #[test]
 fn the_system_is_named_as_in_every_browser() {
