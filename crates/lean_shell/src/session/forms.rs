@@ -404,7 +404,7 @@ fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>, files: &Chos
             }
             continue;
         }
-        if html(doc, n) == Some(a::SELECT) && chosen(doc, n).is_none() {
+        if html(doc, n) == Some(a::SELECT) && chosen(doc, n).is_none_or(|o| is_disabled(doc, o)) {
             continue;
         }
         out.push(Entry::text(name, value(doc, n).replace("\r\n", "\n").replace('\n', "\r\n")));
@@ -690,6 +690,19 @@ mod tests {
             "https://a.test/find?q=a+b%26%C3%BC&c=on&r=2&s=two&t=x%0D%0Ay&b=go&outside=yes"
         );
         assert!(body.is_none() && tab.is_empty());
+    }
+
+    #[test]
+    fn formdata_skips_disabled_selected_options() {
+        let doc = parse(
+            "<form id=f><select name=x multiple><option selected>keep</option>
+             <option disabled selected>disabled</option><optgroup disabled><option selected>grouped</option></optgroup></select>
+             <select name=y><option>fallback</option><option disabled selected>blocked</option></select>
+             <select name=z><optgroup disabled><option selected>blocked</option></optgroup></select></form>",
+        );
+        let form = by_id(&doc, doc.root(), "f").unwrap();
+        let data = entries(&doc, form, None, &Chosen::default(), UTF_8);
+        assert_eq!(urlencoded(&data, UTF_8), "x=keep");
     }
 
     #[test]

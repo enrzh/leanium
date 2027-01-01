@@ -2915,6 +2915,27 @@ fn formdata_post_after_handler(html: &'static str) -> String {
 }
 
 #[test]
+fn formdata_skips_disabled_selected_options() {
+    let body = formdata_post_after_handler(r#"
+        <form method=post action=/sent>
+          <select name=x multiple>
+            <option selected>first</option>
+            <option disabled selected>disabled</option>
+            <optgroup disabled><option selected>grouped</option></optgroup>
+            <optgroup><option selected>last</option></optgroup>
+          </select>
+          <select name=y><option>fallback</option><option disabled selected>blocked</option></select>
+          <button>Go</button>
+        </form>
+        <script>
+          const f = document.querySelector('form');
+          const values = new FormData(f).getAll('x').join('-');
+          f.addEventListener('formdata', e => e.formData.append('seen', values));
+        </script>"#);
+    assert_eq!(body, "x=first&x=last&seen=first-last");
+}
+
+#[test]
 fn formdata_direct_submit_does_not_inherit_the_cancelled_submitter() {
     let body = formdata_post_after_handler(r#"
         <form id=a method=post action=/sent><input name=wrong value=A><button name=go value=A>Go</button></form>

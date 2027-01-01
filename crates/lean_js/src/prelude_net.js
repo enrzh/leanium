@@ -620,8 +620,11 @@
             continue;
           }
           if (!name || /^(button|fieldset|object|output)$/.test(tag)) continue;
-          if (tag === 'select') for (const o of each(e.selectedOptions)) this.append(name, o.value);
-          else if (tag === 'input') {
+          if (tag === 'select') {
+            for (const o of each(e.selectedOptions)) {
+              if (!apply(isOne, o, [':disabled'])) this.append(name, o.value);
+            }
+          } else if (tag === 'input') {
             const type = inputType(e);
             if (/^(submit|button|reset|image)$/.test(type)) continue;
             if (type === 'file') {
