@@ -57,14 +57,21 @@ fn is_hidden(c: char) -> bool {
             | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
 }
 
-/// Whether a text has such letters. Emoji and some scripts are written with a joiner or with the
+/// Letters that leave their place empty, or only join or arrange others, though Unicode counts them
+/// neither as space nor as ignorable: the blank of Braille, joiners of Tifinagh and Brahmi, controls
+/// and blanks of hieroglyphs, the filler of Khitan and the empty notehead. They may stand in a text.
+fn is_blank(c: char) -> bool {
+    matches!(c, '\u{2800}' | '\u{2d7f}' | '\u{1107f}' | '\u{13430}'..='\u{13442}' | '\u{16fe4}' | '\u{1d159}')
+}
+
+/// Whether a text has such letters as `is_hidden` tells. Emoji and some scripts are written with a joiner or with the
 /// selector for text or picture. One of them may stand behind a letter that is seen, and a joiner
 /// behind the selector, so that no row of them can carry a message.
 fn has_hidden(text: &str) -> bool {
     let mut before = ' ';
     text.chars().any(|c| {
         let last = std::mem::replace(&mut before, c);
-        let seen = !last.is_ascii() && !last.is_whitespace() && !is_hidden(last);
+        let seen = !last.is_ascii() && !last.is_whitespace() && !is_hidden(last) && !is_blank(last);
         let fits = match c {
             '\u{200c}' => seen,
             '\u{200d}' => seen || last == '\u{fe0f}',
@@ -518,6 +525,28 @@ mod tests {
         }
         for bad in ["\u{26a0}\u{fe0f}\u{fe0f}", "\u{26a0}\u{fe0f}\u{fe0e}", "\u{645}\u{200c}\u{200d}", "\u{645}\u{200d}\u{200d}", "\u{645} \u{200d}", "1\u{200d}", "\u{26a0}\u{fe01}", "\u{26a0}\u{e0100}"] {
             assert!(with(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_blank_carries_no_joiner_and_no_selector() {
+        let with = |text: &str| Skill::new(format!("---\nname: a\ndescription: b\n---\nx{text}y\n"));
+        let hidden = |text: &str| with(text).is_err_and(|e| e == "It contains hidden characters");
+        let blanks = ['\u{2800}', '\u{2d7f}', '\u{1107f}', '\u{13430}', '\u{13441}', '\u{13442}', '\u{16fe4}', '\u{1d159}'];
+        let fillers = ['\u{115f}', '\u{1160}', '\u{180e}', '\u{3164}', '\u{ffa0}'];
+        for blank in blanks.into_iter().chain(fillers) {
+            for c in ['\u{200c}', '\u{200d}', '\u{fe0e}', '\u{fe0f}'] {
+                let pair = format!("{blank}{c}");
+                assert!(hidden(&pair), "{pair:?}");
+                assert!(hidden(&pair.repeat(32)), "{pair:?}");
+            }
+            assert!(hidden(&format!("{blank}\u{fe0f}\u{200d}")), "{blank:?}");
+        }
+        // Alone a filler is refused. The blank of Braille is the space of that script, and stays one.
+        assert!(fillers.iter().all(|c| hidden(&c.to_string())));
+        assert!(with("\u{2813}\u{2800}\u{2813}").is_ok());
+        for good in ["\u{2813}\u{fe0e}", "\u{26a0}\u{fe0f}", "\u{1f469}\u{200d}\u{1f4bb}", "\u{645}\u{6cc}\u{200c}\u{62e}", "\u{915}\u{94d}\u{200d}\u{937}"] {
+            assert!(with(good).is_ok(), "{good:?}");
         }
     }
 
