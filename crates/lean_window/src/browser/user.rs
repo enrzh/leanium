@@ -57,6 +57,8 @@ pub(super) struct State {
     #[cfg(target_os = "macos")]
     requested_default: bool,
     notice: Option<(String, Instant)>,
+    /// It may still be in the picture.
+    noted: bool,
     /// What was written in the address bar for the user, and where it leads.
     whole: Option<(String, String)>,
     /// When the pages that were seen are written.
@@ -67,6 +69,11 @@ pub(super) struct State {
 impl State {
     pub(super) fn notice(&self) -> Option<&(String, Instant)> {
         self.notice.as_ref().filter(|n| n.1 > Instant::now())
+    }
+
+    /// Whether what was told is to be taken away, once.
+    pub(super) fn notice_ends(&mut self) -> bool {
+        self.noted && self.notice().is_none() && std::mem::take(&mut self.noted)
     }
 
     pub(super) fn forget(&mut self) {
@@ -121,6 +128,7 @@ impl Browser {
 
     pub(super) fn tell(&mut self, text: String) {
         self.user.notice = Some((text, Instant::now() + NOTICE));
+        (self.user.noted, self.dirty) = (true, true);
     }
 
     /// Keeps the page as a bookmark, or offers to edit the one there is.
@@ -324,6 +332,9 @@ impl Browser {
             pairs.push((key.into_owned(), value.trim().to_owned()));
         }
         if self.change_extensions(index, &pairs, now) {
+            return true;
+        }
+        if self.change_skills(index, &pairs, now) {
             return true;
         }
         if pairs.iter().any(|p| p.0 == "addresses" && p.1 == "open") {

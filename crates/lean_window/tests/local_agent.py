@@ -38,12 +38,18 @@ def exercise(process):
     def send(op, **args):
         assert ask(op, **args)["ok"], op
 
-    def reject(op, **args):
-        assert ask(op, **args) == {"ok": False}, op
+    def reject(op, why=("invalid", "refused"), **args):
+        answer = ask(op, **args)
+        assert set(answer) == {"ok", "error"} and answer["ok"] is False and answer["error"] in why, (op, answer)
 
     def layout(s):
         return [c["key"] for c in s["controls"]]
 
+    told = ask("help")
+    assert told["ok"] and "snapshot" in told["ops"] and told["tabs"] == 6 and "mark" in told["keys"]
+    # It waits for the page instead of sending the client round.
+    first_look = ask("snapshot")
+    assert first_look["ok"], first_look
     initial = snapshot()
     reject("close")
     reject("switch", tab=999)
@@ -95,6 +101,11 @@ def exercise(process):
     reject("press", target=one(fresh, next_field)["ref"])
     send("fill", target=one(snapshot(), next_field)["ref"], text="W" * 32)
     snapshot(lambda s: one(s, next_field)["filled"])
+    for _ in range(4):
+        send("open", keys=["shape"])
+    reject("open", why=("limit",), keys=["shape"])
+    for _ in range(4):
+        send("close")
     send("close")
     restored = snapshot(lambda s: s["tab"] == first and s["tabs"] == 1)
     assert one(restored, "flag")["checked"]

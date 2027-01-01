@@ -523,7 +523,7 @@ impl Filters {
         let checked = |on: bool| if on { " checked" } else { "" };
         let mut out = format!(
             "<h2>Blocker</h2><p>{}</p>\
-             <div id=lists><p><input type=hidden name=blocker value=off>\
+             <div id=lists><p class=toggle><input type=hidden name=blocker value=off>\
              <label><input type=checkbox name=blocker value=on{}> {}</label></p>",
             tr("Block ads and trackers using lists that refresh every few days while enabled.",
                "Bei aktivem Schutz lädt Leanium die Listen alle paar Tage von den angegebenen Adressen."),
@@ -540,7 +540,7 @@ impl Filters {
             let name = tr(*name, GERMAN[i]);
             let list = state.lists.iter().find(|l| l.from == *from);
             out.push_str(&format!(
-                "<p><input type=hidden name=filter-list-{i} value=off><label><input type=checkbox name=filter-list-{i} value=on{}> {}</label><br><small>{}{}</small></p>",
+                "<p class=toggle><input type=hidden name=filter-list-{i} value=off><label><input type=checkbox name=filter-list-{i} value=on{}> {}</label><small>{}{}</small></p>",
                 checked(list.is_some()),
                 escape(name),
                 escape(from),

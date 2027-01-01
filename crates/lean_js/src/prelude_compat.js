@@ -1,3 +1,53 @@
+  // What goes with the `User-Agent` of Chrome on macOS, for pages that compare the two. It follows
+  // from that header alone, as the client hints do (`lean_net/src/agent.rs`, with the same brands),
+  // and is the same on every computer: nothing here tells what this one is.
+  const chromeAgent = /^Mozilla\/5\.0 \(Macintosh; [^)]*\) AppleWebKit\/537\.36 \(KHTML, like Gecko\) Chrome\/(\d{1,4})\.0\.0\.0 Safari\/537\.36$/;
+  const chromeMajor = () => apply(regexpExec, chromeAgent, [userAgent])?.[1];
+  const hasAgentData = () => secureContext && chromeMajor() !== undefined;
+  const addAgentData = (prototype) => define(prototype, {
+    get userAgentData() { checkNavigator(this); the('NavigatorUAData'); return values.userAgentData; },
+  });
+  section('NavigatorUAData', () => {
+    const major = chromeMajor();
+    const brandList = (rest) => [
+      { brand: 'Chromium', version: major + rest },
+      { brand: 'Google Chrome', version: major + rest },
+      { brand: 'Not)A;Brand', version: '99' + rest },
+    ];
+    const brands = brandList('');
+    listEach(brands, (one) => { freeze(one); });
+    freeze(brands);
+    const detail = {
+      __proto__: null,
+      architecture: () => 'arm',
+      bitness: () => '64',
+      formFactors: () => ['Desktop'],
+      fullVersionList: () => brandList('.0.0.0'),
+      model: () => '',
+      platformVersion: () => '27.0.0',
+      uaFullVersion: () => major + '.0.0.0',
+      wow64: () => false,
+    };
+    const low = () => ({ brands: brandList(''), mobile: false, platform: 'macOS' });
+    const check = (self) => { if (!self || self !== values.userAgentData) badReceiver(); };
+    class NavigatorUAData {
+      constructor(key) { guard(key); }
+      get brands() { check(this); return brands; }
+      get mobile() { check(this); return false; }
+      get platform() { check(this); return 'macOS'; }
+      async getHighEntropyValues(hints) {
+        check(this);
+        need(arguments, 1);
+        const found = low();
+        listEach(Array.from(hints, String), (name) => { if (detail[name] !== undefined) found[name] = detail[name](); });
+        return found;
+      }
+      toJSON() { check(this); return low(); }
+    }
+    tag(NavigatorUAData);
+    return { NavigatorUAData, userAgentData: new NavigatorUAData(only) };
+  });
+
   const addSecureNavigator = (prototype) => {
     if (internals.getPads) define(prototype, {
       getGamepads() { checkNavigator(this); return internals.getPads(); },

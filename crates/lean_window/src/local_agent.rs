@@ -19,13 +19,22 @@ enum Request {
     Focus { target: String },
     Press { target: String },
     Fill { target: String, text: String },
+    Help {},
     End {},
 }
+
+/// Most tabs, and how far a page is scrolled at most.
+const TABS: usize = 6;
+const DOWN: u16 = 2400;
+/// So long a snapshot waits for a page that is not there yet.
+const PATIENCE: Duration = Duration::from_secs(2);
 
 pub(super) struct Session {
     input: Receiver<Option<Request>>,
     tabs: Vec<SamplePage>,
     pending: Option<(Receiver<bool>, Instant)>,
+    /// A snapshot has been asked for, and the page was not ready.
+    awaited: Option<Instant>,
 }
 
 fn read(mut source: impl BufRead, send: mpsc::SyncSender<Option<Request>>) {
@@ -43,6 +52,11 @@ fn reply(value: Value) -> Result<bool, String> {
     Ok(true)
 }
 
+/// One of a few fixed words, never something of the request.
+fn refuse(why: &'static str) -> Result<bool, String> {
+    reply(json!({"ok":false,"error":why}))
+}
+
 fn reference(target: &str) -> Option<(u64, usize)> {
     let (a, b) = target.split_once(':')?;
     let (serial, slot) = (a.parse().ok()?, b.parse().ok()?);
@@ -54,7 +68,7 @@ impl Session {
         let (send, input) = mpsc::sync_channel(1);
         std::thread::Builder::new().name("local input".into()).spawn(move || read(std::io::stdin().lock(), send))
             .map_err(|_| "cannot open local input".to_owned())?;
-        Ok(Self { input, tabs: Vec::new(), pending: None })
+        Ok(Self { input, tabs: Vec::new(), pending: None, awaited: None })
     }
 
     pub(super) fn tick(&mut self, b: &mut Browser, now: Instant) -> Result<bool, String> {
@@ -75,11 +89,14 @@ impl Session {
                 Err(_) => false,
             };
             self.pending = None;
-            return reply(json!({"ok": accepted}));
+            return if accepted { reply(json!({"ok":true})) } else { refuse("refused") };
+        }
+        if let Some(since) = self.awaited {
+            return self.look(b, now, since);
         }
         let request = match self.input.try_recv() {
             Ok(Some(r)) => r,
-            Ok(None) => return reply(json!({"ok":false})),
+            Ok(None) => return refuse("invalid"),
             Err(TryRecvError::Empty) => return Ok(true),
             Err(TryRecvError::Disconnected) => return Ok(false),
         };
@@ -92,9 +109,12 @@ impl Session {
         use Request::*;
         let ok = match request {
             End {} => { reply(json!({"ok":true}))?; return Ok(false); }
-            Snapshot {} => return self.snapshot(b, count, at),
+            Snapshot {} => return self.look(b, now, now),
+            Help {} => return reply(json!({"ok":true,"version":1,"keys":SamplePage::KEYS,"tabs":TABS,"y":DOWN,
+                "ops":["help","snapshot","navigate","open","switch","close","scroll","focus","press","fill","end"]})),
             Navigate { keys } => self.document(b, now, keys, false),
-            Open { keys } if count < 6 => self.document(b, now, keys, true),
+            Open { .. } if count >= TABS => return refuse("limit"),
+            Open { keys } => self.document(b, now, keys, true),
             Switch { tab } if tab < count => { b.select_tab(tab, now); true }
             Close {} if count > 1 => {
                 b.close_tab(at, now);
@@ -102,21 +122,29 @@ impl Session {
                 self.tabs.remove(at);
                 true
             }
-            Scroll { y } if y <= 2400 => { b.invalidate_agent(); b.scroll_to(y.into(), now); true }
-            Focus { target } => self.action(b, now, &target, AgentAction::Focus),
-            Press { target } => self.action(b, now, &target, AgentAction::Press),
-            Fill { target, text } => self.action(b, now, &target, AgentAction::Fill(text)),
+            Scroll { y } if y <= DOWN => { b.invalidate_agent(); b.scroll_to(y.into(), now); true }
+            Focus { target } => return self.action(b, now, &target, AgentAction::Focus),
+            Press { target } => return self.action(b, now, &target, AgentAction::Press),
+            Fill { target, text } => return self.action(b, now, &target, AgentAction::Fill(text)),
             _ => false,
         };
-        if self.pending.is_some() { Ok(true) } else { reply(json!({"ok":ok})) }
+        if ok { reply(json!({"ok":true})) } else { refuse("invalid") }
     }
 
-    fn snapshot(&self, b: &mut Browser, count: usize, at: usize) -> Result<bool, String> {
-        reply(match b.sample_snapshot(&self.tabs[at]) {
-            Ok(Some(controls)) => json!({"ok":true,"controls":controls,"tab":at,"tabs":count,"y":b.scroll().0.1}),
-            Ok(None) => json!({"ok":false,"error":"wait"}),
-            Err(_) => json!({"ok":false}),
-        })
+    /// Answers with a snapshot as soon as the page is there, so that nobody has to ask in turns.
+    fn look(&mut self, b: &mut Browser, now: Instant, since: Instant) -> Result<bool, String> {
+        let (count, at) = b.tab_count();
+        if count != self.tabs.len() || at >= count { return Ok(false); }
+        self.awaited = None;
+        match b.sample_snapshot(&self.tabs[at]) {
+            Ok(Some(controls)) => reply(json!({"ok":true,"controls":controls,"tab":at,"tabs":count,"y":b.scroll().0.1})),
+            Ok(None) if now.duration_since(since) < PATIENCE => {
+                self.awaited = Some(since);
+                Ok(true)
+            }
+            Ok(None) => refuse("wait"),
+            Err(_) => refuse("unavailable"),
+        }
     }
 
     fn document(&mut self, b: &mut Browser, now: Instant, keys: Vec<String>, open: bool) -> bool {
@@ -133,12 +161,12 @@ impl Session {
         true
     }
 
-    fn action(&mut self, b: &Browser, now: Instant, target: &str, action: AgentAction) -> bool {
-        let Some((serial, slot)) = reference(target) else { return false };
+    fn action(&mut self, b: &Browser, now: Instant, target: &str, action: AgentAction) -> Result<bool, String> {
+        let Some((serial, slot)) = reference(target) else { return refuse("invalid") };
         let page = &self.tabs[b.tab_count().1];
-        let Ok(rx) = b.sample_action(page, serial, slot, action) else { return false };
+        let Ok(rx) = b.sample_action(page, serial, slot, action) else { return refuse("refused") };
         self.pending = Some((rx, now));
-        true
+        Ok(true)
     }
 }
 
@@ -150,6 +178,7 @@ fn bounded_input_and_closed_vocabulary() {
     for keys in [&[][..], &["mark","mark"], &["<input>"], &["file:"], &["url"]] {
         assert!(SamplePage::new(keys).is_none());
     }
+    assert!(SamplePage::KEYS.iter().all(|key| SamplePage::new(&[key]).is_some()) && SamplePage::new(&SamplePage::KEYS).is_some());
     for bad in ["0:1", "1:0", "01:1", "+1:2", "1:2:3"] { assert!(reference(bad).is_none()); }
     let (tx, rx) = mpsc::sync_channel(2);
     read(format!("{}\n{{\"op\":\"end\"}}\n", " ".repeat(512)).as_bytes(), tx);

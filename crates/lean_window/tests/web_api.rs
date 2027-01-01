@@ -230,7 +230,7 @@ fn the_system_is_named_as_in_every_browser() {
 
 #[test]
 fn profile_user_agent_reaches_requests_frames_and_workers() {
-    let identity = "[navigator.userAgent, navigator.appVersion, navigator.platform].join('|')";
+    let identity = "[navigator.userAgent, navigator.appVersion, navigator.platform, (navigator.userAgentData?.brands ?? []).map(b => JSON.stringify(b.brand) + ';v=' + JSON.stringify(b.version)).join(', ')].join('|')";
     let page = r#"<!doctype html><script>
         const worker = new Promise(r => new Worker('/w.js').onmessage = e => r(e.data));
         const shared = new SharedWorker('/shared.js');
@@ -259,7 +259,7 @@ fn profile_user_agent_reaches_requests_frames_and_workers() {
     ]);
     let default = lean_net::user_agent();
     for (choice, agent) in [
-        ("chrome", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/161.0.0.0 Safari/537.36"),
+        ("chrome", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36"),
         ("safari", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15"),
         ("unknown", default.as_str()),
         ("leanium", default.as_str()),
@@ -284,8 +284,12 @@ fn profile_user_agent_reaches_requests_frames_and_workers() {
                 let head = heads.iter().find(|h| h.starts_with(&format!("GET {path} "))).unwrap_or_else(|| panic!("no request for {path}, {title}"));
                 let said: Vec<_> = head.lines().filter_map(|l| l.split_once(": ")).filter(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v).collect();
                 assert_eq!(said, [agent], "{path}, {separate}, {title}");
+                // Servers and scripts hear the same brands, and only those of Chrome.
+                let hint: Vec<_> = head.lines().filter_map(|l| l.split_once(": ")).filter(|(k, _)| k.eq_ignore_ascii_case("sec-ch-ua")).map(|(_, v)| v).collect();
+                assert_eq!(hint.concat(), title.rsplit('|').next().unwrap(), "{path}, {separate}");
+                assert_eq!(hint.len(), usize::from(choice == "chrome"), "{path}, {separate}");
             }
-            assert_eq!(title, format!("{agent}|{}|MacIntel", &agent[8..]), "{choice}, {separate}");
+            assert!(title.starts_with(&format!("{agent}|{}|MacIntel|", &agent[8..])), "{choice}, {separate}, {title}");
         }
     }
 }

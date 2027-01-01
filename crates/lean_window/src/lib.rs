@@ -72,6 +72,7 @@ mod screenshot;
 pub mod sealed;
 pub mod scroll;
 mod settings;
+mod skills;
 mod shelved;
 pub mod stats;
 pub mod streams;

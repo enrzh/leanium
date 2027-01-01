@@ -155,16 +155,22 @@ fn view(s: &Scene, _: &mut Cx<Scene>) -> El {
             } else {
                 t.secondary
             };
+            if *marked {
+                let plate = el().absolute(0.0, i as f32 * ROW + 1.0).w_full().h(ROW - 2.0);
+                menu = menu.child(plate.child(
+                    row().w_full().h_full()
+                        .child(el().w(MARK))
+                        .child(el().h_full().grow(1.0).radius(PART_RADIUS).fill(t.accent))
+                        .child(el().w(MARK)),
+                ));
+            }
             let mut item = row()
                 .w_full()
                 .h(ROW)
                 .clip_rounded(0.0)
                 .center_y()
                 .absolute(0.0, i as f32 * ROW);
-            if *marked {
-                item = item.fill(t.accent);
-            }
-            item = item.child(el().w(8.0)).child(
+            item = item.child(el().w(INSET)).child(
                 text(label.clone())
                     .font(font(400.0))
                     .color(fg)
@@ -188,7 +194,7 @@ fn view(s: &Scene, _: &mut Cx<Scene>) -> El {
                         .color(color),
                 );
             }
-            menu = menu.child(item.child(el().w(8.0)));
+            menu = menu.child(item.child(el().w(INSET)));
         }
         return menu;
     };
@@ -361,7 +367,7 @@ fn downloads(root: El, rows: &[Row], german: bool, colors: &Colors, panel: f32) 
         for (k, act) in entry.acts.iter().enumerate() {
             list = list.child(
                 at(act_rect(i, k, &entry.acts, panel))
-                    .radius(6.0)
+                    .radius(PART_RADIUS)
                     .fill(t.field)
                     .center()
                     .child(

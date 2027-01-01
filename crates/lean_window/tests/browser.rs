@@ -11,7 +11,7 @@ use lean_net::{OnLocked, Profile, ProfileOptions};
 use lean_window::input::{parse_key, Mods};
 use lean_window::recover::Wake;
 use lean_window::ui::HEIGHT;
-use lean_window::{Browser, Options, TabState};
+use lean_window::{Browser, FolderChooser, Options, TabState};
 
 const SIZE: (u32, u32) = (600, 400);
 
@@ -3006,4 +3006,79 @@ fn formdata_direct_submit_on_the_same_form_has_no_button() {
           f.onsubmit = e => { e.preventDefault(); f.submit(); };
         </script>"#);
     assert_eq!(body, "x=1&edited=yes");
+}
+
+/// The way of a skill through the settings: it comes from the dialog only, is off, and a page of
+/// the browser shows its text without being changed by it.
+#[test]
+fn settings_import_a_skill_that_stays_off_until_it_is_turned_on() {
+    let dir = Site::new("skill-settings", &[]);
+    let folder = dir.0.join("fill-forms");
+    std::fs::create_dir(&folder).unwrap();
+    let text = "---\nname: fill-forms\ndescription: Fills <b id=evil>forms</b>\n---\nRead first. </pre><b id=evil>x</b>\n";
+    std::fs::write(folder.join("SKILL.md"), text).unwrap();
+    std::fs::write(folder.join("run.sh"), "exit 1").unwrap();
+    let profile = Profile::open(&dir.0.join("profile")).unwrap();
+    let options = Options {
+        profile: Some(profile.clone()),
+        folders: Some(FolderChooser(Arc::new(move |_| Some(folder.clone())))),
+        ..Options::default()
+    };
+    let mut t = Bench::with(options, 1.0);
+    t.open("about:settings");
+    t.key("Tab");
+    t.eval("document.querySelector('[data-group=agents]').click()");
+    t.shows("No skills imported.");
+    assert_eq!(t.eval("document.querySelector('[name=search]').getBoundingClientRect().width"), "0");
+    let press = |t: &mut Bench, what: &str| {
+        t.eval(&format!("document.querySelector('[name=skill][value={what}]').form.querySelector('button').focus()"));
+        t.key("Enter");
+    };
+    press(&mut t, "folder");
+    t.until("the skill", |b| b.window_title().contains("fill-forms"));
+    assert!(t.b.window_title().contains("off"), "{}", t.b.window_title());
+    t.settle();
+    t.shows("fill-forms");
+    assert_eq!(t.eval("document.querySelectorAll('#evil').length"), "0");
+    assert_eq!(t.eval("document.querySelectorAll('[name=skill][value=on]').length"), "1");
+    assert_eq!(t.eval("document.querySelector('.item small').textContent.includes('1 left out')"), "true");
+    let kept = || String::from_utf8(profile.read_own("skills", 1 << 20).unwrap()).unwrap();
+    assert!(kept().contains("\"on\":false") && !kept().contains("exit 1"));
+    press(&mut t, "on");
+    t.until("that it is on", |_| kept().contains("\"on\":true"));
+    t.settle();
+    assert_eq!(t.eval("document.querySelectorAll('.badge.on').length"), "1");
+    press(&mut t, "remove");
+    t.until("that it is gone", |_| kept() == "[]");
+}
+
+#[test]
+fn the_keyboard_goes_through_a_menu_and_a_list_of_choices() {
+    let site = Site::new("menu-keys", &[("one.html", "<script>var ready = 1;</script><p>x<p><select id=s><option>one<option>two<option>three</select>")]);
+    let mut t = Bench::new(1.0);
+    t.open(&site.url("one.html"));
+    t.b.pointer_moved(500.0, 350.0);
+    t.b.secondary(true, Mods::default(), Instant::now());
+    t.b.secondary(false, Mods::default(), Instant::now());
+    t.until("the menu", |b| b.menu().is_some());
+    let rows = t.b.menu().unwrap();
+    let usable: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].1).collect();
+    let mut marked = |key: &str| {
+        t.key(key);
+        t.b.menu_marked()
+    };
+    assert_eq!(marked("End"), usable.last().copied());
+    assert_eq!(marked("Home"), usable.first().copied());
+    let reload = rows.iter().position(|r| r.0 == "Reload");
+    assert_eq!(marked("r"), reload);
+    t.key("Escape");
+    assert!(t.b.menu().is_none());
+    let middle: f32 = t.eval("(r => r.top + r.height / 2)(document.getElementById('s').getBoundingClientRect())").parse().unwrap();
+    t.click(10.0, HEIGHT + middle);
+    t.settle();
+    for key in ["End", "Enter"] {
+        t.key(key);
+        t.settle();
+    }
+    assert_eq!(t.eval("document.getElementById('s').value"), "three");
 }

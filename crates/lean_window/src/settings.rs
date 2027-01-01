@@ -159,6 +159,7 @@ pub(crate) struct Store {
     pub addresses: crate::addresses::Addresses,
     pub filters: Arc<Filters>,
     pub extensions: Arc<Extensions>,
+    pub skills: crate::skills::Skills,
     /// None if this program cannot have any.
     pub updates: Option<Arc<Updates>>,
 }
@@ -214,6 +215,7 @@ impl Store {
             filters: Filters::of(profile),
             // The house puts them there, as they need the languages of the user.
             extensions: Arc::default(),
+            skills: crate::skills::Skills::load(profile),
             updates: Updates::of(profile),
         }
     }
@@ -244,7 +246,7 @@ impl Store {
 
     /// The pages that this makes. Only the user opens them: what a page leads
     /// to has an initiator, and stays empty.
-    pub fn page(&self, to: &Navigation, allow_addresses: bool) -> Option<String> {
+    pub fn page(&self, to: &Navigation, allow_addresses: bool, allow_agents: bool) -> Option<String> {
         if to.initiator.is_some() {
             None
         } else if to.url.eq_ignore_ascii_case("about:bookmarks") {
@@ -254,7 +256,9 @@ impl Store {
         } else if crate::visits::is_history(&to.url) {
             Some(self.visits.page(timestamp(), &to.url, self.german))
         } else if to.url.eq_ignore_ascii_case("about:settings") {
-            Some(if allow_addresses { self.settings_page() } else { self.settings_html("") })
+            let addresses = if allow_addresses { self.address_list() } else { String::new() };
+            let agents = if allow_agents { self.skills.section(self.german) } else { String::new() };
+            Some(self.settings_html(&addresses, &agents))
         } else if to.url.eq_ignore_ascii_case(ADDRESSES) {
             let title = if self.german { "Adressen" } else { "Addresses" };
             Some(data_url(&format!("<!doctype html><meta charset=utf-8><title>{title}</title>")))
@@ -290,8 +294,9 @@ impl Store {
         }
     }
 
+    #[cfg(test)]
     fn settings_page(&self) -> String {
-        self.settings_html(&self.address_list())
+        self.settings_html(&self.address_list(), &self.skills.section(self.german))
     }
 
     fn identity_section(&self) -> String {
@@ -304,7 +309,7 @@ impl Store {
             UserAgent::Safari => "Safari (macOS)",
             UserAgent::Chrome => "Chrome (macOS)",
         };
-        let mut agents = format!("<h2>{identity}</h2><p><label>User-Agent <select name=user-agent>");
+        let mut agents = format!("<h2>{identity}</h2><p class=choice><label><span>User-Agent</span> <select name=user-agent>");
         for agent in [UserAgent::Leanium, UserAgent::Safari, UserAgent::Chrome] {
             let label = if agent == UserAgent::Leanium { tr("Leanium (default)", "Leanium (Standard)") } else { name(agent) };
             let selected = if s.user_agent == agent { " selected" } else { "" };
@@ -323,7 +328,7 @@ impl Store {
         agents
     }
 
-    fn settings_header(&self) -> String {
+    fn settings_header(&self, agents: bool) -> String {
         let tr = |en, de| if self.german { de } else { en };
         let title = tr("Settings", "Einstellungen");
         let search = tr("Search settings", "Einstellungen suchen");
@@ -334,7 +339,7 @@ impl Store {
         };
         let mut html = format!(
             "<!doctype html><html lang={}><meta charset=utf-8><meta name=viewport content=\"width=device-width, initial-scale=1\"><title>{title}</title>{STYLE}<style>{}</style>\
-             <main><header><h1>{title}</h1><p><small>{note}</small></p><div id=tools>\
+             <main><header><h1>{title}</h1><p class=note><small>{note}</small></p><div id=tools>\
              <input id=filter aria-label=\"{search}\" placeholder=\"{search}\" autocomplete=off>\
              <button id=clear type=button>{}</button><nav aria-label=\"{title}\">",
             tr("en", "de"), include_str!("settings.css"), tr("Clear search", "Suche löschen")
@@ -344,8 +349,12 @@ impl Store {
             ("general", tr("General", "Allgemein")),
             ("privacy", tr("Privacy", "Datenschutz")),
             ("data", tr("Saved data", "Daten")),
+            ("agents", tr("Agent Use", "Agent Use")),
             ("system", tr("Browser", "Browser")),
         ] {
+            if group == "agents" && !agents {
+                continue;
+            }
             html.push_str(&format!("<button type=button data-group={group}>{label}</button>"));
         }
         html.push_str(&format!(
@@ -357,12 +366,13 @@ impl Store {
         html
     }
 
-    fn settings_html(&self, addresses: &str) -> String {
+    /// A private window has neither the addresses nor the skills.
+    fn settings_html(&self, addresses: &str, agents: &str) -> String {
         let s = &self.settings;
         let tr = |en, de| if self.german { de } else { en };
         let field = |label: &str, name: &str, value: Option<&str>, hint: &str| {
             format!(
-                "<p><label><b>{label}</b><br><input name={name} aria-describedby={name}-error value=\"{}\" placeholder=\"{}\"></label><small class=danger role=alert id={name}-error></small></p>",
+                "<p class=field><label><b>{label}</b><br><input name={name} aria-describedby={name}-error value=\"{}\" placeholder=\"{}\"></label><small class=danger role=alert id={name}-error></small></p>",
                 escape(value.unwrap_or("")),
                 escape(hint)
             )
@@ -370,18 +380,18 @@ impl Store {
         let toggle = |name: &str, on: bool, label: &str| {
             let checked = if on { " checked" } else { "" };
             format!(
-                "<p><input type=hidden name={name} value=off>\
+                "<p class=toggle><input type=hidden name={name} value=off>\
                  <label><input type=checkbox name={name} value=on{checked}> {label}</label></p>"
             )
         };
-        let mut zoom = format!("<p><label>{} <select name=default-zoom>", tr("Default zoom", "Standardzoom"));
+        let mut zoom = format!("<p class=choice><label><span>{}</span> <select name=default-zoom>", tr("Default zoom", "Standardzoom"));
         for step in crate::zoom::STEPS {
             let selected = if step == s.default_zoom.unwrap_or(crate::zoom::USUAL) { " selected" } else { "" };
             zoom.push_str(&format!("<option value={step}{selected}>{step}%</option>"));
         }
         zoom.push_str("</select></label></p>");
 
-        let mut html = self.settings_header();
+        let mut html = self.settings_header(!agents.is_empty());
         // The page sends only the edited control. A plain Enter must never clear rules.
         let section = |group: &str, keywords: &str, content: &str| {
             if content.is_empty() {
@@ -438,6 +448,7 @@ impl Store {
         html.push_str(&section("data", "passwords passwörter", &self.password_list()));
         html.push_str(&section("data", "bookmarks lesezeichen import", &self.bookmark_list()));
         html.push_str(&section("data", "history verlauf", &self.visit_list()));
+        html.push_str(&section("agents", "agent agents agenten ki ai skill skills import automation", agents));
         let browser = self.browser_section();
         if !browser.is_empty() {
             html.push_str(&section("system", "default browser standardbrowser", &format!(
@@ -705,9 +716,19 @@ mod tests {
             store.german = german;
             assert!(store.address_list().contains(label));
             let to = Navigation::to("about:settings");
-            assert!(store.page(&to, true).unwrap().contains("name=addresses"));
-            assert!(!store.page(&to, false).unwrap().contains("name=addresses"));
+            assert!(store.page(&to, true, true).unwrap().contains("name=addresses"));
+            assert!(!store.page(&to, false, true).unwrap().contains("name=addresses"));
         }
+    }
+
+    #[test]
+    fn agents_have_a_section_but_not_in_private_windows() {
+        let store = Store::default();
+        let to = Navigation::to("about:settings");
+        let page = |all| crate::pages::percent_decode(&store.page(&to, false, all).unwrap());
+        assert!(page(true).contains("data-group=agents") && page(true).contains("data-category=agents"));
+        assert!(page(true).contains("name=skill value=folder") && page(true).contains("No skills imported."));
+        assert!(!page(false).contains("data-group=agents") && !page(false).contains("name=skill "));
     }
 
     #[test]
@@ -723,7 +744,7 @@ mod tests {
         a.set(lean_ipc::address::Part::City, "TestTown");
         assert!(store.addresses.change(&profile, None, Some(&a)));
         for url in ["about:addresses", "about:passwords", "about:settings", "about:bookmarks", "ABOUT:Passwords"] {
-            let page = store.page(&Navigation::to(url), true).unwrap();
+            let page = store.page(&Navigation::to(url), true, true).unwrap();
             for secret in ["PostalTest", "TestTown", "a.test", "b.test", "somebody", "made"] {
                 assert!(!page.contains(secret), "{url} {secret}");
             }

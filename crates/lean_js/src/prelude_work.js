@@ -677,6 +677,7 @@
         for (const key of each(['MediaSource', 'MediaSourceHandle', 'SourceBuffer', 'SourceBufferList', 'TimeRanges', 'MediaCapabilities'])) keep.add(key);
       }
       for (const key of each(languageNames)) keep.add(key);
+      if (!audio && hasAgentData()) keep.add('NavigatorUAData');
       if (services === 2) for (const key of each(innerServiceNames.split(' '))) keep.add(key);
       for (const key of each(ownKeys(window))) if (typeof key !== 'string' || !keep.has(key)) Reflect.deleteProperty(window, key);
       inWorker = true;
@@ -711,6 +712,7 @@
       if (internals.dedicated && takesSources) {
         defineProperty(members, 'mediaCapabilities', { get() { the('MediaCapabilities'); return values.mediaCapabilities; }, enumerable: true });
       }
+      if (hasAgentData()) defineProperty(members, 'userAgentData', { get: () => pageNavigator.userAgentData, enumerable: true, configurable: true });
       const navigator = create(make('WorkerNavigator', members));
       const place = { toString() { return href; } };
       for (const key of each(URL_PARTS)) {

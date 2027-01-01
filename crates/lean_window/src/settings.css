@@ -7,7 +7,7 @@ body {
     --error: #aa2633;
     --button: #f1f3f6;
     color: #20242c;
-    font-size: 15px;
+    font-size: 15px; line-height: 1.5;
 }
 @media (prefers-color-scheme: dark) {
     body {
@@ -21,26 +21,66 @@ body {
         color: #f0f2f6;
     }
 }
-main { max-width: 930px; margin: 36px auto 64px; padding: 0 24px }
-h1 { font-size: 28px; line-height: 1.2; margin-bottom: 20px }
-h2 { font-size: 18px; margin: 0 0 14px }
+main { max-width: 960px; margin: 40px auto 96px; padding: 0 24px }
+h1 { font-size: 26px; line-height: 1.2; margin: 0 0 6px }
+h2 { font-size: 17px; line-height: 1.3; margin: 0 0 12px }
+h3 { font-size: 15px; line-height: 1.3; margin: 24px 0 6px }
+p { margin: 0 0 12px }
 p:last-child { margin-bottom: 0 }
-small { color: var(--muted); font-size: 14px }
+small { color: var(--muted); font-size: 13px; line-height: 1.45 }
+code, pre { font: 13px/1.5 ui-monospace, Menlo, monospace }
+code { background: var(--button); border-radius: 6px; padding: 3px 8px }
+pre {
+    background: var(--button); border-radius: 8px; padding: 12px; margin: 0 0 12px;
+    max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.note { margin-bottom: 20px }
 section, #empty {
-    background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px;
     margin-bottom: 16px; padding: 20px 24px; overflow-wrap: anywhere;
 }
+section:focus-within { border-color: var(--accent) }
+
+/* Controls */
 button, select, input:not([type=checkbox]) {
-    font: 15px/1.4 system-ui, sans-serif;
+    font: 14px/1.4 system-ui, sans-serif;
     color: inherit; background-color: var(--card); border: 1px solid var(--line);
     border-radius: 8px; padding: 7px 10px; box-sizing: border-box; max-width: 100%;
 }
-input:not([type=checkbox]) { width: 100%; margin-top: 5px }
-input[type=checkbox] { width: 24px; height: 24px; margin: 0 6px 0 0; vertical-align: middle }
-select { margin-left: 8px; font-weight: 600 }
-button { background-color: var(--button); padding: 7px 14px; cursor: pointer; margin: 2px 4px 2px 0 }
+input:not([type=checkbox]) { width: 100%; margin-top: 6px }
+input[type=checkbox] { width: 20px; height: 20px; margin: 0; flex: none; vertical-align: middle }
+button { background-color: var(--button); padding: 7px 14px; cursor: pointer; margin: 2px 6px 2px 0; font-weight: 500 }
 button:hover { background-color: var(--active); color: var(--accent) }
-button:focus, input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 2px }
+button:focus, input:focus, select:focus, summary:focus { outline: 2px solid var(--accent); outline-offset: 2px }
+input[aria-invalid=true] { border-color: var(--error) }
+.danger { color: var(--error); background-color: transparent }
+button.danger:hover { color: var(--error); background-color: var(--button) }
+
+/* One choice in a line: what it is on the left, the control on the right */
+.toggle, .choice { border-top: 1px solid var(--line); margin: 0; padding: 12px 0 }
+.toggle:last-child, .choice:last-child { padding-bottom: 0 }
+.toggle label, .choice label { display: flex; align-items: center; justify-content: space-between; gap: 16px }
+.toggle label { flex-direction: row-reverse; cursor: pointer }
+.toggle small { display: block; margin: 4px 36px 0 0 }
+h2 + .toggle, h2 + .choice { border-top: 0; padding-top: 0 }
+.toggle + p, .choice + p, .field + p { padding-top: 4px }
+
+form + form, #lists + form, #refresh-lists { margin-top: 12px }
+.actions form { margin: 0 }
+
+/* Agents and their skills */
+.badge {
+    display: inline-block; border-radius: 10px; padding: 1px 9px; font-size: 12px; font-weight: 600;
+    color: var(--muted); background: var(--button); border: 1px solid var(--line);
+}
+.badge.on { color: var(--accent); background: var(--active); border-color: var(--accent) }
+.actions { display: flex; flex-wrap: wrap; gap: 2px }
+.item { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 16px }
+.none { color: var(--muted); margin-top: 12px }
+summary { color: var(--accent); cursor: pointer; margin-bottom: 8px }
+.identity { padding: 10px 14px; background: var(--active); border-radius: 8px; line-height: 1.6 }
+
+/* Search and groups */
 #tools { display: none }
 #tools.ready { display: block }
 #filter { margin: 0 0 12px }
@@ -50,25 +90,19 @@ nav button.selected { color: var(--accent); background: var(--active) }
 @media (min-width: 760px) {
     main { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 32px }
     header { position: sticky; top: 24px; align-self: start }
-    nav button { display: block; text-align: left; width: 100%; padding: 10px 12px }
+    nav button { display: block; text-align: left; width: 100%; padding: 9px 12px; margin: 0 0 2px }
 }
 @media (max-width: 759px) {
-    main { margin-top: 18px; padding: 0 16px }
-    h1 { font-size: 24px; margin-bottom: 12px }
+    main { margin-top: 20px; padding: 0 16px }
+    h1 { font-size: 23px }
+    .note { margin-bottom: 12px }
     section, #empty { padding: 16px; margin-bottom: 12px }
-    nav { display: flex; flex-wrap: wrap; margin-bottom: 14px }
-    nav button { flex: 1 0 auto; font-size: 14px; padding: 6px 12px }
+    nav { display: flex; flex-wrap: wrap; gap: 2px; margin-bottom: 14px }
+    nav button { flex: 0 1 auto; font-size: 14px; padding: 6px 12px; margin: 0 }
     #filter { margin-bottom: 8px }
 }
-.danger { color: var(--error); background: transparent }
 @media (max-height: 480px) { header { position: static } }
-.identity {
-    padding: 10px 14px; background: var(--active); border-radius: 10px;
-    line-height: 1.6;
-}
-section:focus-within { border-color: var(--accent) }
 @media (max-width: 480px) {
-    select { display: block; width: 100%; margin: 6px 0 0 }
-    nav button { min-width: 0; flex: 1 1 auto; padding: 8px 10px }
+    .choice label { display: block }
+    .choice select { display: block; width: 100%; margin: 6px 0 0 }
 }
-input[aria-invalid=true] { border-color: var(--error) }

@@ -215,6 +215,12 @@
       delete window.CredentialsContainer;
       for (const name of each(keyInterfaces.split(' '))) delete window[name];
     } else if (values.Navigator !== undefined) addSecureNavigator(values.Navigator.prototype);
+    if (!hasAgentData()) delete window.NavigatorUAData;
+    else if (values.Navigator !== undefined) addAgentData(values.Navigator.prototype);
+    if (chromeMajor() !== undefined) {
+      // No function of it is there, so none is promised. Extensions put their own in its place.
+      defineProperty(window, 'chrome', { __proto__: null, value: { app: { isInstalled: false } }, writable: true, enumerable: true, configurable: true });
+    }
     // Pages look whether it is there, and then go another way.
     if (!takesSources) for (const name of each(['MediaSource', 'MediaSourceHandle', 'SourceBuffer', 'SourceBufferList'])) delete window[name];
     defineProperty(window, 'window', { get: () => window, enumerable: true, configurable: false });

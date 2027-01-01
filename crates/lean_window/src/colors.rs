@@ -18,6 +18,9 @@ pub(crate) struct Colors {
     pub faint: Color,
     /// The outline of lists, fields and boxes. Not for text.
     pub edge: Color,
+    /// The fine line around what lies over a page, which its shadow sets off too. Not for text.
+    pub line: Color,
+    pub shade: Color,
     /// What is marked or has the keyboard, and what is written on it.
     pub accent: Color,
     pub on_accent: Color,
@@ -55,6 +58,8 @@ static LIGHT: Colors = Colors {
     ink: Color::rgb(32, 33, 36),
     faint: Color::rgb(95, 99, 104),
     edge: Color::rgb(128, 134, 139),
+    line: Color::rgb(203, 207, 212),
+    shade: Color::rgba(0, 0, 0, 64),
     accent: Color::rgb(26, 115, 232),
     on_accent: Color::WHITE,
     link: Color::rgb(11, 87, 208),
@@ -78,6 +83,8 @@ static DARK: Colors = Colors {
     ink: Color::rgb(232, 234, 237),
     faint: Color::rgb(189, 193, 198),
     edge: Color::rgb(142, 146, 151),
+    line: Color::rgb(95, 99, 104),
+    shade: Color::rgba(0, 0, 0, 130),
     accent: Color::rgb(138, 180, 248),
     on_accent: Color::rgb(32, 33, 36),
     link: Color::rgb(168, 199, 250),

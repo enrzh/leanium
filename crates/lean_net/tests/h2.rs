@@ -1490,3 +1490,25 @@ fn h2_sends_the_selected_user_agent() {
     assert_eq!(fetched.protocol, NetProtocol::Http2);
     assert_eq!(fetched.response.body, agent.as_bytes());
 }
+
+#[test]
+fn only_the_chrome_identity_sends_client_hints() {
+    let srv = start(Config::h2(|s| {
+        let of = |n| header(s, n).unwrap_or("-").to_owned();
+        Reply::ok([of("sec-ch-ua"), of("sec-ch-ua-mobile"), of("sec-ch-ua-platform")].join("|").as_bytes())
+    }));
+    let brands = "\"Chromium\";v=\"160\", \"Google Chrome\";v=\"160\", \"Not)A;Brand\";v=\"99\"|?0|\"macOS\"";
+    for (agent, sent) in [(lean_net::UserAgent::Chrome, brands), (lean_net::UserAgent::Safari, "-|-|-"), (lean_net::UserAgent::Leanium, "-|-|-")] {
+        let client = srv.client_with(ClientConfig { user_agent: agent.header(), ..ClientConfig::default() });
+        let text = |request: Request| String::from_utf8(client.fetch(&request).unwrap().body).unwrap();
+        assert_eq!(text(Request::get(srv.url("/"))), sent, "{agent:?}");
+        // The hints follow the header that is sent, and no preflight has them.
+        let mut other = Request::get(srv.url("/other"));
+        other.headers.push(("User-Agent".into(), "Other/1".into()));
+        assert_eq!(text(other), "-|-|-");
+        let mut preflight = Request::get(srv.url("/preflight"));
+        preflight.method = "OPTIONS".into();
+        preflight.headers.push(("Access-Control-Request-Method".into(), "PUT".into()));
+        assert_eq!(text(preflight), "-|-|-");
+    }
+}

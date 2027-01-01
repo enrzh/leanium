@@ -218,7 +218,7 @@ fn saved_default_zoom_is_selected_after_opening_a_new_profile_handle() {
         let profile = lean_net::Profile::open(&dir).unwrap();
         let store = Store::load(&profile);
         let html = store
-            .page(&lean_shell::session::Navigation::to("about:settings"), false)
+            .page(&lean_shell::session::Navigation::to("about:settings"), false, true)
             .unwrap();
         assert!(crate::pages::percent_decode(&html).contains("<option value=125 selected>125%</option>"));
         let b = Browser::new(
@@ -508,11 +508,8 @@ fn check_suggestion_corner(fallback: bool) {
     let picture = b.suggestions().unwrap();
     assert_eq!(picture.pixels.len(), picture.width as usize * ui::ROW as usize);
     let covered = picture.pixels[2 * picture.width as usize + 2] >> 24 != 0;
-    let rounded = cfg!(feature = "rune-ui") && !fallback;
-    assert_eq!(picture.pixels[0] >> 24 == 0, rounded);
-    if !rounded {
-        assert!(covered);
-    }
+    // Both ways of drawing have round corners.
+    assert_eq!(picture.pixels[0] >> 24, 0);
     for y in 0..ui::ROW as usize {
         for x in [0, 1, 2, 3, 5, picture.width as usize - 1] {
             b.pointer_moved(ui::URL_X + x as f32, b.top() + y as f32);
@@ -548,7 +545,7 @@ fn check_downs(b: &mut Browser, covered: bool) {
 
 #[test]
 fn scaled_suggestion_page_presses() {
-    for y in [121, 120] {
+    for y in [126, 125] {
         let mut b = window(false);
         b.show_marks(false);
         b.resize((1175, 650), 1.25, Instant::now());
@@ -561,7 +558,7 @@ fn scaled_suggestion_page_presses() {
         let x = picture.width as i32 / 2;
         let index = ((y - picture.at.1) * picture.width as i32 + x) as usize;
         let covered = picture.pixels.get(index).is_some_and(|p| p >> 24 != 0);
-        assert_eq!(covered, y == 120);
+        assert_eq!(covered, y == 125);
         b.pointer_moved((picture.at.0 + x) as f32 / b.scale, y as f32 / b.scale);
         check_page_press(&mut b, covered);
     }
@@ -702,7 +699,7 @@ fn overlay_select_pixels() {
         let pic = b.prepare(Instant::now()).pop().unwrap();
         if scale == 1.0 {
             assert_eq!(pic.at, (120, 100));
-            b.pointer_moved(150.0, 122.0);
+            b.pointer_moved(150.0, 100.0 + ui::ROW);
             assert_eq!(b.popup_row(), Some(1));
             assert_eq!(b.shown().unwrap().live.marked.0, 1);
         }
@@ -988,7 +985,7 @@ fn focus_select_starts_at_first_pixel_below_toolbar() {
     assert_eq!(b.enlarged(), 1.0);
     let now = Instant::now();
     b.shown_mut().unwrap().live.popup = Some(Popup {
-        rect: Rect::new(0.0, 66.0, 230.0, 10.0),
+        rect: Rect::new(0.0, 3.0 * ui::ROW, 230.0, 10.0),
         fixed: true,
         options: vec![("One".into(), true), ("Two".into(), true), ("Three".into(), true)],
         selected: Some(1),

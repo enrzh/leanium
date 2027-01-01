@@ -8,7 +8,7 @@ use std::sync::Arc;
 use lean_mem::PageVec;
 use lean_ipc::icon::SIDE;
 use lean_paint::{
-    render, Color, CornerRadii, DisplayList, FontContext, FontFamily, FontRequest, GenericFamily,
+    render, BoxShadow, Color, CornerRadii, DisplayList, FontContext, FontFamily, FontRequest, GenericFamily,
     ImageId, ImageStore, Point, Rect, Sampling,
 };
 use lean_shell::session::{Found, FullscreenName};
@@ -37,7 +37,7 @@ pub const HEIGHT: f32 = TABS + TOOLBAR;
 pub const MARKS: f32 = 28.0;
 
 /// Height of an entry in the list of a `<select>`.
-pub const ROW: f32 = 22.0;
+pub const ROW: f32 = 26.0;
 
 pub(crate) const TEXT: f32 = 13.0;
 pub(crate) const TAB_MIN: f32 = 88.0;
@@ -628,8 +628,16 @@ pub(crate) fn act_rect(row: usize, act: usize, acts: &[Act], panel: f32) -> Rect
     )
 }
 
-#[cfg(feature = "rune-ui")]
+/// All that lies over a page looks alike: menus, lists of choices, suggestions, downloads, cards.
 const PANEL_RADIUS: f32 = 10.0;
+/// Buttons and the marked entry on them.
+const PART_RADIUS: f32 = 6.0;
+/// From the edge of a list to the marked entry, and to the text.
+const MARK: f32 = 4.0;
+pub(crate) const INSET: f32 = 12.0;
+/// How far the shadow of a panel reaches at most.
+pub(crate) const SHADE: f32 = 20.0;
+const SHADE_DOWN: f32 = 4.0;
 
 /// Only the ends of the outer scanlines can be transparent. Keep their
 /// extents from the actual paint, including a possible fallback per list.
@@ -749,7 +757,7 @@ fn fit_label(value: &str, room: f32, fits: impl Fn(&str) -> bool) -> String {
 
 impl Toolbar {
     pub(crate) fn suggestion_label(&self, value: &str, width: f32, _scale: f32) -> String {
-        let room = width - 16.0;
+        let room = width - 2.0 * INSET;
         #[cfg(feature = "rune-ui")]
         if self.rune.is_some() {
             return rune::fitted_title(value, room, _scale, false);
@@ -1392,6 +1400,29 @@ impl Toolbar {
         best.1
     }
 
+    /// The ground of what lies over a page.
+    fn plate(&self, l: &mut DisplayList, width: f32, height: f32) {
+        let c = self.colors;
+        l.fill_rounded_rect(Rect::new(0.0, 0.0, width, height), CornerRadii::uniform(PANEL_RADIUS), c.line);
+        l.fill_rounded_rect(Rect::new(1.0, 1.0, width - 2.0, height - 2.0), CornerRadii::uniform(PANEL_RADIUS - 1.0), c.surface);
+    }
+
+    /// The shadow of a panel of this size in device pixels, [`SHADE`] larger on each side. It is
+    /// a picture of its own, below the panel: a click on it is one on the page.
+    pub(crate) fn shade(&self, (w, h): (u32, u32), scale: f32) -> (PageVec<u32>, (u32, u32)) {
+        let (width, height) = (w as f32 / scale, h as f32 / scale);
+        let mut l = DisplayList::new();
+        l.box_shadow(BoxShadow {
+            rect: Rect::new(SHADE, SHADE, width, height),
+            radii: CornerRadii::uniform(PANEL_RADIUS),
+            offset: Point::new(0.0, SHADE_DOWN),
+            blur: SHADE - SHADE_DOWN,
+            spread: 0.0,
+            color: self.colors.shade,
+        });
+        self.picture(&l, width + 2.0 * SHADE, height + 2.0 * SHADE, scale)
+    }
+
     /// Draws `rows` entries of a list, from `marked.1` on; the entry
     /// `marked.0` is highlighted. Returns the pixels and their size.
     pub fn list(
@@ -1409,17 +1440,17 @@ impl Toolbar {
         let height = rows as f32 * ROW;
         let c = self.colors;
         let mut l = DisplayList::new();
-        l.fill_rect(Rect::new(0.0, 0.0, width, height), c.edge);
-        l.fill_rect(Rect::new(1.0, 1.0, width - 2.0, height - 2.0), c.surface);
-        l.push_clip_rect(Rect::new(1.0, 1.0, width - 2.0, height - 2.0));
+        self.plate(&mut l, width, height);
+        l.push_clip_rect(Rect::new(MARK, 0.0, (width - 2.0 * MARK).max(0.0), height));
         for (i, (label, usable)) in options.iter().enumerate().skip(marked.1).take(rows) {
             let y = (i - marked.1) as f32 * ROW;
             let on = i == marked.0 && *usable;
             if on {
-                l.fill_rect(Rect::new(1.0, y, width - 2.0, ROW), c.accent);
+                let plate = Rect::new(MARK, y + 1.0, (width - 2.0 * MARK).max(0.0), ROW - 2.0);
+                l.fill_rounded_rect(plate, CornerRadii::uniform(PART_RADIUS), c.accent);
             }
             let color = if on { c.on_accent } else if *usable { c.ink } else { c.faint };
-            self.text(&mut l, label, TEXT, 7.0, y + ROW / 2.0, color);
+            self.text(&mut l, label, TEXT, INSET, y + ROW / 2.0, color);
         }
         l.pop_clip();
         let (w, h) = ((width * scale).ceil() as u32, (height * scale).ceil() as u32);
@@ -1443,8 +1474,7 @@ impl Toolbar {
         }
         let (width, height) = list_size(rows.len(), self.size.0 as f32 / scale);
         let mut l = DisplayList::new();
-        l.fill_rounded_rect(Rect::new(0.0, 0.0, width, height), CornerRadii::uniform(8.0), c.edge);
-        l.fill_rounded_rect(Rect::new(1.0, 1.0, width - 2.0, height - 2.0), CornerRadii::uniform(7.0), c.surface);
+        self.plate(&mut l, width, height);
         for (i, r) in rows.iter().take(LISTED).enumerate() {
             let y = i as f32 * LIST_ROW;
             let room = act_rect(i, 0, &r.acts, width).x - 16.0;
@@ -1458,7 +1488,7 @@ impl Toolbar {
             }
             for (k, act) in r.acts.iter().enumerate() {
                 let b = act_rect(i, k, &r.acts, width);
-                l.fill_rounded_rect(b, CornerRadii::uniform(13.0), c.field);
+                l.fill_rounded_rect(b, CornerRadii::uniform(PART_RADIUS), c.field);
                 self.centered(&mut l, act.localized(german), 12.0, b, c.ink);
             }
         }

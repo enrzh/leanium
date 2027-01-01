@@ -9,6 +9,7 @@ use std::time::Instant;
 use super::Browser;
 use crate::transfer::{self, Found, Login};
 use crate::import;
+use crate::skills::Skill;
 use crate::urlbar::interpret;
 
 /// The name that a file with logins has unless the user gives it another one.
@@ -24,6 +25,9 @@ pub(super) enum Wanted {
     /// A `.zip` or `.crx` file with an extension, or the folder of one.
     Extension,
     ExtensionFolder,
+    /// The instructions of an agent: a `SKILL.md`, or the folder with one.
+    Skill,
+    SkillFolder,
     Export,
     /// To be shown in a tab.
     Page,
@@ -38,6 +42,7 @@ enum Chosen {
     Bookmarks(String),
     Filters(PathBuf, String),
     Extension(PathBuf),
+    Skill(Skill),
     Export(PathBuf),
     Page(PathBuf),
 }
@@ -51,6 +56,7 @@ fn read(path: &Path, wanted: Wanted) -> Chosen {
         Wanted::Bookmarks => path.to_str().ok_or_else(|| "This name cannot be read".into()).and_then(import::read).map(Chosen::Bookmarks),
         Wanted::Filters => path.to_str().ok_or_else(|| "This name cannot be read".into()).and_then(import::read).map(|text| Chosen::Filters(path.to_owned(), text)),
         Wanted::Extension | Wanted::ExtensionFolder => Ok(Chosen::Extension(path.to_owned())),
+        Wanted::Skill | Wanted::SkillFolder => Skill::read(path).map(Chosen::Skill),
         Wanted::Export => Ok(Chosen::Export(path.to_owned())),
         Wanted::Page => Ok(Chosen::Page(path.to_owned())),
     };
@@ -67,7 +73,7 @@ impl Browser {
         let folders = self.options.folders.clone();
         let there = match wanted {
             Wanted::Export => saver.is_some(),
-            Wanted::ExtensionFolder => folders.is_some(),
+            Wanted::ExtensionFolder | Wanted::SkillFolder => folders.is_some(),
             _ => chooser.is_some(),
         };
         if !there {
@@ -81,6 +87,7 @@ impl Browser {
             let path = match wanted {
                 Wanted::Export => saver.and_then(|s| (s.0)(EXPORTED)),
                 Wanted::ExtensionFolder => folders.and_then(|f| (f.0)("The folder of the extension, with its manifest.json")),
+                Wanted::SkillFolder => folders.and_then(|f| (f.0)("The folder of the skill, with its SKILL.md")),
                 _ => chooser.and_then(|c| (c.0)(false).into_iter().next()),
             };
             let chosen = path.map_or(Chosen::None, |p| read(&p, wanted));
@@ -101,6 +108,7 @@ impl Browser {
             Chosen::Bookmarks(text) => self.import_text(&text),
             Chosen::Filters(path, text) => self.add_filters(&path, text, Instant::now()),
             Chosen::Extension(path) => self.add_extension(&path, Instant::now()),
+            Chosen::Skill(skill) => self.add_skill(skill, Instant::now()),
             Chosen::Export(path) => self.export_logins(&path),
             Chosen::Page(path) => match path.to_str().and_then(|p| interpret(p, &self.search_url())) {
                 Some(url) => self.open_tab(&url, false, Instant::now()),

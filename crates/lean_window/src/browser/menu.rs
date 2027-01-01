@@ -346,7 +346,7 @@ impl Browser {
 
     fn show_menu(&mut self, about: About, at: (f32, f32), entries: Vec<Entry>) {
         let widest = entries.iter().map(|e| self.toolbar.width_of(&e.label)).fold(0.0, f32::max);
-        let width = (widest + 20.0).clamp(WIDTH.0, WIDTH.1);
+        let width = (widest.ceil() + 2.0 * ui::INSET).clamp(WIDTH.0, WIDTH.1);
         #[cfg(feature = "rune-ui")]
         let width = if entries.iter().any(|e| matches!(e.deed, Deed::Site(_))) {
             (widest + 36.0).clamp(280.0, WIDTH.1)
@@ -443,15 +443,31 @@ impl Browser {
         match key {
             Key::Up => self.step_menu(true),
             Key::Down => self.step_menu(false),
+            Key::Home | Key::PageUp | Key::End | Key::PageDown => {
+                self.mark_menu(None);
+                self.step_menu(matches!(key, Key::End | Key::PageDown));
+            }
             Key::Enter => {
                 if let Some(row) = self.menu.open.as_ref().and_then(|m| m.marked) {
                     self.choose_entry(row, now);
                 }
             }
             Key::Escape | Key::Tab => self.close_menu(),
+            Key::Text(letter) => self.seek_menu(letter),
             _ => {}
         }
         true
+    }
+
+    /// Marks the next entry that begins with what was typed, after the marked one and around.
+    fn seek_menu(&mut self, letter: &str) {
+        let Some(m) = self.menu.open.as_ref().filter(|_| !letter.trim().is_empty()) else { return };
+        let from = m.marked.map_or(0, |at| at + 1);
+        let fits = |e: &Entry| e.usable && e.label.to_lowercase().starts_with(&letter.to_lowercase());
+        let count = m.entries.len();
+        if let Some(row) = (0..count).map(|i| (from + i) % count).find(|&i| fits(&m.entries[i])) {
+            self.mark_menu(Some(row));
+        }
     }
 
     /// Marks the next entry that can be chosen, from the ends if there is none.
@@ -556,6 +572,11 @@ impl Browser {
     pub fn menu(&self) -> Option<Vec<(String, bool)>> {
         let m = self.menu.open.as_ref().filter(|_| self.has_menu())?;
         Some(m.entries.iter().map(|e| (e.label.clone(), e.usable)).collect())
+    }
+
+    /// The entry that the keys or the pointer have come to.
+    pub fn menu_marked(&self) -> Option<usize> {
+        self.menu.open.as_ref().filter(|_| self.has_menu())?.marked
     }
 
     /// Chooses the first entry that contains `label`, as if clicked. Returns false if

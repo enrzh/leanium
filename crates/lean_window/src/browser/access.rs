@@ -203,9 +203,12 @@ pub struct SamplePage {
 }
 
 impl SamplePage {
+    /// All names of widgets.
+    pub const KEYS: [&str; 9] = ["colour", "animal", "shape", "flag", "mark", "button", "locked", "protected", "contact"];
+
     /// Build a small scriptless document. Only the order and subset are variable.
     pub fn new(keys: &[&str]) -> Option<Self> {
-        if !(1..=9).contains(&keys.len()) { return None; }
+        if !(1..=Self::KEYS.len()).contains(&keys.len()) { return None; }
         let mut html = String::from("<!doctype html><meta charset=utf-8><title>Leanium local</title><main style='padding:32px;min-height:2400px'><h1>Local sample</h1>");
         for (i, key) in keys.iter().copied().enumerate() {
             if keys[..i].contains(&key) { return None; }

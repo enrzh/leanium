@@ -1613,10 +1613,27 @@ impl Client {
             "accept-encoding" => Some(ACCEPT_ENCODING.to_string()),
             "accept-language" => crate::languages::header(&self.config.languages),
             "user-agent" => Some(self.config.user_agent.clone()),
+            "sec-ch-ua" | "sec-ch-ua-mobile" | "sec-ch-ua-platform" => {
+                let hints = self.client_hints(&req.headers, &req.method, url)?;
+                hints.into_iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v)
+            }
             "cookie" => self.cookies(req, url, &req.method),
             "referer" => req.referrer.as_deref().and_then(|r| referrer_header(r, url)),
             _ => None,
         }
+    }
+
+    /// The client hints that go with the `User-Agent` of a request, be it that of this client or
+    /// one among `headers`. Only what nobody on the way can read or change gets them, and no
+    /// preflight does.
+    fn client_hints(&self, headers: &[(String, String)], method: &str, url: &Url) -> Option<[(&'static str, String); 3]> {
+        let of = |name: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
+        let safe = url.scheme() == "https" || literal_space(url.host_str().unwrap_or("")) == Some(AddressSpace::Loopback);
+        let preflight = method == "OPTIONS" && of("access-control-request-method").is_some();
+        if !safe || preflight {
+            return None;
+        }
+        crate::agent::client_hints(of("user-agent").unwrap_or(&self.config.user_agent))
     }
 
     fn cookies(&self, req: &Request, url: &Url, method: &str) -> Option<String> {
@@ -1989,6 +2006,11 @@ impl Client {
         }
         if !has("user-agent") {
             all.push(("User-Agent".into(), self.config.user_agent.clone()));
+        }
+        for (name, value) in self.client_hints(extra, method, url).into_iter().flatten() {
+            if !has(name) {
+                all.push((name.into(), value));
+            }
         }
         if !has("accept") {
             all.push(("Accept".into(), self.config.accept.clone()));

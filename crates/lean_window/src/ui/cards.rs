@@ -76,8 +76,7 @@ impl Toolbar {
         let (lines, buttons) = (v.lines.len(), v.buttons.len());
         let height = card_height(lines, buttons);
         let mut l = DisplayList::new();
-        l.fill_rounded_rect(Rect::new(0.0, 0.0, CARD, height), CornerRadii::uniform(8.0), c.edge);
-        l.fill_rounded_rect(Rect::new(1.0, 1.0, CARD - 2.0, height - 2.0), CornerRadii::uniform(7.0), c.surface);
+        self.plate(&mut l, CARD, height);
         let room = CARD - EDGE - 40.0;
         self.text(&mut l, &self.start_of(v.source, room), 11.0, EDGE, 15.0, c.faint);
         self.text(&mut l, &self.start_of(v.title, room), TEXT, EDGE, 33.0, c.ink);
@@ -86,7 +85,7 @@ impl Toolbar {
         }
         for (i, label) in v.buttons.iter().enumerate() {
             let r = card_rect(CardPart::Button(i), lines, buttons);
-            l.fill_rounded_rect(r, CornerRadii::uniform(13.0), c.field);
+            l.fill_rounded_rect(r, CornerRadii::uniform(PART_RADIUS), c.field);
             self.centered(&mut l, &self.start_of(label, r.width - 16.0), 12.0, r, c.ink);
         }
         self.centered(&mut l, "\u{d7}", 16.0, card_rect(CardPart::Close, lines, buttons), c.ink);

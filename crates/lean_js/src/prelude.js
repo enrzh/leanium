@@ -1838,12 +1838,14 @@
         if (apply(includes, userAgent, ['Windows'])) return 'Win32';
         return apply(includes, userAgent, ['Linux']) ? 'Linux x86_64' : '';
       }
-      get vendor() { checkNavigator(this); return ''; }
+      get vendor() { checkNavigator(this); return chromeMajor() === undefined ? '' : 'Google Inc.'; }
       get language() { checkNavigator(this); return languagesNow()[0]; }
       get languages() { checkNavigator(this); return languagesNow(); }
       get onLine() { checkNavigator(this); return native.online(); }
       get cookieEnabled() { checkNavigator(this); return true; }
-      get hardwareConcurrency() { checkNavigator(this); return 1; }
+      // Never the number of this computer. Pages that start as many workers get one, unless
+      // the identity is one that is not seen with so few.
+      get hardwareConcurrency() { checkNavigator(this); return chromeMajor() === undefined ? 1 : 8; }
       get maxTouchPoints() { checkNavigator(this); return 0; }
       get webdriver() { checkNavigator(this); return false; }
       get productSub() { checkNavigator(this); return '20030107'; }
@@ -1871,6 +1873,7 @@
     tag(Navigator);
     if (services === 1) addServices(Navigator.prototype);
     if (credentialsEnabled) addSecureNavigator(Navigator.prototype);
+    if (hasAgentData()) addAgentData(Navigator.prototype);
     return { Navigator };
   });
 

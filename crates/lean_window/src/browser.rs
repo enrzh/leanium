@@ -97,6 +97,7 @@ mod notification;
 mod pinch;
 mod print;
 mod restart;
+mod skills;
 mod snaps;
 mod sound;
 mod spelling;
@@ -2513,6 +2514,27 @@ impl Browser {
         self.device_pixel(y) >= self.toolbar_px() as f32
     }
 
+    /// Puts lists and cards above all that is there, each on its shadow.
+    fn raise(&self, above: &mut Vec<Above>, all: impl IntoIterator<Item = Above>) {
+        let gap = (ui::SHADE * self.scale).round() as i32;
+        for one in all {
+            let height = one.pixels.len() as u32 / one.width.max(1);
+            let (pixels, size) = self.toolbar.shade((one.width, height), self.scale);
+            above.push(Above::new((one.at.0 - gap, one.at.1 - gap), pixels, size.0));
+            above.push(one);
+        }
+    }
+
+    /// What the window title says for a moment, over the browser's own pages: there the user has
+    /// just changed something, and sees whether that is kept.
+    fn notice_picture(&self, area: PxRect) -> Option<Above> {
+        let (says, _) = self.user.notice().filter(|_| self.url().starts_with("about:") && !self.is_covered())?;
+        let (pixels, size) = self.toolbar.panel(&[says.clone()], self.scale);
+        let gap = (20.0 * self.scale) as i32;
+        let at = (area.x + (area.w - size.0 as i32) / 2, area.y + area.h - size.1 as i32 - gap);
+        Some(Above::new(at, pixels, size.0))
+    }
+
     /// Device pixel relative to a composited picture.
     fn pointer_pixel(&self, (left, top): (i32, i32)) -> (f32, f32) {
         (self.device_pixel(self.pointer.0) - left as f32, self.device_pixel(self.pointer.1) - top as f32)
@@ -2623,6 +2645,7 @@ impl Browser {
         if self.setting_due().is_some_and(|at| at <= now) {
             self.finish_setting();
         }
+        self.dirty |= self.user.notice_ends();
         self.tend_translation(now);
         self.tend_blocker();
         self.tend_extensions(now);
@@ -4345,7 +4368,7 @@ impl Browser {
         }
         match key {
             Key::Escape if self.fullscreen().is_none() && !self.holds_pointer() => {}
-            Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Enter
+            Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Home | Key::End | Key::Enter
                 if self.has_menu() || self.suggesting() || self.popup_rect().is_some() => {}
             _ => return false,
         }
@@ -4756,6 +4779,8 @@ impl Browser {
                 Key::Down => self.mark(1),
                 Key::PageUp => self.mark(-page),
                 Key::PageDown => self.mark(page),
+                Key::Home => self.mark(-isize::MAX),
+                Key::End => self.mark(isize::MAX),
                 Key::Enter => {
                     let at = s.live.marked.0;
                     self.touch(now);
@@ -5033,17 +5058,19 @@ impl Browser {
             if let Some(p) = &s.live.popup {
                 let (pixels, size) = self.toolbar.list(&p.options, s.live.marked, rows, r.width, self.scale);
                 self.popup_clip.record(&pixels, size, scale);
-                above.push(Above::new(self.picture_origin(r.x, r.y), pixels, size.0));
+                self.raise(&mut above, [Above::new(self.picture_origin(r.x, r.y), pixels, size.0)]);
             }
         }
         above.extend(self.vault_picture());
-        above.extend(self.offer_picture());
-        above.extend(self.card_pictures());
+        self.raise(&mut above, self.offer_picture());
+        self.raise(&mut above, self.card_pictures());
         above.extend(self.dialog_picture());
         above.extend(self.question_picture());
         above.extend(self.capture_picture());
-        above.extend(self.menu_picture());
-        above.extend(self.suggestions());
+        let menu = self.menu_picture();
+        self.raise(&mut above, menu);
+        let suggestions = self.suggestions();
+        self.raise(&mut above, suggestions);
         above.extend(self.drag_picture());
         above.extend(self.tab_picture());
         if let Some(origin) = self.download_origin() {
@@ -5052,8 +5079,9 @@ impl Browser {
                 .toolbar
                 .downloads(&self.downloads.panel().1, german, self.scale);
             self.download_clip.record(&pixels, size, scale);
-            above.push(Above::new(origin, pixels, size.0));
+            self.raise(&mut above, [Above::new(origin, pixels, size.0)]);
         }
+        above.extend(self.notice_picture(area));
         let is_old = |p: &Panel| now.saturating_duration_since(p.drawn) > Duration::from_millis(250);
         if self.panel_on && self.panel.as_ref().is_none_or(is_old) {
             let (pixels, size) = self.toolbar.panel(&self.panel_lines(), self.scale);

@@ -79,6 +79,52 @@ fn runtimes_from_one_snapshot_are_independent() {
     assert!(t1 > 1.7e12, "{t1}");
 }
 
+/// What goes with the identity of Chrome is there for that one only, and is made up: it is the same
+/// on every computer. Only a secure page gets `userAgentData`.
+#[test]
+fn only_the_chrome_identity_brings_its_signals() {
+    let config = |ua: &str| JsConfig { user_agent: ua.to_owned(), ..JsConfig::default() };
+    let chrome = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36";
+    let (mut js, _) = page_with(config(chrome), "");
+    js.eval(
+        "var d = navigator.userAgentData; var high = '';
+         d.getHighEntropyValues(['platformVersion', 'architecture', 'fullVersionList', 'serialNumber']).then((v) => { high = JSON.stringify(v) });
+         var thrown = (f) => { try { f(); return 'none' } catch (e) { return e.name } }",
+        "a",
+    )
+    .unwrap();
+    js.run_until_idle(std::time::Duration::from_secs(5));
+    let brands = r#"[{"brand":"Chromium","version":"160"},{"brand":"Google Chrome","version":"160"},{"brand":"Not)A;Brand","version":"99"}]"#;
+    check(
+        &mut js,
+        &[
+            ("navigator.vendor + navigator.hardwareConcurrency", "Google Inc.8"),
+            ("JSON.stringify(d.brands)", brands),
+            ("JSON.stringify(d)", &format!(r#"{{"brands":{brands},"mobile":false,"platform":"macOS"}}"#)),
+            ("d instanceof NavigatorUAData && d === navigator.userAgentData && d.brands === d.brands && Object.isFrozen(d.brands)", "true"),
+            ("String(d) + Object.keys(JSON.parse(high)).join()", "[object NavigatorUAData]brands,mobile,platform,platformVersion,architecture,fullVersionList"),
+            ("thrown(() => new NavigatorUAData()) + thrown(() => NavigatorUAData.prototype.brands)", "TypeErrorTypeError"),
+            ("typeof chrome + typeof chrome.runtime + Object.keys(window).includes('chrome')", "objectundefinedtrue"),
+            ("navigator.webdriver", "false"),
+        ],
+    );
+    // No secure context, no `userAgentData`; the rest is no secret of the connection.
+    let doc = lean_dom::parse_html(b"", None);
+    let mut open = lean_js::JsRuntime::new(config(chrome), Box::new(TestHost::default()), doc, "http://example.com/").unwrap();
+    check(&mut open, &[("[isSecureContext, 'userAgentData' in navigator, typeof NavigatorUAData, navigator.vendor].join()", "false,false,undefined,Google Inc.")]);
+    for other in [
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15".to_owned(),
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Leanium/0.0.1 Safari/537.36".to_owned(),
+        format!("{chrome} Edg/160.0.0.0"),
+    ] {
+        let (mut js, _) = page_with(config(&other), "");
+        check(
+            &mut js,
+            &[("[navigator.vendor, navigator.hardwareConcurrency, 'userAgentData' in navigator, typeof NavigatorUAData, 'chrome' in window].join()", ",1,false,undefined,false")],
+        );
+    }
+}
+
 #[test]
 fn replacing_the_document_keeps_working() {
     let (mut js, _) = page("<p id=x>1</p>");

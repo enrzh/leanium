@@ -547,7 +547,7 @@ impl Browser {
         } else if o.rows.iter().all(|r| r.0 == NEW) {
             if self.home_store().german { "Neues Passwort für " } else { "New password for " }
         } else { login_heading(self.home_store().german) };
-        let room = o.place.width - 14.0 - self.toolbar.width_of(head);
+        let room = o.place.width - 2.0 * ui::INSET - self.toolbar.width_of(head);
         let mut rows = vec![(format!("{head}{}", self.toolbar.end_of(&o.origin, room)), false)];
         rows.extend(o.rows.iter().skip(o.top).take(ROWS).map(|r| {
             (named(&r.1), true)

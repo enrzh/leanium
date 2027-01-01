@@ -20,7 +20,8 @@ made-up word. No field contents are returned.
   (password) and `contact` (email) are always blocked. No markup, URLs,
   file paths, scripts or additional keys are accepted.
 * `{"op":"snapshot"}` reports `tab` (zero based), `tabs`, scroll offset `y`
-  and `controls`. Retry on `error: wait`. Select exactly one unblocked
+  and `controls`. It waits up to two seconds for a page that is not ready,
+  then says `error: wait`: ask again. Select exactly one unblocked
   control by `key`. Copy its current `ref` into `target`. Never infer a slot.
 * `{"op":"focus","target":"<ref>"}`, `{"op":"press","target":"<ref>"}`
   and `{"op":"fill","target":"<ref>","text":"Blue Fox"}` consume a snapshot
@@ -33,7 +34,29 @@ made-up word. No field contents are returned.
   current tab if another remains. Read again after changes. Tab round trips,
   document or tree replacements and new snapshots invalidate references.
 * `{"op":"end"}` acknowledges and closes the session. Rejected requests
-  return `{"ok":false}` without echoing input.
+  return `{"ok":false,"error":"<word>"}` without echoing input.
+* `{"op":"help"}` lists the version of this protocol, all operations, keys
+  and limits.
+
+| `error` | Meaning | What to do |
+|---|---|---|
+| `invalid` | no such operation, field or value | correct the request |
+| `refused` | stale reference, blocked control or text that is not allowed | take a new snapshot, then decide |
+| `limit` | six tabs are open | close one |
+| `wait` | the page is not ready | ask for the snapshot again |
+| `unavailable` | the tab does not show its sample page | `navigate` again |
+
+`refused` after five seconds without an answer of the page may also follow an
+action that took effect. Look at a snapshot before repeating it.
+
+## Skills
+
+`about:settings`, "Agent Use", imports skills: a `SKILL.md` that begins with
+`name` and `description` between two lines `---`, or the folder with one. The
+browser keeps the text files of it in the profile, off until the user turns
+them on. It never runs them and leaves out programs and links. This channel
+does not read them: the user copies these instructions together with the
+skills that are on, and gives them to the agent.
 
 ## Local verification
 

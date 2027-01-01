@@ -350,8 +350,8 @@ impl Updates {
             Standing::Failed(why) => format!(" The last look failed: {}.", escape(why)),
         });
         out.push_str(&format!(
-            "</p><p><input type=hidden name=updates value=off>\
-             <label><input type=checkbox name=updates value=on{}> Look for a newer version once a day, and fetch it</label><br>\
+            "</p><p class=toggle><input type=hidden name=updates value=off>\
+             <label><input type=checkbox name=updates value=on{}> Look for a newer version once a day, and fetch it</label>\
              <small>The request says which version of Leanium and which system this is, and nothing else.</small></p>",
             if state.on { " checked" } else { "" }
         ));
