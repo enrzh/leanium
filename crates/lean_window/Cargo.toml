@@ -58,8 +58,9 @@ lean_update = { path = "../lean_update" }
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 # Presents CPU pixels in a window (MIT OR Apache-2.0).
 softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
-# Safe wrapper around getrusage, for the CPU time in scripted measurements.
-nix = { version = "0.30", default-features = false, features = ["resource"] }
+# Safe wrappers around getrusage, for the CPU time in scripted measurements, and around openat and
+# fdopendir, to read the folder of a skill without following links.
+nix = { version = "0.30", default-features = false, features = ["dir", "fs", "resource"] }
 # Only for the experiment behind the feature `gpu` (MIT OR Apache-2.0; both).
 wgpu = { version = "31", default-features = false, features = ["std", "metal", "vulkan", "dx12", "wgsl"], optional = true }
 pollster = { version = "1", optional = true }

@@ -7,6 +7,9 @@ use std::io::Read;
 use std::path::Path;
 
 use lean_net::{Profile, ProfileMode};
+use nix::dir::{Dir, Type};
+use nix::fcntl::{open, openat, AtFlags, OFlag};
+use nix::sys::stat::{fstatat, Mode, SFlag};
 use serde::{Deserialize, Serialize};
 
 use crate::pages::escape;
@@ -45,10 +48,31 @@ pub(crate) struct Skill {
 }
 
 /// Letters that change how a text looks without being seen: a reader would approve something
-/// else than what an agent gets.
+/// else than what an agent gets. These are the controls, those for the direction of text, and all
+/// that Unicode says to ignore where it is not known (`Default_Ignorable_Code_Point`).
 fn is_hidden(c: char) -> bool {
     c.is_control() && !matches!(c, '\n' | '\r' | '\t')
-        || matches!(c, '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
+        || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+            | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// Whether a text has such letters. Emoji and some scripts are written with a joiner or with the
+/// selector for text or picture. One of them may stand behind a letter that is seen, and a joiner
+/// behind the selector, so that no row of them can carry a message.
+fn has_hidden(text: &str) -> bool {
+    let mut before = ' ';
+    text.chars().any(|c| {
+        let last = std::mem::replace(&mut before, c);
+        let seen = !last.is_ascii() && !last.is_whitespace() && !is_hidden(last);
+        let fits = match c {
+            '\u{200c}' => seen,
+            '\u{200d}' => seen || last == '\u{fe0f}',
+            '\u{fe0e}' | '\u{fe0f}' => seen || matches!(last, '0'..='9' | '#' | '*'),
+            _ => false,
+        };
+        is_hidden(c) && !fits
+    })
 }
 
 fn is_name(name: &str) -> bool {
@@ -80,14 +104,25 @@ fn field(head: &str, name: &str) -> Option<String> {
     Some(value.to_owned())
 }
 
-/// Reads a file that is one, and not a link to one.
-fn read_file(path: &Path) -> Result<String, String> {
-    let there = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if !there.is_file() {
+/// Links are not followed, and nobody waits for the other end of a pipe.
+const FLAGS: OFlag = OFlag::O_RDONLY.union(OFlag::O_NOFOLLOW).union(OFlag::O_NONBLOCK).union(OFlag::O_CLOEXEC);
+
+/// Opens what has this name in a folder, whatever became of the way to the folder.
+fn open_in(dir: &File, name: &str) -> Result<File, String> {
+    openat(dir, name, FLAGS, Mode::empty()).map(File::from).map_err(why)
+}
+
+fn why(e: nix::Error) -> String {
+    if e == nix::Error::ELOOP { "it is a link or no file".into() } else { std::io::Error::from(e).to_string() }
+}
+
+/// Reads what was opened, if it is a file.
+fn read_file(file: File) -> Result<String, String> {
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err("it is a link or no file".into());
     }
     let mut bytes = Vec::new();
-    File::open(path).and_then(|f| f.take(MAX_FILE as u64 + 1).read_to_end(&mut bytes)).map_err(|e| e.to_string())?;
+    file.take(MAX_FILE as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     if bytes.len() > MAX_FILE {
         return Err(format!("it is larger than {} KB", MAX_FILE >> 10));
     }
@@ -117,8 +152,11 @@ impl Skill {
             return Err("The description must have 1 to 1024 letters".into());
         }
         let texts = || [&self.about, &self.text].into_iter().chain(self.files.iter().map(|f| &f.1));
-        if texts().any(|t| t.chars().any(is_hidden)) {
+        if texts().any(|t| has_hidden(t)) {
             return Err("It contains hidden characters".into());
+        }
+        if [&self.text].into_iter().chain(self.files.iter().map(|f| &f.1)).any(|t| t.len() > MAX_FILE) {
+            return Err(format!("A file is larger than {} KB", MAX_FILE >> 10));
         }
         if self.files.len() > MOST_FILES || self.files.iter().any(|f| !is_path(&f.0)) || self.size() > MAX_SKILL {
             return Err(format!("It is too large: at most {MOST_FILES} files and {} KB", MAX_SKILL >> 10));
@@ -133,45 +171,57 @@ impl Skill {
     /// Reads what the user has chosen.
     pub fn read(path: &Path) -> Result<Skill, String> {
         let no = |why: String| format!("Skill not imported: {why}");
-        let there = std::fs::symlink_metadata(path).map_err(|e| no(e.to_string()))?;
-        if !there.is_dir() {
-            return read_file(path).and_then(Skill::new).map_err(no);
+        let there = open(path, FLAGS, Mode::empty()).map(File::from).map_err(|e| no(why(e)))?;
+        if !there.metadata().map_err(|e| no(e.to_string()))?.is_dir() {
+            return read_file(there).and_then(Skill::new).map_err(no);
         }
-        let main = read_file(&path.join(MAIN)).map_err(|e| no(format!("SKILL.md: {e}")))?;
+        let main = open_in(&there, MAIN).and_then(read_file).map_err(|e| no(format!("SKILL.md: {e}")))?;
         let mut skill = Skill::new(main).map_err(no)?;
         let mut looks = 0;
-        skill.gather(path, "", 0, &mut looks).map_err(no)?;
+        skill.gather(&there, "", 0, &mut looks).map_err(no)?;
         skill.files.sort();
         skill.check().map_err(no)?;
         Ok(skill)
     }
 
-    fn gather(&mut self, dir: &Path, under: &str, depth: usize, looks: &mut usize) -> Result<(), String> {
-        for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
+    fn gather(&mut self, dir: &File, under: &str, depth: usize, looks: &mut usize) -> Result<(), String> {
+        let list = dir.try_clone().map_err(|e| e.to_string())?;
+        for entry in Dir::from_fd(list.into()).map_err(why)?.iter() {
+            let entry = entry.map_err(why)?;
+            if [c".", c".."].contains(&entry.file_name()) {
+                continue;
+            }
             *looks += 1;
             if *looks > LOOKS {
                 return Err("The folder has too many files".into());
             }
-            let name = entry.file_name();
-            let Some(name) = name.to_str().filter(|n| !n.starts_with('.')) else { continue };
+            let Some(name) = entry.file_name().to_str().ok().filter(|n| !n.starts_with('.')) else { continue };
             let path = format!("{under}{name}");
             if path == MAIN {
                 continue;
             }
-            // That of the entry itself, not of what a link leads to.
-            let kind = entry.file_type().map_err(|e| e.to_string())?;
-            if kind.is_dir() && depth + 1 < DEPTH {
-                self.gather(&entry.path(), &format!("{path}/"), depth + 1, looks)?;
+            // That of the entry itself, not of what a link leads to. Not every file system tells it
+            // here. Only what is opened below decides what is read.
+            let (is_dir, is_file) = match entry.file_type() {
+                Some(kind) => (kind == Type::Directory, kind == Type::File),
+                None => {
+                    let there = fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(why)?;
+                    let kind = SFlag::from_bits_truncate(there.st_mode) & SFlag::S_IFMT;
+                    (kind == SFlag::S_IFDIR, kind == SFlag::S_IFREG)
+                }
+            };
+            if is_dir && depth + 1 < DEPTH {
+                let inner = open_in(dir, name).map_err(|e| format!("{path}: {e}"))?;
+                self.gather(&inner, &format!("{path}/"), depth + 1, looks)?;
                 continue;
             }
-            let fits = kind.is_file() && is_path(&path)
+            let fits = is_file && is_path(&path)
                 && name.rsplit_once('.').is_some_and(|(_, end)| KINDS.contains(&end.to_ascii_lowercase().as_str()));
             if !fits {
                 self.left_out += 1;
                 continue;
             }
-            let text = read_file(&entry.path()).map_err(|e| format!("{path}: {e}"))?;
+            let text = open_in(dir, name).and_then(read_file).map_err(|e| format!("{path}: {e}"))?;
             self.files.push((path, text));
             if self.files.len() > MOST_FILES || self.size() > MAX_SKILL {
                 return Err(format!("It is too large: at most {MOST_FILES} files and {} KB", MAX_SKILL >> 10));
@@ -195,7 +245,9 @@ impl Skills {
             return Skills::default();
         };
         let all = serde_json::from_slice::<Vec<Skill>>(&bytes).ok();
-        let good = |all: &Vec<Skill>| all.len() <= MOST && all.iter().all(|s| s.check().is_ok());
+        let good = |all: &Vec<Skill>| {
+            all.len() <= MOST && all.iter().all(|s| s.check().is_ok()) && all.iter().map(Skill::size).sum::<usize>() <= MAX_ALL
+        };
         Skills(all.filter(good).unwrap_or_else(|| {
             // Another version may be able to read it.
             let _ = profile.set_aside_own(OWN);
@@ -444,5 +496,118 @@ mod tests {
             assert!(!html.contains("name=clear-history value") || !html.contains("<input name=clear-history"));
             assert!(html.contains("&lt;/pre&gt;&lt;form"));
         }
+    }
+
+    #[test]
+    fn nothing_unseen_gets_in() {
+        let with = |text: &str| Skill::new(format!("---\nname: a\ndescription: b\n---\n{text}\n"));
+        for range in [
+            0xad..=0xad, 0x34f..=0x34f, 0x61c..=0x61c, 0x115f..=0x1160, 0x17b4..=0x17b5, 0x180b..=0x180f, 0x200b..=0x200f, 0x2028..=0x202e,
+            0x2060..=0x206f, 0x3164..=0x3164, 0xfe00..=0xfe0f, 0xfeff..=0xfeff, 0xffa0..=0xffa0, 0xfff0..=0xfffb, 0x1bca0..=0x1bca3,
+            0x1d173..=0x1d17a, 0xe0000..=0xe0fff_u32,
+        ] {
+            for c in range.filter_map(char::from_u32) {
+                assert!(with(&format!("x{c}y")).is_err(), "{:x}", c as u32);
+                assert!(!is_path(&format!("x{c}.md")), "{:x}", c as u32);
+            }
+        }
+        assert!(Skill::new("---\nname: a\ndescription: b\u{61c}\n---\nx\n".into()).is_err());
+        // Signs and scripts that need a joiner or a selector keep it, but only one behind a letter.
+        for good in ["\u{26a0}\u{fe0f} 1\u{fe0f}\u{20e3}", "\u{2764}\u{fe0f}\u{200d}\u{1f525}", "\u{1f469}\u{1f3fd}\u{200d}\u{1f4bb}", "\u{645}\u{6cc}\u{200c}\u{62e}", "äöü 中文"] {
+            assert!(with(good).is_ok(), "{good:?}");
+        }
+        for bad in ["\u{26a0}\u{fe0f}\u{fe0f}", "\u{26a0}\u{fe0f}\u{fe0e}", "\u{645}\u{200c}\u{200d}", "\u{645}\u{200d}\u{200d}", "\u{645} \u{200d}", "1\u{200d}", "\u{26a0}\u{fe01}", "\u{26a0}\u{e0100}"] {
+            assert!(with(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_profile_brings_no_more_than_an_import() {
+        let dir = Dir::new("limits");
+        let profile = Profile::open(&dir.0).unwrap();
+        let skill = |name: &str, files: &[usize]| {
+            let files = files.iter().enumerate().map(|(i, len)| (format!("{i}.md"), "x".repeat(*len))).collect();
+            Skill { files, ..Skill::new(GOOD.replace("fill-forms", name)).unwrap() }
+        };
+        let long = |len: usize| {
+            let mut s = skill("long", &[]);
+            s.text.push_str(&"x".repeat(len - s.text.len()));
+            s
+        };
+        // Exactly as large as one may be.
+        let full = |name: &str| {
+            let mut s = skill(name, &[MAX_FILE, MAX_FILE, MAX_FILE, 0]);
+            s.files[3].1 = "x".repeat(MAX_SKILL - s.size());
+            assert_eq!(s.size(), MAX_SKILL);
+            s
+        };
+        let most = ["a", "b", "c", "d"].map(full).to_vec();
+        assert_eq!(most.iter().map(Skill::size).sum::<usize>(), MAX_ALL);
+        let over = [most.clone(), vec![skill("e", &[])]].concat();
+        for (what, all, fits) in [
+            ("a file", vec![skill("a", &[MAX_FILE])], true),
+            ("a larger file", vec![skill("a", &[MAX_FILE + 1])], false),
+            ("a text", vec![long(MAX_FILE)], true),
+            ("a larger text", vec![long(MAX_FILE + 1)], false),
+            ("all", most, true),
+            ("more than all", over, false),
+        ] {
+            profile.write_own(OWN, &serde_json::to_vec(&all).unwrap()).unwrap();
+            let loaded = Skills::load(&profile).0;
+            assert!(if fits { loaded == all } else { loaded.is_empty() }, "{what}");
+            assert_eq!(profile.has_own(OWN), fits, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_link_or_a_pipe_is_not_read() {
+        let (dir, other) = (Dir::new("links"), Dir::new("links-other"));
+        other.put("SKILL.md", GOOD);
+        for (to, link) in [(other.0.join("SKILL.md"), "link.md"), (other.0.clone(), "linked"), (other.0.join("none"), "dangling.md")] {
+            let link = dir.0.join(link);
+            std::os::unix::fs::symlink(to, &link).unwrap();
+            assert!(Skill::read(&link).is_err(), "{link:?}");
+        }
+        // Nobody waits for the other end.
+        let pipe = dir.0.join("pipe.md");
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        assert!(Skill::read(&pipe).is_err());
+    }
+
+    /// What is looked at is what is read, also if somebody puts a link in its place meanwhile.
+    #[test]
+    fn a_link_that_comes_late_is_not_followed() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (dir, other) = (Dir::new("late"), Dir::new("late-other"));
+        other.put("more.md", "elsewhere");
+        dir.put("SKILL.md", GOOD);
+        dir.put("more.md", "here");
+        dir.put("docs/more.md", "here");
+        let (at, end) = (|name: &str| dir.0.join(name), AtomicBool::new(false));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !end.load(Ordering::Relaxed) {
+                    symlink(other.0.join("more.md"), at(".new")).unwrap();
+                    std::fs::rename(at(".new"), at("more.md")).unwrap();
+                    std::fs::rename(at("docs"), at(".docs")).unwrap();
+                    symlink(&other.0, at("docs")).unwrap();
+                    std::fs::write(at(".new"), "here").unwrap();
+                    std::fs::rename(at(".new"), at("more.md")).unwrap();
+                    std::fs::remove_file(at("docs")).unwrap();
+                    std::fs::rename(at(".docs"), at("docs")).unwrap();
+                }
+            });
+            let (mut read, mut leaks) = (0, 0);
+            for _ in 0..5000 {
+                // It may fail while something is missing.
+                let Ok(skill) = Skill::read(&dir.0) else { continue };
+                read += 1;
+                leaks += skill.files.iter().filter(|f| f.1 != "here").count();
+            }
+            end.store(true, Ordering::Relaxed);
+            assert!(read > 0);
+            assert_eq!(leaks, 0);
+        });
     }
 }

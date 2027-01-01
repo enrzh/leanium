@@ -1628,7 +1628,7 @@ impl Client {
     /// preflight does.
     fn client_hints(&self, headers: &[(String, String)], method: &str, url: &Url) -> Option<[(&'static str, String); 3]> {
         let of = |name: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
-        let safe = url.scheme() == "https" || literal_space(url.host_str().unwrap_or("")) == Some(AddressSpace::Loopback);
+        let safe = url.scheme() == "https" || is_this_machine(url);
         let preflight = method == "OPTIONS" && of("access-control-request-method").is_some();
         if !safe || preflight {
             return None;
@@ -2347,6 +2347,21 @@ pub(crate) fn map_ureq_error(e: &ureq::Error) -> NetError {
     }
 }
 
+/// Whether a URL names this machine itself: `localhost`, names below it, 127.0.0.0/8 and `::1`.
+/// The same as `isLoopback` of `lean_js/src/prelude_end.js`. [`AddressSpace::Loopback`] has more,
+/// since it is there to keep requests away, and this is there to trust a host.
+fn is_this_machine(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(name)) => {
+            let name = name.strip_suffix('.').unwrap_or(name);
+            name == "localhost" || name.strip_suffix(".localhost").is_some_and(|below| !below.is_empty())
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2366,6 +2381,26 @@ mod tests {
             assert!(c.fetch(&Request::get(format!("https://localhost:{port}/"))).is_err());
         }
         assert_eq!(c.net.h2.as_ref().unwrap().origins(), Some(0));
+    }
+
+    #[test]
+    fn client_hints_go_to_safe_hosts_only() {
+        let c = Client::new(ClientConfig { user_agent: crate::UserAgent::Chrome.header(), ..ClientConfig::default() });
+        let sent = |url: &str| c.client_hints(&[], "GET", &Url::parse(url).unwrap()).is_some();
+        for url in [
+            "https://a.test/", "https://0.1.2.3/", "http://localhost/", "http://LOCALHOST.:81/", "http://a.localhost/", "http://a.b.localhost./",
+            "http://127.0.0.1/", "http://127.9.9.9:81/", "http://127.1/", "http://[::1]:81/",
+        ] {
+            assert!(sent(url), "{url}");
+        }
+        // As with `isSecureContext` (`isLoopback` in prelude_end.js): less than the address policy counts as this machine.
+        for url in [
+            "http://0.1.2.3/", "http://0.0.0.0/", "http://[::]/", "http://[64:ff9b::7f00:1]/", "http://[2002:7f00:1::1]/", "http://[::ffff:127.0.0.1]/",
+            "http://[::127.0.0.1]/", "http://[::2]/", "http://128.0.0.1/", "http://192.168.1.7/", "http://a.test/", "http://notlocalhost/",
+            "http://.localhost/", "http://localhost.test/", "http://127.0.0.1.test/",
+        ] {
+            assert!(!sent(url), "{url}");
+        }
     }
 
     #[test]
