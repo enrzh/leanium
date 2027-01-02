@@ -193,8 +193,7 @@ fn scripts_bring_fonts() {
 }
 
 /// The browser shows PDF files itself on a Mac and says so, whatever its name: a list without plugins
-/// says that it cannot. Google refuses to sign in with a browser that says that. The names are those
-/// of the HTML standard, "PDF viewing support".
+/// says that it cannot. The names are those of the HTML standard, "PDF viewing support".
 #[test]
 fn a_browser_that_shows_pdf_files_says_so() {
     let page = "<!doctype html><script>
@@ -207,7 +206,7 @@ fn a_browser_that_shows_pdf_files_says_so() {
     let want = if cfg!(target_os = "macos") {
         format!("true|5|{names}|application/pdf,text/pdf|true|true|true")
     } else {
-        "false|0|||false|false|true".to_owned()
+        "false|0|||true|true|true".to_owned()
     };
     for page_processes in [false, true] {
         let mut t = Bench::new(page_processes, Options::default());

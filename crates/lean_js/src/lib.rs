@@ -130,6 +130,7 @@ mod selector;
 mod shadow;
 mod snapshot;
 mod sockets;
+mod stacks;
 mod state;
 mod states;
 mod stores;

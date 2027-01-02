@@ -3964,7 +3964,7 @@ fn environment(scope: Scope, _args: Args, mut rv: Ret) {
     let feeds = crate::media::feeds(ffi::shared(scope));
     let state = ffi::shared(scope).state.borrow();
     let services = workers::service::kind(ffi::shared(scope));
-    let values: [v8::Local<v8::Value>; 12] = [
+    let values: [v8::Local<v8::Value>; 13] = [
         js_str(scope, &state.user_agent).into(),
         js_str(scope, &state.languages).into(),
         js_str(scope, &state.url).into(),
@@ -3985,6 +3985,7 @@ fn environment(scope: Scope, _args: Args, mut rv: Ret) {
         // What it has to do with service workers.
         v8::Integer::new(scope, services).into(),
         v8::Boolean::new(scope, inside.is_some_and(|i| i.secure_creator())).into(),
+        v8::Boolean::new(scope, state.pdf_viewer).into(),
     ];
     rv.set(v8::Array::new_with_elements(scope, &values).into());
 }

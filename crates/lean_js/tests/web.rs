@@ -918,3 +918,31 @@ fn synchronous_xhr_settings_and_failure() {
     "#);
     assert_eq!(got, "InvalidAccessError,InvalidAccessError,InvalidAccessError,NetworkError/4/0");
 }
+
+/// The functions of the prelude say that they are native. So they are not in the stack of an error.
+#[test]
+fn the_stack_of_an_error_has_no_frames_of_the_prelude() {
+    let (mut js, _) = page("<p>x");
+    js.eval(
+        "var stacks = (f) => { try { f() } catch (e) { return e.stack } return 'none' };
+         function mine(f) { return f() }",
+        "page.js",
+    )
+    .unwrap();
+    check(
+        &mut js,
+        &[
+            // A getter without its object, a constructor, a method of a node and one of the window.
+            ("[() => Navigator.prototype.userAgent, () => new Navigator(), () => document.querySelector('!!'), () => atob('*')].every((f) => { const s = stacks(() => mine(f)); return s.includes('at mine (page.js:2') && !s.includes('lean_js') })", "true"),
+            ("stacks(() => { throw new RangeError('far') }).split('\\n')[0]", "RangeError: far"),
+            ("stacks(() => { throw new Error('') }).split('\\n')[0]", "Error"),
+            ("stacks(() => atob('*')).startsWith('InvalidCharacterError: ')", "true"),
+            ("const o = {}; Error.captureStackTrace(o); o.stack.startsWith('Error\\n    at ')", "true"),
+            ("class Own extends Error { get name() { throw 1 } } stacks(() => { throw new Own('m') }).startsWith('Error: m\\n')", "true"),
+            // What the page puts there is asked, and gets none of them to see either.
+            ("Error.prepareStackTrace = (e, sites) => [e.message, sites.every((s) => s.getFileName() !== 'lean_js:prelude'), sites.length > 1]; stacks(() => mine(() => atob('*'))).slice(1).join()", "true,true"),
+            ("Error.prepareStackTrace = () => { throw 1 }; stacks(() => { throw new Error('m') }).startsWith('Error: m\\n')", "true"),
+            ("delete Error.prepareStackTrace; typeof stacks(() => { throw new Error('m') })", "string"),
+        ],
+    );
+}

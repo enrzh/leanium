@@ -10,7 +10,9 @@ const ES = new Set(`Object Function Array Number parseFloat parseInt Infinity Na
 
 const { get, ownKeys, getOwnPropertyDescriptor: describe, apply, construct } = Reflect;
 const own = [];
-const seen = new Set();
+// Some lists lead there by `Symbol.species`. Its members are not of the window either, and count for
+// ever in something whose `length` a call has made very large.
+const seen = new Set([Array, Array.prototype]);
 const collect = (path, object, depth) => {
   if ((typeof object !== 'object' && typeof object !== 'function') || object === null || seen.has(object)) return;
   seen.add(object);

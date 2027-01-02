@@ -266,6 +266,8 @@ pub(crate) struct State {
     pub user_agent: String,
     /// Those of the user, with commas.
     pub languages: String,
+    /// Whether the browser shows PDF files itself.
+    pub pdf_viewer: bool,
     pub viewport: (u32, u32),
     pub device_pixel_ratio: f64,
     pub wrappers: WrapperTable,
@@ -486,6 +488,7 @@ impl State {
             ready_state: "loading",
             encoding: "UTF-8",
             user_agent: String::new(),
+            pdf_viewer: false,
             languages: String::new(),
             viewport: (0, 0),
             device_pixel_ratio: 1.0,

@@ -347,7 +347,7 @@
   } = window;
   const document = window.document;
   // `let`: a runtime made from a snapshot sets them again in `configure`.
-  let { 0: userAgent, 1: languages, 2: startUrl, 3: innerWidth, 4: innerHeight, 5: pixelRatio, 6: workerPort, 7: workerName, 8: ownOrigin, 9: takesSources, 10: services, 11: secureCreator } = native.environment();
+  let { 0: userAgent, 1: languages, 2: startUrl, 3: innerWidth, 4: innerHeight, 5: pixelRatio, 6: workerPort, 7: workerName, 8: ownOrigin, 9: takesSources, 10: services, 11: secureCreator, 12: showsPdf } = native.environment();
   let inWorker = false;
   let credentialsEnabled = false;
   // Always the same list; `configure` forgets it.
@@ -1851,10 +1851,10 @@
       get productSub() { checkNavigator(this); return '20030107'; }
       get vendorSub() { checkNavigator(this); return ''; }
       get doNotTrack() { checkNavigator(this); return null; }
-      get plugins() { checkNavigator(this); return plugins ??= as('PluginArray', {}); }
-      get mimeTypes() { checkNavigator(this); return mimeTypes ??= as('MimeTypeArray', {}); }
+      get plugins() { checkNavigator(this); return plugins ??= pdfPlugins().plugins; }
+      get mimeTypes() { checkNavigator(this); return mimeTypes ??= pdfPlugins().mimeTypes; }
       get userActivation() { checkNavigator(this); the('UserActivation'); return values.userActivation; }
-      get pdfViewerEnabled() { checkNavigator(this); return false; }
+      get pdfViewerEnabled() { checkNavigator(this); return showsPdf; }
       javaEnabled() { return false; }
       get clipboard() { checkNavigator(this); the('Clipboard'); return internals.clipboard(); }
       get mediaSession() { checkNavigator(this); the('MediaSession'); return values.mediaSession; }

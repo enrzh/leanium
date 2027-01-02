@@ -607,6 +607,7 @@ impl Driver {
             limits: JsLimits { worker_heap: WORKER_HEAP.min(opts.scripts.max_heap / 2), ..JsLimits::default() },
             viewport: (vp.width as u32, vp.height as u32),
             device_pixel_ratio: f64::from(vp.device_pixel_ratio),
+            pdf_viewer: crate::paper_page::takes(crate::paper_page::MIME),
             ..JsConfig::default()
         };
         let client = loading.client();

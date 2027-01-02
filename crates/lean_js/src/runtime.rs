@@ -89,6 +89,9 @@ static LISTED: BootstrapLists = include!(concat!(env!("OUT_DIR"), "/bootstrap.rs
 pub(crate) static BOOTSTRAPS: &[&str] = LISTED.0;
 pub(crate) static REHEARSED: &[(&str, &str)] = LISTED.1;
 
+/// The name of the script that the prelude is. See [`crate::stacks`].
+pub(crate) const PRELUDE_NAME: &str = "lean_js:prelude";
+
 /// Settings of a [`JsRuntime`].
 #[derive(Clone, Debug)]
 pub struct JsConfig {
@@ -121,6 +124,9 @@ pub struct JsConfig {
     /// The origin of the page is one like no other, whatever its address: a sandbox has
     /// taken it away.
     pub opaque_origin: bool,
+    /// `navigator.pdfViewerEnabled`: the browser shows PDF files itself. The lists of plugins and
+    /// of their types follow from it.
+    pub pdf_viewer: bool,
 }
 
 impl Default for JsConfig {
@@ -138,6 +144,7 @@ impl Default for JsConfig {
             max_array_buffers: 512 << 20,
             limits: JsLimits::default(),
             opaque_origin: false,
+            pdf_viewer: false,
         }
     }
 }
@@ -329,6 +336,7 @@ impl JsRuntime {
         // The cells are fresh, so `set` cannot fail.
         let _ = shared.heap.interrupt.set(isolate.thread_safe_handle());
         isolate.set_promise_reject_callback(ffi::promise_rejected);
+        isolate.set_prepare_stack_trace_callback(crate::stacks::prepare);
         ffi::watch_heap_limit(&mut isolate, &shared);
         ffi::watch_code(&mut isolate, &shared);
         isolate.set_modify_code_generation_from_strings_callback(policy::may_generate);
@@ -2010,6 +2018,7 @@ pub(crate) fn shared_parts(
     state.limits = config.limits;
     state.user_agent.clone_from(&config.user_agent);
     state.languages = config.languages.join(",");
+    state.pdf_viewer = config.pdf_viewer;
     state.viewport = config.viewport;
     state.device_pixel_ratio = config.device_pixel_ratio;
     let host = Rc::new(RefCell::new(host));
@@ -2153,7 +2162,7 @@ pub(crate) fn new_context(
     v8::tc_scope!(let tc, scope);
     let run = v8::String::new_from_onebyte_const(tc, &PRELUDE)
         .and_then(|source| {
-            let name = v8::String::new(tc, "lean_js:prelude")?;
+            let name = v8::String::new(tc, PRELUDE_NAME)?;
             let origin = v8::ScriptOrigin::new(
                 tc,
                 name.into(),

@@ -232,7 +232,7 @@
     hideSharedMemory();
     heard = create(null);
     languageList = null;
-    [userAgent, languages, startUrl, innerWidth, innerHeight, pixelRatio, workerPort, workerName, ownOrigin, takesSources, services, secureCreator] = each(native.environment());
+    [userAgent, languages, startUrl, innerWidth, innerHeight, pixelRatio, workerPort, workerName, ownOrigin, takesSources, services, secureCreator, showsPdf] = each(native.environment());
     href = startUrl;
     splitUrl();
     followClock();

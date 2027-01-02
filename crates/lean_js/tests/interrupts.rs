@@ -180,6 +180,28 @@ fn a_heap_fills_in_a_nested_call() {
     }
 }
 
+/// What a page does when the stack of an error is read, be it by itself or for a report.
+#[test]
+fn reading_a_stack_ends_as_well() {
+    for endless in [
+        "Error.prepareStackTrace = () => { for (;;); }; try { null.x } catch (e) { e.stack }",
+        "class Own extends Error { get name() { for (;;); } } try { throw new Own('m') } catch (e) { e.stack }",
+        "for (;;) { try { null.x } catch (e) { e.stack } }",
+    ] {
+        let (mut js, _) = page(Free, JsConfig::default());
+        let handle = js.interrupt_handle();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            handle.interrupt();
+        });
+        let ended = js.eval(&format!("{endless}; for (;;);"), "a");
+        thread.join().unwrap();
+        assert!(ended.is_err(), "{endless}");
+        js.clear_interrupt();
+        assert_eq!(run(&mut js, "delete Error.prepareStackTrace; 'on'"), "on");
+    }
+}
+
 /// The getters of a value that is stored.
 #[test]
 fn a_transaction_goes_on() {

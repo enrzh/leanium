@@ -50,18 +50,61 @@
   };
   lazy('StyleSheetList CSSRuleList FileList DataTransferItemList DOMRectList TouchList TextTrackList TextTrackCueList '
     + 'HTMLOptionsCollection HTMLFormControlsCollection RadioNodeList DOMStringList', listClass);
-  // No inline PDF viewer. Both legacy lists stay empty, even after refresh.
-  lazy('PluginArray MimeTypeArray', (name) => {
-    const cls = illegal(name);
+  // The plugins are not real ones: they say whether the browser shows PDF files itself. Their names
+  // are those that the HTML standard has for all browsers ("PDF viewing support").
+  const pluginList = (name, kind, fields) => {
+    const cls = illegal(name, undefined, fields);
     define(cls.prototype, {
-      get length() { return 0; },
-      item(index) { need(arguments, 1); void (+index); return null; },
-      namedItem(key) { need(arguments, 1); void `${key}`; return null; },
+      get length() { return recordOf(this, name).list.length; },
+      item(index) {
+        const { list } = recordOf(this, name);
+        need(arguments, 1);
+        return list[index >>> 0] ?? null;
+      },
+      namedItem(key) {
+        const { list } = recordOf(this, name);
+        need(arguments, 1);
+        const wanted = `${key}`;
+        return listFind(list, (one) => recordOf(one, kind)[kind === 'Plugin' ? 'name' : 'type'] === wanted) ?? null;
+      },
       [Symbol.iterator]: A.values,
     });
-    if (name === 'PluginArray') define(cls.prototype, { refresh() {} });
+    return cls;
+  };
+  lazy('PluginArray', (name) => {
+    const cls = pluginList(name, 'Plugin');
+    define(cls.prototype, { refresh() { recordOf(this, name); } });
     return cls;
   });
+  lazy('MimeTypeArray', (name) => pluginList(name, 'MimeType'));
+  lazy('Plugin', (name) => pluginList(name, 'MimeType', 'name description filename'));
+  lazy('MimeType', (name) => illegal(name, undefined, 'type description suffixes enabledPlugin'));
+  let pdfLists;
+  const pdfPlugins = () => {
+    if (pdfLists !== undefined) return pdfLists;
+    // The entries by their numbers, which a page sees, and by their names, which it does not.
+    const filled = (object, list, names) => {
+      listEach(list, (value, i) => {
+        defineProperty(object, i, { __proto__: null, value, enumerable: true, configurable: true });
+      });
+      listEach(list, (value, i) => defineProperty(object, names[i], { __proto__: null, value, configurable: true }));
+      return object;
+    };
+    const description = 'Portable Document Format';
+    const typeNames = showsPdf ? ['application/pdf', 'text/pdf'] : [];
+    const names = showsPdf
+      ? ['PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer', 'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'] : [];
+    const types = [], list = [];
+    listEach(typeNames, (type, i) => { types[i] = makeRecord('MimeType', { type, description, suffixes: 'pdf', enabledPlugin: null }); });
+    listEach(names, (name, i) => {
+      list[i] = filled(makeRecord('Plugin', { name, description, filename: 'internal-pdf-viewer', list: types }), types, typeNames);
+    });
+    listEach(types, (one) => { recordOf(one, 'MimeType').enabledPlugin = list[0]; });
+    return pdfLists = {
+      plugins: filled(makeRecord('PluginArray', { list }), list, names),
+      mimeTypes: filled(makeRecord('MimeTypeArray', { list: types }), types, typeNames),
+    };
+  };
   // Those of the window. Their lists are native, so none is made with `asList`.
   assign(values, { NodeList, HTMLCollection, HTMLAllCollection });
   const asList = (name, array) => {
