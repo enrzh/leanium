@@ -16,7 +16,7 @@ use lean_shell::session::World;
 use lean_update::package;
 
 use super::host::LoginAsk;
-use super::installed::{is_id, joined, owner, Extension, ZONE};
+use super::installed::{allowed_in, is_id, joined, owner, Extension, ZONE};
 use super::json::Json;
 use super::manifest::{ContentScript, Manifest, Place};
 use super::pattern::Pattern;
@@ -119,9 +119,10 @@ impl Extensions {
             match Extension::read(of("id").to_owned(), Path::new(of("dir")), languages) {
                 Ok(e) => {
                     let sites = line.get("sites").filter(|s| matches!(s, Json::List(_))).map(|_| line.texts("sites"));
+                    let rights = line.get("rights").filter(|r| matches!(r, Json::List(_))).map(|_| line.texts("rights"));
                     let mut e = e;
                     e.set_granted(&line.texts("granted"));
-                    let mut e = Extension { copied: is("copied"), shop: is("shop"), private: is("private"), sites, allowed: line.texts("allowed"), ..e };
+                    let mut e = Extension { copied: is("copied"), shop: is("shop"), private: is("private"), sites, allowed: allowed_in(line.texts("allowed"), rights), ..e };
                     // A new version in the folder that wants more has to be allowed again.
                     e.on = is("on") && e.is_as_allowed();
                     inner.all.push(Arc::new(e));
@@ -346,6 +347,7 @@ impl Extensions {
         let text = |t: &str| Json::Text(t.to_owned());
         let list = |all: &[String]| Json::List(all.iter().map(|t| text(t)).collect());
         let lines = inner.all.iter().map(|e| {
+            let (sites, rights): (Vec<_>, Vec<_>) = e.allowed.iter().cloned().partition(|a| Pattern::parse(a).is_some());
             Json::Object(vec![
                 ("id".into(), text(&e.id)),
                 ("dir".into(), text(&e.dir.to_string_lossy())),
@@ -354,7 +356,8 @@ impl Extensions {
                 ("on".into(), Json::Bool(e.on)),
                 ("private".into(), Json::Bool(e.private)),
                 ("sites".into(), e.sites.as_deref().map_or(Json::Null, list)),
-                ("allowed".into(), list(&e.allowed)),
+                ("allowed".into(), list(&sites)),
+                ("rights".into(), list(&rights)),
                 ("granted".into(), list(&e.granted)),
             ])
         });
@@ -1000,6 +1003,59 @@ fn a_background_that_comes_later_has_to_be_allowed() {
     assert!(asks_for_it(&again()));
     write("");
     std::fs::write(folder.join("manifest.json"), r#"{"manifest_version":3,"name":"Later","version":"1","permissions":["storage","tabs"]}"#).unwrap();
+    assert!(!again().is_used());
+    drop(profile);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_old_list_with_names_among_its_sites_allows_none_of_them() {
+    let dir = std::env::temp_dir().join(format!("leanium-old-list-{}", random_id().unwrap()));
+    let folder = dir.join("folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("b.js"), "1").unwrap();
+    let folder = folder.canonicalize().unwrap();
+    let write = |rights: &str, more: &str| std::fs::write(folder.join("manifest.json"), format!(r#"{{"manifest_version":3,"name":"Old","version":"1","permissions":[{rights}],"host_permissions":["https://a.test/*","background","tabs"]{more}}}"#)).unwrap();
+    const BACK: &str = r#","background":{"service_worker":"b.js"}"#;
+    let profile = Profile::open(dir.join("profile")).unwrap();
+    let id = "abcdefghijklmnopabcdefghijklmnop";
+    // As it was written when the sites were kept as they stood in the manifest.
+    let old = Json::List(vec![Json::Object(vec![
+        ("id".into(), Json::Text(id.into())),
+        ("dir".into(), Json::Text(folder.to_string_lossy().into_owned())),
+        ("on".into(), Json::Bool(true)),
+        ("allowed".into(), Json::List(["background", "https://a.test/*", "storage", "tabs"].map(|t| Json::Text(t.into())).to_vec())),
+    ])]).write();
+    let again = || Extensions::load(&profile, &[]);
+    for (rights, more, on) in [
+        (r#""storage""#, "", true),
+        (r#""storage","tabs""#, "", false),
+        (r#""storage""#, BACK, false),
+        (r#""storage","tabs""#, BACK, false),
+    ] {
+        profile.write_own(LIST, old.as_bytes()).unwrap();
+        write(rights, more);
+        let list = again();
+        assert_eq!(list.is_used(), on, "{rights} {more}");
+        assert_eq!(list.section().contains("Allow, and turn on"), !on, "{rights} {more}");
+        assert!(list.lock().all[0].allowed.iter().all(|a| a != "tabs" && a != "background"));
+        // Writing it again makes nothing of it that the user has allowed.
+        list.change(&profile, "private", id, "").unwrap();
+        assert_eq!(again().is_used(), on, "{rights} {more}, written again");
+        write(r#""storage","tabs""#, BACK);
+        assert!(!again().is_used());
+        // What they allow now is kept for good.
+        let list = again();
+        list.change(&profile, "allow", id, "").unwrap();
+        assert!(again().is_used());
+    }
+    // Nor do names that somebody has put among the sites of a new list.
+    let new = String::from_utf8(profile.read_own(LIST, MAX_LIST).unwrap()).unwrap();
+    let (before, after) = new.split_once(r#""allowed":["#).unwrap();
+    let bad = format!(r#"{before}"allowed":["webRequest",{after}"#);
+    profile.write_own(LIST, bad.as_bytes()).unwrap();
+    assert!(again().is_used());
+    write(r#""storage","tabs","webRequest""#, BACK);
     assert!(!again().is_used());
     drop(profile);
     std::fs::remove_dir_all(dir).unwrap();

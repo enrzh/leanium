@@ -24,6 +24,8 @@ pub const BACKGROUND: &str = "_background";
 /// Stands among what the user has allowed for a script in the background. No interface in
 /// [`WORKS`] has this name. Lists from before it was kept do not have it, so the user is asked once.
 const BEHIND: &str = "background";
+/// Interfaces that lead to nothing of the user: an old list may allow them, see [`allowed_in`].
+const HARMLESS: [&str; 3] = ["storage", "unlimitedStorage", "alarms"];
 /// Rights that the user has given one later.
 pub const MAX_GRANTED: usize = 200;
 /// Longest file of an extension.
@@ -41,6 +43,16 @@ pub fn owner(url: &str) -> Option<&str> {
 /// Whether it can be the name of an extension: 32 letters from a to p.
 pub fn is_id(text: &str) -> bool {
     text.len() == 32 && text.bytes().all(|b| (b'a'..=b'p').contains(&b))
+}
+
+/// What a saved list says that the user has allowed: the sites, and the interfaces with [`BEHIND`].
+/// Old lists have all in one, and among the sites also what was none and nobody has read. Which
+/// names there are true cannot be told, so only harmless ones count and the user is asked once.
+pub(super) fn allowed_in(mut sites: Vec<String>, rights: Option<Vec<String>>) -> Vec<String> {
+    let rights = rights.unwrap_or_else(|| sites.iter().filter(|s| HARMLESS.contains(&s.as_str())).cloned().collect());
+    sites.retain(|s| Pattern::parse(s).is_some());
+    sites.extend(rights.into_iter().filter(|r| r == BEHIND || WORKS.contains(&r.as_str())));
+    sites
 }
 
 /// The host of a web address, without its port.

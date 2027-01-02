@@ -345,7 +345,9 @@ has read and allowed what it may do.
 - Shortcuts go by the key, and by its place where the keyboard has other letters.
 - Kept in the profile: storage, rules, registered scripts, and what the user has allowed. One that wants more when it is
   read again, also a background it did not have, is off until that is allowed
-  (`a_background_that_comes_later_has_to_be_allowed`).
+  (`a_background_that_comes_later_has_to_be_allowed`). Sites and interfaces are kept apart. An old list had them in one, where
+  names could have come without being read; of those only harmless ones still count, and the user is asked once for the rest
+  (`an_old_list_with_names_among_its_sites_allows_none_of_them`).
 
 Rights that work: `storage`, `unlimitedStorage`, `tabs`, `activeTab`, `scripting`, `alarms`, `contextMenus`,
 `webNavigation`, `webRequest`, `webRequestAuthProvider`, `declarativeNetRequest`, `idle`, `notifications`,
