@@ -10,9 +10,7 @@ const ES = new Set(`Object Function Array Number parseFloat parseInt Infinity Na
 
 const { get, ownKeys, getOwnPropertyDescriptor: describe, apply, construct } = Reflect;
 const own = [];
-// Some lists lead there by `Symbol.species`. Its members are not of the window either, and count for
-// ever in something whose `length` a call has made very large.
-const seen = new Set([Array, Array.prototype]);
+const seen = new Set();
 const collect = (path, object, depth) => {
   if ((typeof object !== 'object' && typeof object !== 'function') || object === null || seen.has(object)) return;
   seen.add(object);
@@ -170,6 +168,14 @@ const harvest = (v) => {
 
 // Things that would only stop the test itself.
 const skip = /\.(?:stop|debug|log|info|warn|error|dir|table|trace|assert)$/;
+// `Symbol.species` of some lists leads to `Array.prototype`. Its members count up to the `length` of
+// what they are called on, all inside of V8: for ever in a window whose `length` a call has made very
+// large. They get another object then.
+const counting = new Set(ownKeys(Array.prototype).map((key) => Array.prototype[key]));
+const countable = (f, self) => {
+  if (!counting.has(f)) return self;
+  try { return Number(self.length) > 1 << 20 ? [any(), evil] : self; } catch { return self; }
+};
 const all = own.filter(([name]) => !skip.test(name));
 
 // The page that the calls find, however little the last ones left of it.
@@ -221,7 +227,7 @@ window.fuzz = (seed, steps) => {
       const args = Array.from({ length: random(5) }, value);
       const fit = fitting(home);
       const receivers = [fit, fit, fit, fit, home, any(), value()];
-      const self = pick(receivers);
+      const self = countable(f, pick(receivers));
       const result = isClass && random(3) ? construct(f, args, random(4) ? f : nosy) : apply(f, self, args);
       if (random(2)) harvest(result);
       if (typeof result?.catch === 'function') result.catch(() => {});

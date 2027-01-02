@@ -59,7 +59,9 @@
       item(index) {
         const { list } = recordOf(this, name);
         need(arguments, 1);
-        return list[index >>> 0] ?? null;
+        const at = index >>> 0;
+        // Beyond its end a list has what the page has put in `Array.prototype`.
+        return at < list.length ? list[at] : null;
       },
       namedItem(key) {
         const { list } = recordOf(this, name);
@@ -83,11 +85,12 @@
   const pdfPlugins = () => {
     if (pdfLists !== undefined) return pdfLists;
     // The entries by their numbers, which a page sees, and by their names, which it does not.
+    // No page can delete one.
     const filled = (object, list, names) => {
       listEach(list, (value, i) => {
-        defineProperty(object, i, { __proto__: null, value, enumerable: true, configurable: true });
+        defineProperty(object, i, { __proto__: null, value, enumerable: true });
       });
-      listEach(list, (value, i) => defineProperty(object, names[i], { __proto__: null, value, configurable: true }));
+      listEach(list, (value, i) => defineProperty(object, names[i], { __proto__: null, value }));
       return object;
     };
     const description = 'Portable Document Format';
@@ -95,9 +98,9 @@
     const names = showsPdf
       ? ['PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer', 'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'] : [];
     const types = [], list = [];
-    listEach(typeNames, (type, i) => { types[i] = makeRecord('MimeType', { type, description, suffixes: 'pdf', enabledPlugin: null }); });
+    listEach(typeNames, (type, i) => { listPut(types, i, makeRecord('MimeType', { type, description, suffixes: 'pdf', enabledPlugin: null })); });
     listEach(names, (name, i) => {
-      list[i] = filled(makeRecord('Plugin', { name, description, filename: 'internal-pdf-viewer', list: types }), types, typeNames);
+      listPut(list, i, filled(makeRecord('Plugin', { name, description, filename: 'internal-pdf-viewer', list: types }), types, typeNames));
     });
     listEach(types, (one) => { recordOf(one, 'MimeType').enabledPlugin = list[0]; });
     return pdfLists = {

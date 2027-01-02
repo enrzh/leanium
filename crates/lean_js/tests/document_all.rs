@@ -93,3 +93,39 @@ fn a_viewer_of_pdf_files_is_in_the_lists() {
         ("[() => new Plugin(), () => new MimeType(), () => Plugin.prototype.name, () => MimeType.prototype.type].every((f) => { try { f() } catch (e) { return e instanceof TypeError } })", "true"),
     ]);
 }
+
+const LISTS: &str = "var { plugins: p, mimeTypes: m } = navigator; var lists = [p, m, p[0]]; lists.length";
+
+fn page_with_viewer() -> lean_js::JsRuntime {
+    page_with(lean_js::JsConfig { pdf_viewer: true, ..lean_js::JsConfig::default() }, "").0
+}
+
+#[test]
+fn a_list_of_plugins_has_nothing_beyond_its_end() {
+    let mut js = page_with_viewer();
+    check(&mut js, &[
+        (LISTS, "3"),
+        ("Array.prototype[42] = 'no'; lists.map((l) => [l.item(42), l.item(l.length), l.item(-1)].every((x) => x === null)).join()", "true,true,true"),
+    ]);
+}
+
+#[test]
+fn no_page_deletes_from_a_list_of_plugins() {
+    let mut js = page_with_viewer();
+    check(&mut js, &[
+        (LISTS, "3"),
+        ("lists.map((l) => { const first = l[0]; return first !== undefined && delete l[0] === false && l[0] === first && l.item(0) === first }).join()", "true,true,true"),
+        ("lists.map((l) => { try { (() => { 'use strict'; delete l[0] })(); return 'none' } catch (e) { return e.name } }).join()", "TypeError,TypeError,TypeError"),
+        ("[delete p['PDF Viewer'], p['PDF Viewer'] === p[0], delete m['text/pdf'], m['text/pdf'] === m[1], delete p[9]].join()", "false,true,false,true,true"),
+    ]);
+}
+
+/// They are made when a page first asks for them, and it may have been at `Array.prototype` by then.
+#[test]
+fn lists_of_plugins_are_made_without_the_setters_of_a_page() {
+    let mut js = page_with_viewer();
+    check(&mut js, &[
+        ("var leaked = 0; Object.defineProperty(Array.prototype, 0, { set() { leaked++ }, configurable: true }); var { plugins: p, mimeTypes: m } = navigator; delete Array.prototype[0]; leaked", "0"),
+        ("[p.length, m.length, p[0].name, m[0].type, p[0][0] === m[0]].join()", "5,2,PDF Viewer,application/pdf,true"),
+    ]);
+}
