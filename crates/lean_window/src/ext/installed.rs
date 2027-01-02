@@ -21,6 +21,9 @@ pub const WORKS: [&str; 17] = [
 pub const ZONE: &str = ".extension.invalid";
 /// The document around the script in the background.
 pub const BACKGROUND: &str = "_background";
+/// Stands among what the user has allowed for a script in the background. No interface in
+/// [`WORKS`] has this name. Lists from before it was kept do not have it, so the user is asked once.
+const BEHIND: &str = "background";
 /// Rights that the user has given one later.
 pub const MAX_GRANTED: usize = 200;
 /// Longest file of an extension.
@@ -103,14 +106,19 @@ impl Extension {
         Ok(Extension { translations: translations.into(), id, dir, copied: false, shop: false, on: false, private: false, sites: None, allowed: Vec::new(), granted: Vec::new(), granted_hosts: Vec::new(), manifest, messages, locale })
     }
 
-    /// Everything that it may do if the user lets it.
+    /// Everything that it may do if the user lets it, as the settings show it: interfaces, sites,
+    /// and [`BEHIND`]. This is kept as what the user has allowed, so nothing is in it that they
+    /// have not read.
     pub fn wants(&self) -> Vec<String> {
         let m = &self.manifest;
-        let mut all = m.permissions.clone();
-        all.extend(m.whole.texts("host_permissions"));
+        let mut sites = m.whole.texts("host_permissions");
         for script in m.whole.get("content_scripts").map(Json::items).unwrap_or_default() {
-            all.extend(script.texts("matches"));
+            sites.extend(script.texts("matches"));
         }
+        sites.retain(|s| Pattern::parse(s).is_some());
+        let mut all = m.permissions.clone();
+        all.extend(sites);
+        all.extend(m.background.is_some().then(|| BEHIND.to_owned()));
         all.sort();
         all.dedup();
         all

@@ -955,3 +955,52 @@ fn each_right_has_words() {
         }
     }
 }
+
+#[test]
+fn a_background_that_comes_later_has_to_be_allowed() {
+    let dir = std::env::temp_dir().join(format!("leanium-later-{}", random_id().unwrap()));
+    let folder = dir.join("folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("b.js"), "1").unwrap();
+    let write = |more: &str| std::fs::write(folder.join("manifest.json"), format!(r#"{{"manifest_version":3,"name":"Later","version":"1","permissions":["storage"]{more}}}"#)).unwrap();
+    const BACK: &str = r#","background":{"service_worker":"b.js"}"#;
+    let profile = Profile::open(dir.join("profile")).unwrap();
+    let again = || Extensions::load(&profile, &[]);
+    let asks_for_it = |list: &Extensions| {
+        let page = list.section();
+        !list.is_used() && page.contains("Allow, and turn on") && page.contains("run in the background")
+    };
+    write("");
+    let list = again();
+    list.add(&profile, &folder).unwrap();
+    let id = list.lock().all[0].id.clone();
+    list.change(&profile, "allow", &id, "").unwrap();
+    let before = seen(&list.lock().all[0]);
+    assert!(again().is_used(), "the same is on after a restart");
+
+    write(BACK);
+    let list = again();
+    assert!(asks_for_it(&list));
+    assert!(list.change(&profile, "allow", &id, &before).unwrap().contains("Not turned on"), "a page from before does not count");
+    list.change(&profile, "allow", &id, "").unwrap();
+    assert!(again().is_used(), "once is enough");
+
+    // A list from before this was written down does not say whether there was one.
+    let old = String::from_utf8(profile.read_own(LIST, MAX_LIST).unwrap()).unwrap().replace(r#""background","#, "");
+    profile.write_own(LIST, old.as_bytes()).unwrap();
+    assert!(asks_for_it(&again()));
+    write("");
+    assert!(again().is_used(), "without one nothing is asked");
+
+    // What is no site is not shown, and so not allowed by the way.
+    write(r#","host_permissions":["background","tabs"],"content_scripts":[{"matches":["https://a.test/*","alarms"],"js":["b.js"]}]"#);
+    again().change(&profile, "allow", &id, "").unwrap();
+    assert!(again().is_used());
+    write(BACK);
+    assert!(asks_for_it(&again()));
+    write("");
+    std::fs::write(folder.join("manifest.json"), r#"{"manifest_version":3,"name":"Later","version":"1","permissions":["storage","tabs"]}"#).unwrap();
+    assert!(!again().is_used());
+    drop(profile);
+    std::fs::remove_dir_all(dir).unwrap();
+}

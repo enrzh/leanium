@@ -343,7 +343,9 @@ has read and allowed what it may do.
 - Requests: `lean_shell::blocker` refuses by `declarativeNetRequest` rules and tells `webRequest` what it saw.
   Blocking is there only for `onAuthRequired` (`lean_net::login`): Basic, on allowed hosts, never for a proxy.
 - Shortcuts go by the key, and by its place where the keyboard has other letters.
-- Kept in the profile: storage, rules, registered scripts, and what the user has allowed.
+- Kept in the profile: storage, rules, registered scripts, and what the user has allowed. One that wants more when it is
+  read again, also a background it did not have, is off until that is allowed
+  (`a_background_that_comes_later_has_to_be_allowed`).
 
 Rights that work: `storage`, `unlimitedStorage`, `tabs`, `activeTab`, `scripting`, `alarms`, `contextMenus`,
 `webNavigation`, `webRequest`, `webRequestAuthProvider`, `declarativeNetRequest`, `idle`, `notifications`,
