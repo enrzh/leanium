@@ -104,6 +104,10 @@ struct Open {
     width: f32,
     entries: Vec<Entry>,
     marked: Option<usize>,
+    /// The first in sight, if there is no room for all.
+    first: usize,
+    /// Less than a row that the wheel has turned (CSS px).
+    turned: f32,
 }
 
 #[derive(Default)]
@@ -137,8 +141,8 @@ fn entries(what: Menu, ways: (bool, bool), guesses: Vec<String>, german: bool) -
     let mut out = Vec::new();
     let mut add = |label: &str, usable: bool, deed: Deed| out.push(Entry { label: label.to_owned(), usable, deed });
     let Menu { link, image, video, selected, field } = what;
+    let label = |en: &'static str, de: &'static str| if german { de } else { en };
     if let Some(v) = video {
-        let label = |en: &'static str, de: &'static str| if german { de } else { en };
         let action = |a| Deed::Video(v.token, a);
         add(
             if v.playing {
@@ -188,44 +192,46 @@ fn entries(what: Menu, ways: (bool, bool), guesses: Vec<String>, german: bool) -
     if let Some(to) = link {
         // As the browser reads it, whatever the page writes there.
         add(&brief(&to.url), false, Deed::Nothing);
-        add("Open Link in New Tab", true, Deed::Open(to.clone()));
-        add("Copy Link Address", true, Deed::Copy(to.url.clone()));
-        add("Save Link", true, Deed::Save(to));
+        add(label("Open Link in New Tab", "Link in neuem Tab öffnen"), true, Deed::Open(to.clone()));
+        add(label("Copy Link Address", "Linkadresse kopieren"), true, Deed::Copy(to.url.clone()));
+        add(label("Save Link", "Link speichern"), true, Deed::Save(to));
     }
     if let Some(to) = image {
-        add("Open Image in New Tab", true, Deed::Open(to.clone()));
-        add("Copy Image", true, Deed::CopyImage(to.clone()));
-        add("Copy Image Address", true, Deed::Copy(to.url.clone()));
-        add("Save Image", true, Deed::Save(to));
+        add(label("Open Image in New Tab", "Bild in neuem Tab öffnen"), true, Deed::Open(to.clone()));
+        add(label("Copy Image", "Bild kopieren"), true, Deed::CopyImage(to.clone()));
+        add(label("Copy Image Address", "Bildadresse kopieren"), true, Deed::Copy(to.url.clone()));
+        add(label("Save Image", "Bild speichern"), true, Deed::Save(to));
     }
     if let Some(changes) = field {
         for guess in guesses.into_iter().filter(|_| changes) {
             add(&brief(&guess), true, Deed::Respell(guess.clone()));
         }
-        add("Undo", changes, Deed::Turn(false));
-        add("Redo", changes, Deed::Turn(true));
-        add("Cut", changes && !selected.is_empty(), Deed::Letter("x"));
-        add("Copy", !selected.is_empty(), Deed::Letter("c"));
-        add("Paste", changes, Deed::Letter("v"));
-        add("Select All", true, Deed::Letter("a"));
+        add(label("Undo", "Widerrufen"), changes, Deed::Turn(false));
+        add(label("Redo", "Wiederholen"), changes, Deed::Turn(true));
+        add(label("Cut", "Ausschneiden"), changes && !selected.is_empty(), Deed::Letter("x"));
+        add(label("Copy", "Kopieren"), !selected.is_empty(), Deed::Letter("c"));
+        add(label("Paste", "Einfügen"), changes, Deed::Letter("v"));
+        add(label("Select All", "Alles auswählen"), true, Deed::Letter("a"));
     } else if has_text {
-        add("Copy", true, Deed::Letter("c"));
+        add(label("Copy", "Kopieren"), true, Deed::Letter("c"));
     }
     if has_text {
-        add(&format!("Search for \u{201c}{}\u{201d}", brief(&selected)), true, Deed::Search(selected));
+        let words = brief(&selected);
+        let search = if german { format!("Nach \u{201e}{words}\u{201c} suchen") } else { format!("Search for \u{201c}{words}\u{201d}") };
+        add(&search, true, Deed::Search(selected));
     }
     if out.is_empty() {
         let mut add = |label: &str, usable: bool, deed: Deed| out.push(Entry { label: label.to_owned(), usable, deed });
-        add("Back", ways.0, Deed::Back);
-        add("Forward", ways.1, Deed::Forward);
-        add("Reload", true, Deed::Reload);
-        add("Save as PDF", true, Deed::SavePaper);
+        add(label("Back", "Zurück"), ways.0, Deed::Back);
+        add(label("Forward", "Vorwärts"), ways.1, Deed::Forward);
+        add(label("Reload", "Neu laden"), true, Deed::Reload);
+        add(label("Save as PDF", "Als PDF sichern"), true, Deed::SavePaper);
     }
     out
 }
 
 /// The windows that a link can be opened in, from a private one or not.
-fn windows_for(to: Navigation, private: bool) -> Vec<Entry> {
+fn windows_for(to: Navigation, private: bool, german: bool) -> Vec<Entry> {
     let entry = |label: &str, deed: Deed| Entry { label: label.to_owned(), usable: true, deed };
     let bare = if !private && (to.url.starts_with("https://") || to.url.starts_with("http://")) {
         to.initiator
@@ -238,19 +244,21 @@ fn windows_for(to: Navigation, private: bool) -> Vec<Entry> {
     } else {
         None
     };
-    let mut out = vec![entry("Open Link in New Window", Deed::Window(to, private))];
+    let mut out = vec![entry(if german { "Link in neuem Fenster öffnen" } else { "Open Link in New Window" }, Deed::Window(to, private))];
     if let Some(bare) = bare {
-        out.push(entry("Open Link in New Private Window", Deed::Window(bare, true)));
+        let label = if german { "Link in neuem privaten Fenster öffnen" } else { "Open Link in New Private Window" };
+        out.push(entry(label, Deed::Window(bare, true)));
     }
     out
 }
 
 // Cutting a UTF-8 character may leave up to three bytes unused.
-fn selection_label(text: &str) -> &'static str {
-    if text.len() > lean_ipc::act::MAX_EXCERPT - 4 {
-        "Translate Selection (first 1 KB only)"
-    } else {
-        "Translate Selection"
+fn selection_label(text: &str, german: bool) -> &'static str {
+    match (text.len() > lean_ipc::act::MAX_EXCERPT - 4, german) {
+        (true, false) => "Translate Selection (first 1 KB only)",
+        (true, true) => "Auswahl übersetzen (nur das erste KB)",
+        (false, false) => "Translate Selection",
+        (false, true) => "Auswahl übersetzen",
     }
 }
 
@@ -266,6 +274,7 @@ impl Browser {
 
     pub(super) fn selection_result(&mut self, result: Result<String, &str>) {
         let Some(id) = self.shown().map(|s| s.page.id) else { return };
+        let german = self.store().german;
         let mut entries = Vec::new();
         let text = result.as_deref().unwrap_or_else(|e| *e);
         let mut line = String::new();
@@ -279,9 +288,9 @@ impl Browser {
         }
         if !line.is_empty() { entries.push(Entry { label: brief(&line), usable: false, deed: Deed::Nothing }); }
         if let Ok(text) = result {
-            entries.push(Entry { label: "Copy Translation".into(), usable: true, deed: Deed::Copy(text) });
+            entries.push(Entry { label: if german { "Übersetzung kopieren" } else { "Copy Translation" }.into(), usable: true, deed: Deed::Copy(text) });
         }
-        entries.push(Entry { label: "Close".into(), usable: true, deed: Deed::Nothing });
+        entries.push(Entry { label: if german { "Schließen" } else { "Close" }.into(), usable: true, deed: Deed::Nothing });
         self.show_menu(About::Page(id), self.pointer, entries);
     }
 
@@ -306,28 +315,35 @@ impl Browser {
         let link = what.link.clone().filter(|_| self.options.windows);
         let under = under(&what);
         let selected = (!what.selected.trim().is_empty() && super::translation::available()).then(|| what.selected.clone());
-        let mut entries = entries(what, (can(-1), can(1)), guesses, self.store().german);
+        let german = self.store().german;
+        let mut entries = entries(what, (can(-1), can(1)), guesses, german);
         if let Some(text) = selected {
-            entries.push(Entry { label: selection_label(&text).into(), usable: true, deed: Deed::Translate(super::translation::Action::Selection(text)) });
+            entries.push(Entry { label: selection_label(&text, german).into(), usable: true, deed: Deed::Translate(super::translation::Action::Selection(text)) });
         }
         let paper = entries.iter().position(|e| e.deed == Deed::SavePaper);
         if let Some(at) = paper {
-            let switch = if self.print.backgrounds { "Disable print backgrounds" } else { "Enable print backgrounds" };
+            let switch = match (self.print.backgrounds, german) {
+                (true, false) => "Disable print backgrounds",
+                (true, true) => "Hintergründe nicht drucken",
+                (false, false) => "Enable print backgrounds",
+                (false, true) => "Hintergründe drucken",
+            };
             let percent = match self.print.percent.unwrap_or(100) {
                 100 => 75,
                 75 => 125,
                 _ => 100,
             };
             entries.insert(at + 1, Entry { label: switch.into(), usable: true, deed: Deed::Backgrounds });
-            entries.insert(at + 2, Entry { label: format!("Set print scale to {percent}%"), usable: true, deed: Deed::Scale(percent) });
+            let scale = if german { format!("Druckgröße auf {percent} % setzen") } else { format!("Set print scale to {percent}%") };
+            entries.insert(at + 2, Entry { label: scale, usable: true, deed: Deed::Scale(percent) });
         }
         if let Some(at) = paper.filter(|_| self.options.prints) {
-            entries.insert(at, Entry { label: "Print\u{2026}".into(), usable: true, deed: Deed::Print });
+            entries.insert(at, Entry { label: if german { "Drucken\u{2026}" } else { "Print\u{2026}" }.into(), usable: true, deed: Deed::Print });
         }
         if let Some(to) = link {
             // After the address and the tab.
             let at = entries.len().min(2);
-            drop(entries.splice(at..at, windows_for(to, self.is_private())));
+            drop(entries.splice(at..at, windows_for(to, self.is_private(), german)));
         }
         let extensions = self.extension_entries(&under).into_iter();
         entries.extend(extensions.map(|item| Entry { label: brief(&item.label), usable: true, deed: Deed::Extension(item, under.clone()) }));
@@ -351,7 +367,7 @@ impl Browser {
         let width = if entries.iter().any(|e| matches!(e.deed, Deed::Site(_))) {
             (widest + 36.0).clamp(280.0, WIDTH.1)
         } else { width };
-        self.menu.open = Some(Open { about, at, width, entries, marked: None });
+        self.menu.open = Some(Open { about, at, width, entries, marked: None, first: 0, turned: 0.0 });
         self.dirty = true;
     }
 
@@ -383,10 +399,42 @@ impl Browser {
     fn menu_rect(&self) -> Option<Rect> {
         let m = self.menu.open.as_ref().filter(|_| self.has_menu())?;
         let (w, h) = (self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale);
-        let (width, height) = (m.width.min(w), m.entries.len() as f32 * ui::ROW);
+        let (width, height) = (m.width.min(w), self.menu_seen(m) as f32 * ui::ROW);
         let left = m.at.0.min(w - width).max(0.0);
         let top = m.at.1.min(h - height).max(self.top());
         Some(Rect::new(left, top, width, height))
+    }
+
+    /// How many entries there is room for.
+    fn menu_seen(&self, m: &Open) -> usize {
+        let room = (self.size.1 as f32 / self.scale - self.top()) / ui::ROW;
+        m.entries.len().min((room as usize).max(1))
+    }
+
+    /// The first entry in sight.
+    pub(super) fn menu_first(&self) -> usize {
+        self.menu.open.as_ref().map_or(0, |m| m.first.min(m.entries.len() - self.menu_seen(m)))
+    }
+
+    /// The wheel turns over it. Returns whether the pointer is there.
+    pub(super) fn scroll_menu(&mut self, by: f32) -> bool {
+        if !matches!(self.list_hit(), Some(super::ListHit::Menu(_))) {
+            return false;
+        }
+        let first = self.menu_first();
+        let Some(m) = self.menu.open.as_ref() else { return false };
+        let last = m.entries.len() - self.menu_seen(m);
+        let to = (first as f32 * ui::ROW + m.turned + if by.is_finite() { by } else { 0.0 }).clamp(0.0, last as f32 * ui::ROW);
+        let now = (to / ui::ROW) as usize;
+        if let Some(m) = &mut self.menu.open {
+            (m.first, m.turned) = (now, to - now as f32 * ui::ROW);
+        }
+        if now != first {
+            self.dirty = true;
+            // Another entry is under the pointer.
+            self.mark_menu(self.menu_row());
+        }
+        true
     }
 
     /// Where it is, and the marked entry.
@@ -398,24 +446,26 @@ impl Browser {
     pub(super) fn menu_row(&self) -> Option<usize> {
         let r = self.menu_rect()?;
         let row = self.panel_row(&self.menu_clip, self.picture_origin(r.x, r.y), (r.width, r.height))?;
+        let row = row + self.menu_first();
         (row < self.menu.open.as_ref()?.entries.len()).then_some(row)
     }
 
     /// The menu, to be drawn above the page.
     pub(super) fn menu_picture(&mut self) -> Option<Above> {
         let (r, m) = (self.menu_rect()?, self.menu.open.as_ref()?);
+        let (first, seen) = (self.menu_first(), self.menu_seen(m));
         let rows: Vec<(String, bool)> = m.entries.iter().map(|e| (e.label.clone(), e.usable)).collect();
-        let plain = || self.toolbar.list(&rows, (m.marked.unwrap_or(usize::MAX), 0), rows.len(), r.width, self.scale);
+        let plain = || self.toolbar.list(&rows, (m.marked.unwrap_or(usize::MAX), first), seen, r.width, self.scale);
         #[cfg(feature = "rune-ui")]
         let (pixels, size) = if m.entries.iter().any(|e| matches!(e.deed, Deed::Site(site::Site::Choose(_)))) {
             // Only split labels created by the site menu, never website or extension text.
-            let parts = m.entries.iter().enumerate().map(|(i, e)| {
+            let parts = m.entries.iter().enumerate().skip(first).take(seen).map(|(i, e)| {
                 let value = matches!(e.deed, Deed::Site(site::Site::Choose(_)))
                     .then(|| e.label.rsplit_once("  ·  ")).flatten();
                 let (name, value) = value.map_or((e.label.as_str(), None), |(name, v)| (name, Some(v.to_owned())));
                 (name.to_owned(), e.usable, m.marked == Some(i) && e.usable, value)
             }).collect();
-            self.toolbar.rune_menu(parts, rows.len(), r.width, self.scale).unwrap_or_else(plain)
+            self.toolbar.rune_menu(parts, seen, r.width, self.scale).unwrap_or_else(plain)
         } else { plain() };
         #[cfg(not(feature = "rune-ui"))]
         let (pixels, size) = plain();
@@ -423,9 +473,18 @@ impl Browser {
         Some(Above::new(self.picture_origin(r.x, r.y), pixels, size.0))
     }
 
+    /// Marks this entry, which comes into sight.
     pub(super) fn mark_menu(&mut self, row: Option<usize>) {
+        let first = self.menu_first();
+        let seen = self.menu.open.as_ref().map_or(0, |m| self.menu_seen(m));
         if let Some(m) = &mut self.menu.open {
             let row = row.filter(|&r| m.entries.get(r).is_some_and(|e| e.usable));
+            if let Some(row) = row {
+                let to = first.clamp((row + 1).saturating_sub(seen), row);
+                if to != first {
+                    (m.first, m.turned) = (to, 0.0);
+                }
+            }
             self.dirty |= std::mem::replace(&mut m.marked, row) != row;
         }
     }
@@ -596,8 +655,8 @@ mod tests {
     fn translation_warns_even_when_the_last_character_did_not_fit() {
         let long = format!("{}😀", "a".repeat(1021));
         let excerpt = &long[..long.floor_char_boundary(lean_ipc::act::MAX_EXCERPT)];
-        assert!(selection_label(excerpt).contains("first 1 KB"));
-        assert_eq!(selection_label("short"), "Translate Selection");
+        assert!(selection_label(excerpt, false).contains("first 1 KB"));
+        assert_eq!(selection_label("short", false), "Translate Selection");
     }
 
     fn labels(what: Menu) -> Vec<String> {
@@ -629,6 +688,7 @@ mod tests {
                     ..Navigation::to(url)
                 },
                 private,
+                false,
             )
         };
         let from = labels("https://a.test/x", false);
@@ -644,7 +704,7 @@ mod tests {
         assert!(hidden.origin.is_opaque() && hidden.url.as_str() == "data:,");
         assert_eq!(hidden.referrer_policy, ReferrerPolicy::NoReferrer);
         assert_eq!(
-            windows_for(Navigation::to("https://a.test/x"), false).len(),
+            windows_for(Navigation::to("https://a.test/x"), false, false).len(),
             1
         );
         assert_eq!(labels("file:///x", false).len(), 1);

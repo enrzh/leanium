@@ -105,7 +105,10 @@ pub(super) struct Made {
 
 /// The entry of the list that stands for a new password; the store never gives this number.
 const NEW: u64 = 0;
-const NEW_NAME: &str = "Use a new strong password";
+
+fn new_name(german: bool) -> &'static str {
+    if german { "Neues sicheres Passwort verwenden" } else { "Use a new strong password" }
+}
 
 fn login_heading(german: bool) -> &'static str {
     if german { "Passwörter für " } else { "Passwords for " }
@@ -418,7 +421,7 @@ impl Browser {
             _ => store.passwords.of(origin).map(|e| (e.id, e.name.clone())).collect(),
         };
         if !self.is_private() && new.is_some_and(|n| store.passwords.asks(origin) && generator::password(&n.rules).is_some()) {
-            rows.push((NEW, NEW_NAME.into()));
+            rows.push((NEW, new_name(store.german).into()));
         }
         rows
     }
@@ -671,6 +674,7 @@ mod tests {
     fn login_heading_in_both_languages() {
         assert_eq!(login_heading(true), "Passwörter für ");
         assert_eq!(login_heading(false), "Passwords for ");
+        assert_eq!(new_name(true), "Neues sicheres Passwort verwenden");
     }
 
     #[test]

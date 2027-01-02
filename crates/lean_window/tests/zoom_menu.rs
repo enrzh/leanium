@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use lean_net::{OnLocked, Profile, ProfileOptions};
 use lean_window::input::{parse_key, Mods};
-use lean_window::ui::HEIGHT;
+use lean_window::ui::{HEIGHT, ROW};
 use lean_window::{Browser, Options, Pasteboard};
 
 const SIZE: (u32, u32) = (600, 400);
@@ -421,4 +421,63 @@ fn reset_uses_the_configured_default() {
         t.key("cmd+0");
         assert_eq!(t.b.zoom(), 125);
     });
+}
+
+/// A menu with more entries than there is room for is scrolled, by the wheel and by the keys.
+#[test]
+fn all_of_a_menu_can_be_reached_in_a_low_window() {
+    both("low", |t, at, _| {
+        t.open(&format!("{at}/menu"));
+        // Room for four of the six.
+        let low = (SIZE.0, HEIGHT as u32 + 110);
+        t.b.resize(low, 1.0, Instant::now());
+        t.pixels = vec![0; (low.0 * low.1) as usize];
+        t.until("the low window", |t| t.b.settled());
+        let last = 110.0 - 10.0;
+        for by_key in [false, true] {
+            // With the words selected there is one more below it.
+            assert_eq!(t.menu(5.0, 100.0)[5], "Select All");
+            t.step();
+            let mut at = last;
+            if by_key {
+                t.key("End");
+                at -= ROW;
+            } else {
+                t.b.pointer_moved(20.0, HEIGHT + last);
+                t.b.scroll_pixels(0.0, 1000.0, Instant::now());
+            }
+            t.step();
+            t.click(20.0, at, Mods::default());
+            assert_eq!(t.b.menu(), None, "by key: {by_key}");
+        }
+        t.until("the words", |t| {
+            t.right_click(5.0, 100.0, Mods::default());
+            let start = Instant::now();
+            while t.b.menu().is_none() && start.elapsed() < Duration::from_secs(5) {
+                t.step();
+            }
+            t.b.menu().is_some_and(|m| m.iter().any(|e| e.0.starts_with("Search for")))
+        });
+        // Back to the first one.
+        t.key("End");
+        t.key("Home");
+        t.step();
+        t.click(20.0, 10.0, Mods::default());
+        assert_eq!(t.b.menu(), None);
+    });
+}
+
+/// The menu is in the language of the user.
+#[test]
+fn the_menu_is_in_german_too() {
+    let (at, _) = serve();
+    let mut t = Bench::new("german", false, Options { languages: vec!["de-DE".into()], ..Options::default() });
+    t.open(&format!("{at}/menu"));
+    assert_eq!(t.menu(5.0, 20.0)[1..], ["Link in neuem Tab öffnen", "Linkadresse kopieren", "Link speichern"]);
+    t.key("Escape");
+    assert_eq!(t.menu(50.0, 60.0), ["Bild in neuem Tab öffnen", "Bild kopieren", "Bildadresse kopieren", "Bild speichern"]);
+    t.key("Escape");
+    assert_eq!(t.menu(5.0, 100.0), ["Widerrufen", "Wiederholen", "(Ausschneiden)", "(Kopieren)", "Einfügen", "Alles auswählen"]);
+    t.key("Escape");
+    assert_eq!(t.menu(5.0, 180.0), ["(Zurück)", "(Vorwärts)", "Neu laden", "Als PDF sichern", "Hintergründe drucken", "Druckgröße auf 75 % setzen"]);
 }

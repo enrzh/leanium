@@ -762,7 +762,7 @@ impl Browser {
         Some(match list {
             List::Menu => {
                 let (area, marked) = self.menu_place()?;
-                (area, self.menu()?, marked, 0)
+                (area, self.menu()?, marked, self.menu_first())
             }
             List::Popup => {
                 let s = self.shown()?;

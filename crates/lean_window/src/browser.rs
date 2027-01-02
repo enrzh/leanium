@@ -4176,7 +4176,7 @@ impl Browser {
 
     /// Trackpad movement in CSS px; positive is further down the page.
     pub fn scroll_pixels(&mut self, dx: f32, dy: f32, now: Instant) {
-        if self.list_hit().is_some() {
+        if self.scroll_menu(dy) || self.list_hit().is_some() {
             return;
         }
         if let Some(b) = self.pane_over() {
@@ -4187,7 +4187,7 @@ impl Browser {
 
     /// Wheel notches; positive is further down the page.
     pub fn scroll_lines(&mut self, dx: f32, dy: f32, now: Instant) {
-        if self.list_hit().is_some() {
+        if self.scroll_menu(dy * LINE) || self.list_hit().is_some() {
             return;
         }
         if let Some(b) = self.pane_over() {

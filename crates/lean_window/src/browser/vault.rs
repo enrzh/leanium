@@ -215,6 +215,8 @@ pub(super) struct Vault {
     hover: Option<Deed>,
     /// How far it is scrolled.
     top: f32,
+    /// The size of its window when that was seen to fit.
+    fits: (f32, f32),
     card: Option<Card>,
     bare: Option<Bare>,
 }
@@ -335,6 +337,7 @@ impl Browser {
                     focus: Deed::Search,
                     hover: None,
                     top: 0.0,
+                    fits: (0.0, 0.0),
                     card: None,
                     bare: None,
                 })
@@ -357,7 +360,9 @@ impl Browser {
             })
         };
         let front = self.in_front;
+        let size = (self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale - self.top());
         let Some(v) = self.passwords.vault.as_deref_mut() else { return };
+        let fits = std::mem::replace(&mut v.fits, size) == size && made.is_none();
         if let Some((version, rows, never)) = made {
             (v.version, v.rows, v.never, v.bare) = (Some(version), rows, never, None);
             self.dirty = true;
@@ -368,6 +373,9 @@ impl Browser {
                 v.bare = None;
                 self.dirty = true;
             }
+        }
+        if !fits {
+            self.fit_vault();
         }
     }
 
@@ -522,6 +530,17 @@ impl Browser {
             self.vault_act(deed, now);
         }
         true
+    }
+
+    /// Nothing is scrolled further than there is something, as the list or the window may have
+    /// another size now.
+    fn fit_vault(&mut self) {
+        let Some(v) = self.vault().filter(|v| v.top > 0.0) else { return };
+        let most = (self.vault_places(v).height - v.fits.1).max(0.0);
+        if let Some(v) = self.vault_mut().filter(|v| v.top > most) {
+            v.top = most;
+            self.dirty = true;
+        }
     }
 
     /// Returns whether the wheel was for this page.

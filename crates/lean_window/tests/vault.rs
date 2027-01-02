@@ -314,3 +314,32 @@ fn a_file_that_is_something_else_changes_nothing() {
     assert!(t.has("Region", "Passwords") && !t.dir.join("secret-passwords").exists());
     assert!(!t.has("Button", "Export"));
 }
+
+/// The list gets shorter than how far it was scrolled: what is left comes into sight.
+#[test]
+fn a_shorter_list_stays_in_sight() {
+    let mut t = Bench::new("shorter", false);
+    t.open("about:passwords");
+    let rows: String = (0..40).map(|i| format!("https://h{i}.test/,me,{SECRET}{i}\n")).collect();
+    std::fs::write(t.dir.join("in"), format!("url,username,password\n{rows}")).unwrap();
+    t.press("Button", "Import");
+    t.until("the preview", |t| t.has("Dialog", "Import passwords"));
+    t.press("Button", "Import");
+    t.until("the list", |t| t.has("Button", "Copy me at https://h39.test"));
+    let top = |t: &Bench| t.b.reading().and_then(|r| r.find("SearchField", "Search")).map(|p| p.1.area[1]).unwrap();
+    t.b.pointer_moved(400.0, HEIGHT + 100.0);
+    t.b.scroll_pixels(0.0, 10_000.0, Instant::now());
+    t.quiet();
+    let far = top(&t);
+    assert!(far < 0.0, "{far}");
+    // A higher window has room for more.
+    t.b.resize((SIZE.0, SIZE.1 + 200), 1.0, Instant::now());
+    t.pixels = vec![0; (SIZE.0 * (SIZE.1 + 200)) as usize];
+    t.quiet();
+    assert_eq!(top(&t), far + 200.0);
+    t.press("Button", "Delete all");
+    t.press("Button", "Delete all");
+    t.until("the empty list", |t| !t.has("Button", "Copy me"));
+    t.quiet();
+    assert!(top(&t) >= HEIGHT, "{}", top(&t));
+}
