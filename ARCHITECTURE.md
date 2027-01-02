@@ -324,7 +324,8 @@ opened empty, has a `location`. A window with a size comes to the front.
 
 Built and tried as a whole with small extensions made for it: `an_extension_works_as_a_whole_and_after_a_restart` and the
 others in `crates/lean_window/tests/extensions.rs`, in one process and with page processes. Extensions that others
-have written are not part of the tests. An extension with manifest version 3 comes from the Chrome Web Store (its address
+have written are not part of the tests; uBlock Origin Lite was once fetched from the real store and turned on by hand, and
+2441 of its rules cannot be used here. An extension with manifest version 3 comes from the Chrome Web Store (its address
 or ID), or from a folder, `.zip` or `.crx` that the user picks or drops, all in `about:settings`. It is off until the user
 has read and allowed what it may do.
 
@@ -351,7 +352,7 @@ Also there without a right: `runtime`, `i18n`, `action`, `commands`, `permission
 `management.getSelf`.
 
 Not there: `nativeMessaging`, `cookies`, `downloads`, `history`, `bookmarks`, `identity`, `debugger`, `proxy`, `privacy`,
-`tabGroups`, `sessions`, `topSites`, `tts`, `devtools`, updates of extensions, `tabs.duplicate`, `move`, `group`,
+`userScripts`, `tabGroups`, `sessions`, `topSites`, `tts`, `devtools`, updates of extensions, `tabs.duplicate`, `move`, `group`,
 `goBack` and `goForward`, `webRequest` that blocks or changes (but for `onAuthRequired`), Digest logins, and logins for
 WebSockets. In `declarativeNetRequest` there is no redirect, no change of headers, no `regexFilter`, and no condition on
 methods or tabs. There, but without effect, so that extensions do not fail: colors of the badge, `action.enable` and
