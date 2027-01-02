@@ -331,6 +331,11 @@ impl Browser {
             pairs.retain(|p| p.0 != key);
             pairs.push((key.into_owned(), value.trim().to_owned()));
         }
+        // The page comes back at the part where the user was.
+        if let Some(at) = pairs.iter().position(|p| p.0 == "section") {
+            let group = pairs.remove(at).1;
+            self.home_store().come_back_to(&group);
+        }
         if self.change_extensions(index, &pairs, now) {
             return true;
         }
@@ -359,6 +364,10 @@ impl Browser {
             self.load(index, Navigation::to("about:history"), Kind::New, now);
             return true;
         }
+        if pairs.iter().any(|p| p.0 == "bookmarks" && p.1 == "open") {
+            self.load(index, Navigation::to("about:bookmarks"), Kind::New, now);
+            return true;
+        }
         if pairs.iter().any(|p| p.0 == "clear-history" && p.1 == "yes") {
             self.forget_visits();
             // It is that of the ordinary windows, from a private one too.
@@ -369,12 +378,29 @@ impl Browser {
         }
         let mut all = true;
         for (key, value) in &pairs {
-            all &= self.forget_permission(key, value) || self.change_passwords(key, value) || self.change_filters(key, value) || self.change_updates(key, value) || self.set(key, value);
+            all &= self.forget_permission(key, value) || self.change_passwords(key, value) || self.change_filters(key, value) || self.change_updates(key, value) || self.forget_sites(key, value) || self.set(key, value);
         }
         if !all {
             self.tell("Not everything was a setting".into());
         }
         self.load(index, Navigation::to("about:settings"), Kind::Replace, now);
+        true
+    }
+
+    /// Forgets the page sizes or the silence that the user has chosen for sites. False if this is
+    /// about something else.
+    fn forget_sites(&mut self, key: &str, value: &str) -> bool {
+        if value != "yes" || !matches!(key, "clear-zooms" | "clear-muted") {
+            return false;
+        }
+        let mut store = self.home_store();
+        if key == "clear-zooms" {
+            store.zooms.clear(self.home_profile());
+        } else {
+            store.quiet.clear(self.home_profile());
+        }
+        drop(store);
+        (self.waker)();
         true
     }
 

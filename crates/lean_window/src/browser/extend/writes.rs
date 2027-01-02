@@ -2,7 +2,7 @@
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::Instant;
 
-use super::{Browser, Extensions, Kind, Navigation};
+use super::{market, Browser, Extensions, Kind, Navigation};
 use lean_net::Profile;
 
 type ResultText = Result<String, String>;
@@ -56,6 +56,41 @@ impl Browser {
             },
             edit,
         );
+    }
+
+    /// Gets an extension from the store and adds it. That takes as long as the net does, so it has a
+    /// thread of its own; the list waits for nobody.
+    pub(super) fn write_fetched(&mut self, index: usize, id: String) {
+        let Some(tab) = self.tabs.get(index).map(|t| t.number.number()) else { return };
+        let reply = Reply::Settings { window: self.window, tab };
+        let pending = &self.house.extend.pending;
+        const BUSY: &str = "The extension list is busy";
+        if pending.borrow().len() >= 32 {
+            return self.finish_write(reply, Err(BUSY.into()), Instant::now());
+        }
+        let (list, wake) = (self.shared.extensions.clone(), self.waker.clone());
+        let (client, profile) = (self.shared.home().client.clone(), self.home_profile().clone());
+        let address = self.options.extension_store.clone().unwrap_or_else(|| market::ADDRESS.to_owned());
+        let (send, receive) = channel();
+        let fetch = move || {
+            let failed = (send.clone(), wake.clone());
+            let came = market::fetch(&client, &address, &id).and_then(|bytes| {
+                let (all, woken) = (list.clone(), wake.clone());
+                let add = move || {
+                    let _ = send.send(all.add_packed(&profile, &bytes, Some(&id)));
+                    woken();
+                };
+                if list.enqueue(add) { Ok(()) } else { Err(BUSY.to_owned()) }
+            });
+            if let Err(why) = came {
+                let _ = failed.0.send(Err(why));
+                failed.1();
+            }
+        };
+        match std::thread::Builder::new().name("extension store".into()).spawn(lean_sys::same_job(fetch)) {
+            Ok(_) => pending.borrow_mut().push(Pending(reply, receive)),
+            Err(e) => self.finish_write(reply, Err(e.to_string()), Instant::now()),
+        }
     }
 
     pub(super) fn write_rights(&mut self, id: String, rights: Vec<String>, ask: u64, grant: bool) {
@@ -115,12 +150,10 @@ impl Browser {
             Reply::Settings { tab, .. } => {
                 self.tell(result.unwrap_or_else(|why| why));
                 if let Some(index) = self.place(tab) {
+                    // Settings on their way may have been written before this, so they come again.
                     let t = &self.tabs[index];
-                    if t.loading.is_none()
-                        && t.shown
-                            .as_ref()
-                            .is_some_and(|s| s.info.url == "about:settings")
-                    {
+                    let going = t.loading.as_ref().map(|l| &l.url);
+                    if going.or(t.shown.as_ref().map(|s| &s.info.url)).is_some_and(|u| u == "about:settings") {
                         self.load(index, Navigation::to("about:settings"), Kind::Replace, now);
                     }
                 }

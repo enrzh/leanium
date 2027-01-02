@@ -68,6 +68,11 @@ impl Zooms {
         profile.write_own(FILE, &self.to_bytes()).is_ok()
     }
 
+    /// How many sites there are.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
     /// Forgets all sites, also in the profile.
     pub fn clear(&mut self, profile: &Profile) {
         self.0.clear();

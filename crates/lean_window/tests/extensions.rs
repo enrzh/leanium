@@ -50,7 +50,7 @@ impl Bench {
     fn until(&mut self, what: &str, done: impl Fn(&Browser) -> bool) {
         let start = Instant::now();
         while !done(&self.b) {
-            assert!(start.elapsed() < Duration::from_secs(20), "waiting for: {what}; {:?}", self.b.title());
+            assert!(start.elapsed() < Duration::from_secs(20), "waiting for: {what}; {:?} {:?}", self.b.title(), self.b.window_title());
             let _ = self.wake.recv_timeout(Duration::from_millis(5));
             self.b.update(Instant::now());
             if self.b.needs_frame() {
@@ -345,6 +345,259 @@ fn clicking_allow_keeps_the_requesting_popup_alive_for_its_reply() {
     t.b.pointer_pressed(Default::default(), settled);
     t.b.pointer_released(false, settled);
     t.until("popup received the grant", |b| b.panes().first().is_some_and(|p| p.2 == "true"));
+    drop(t);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ----- an extension as a whole -----
+
+/// What a small extension of today has: a script in pages, a worker, a popup, storage and messages.
+const WHOLE: [(&str, &str); 5] = [
+    ("manifest.json", r#"{ "manifest_version": 3, "name": "Visits", "version": "1.0.1", "description": "Counts visits", "permissions": ["storage"],
+        "icons": { "48": "icon.svg" }, "background": { "service_worker": "worker.js" },
+        "action": { "default_popup": "popup.html", "default_title": "Show visits" },
+        "content_scripts": [{ "matches": ["http://127.0.0.1/*"], "js": ["content.js"] }] }"#),
+    ("icon.svg", "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8'><path d='M0 0h8v8H0z'/></svg>"),
+    ("content.js", "chrome.runtime.sendMessage({ ask: 'visit' }).then(({ visits, from }) => { document.title = `visit ${visits} ${from === location.href}`; });"),
+    ("worker.js", "chrome.runtime.onInstalled.addListener(async ({ reason }) => {
+            const { installed = [] } = await chrome.storage.local.get('installed');
+            await chrome.storage.local.set({ installed: [...installed, reason] });
+        });
+        chrome.runtime.onMessage.addListener((m, sender, answer) => {
+            (async () => {
+                if (m.ask === 'state') return answer(await chrome.storage.local.get(null));
+                const { visits = 0 } = await chrome.storage.local.get('visits');
+                await chrome.storage.local.set({ visits: visits + 1 });
+                answer({ visits: visits + 1, from: sender.url });
+            })();
+            return true;
+        });"),
+    ("popup.html", "<!doctype html><title>popup</title><style>body { margin: 0; width: 200px; height: 80px }</style><p>Visits</p><script src=popup.js></script>"),
+];
+/// It asks the storage itself, and the worker.
+const POPUP: (&str, &str) = ("popup.js", "(async () => {
+        const { visits } = await chrome.storage.local.get('visits');
+        const state = await chrome.runtime.sendMessage({ ask: 'state' });
+        document.title = ['popup', visits, state.visits, state.installed].join(' ');
+    })();");
+
+fn whole() -> Vec<(&'static str, &'static str)> {
+    WHOLE.into_iter().chain([POPUP]).collect()
+}
+
+/// A window with the profile in `dir`, which was there before or not.
+fn window_in(dir: &Path, page_processes: bool, change: impl FnOnce(&mut Options)) -> Bench {
+    let profile = Profile::open_with(&dir.join("profile"), ProfileOptions::default()).unwrap();
+    // Otherwise nothing would be kept, and nothing shown by what comes back.
+    assert_eq!(profile.mode(), lean_net::ProfileMode::ReadWrite);
+    let (tx, wake) = channel();
+    let waker = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let mut options = Options {
+        system_pressure: false,
+        profile: Some(profile),
+        page_processes,
+        page_processes_given: true,
+        page_program: Some(env!("CARGO_BIN_EXE_leanium-page").into()),
+        ..Options::default()
+    };
+    change(&mut options);
+    let mut t = Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake };
+    t.b.read_aloud(true);
+    t
+}
+
+fn own_dir(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+impl Bench {
+    fn has_button(&self, name: &str) -> bool {
+        self.b.reading().is_some_and(|r| r.find("Button", name).is_some())
+    }
+
+    /// Opens the page of the button, waits for what it says, and closes it.
+    fn popup_says(&mut self, title: &str) {
+        self.press("Show visits");
+        self.until(title, |b| b.panes().first().is_some_and(|p| p.2 == title));
+        assert!(self.b.key(&Key::Escape, Default::default(), Instant::now()));
+    }
+}
+
+/// Loads it, allows it, uses each part, and does so again after the browser was closed.
+fn works_as_a_whole(page_processes: bool) {
+    let dir = own_dir(&format!("whole-{page_processes}"));
+    let folder = files(&dir, &whole());
+    let url = serve();
+    {
+        let mut t = window_in(&dir, page_processes, |o| o.folders = Some(FolderChooser(Arc::new(move |_| Some(folder.clone())))));
+        t.go("about:settings", "Settings");
+        t.press("Choose a folder");
+        t.press("Allow, and turn on");
+        t.until("that it is on", |b| b.reading().is_some_and(|r| r.find("Button", "Turn off").is_some()));
+        for visit in 1..=2 {
+            t.b.navigate(&url, Instant::now());
+            t.until("the visit", |b| b.title() == format!("visit {visit} true"));
+        }
+        t.popup_says("popup 2 2 install");
+    }
+    let mut t = window_in(&dir, page_processes, |_| {});
+    t.go("about:settings", "Settings");
+    t.until("that it is still on", |b| b.reading().is_some_and(|r| r.find("Button", "Turn off").is_some()));
+    assert!(!t.has_button("Allow, and turn on"));
+    t.b.navigate(&url, Instant::now());
+    t.until("the next visit", |b| b.title() == "visit 3 true");
+    // It was installed once only.
+    t.popup_says("popup 3 3 install");
+    drop(t);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_extension_works_as_a_whole_and_after_a_restart() {
+    works_as_a_whole(false);
+}
+
+#[test]
+fn an_extension_works_as_a_whole_and_after_a_restart_in_processes() {
+    works_as_a_whole(true);
+}
+
+fn crc(bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(!0u32, |c, b| (0..8).fold(c ^ u32::from(*b), |c, _| c >> 1 ^ (0xedb8_8320 & (c & 1).wrapping_neg())))
+}
+
+/// A `zip` of these files, as they are.
+fn zip(files: &[(&str, &str)]) -> Vec<u8> {
+    let (mut out, mut list) = (Vec::new(), Vec::new());
+    for (name, text) in files {
+        let size = (text.len() as u32).to_le_bytes();
+        let common = [&[0u8; 8][..], &crc(text.as_bytes()).to_le_bytes(), &size, &size, &(name.len() as u16).to_le_bytes(), &[0, 0]].concat();
+        list.extend([&b"PK\x01\x02\x14\x03\x14\0"[..], &common, &[0; 6], &(0o100_644u32 << 16).to_le_bytes(), &(out.len() as u32).to_le_bytes(), name.as_bytes()].concat());
+        out.extend([&b"PK\x03\x04\x14\0"[..], &common, name.as_bytes(), text.as_bytes()].concat());
+    }
+    let (start, count) = (out.len() as u32, (files.len() as u16).to_le_bytes());
+    let size = (list.len() as u32).to_le_bytes();
+    out.extend(list);
+    out.extend([&b"PK\x05\x06\0\0\0\0"[..], &count, &count, &size, &start.to_le_bytes(), &[0, 0]].concat());
+    out
+}
+
+/// The same signed by somebody as a `crx`, and the name that this gives the extension.
+fn crx(zip: &[u8]) -> (Vec<u8>, String) {
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING as KIND};
+    let field = |number: u64, inside: &[u8]| {
+        let mut out = Vec::new();
+        for mut n in [number << 3 | 2, inside.len() as u64] {
+            while n >= 0x80 {
+                out.push(n as u8 | 0x80);
+                n >>= 7;
+            }
+            out.push(n as u8);
+        }
+        out.extend(inside);
+        out
+    };
+    let random = ring::rand::SystemRandom::new();
+    let key = EcdsaKeyPair::generate_pkcs8(&KIND, &random).unwrap();
+    let pair = EcdsaKeyPair::from_pkcs8(&KIND, key.as_ref(), &random).unwrap();
+    let mut info = vec![0x30, 0x59, 0x30, 0x13, 6, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1, 6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7, 3, 0x42, 0];
+    info.extend(pair.public_key().as_ref());
+    let hash = ring::digest::digest(&ring::digest::SHA256, &info);
+    let id = hash.as_ref()[..16].iter().flat_map(|b| [b >> 4, b & 15]).map(|n| char::from(b'a' + n)).collect();
+    let signed = field(1, &hash.as_ref()[..16]);
+    let message = [b"CRX3 SignedData\0", &(signed.len() as u32).to_le_bytes()[..], &signed, zip].concat();
+    let mark = pair.sign(&random, &message).unwrap();
+    let head = [field(3, &[field(1, &info), field(2, mark.as_ref())].concat()), field(10000, &signed)].concat();
+    ([b"Cr24\x03\0\0\0", &(head.len() as u32).to_le_bytes()[..], &head, zip].concat(), id)
+}
+
+/// A store that has one package, whatever is asked for. It leads to another address first.
+fn store(package: Vec<u8>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://{}/get?%v&x=%s", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut asked = [0u8; 8192];
+            let n = stream.read(&mut asked).unwrap_or(0);
+            let asked = String::from_utf8_lossy(&asked[..n]).to_ascii_lowercase();
+            assert!(!asked.contains("cookie:"));
+            let (status, body) = if asked.starts_with("get /get?") { ("302 X\r\nlocation: /package", &[][..]) } else { ("200 OK\r\ncontent-type: application/x-chrome-extension", &package[..]) };
+            let _ = write!(stream, "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all(body);
+        }
+    });
+    at
+}
+
+/// The user copies an address out of the store into the settings, reads what the extension may
+/// do, and allows it. What is signed by somebody else is not taken.
+#[test]
+fn an_extension_comes_from_the_store() {
+    let dir = own_dir("store");
+    let (package, id) = crx(&zip(&whole()));
+    let at = store(package);
+    let mut t = window_in(&dir, false, |o| o.extension_store = Some(at));
+    let ask_for = |t: &mut Bench, text: &str| {
+        t.go("about:settings", "Settings");
+        t.until("the field", |b| b.reading().is_some_and(|r| r.find("TextField", "Chrome Web Store address or extension ID").is_some()));
+        let field = t.b.reading().and_then(|r| r.find("TextField", "Chrome Web Store address or extension ID")).map(|f| f.0).unwrap();
+        t.b.reader_wants(field, Touch::Focus, Instant::now());
+        t.until("the keyboard", |b| b.takes_text());
+        t.b.composed(text, Instant::now());
+        t.press("Get extension");
+    };
+    ask_for(&mut t, "https://example.test/some-extension");
+    t.until("that it is none", |b| b.window_title().contains("no address of an extension"));
+    ask_for(&mut t, "abcdefghijklmnopabcdefghijklmnop");
+    t.until("that it is another", |b| b.window_title().contains("not signed as this extension"));
+    let copies = || std::fs::read_dir(dir.join("profile/extensions")).map_or(0, |d| d.count());
+    assert_eq!(copies(), 0, "nothing is left of it");
+
+    ask_for(&mut t, &format!("https://chromewebstore.google.com/detail/visits/{id}?hl=de"));
+    t.until("the question", |b| b.reading().is_some_and(|r| r.find("Button", "Allow, and turn on").is_some()));
+    assert_eq!(copies(), 1);
+    t.press("Allow, and turn on");
+    t.until("that it is on", |b| b.reading().is_some_and(|r| r.find("Button", "Turn off").is_some()));
+    t.b.navigate(&serve(), Instant::now());
+    t.until("the visit", |b| b.title() == "visit 1 true");
+    t.popup_says("popup 1 1 install");
+
+    ask_for(&mut t, &id);
+    t.until("that it is there", |b| b.window_title().contains("already installed"));
+    t.press("Remove");
+    t.until("that it is gone", |b| b.reading().is_some_and(|r| r.find("Button", "Turn off").is_none()));
+    assert_eq!(copies(), 0);
+    drop(t);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A file or a folder that is dropped on the settings is added, and nowhere else.
+#[test]
+fn extensions_are_dropped_on_the_settings() {
+    let dir = own_dir("dropped");
+    let folder = files(&dir, &whole());
+    let file = dir.join("visits.zip");
+    std::fs::write(&file, zip(&whole())).unwrap();
+    let mut t = window_in(&dir, false, |_| {});
+    let drop_it = |t: &mut Bench, path: &Path| t.b.files_dropped(&[path.to_owned()], (500.0, 400.0), Default::default(), Instant::now());
+    t.go(&serve(), "paper");
+    drop_it(&mut t, &file);
+    for (path, name) in [(&file, "zip"), (&folder, "folder")] {
+        t.go("about:settings", "Settings");
+        t.until("the settings", |b| b.reading().is_some_and(|r| r.find("Button", "Choose a file").is_some()));
+        assert!(!t.has_button("Allow, and turn on"), "{name}");
+        drop_it(&mut t, path);
+        t.press("Allow, and turn on");
+        t.until("that it is on", |b| b.reading().is_some_and(|r| r.find("Button", "Turn off").is_some()));
+        t.press("Remove");
+        t.until("that it is gone", |b| b.reading().is_some_and(|r| r.find("Button", "Turn off").is_none()));
+    }
+    assert!(folder.join("manifest.json").exists(), "the folder of the user stays");
     drop(t);
     let _ = std::fs::remove_dir_all(dir);
 }

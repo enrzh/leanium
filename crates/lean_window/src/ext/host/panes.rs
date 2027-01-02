@@ -51,7 +51,7 @@ pub(super) struct Panels {
 }
 
 /// The file for a picture of 32 pixels, of a name or of names by their size.
-pub(super) fn picture_of(icon: &Json) -> Option<String> {
+pub(crate) fn picture_of(icon: &Json) -> Option<String> {
     let name = match icon {
         Json::Text(name) => name,
         _ => {
@@ -78,20 +78,41 @@ impl Host {
 
     /// The buttons of the extensions that have one, in the order in which they were added.
     pub fn buttons(&self) -> Vec<Button> {
+        self.buttons_in(self.window)
+    }
+
+    /// The same for a window, where the tab in front may have a text of its own on them.
+    pub fn buttons_in(&self, window: u64) -> Vec<Button> {
+        let tab = self.fronts.get(&window).map(|id| *id as f64);
         let of = |e: &Arc<Extension>| {
             let action = e.manifest.whole.get("action")?;
             let s = self.states.get(&e.id)?;
-            let own = || action.get("default_title").and_then(Json::text).map(|t| translate(t, &e.messages)).filter(|t| !t.trim().is_empty());
             let icon = s.icon.clone().or_else(|| picture_of(action.get("default_icon")?)).or_else(|| picture_of(e.manifest.whole.get("icons")?));
             Some(Button {
                 extension: e.id.clone(),
-                title: s.title.clone().or_else(own).unwrap_or_else(|| e.manifest.name.clone()).chars().filter(|c| !c.is_control()).take(100).collect(),
-                badge: s.badge.trim().to_owned(),
+                title: self.title_of(e, tab),
+                badge: self.badge_of(&e.id, tab).trim().to_owned(),
                 icon,
                 opens: self.popup_of(e).is_some() || s.panels.by_button,
             })
         };
         self.extensions.iter().filter_map(of).collect()
+    }
+
+    /// What is on the button: for this tab, if script has said something for it, or for all.
+    pub(super) fn badge_of(&self, id: &str, tab: Option<f64>) -> String {
+        let Some(s) = self.states.get(id) else { return String::new() };
+        let own = s.of_tabs.iter().find(|t| Some(t.0 as f64) == tab).and_then(|t| t.2.clone());
+        own.unwrap_or_else(|| s.badge.clone())
+    }
+
+    /// The same for what it says.
+    pub(super) fn title_of(&self, e: &Extension, tab: Option<f64>) -> String {
+        let s = self.states.get(&e.id);
+        let of_tab = s.and_then(|s| s.of_tabs.iter().find(|t| Some(t.0 as f64) == tab)?.3.clone());
+        let first = || e.manifest.whole.get("action")?.get("default_title").and_then(Json::text).map(|t| translate(t, &e.messages)).filter(|t| !t.trim().is_empty());
+        let title = of_tab.or_else(|| s?.title.clone()).or_else(first).unwrap_or_else(|| e.manifest.name.clone());
+        title.chars().filter(|c| !c.is_control()).take(100).collect()
     }
 
     /// The page beside a tab, or beside those that have none of their own.

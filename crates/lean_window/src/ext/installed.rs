@@ -57,6 +57,8 @@ pub struct Extension {
     pub dir: PathBuf,
     /// The folder is a copy in the profile, which goes with it.
     pub copied: bool,
+    /// It came from the store.
+    pub shop: bool,
     /// The user has turned it on.
     pub on: bool,
     /// Also in private windows.
@@ -98,7 +100,7 @@ impl Extension {
                 translations.entry(name.to_ascii_lowercase()).or_insert_with(|| message.to_owned());
             }
         }
-        Ok(Extension { translations: translations.into(), id, dir, copied: false, on: false, private: false, sites: None, allowed: Vec::new(), granted: Vec::new(), granted_hosts: Vec::new(), manifest, messages, locale })
+        Ok(Extension { translations: translations.into(), id, dir, copied: false, shop: false, on: false, private: false, sites: None, allowed: Vec::new(), granted: Vec::new(), granted_hosts: Vec::new(), manifest, messages, locale })
     }
 
     /// Everything that it may do if the user lets it.

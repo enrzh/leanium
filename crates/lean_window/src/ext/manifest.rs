@@ -2,7 +2,7 @@
 
 use super::commands::{self, Command};
 use super::json::Json;
-use super::pattern::Pattern;
+use super::pattern::{fits_glob, Pattern};
 
 /// Bytes of the file.
 pub const MAX_MANIFEST: usize = 1 << 20;
@@ -47,6 +47,10 @@ pub struct ContentScript {
     pub matches: Vec<Pattern>,
     /// But not these.
     pub excludes: Vec<Pattern>,
+    /// The whole address has to fit one of these, if there are any,
+    pub globs: Vec<String>,
+    /// and none of these. `*` stands for anything, `?` for one letter.
+    pub no_globs: Vec<String>,
     /// Files, in this order.
     pub js: Vec<String>,
     /// Style sheets.
@@ -81,6 +85,8 @@ impl ContentScript {
         Ok(ContentScript {
             matches: patterns(script, "matches"),
             excludes: patterns(script, excludes),
+            globs: globs(script, "include_globs"),
+            no_globs: globs(script, "exclude_globs"),
             js: files(script, "js")?,
             css: files(script, "css")?,
             when: When::parse(script.get(when).and_then(Json::text)),
@@ -102,7 +108,11 @@ impl ContentScript {
 
     /// Whether it is for this page.
     pub fn is_for(&self, url: &str) -> bool {
-        self.matches.iter().any(|p| p.matches(url)) && !self.excludes.iter().any(|p| p.matches(url))
+        let url = url.split('#').next().unwrap_or(url);
+        self.matches.iter().any(|p| p.matches(url))
+            && !self.excludes.iter().any(|p| p.matches(url))
+            && (self.globs.is_empty() || self.globs.iter().any(|g| fits_glob(g, url)))
+            && !self.no_globs.iter().any(|g| fits_glob(g, url))
     }
 }
 
@@ -155,6 +165,10 @@ pub fn file_name(text: &str) -> Option<String> {
 
 fn patterns(of: &Json, name: &str) -> Vec<Pattern> {
     of.texts(name).iter().take(MAX_LIST).filter_map(|p| Pattern::parse(p)).collect()
+}
+
+fn globs(of: &Json, name: &str) -> Vec<String> {
+    of.texts(name).into_iter().filter(|g| g.len() <= 2000).take(MAX_LIST).collect()
 }
 
 fn files(of: &Json, name: &str) -> Result<Vec<String>, String> {
@@ -283,6 +297,17 @@ mod tests {
         assert_eq!(m.sites(), Some(vec!["a.test".to_owned(), "b.test".to_owned(), "c.test".to_owned()]));
         let texts = Json::parse(r#"{"Name": {"message": "Test"}}"#).unwrap();
         assert_eq!((translate(&m.name, &texts), translate("x", &texts)), ("Test".to_owned(), "x".to_owned()));
+    }
+
+    #[test]
+    fn globs_narrow_a_script() {
+        let of = |more: &str| ContentScript::parse(&Json::parse(&format!(r#"{{"matches":["*://a.test/*"],"js":["a.js"]{more}}}"#)).unwrap(), ["exclude_matches", "", "", "", ""]).unwrap();
+        let all = of("");
+        assert!(all.is_for("https://a.test/x") && all.is_for("https://a.test/x#y"));
+        let some = of(r#","include_globs":["*a.test/p?ge*","*/other"],"exclude_globs":["*secret*"]"#);
+        assert!(some.is_for("https://a.test/page1") && some.is_for("https://a.test/other") && some.is_for("https://a.test/pages#secret"));
+        assert!(!some.is_for("https://a.test/pge") && !some.is_for("https://a.test/page?secret") && !some.is_for("https://a.test/"));
+        assert!(!some.is_for("https://b.test/page"), "they only take away");
     }
 
     #[test]

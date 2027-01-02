@@ -54,6 +54,15 @@ fn address(url: &str) -> Option<Address<'_>> {
 /// Whether a text fits a pattern in which `*` stands for anything. Takes time in proportion to the
 /// product of the lengths at most.
 pub fn fits(pattern: &str, text: &str) -> bool {
+    fits_with(pattern, text, false)
+}
+
+/// The same where `?` stands for any one letter, as in `include_globs`.
+pub fn fits_glob(pattern: &str, text: &str) -> bool {
+    fits_with(pattern, text, true)
+}
+
+fn fits_with(pattern: &str, text: &str, one: bool) -> bool {
     let (p, t) = (pattern.as_bytes(), text.as_bytes());
     let (mut i, mut k) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
@@ -61,7 +70,7 @@ pub fn fits(pattern: &str, text: &str) -> bool {
         if p.get(i) == Some(&b'*') {
             star = Some((i + 1, k));
             i += 1;
-        } else if p.get(i).is_some() && p.get(i) == t.get(k) {
+        } else if p.get(i).is_some() && (p.get(i) == t.get(k) || one && p.get(i) == Some(&b'?')) {
             (i, k) = (i + 1, k + 1);
         } else if let Some((after, from)) = star {
             star = Some((after, from + 1));

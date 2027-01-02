@@ -24,6 +24,11 @@ impl Sites {
         Self(String::from_utf8_lossy(&bytes).lines().filter(|s| valid(s)).take(LIMIT).map(str::to_owned).collect())
     }
 
+    /// How many there are.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn clear(&mut self, profile: &Profile) {
         self.0.clear();
         let _ = profile.remove_own(FILE);

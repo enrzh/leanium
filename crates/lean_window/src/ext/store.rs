@@ -1,7 +1,8 @@
 //! The extensions of a profile: which there are, whether they are on, and their files for pages.
 //!
-//! The list is the file `extensions` of the profile. Nothing is fetched: an extension is a folder
-//! that the user has chosen, or a `.zip` or `.crx` file of which the profile keeps a copy.
+//! The list is the file `extensions` of the profile. An extension is a folder that the user has
+//! chosen, or a `.zip` or `.crx` file of which the profile keeps a copy. Nothing is fetched by itself:
+//! only what the user names comes from the store, see [`super::market`].
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -35,6 +36,9 @@ const MAX_LOGINS: usize = 100;
 const MOST: usize = 50;
 /// The folder in the profile for the copies.
 const COPIES: &str = "extensions";
+const NO_ID: &str = "No name could be made for the extension";
+/// Longest picture in the settings.
+const MAX_ICON: usize = 100 << 10;
 
 #[derive(Default)]
 struct Inner {
@@ -117,7 +121,7 @@ impl Extensions {
                     let sites = line.get("sites").filter(|s| matches!(s, Json::List(_))).map(|_| line.texts("sites"));
                     let mut e = e;
                     e.set_granted(&line.texts("granted"));
-                    let mut e = Extension { copied: is("copied"), private: is("private"), sites, allowed: line.texts("allowed"), ..e };
+                    let mut e = Extension { copied: is("copied"), shop: is("shop"), private: is("private"), sites, allowed: line.texts("allowed"), ..e };
                     // A new version in the folder that wants more has to be allowed again.
                     e.on = is("on") && e.is_as_allowed();
                     inner.all.push(Arc::new(e));
@@ -346,6 +350,7 @@ impl Extensions {
                 ("id".into(), text(&e.id)),
                 ("dir".into(), text(&e.dir.to_string_lossy())),
                 ("copied".into(), Json::Bool(e.copied)),
+                ("shop".into(), Json::Bool(e.shop)),
                 ("on".into(), Json::Bool(e.on)),
                 ("private".into(), Json::Bool(e.private)),
                 ("sites".into(), e.sites.as_deref().map_or(Json::Null, list)),
@@ -375,31 +380,50 @@ impl Extensions {
         if profile.mode() == ProfileMode::ReadOnly {
             return Err("The profile is read-only".into());
         }
-        let no_id = || "No name could be made for the extension".to_owned();
-        let (dir, id, copied) = if path.is_dir() {
-            (path.to_owned(), None, false)
-        } else {
-            let length = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-            if length > package::MAX_PACKED as u64 {
-                return Err("The file is too large for an extension".into());
+        if path.is_dir() {
+            return self.install(profile, path, None, false, false);
+        }
+        let length = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+        if length > package::MAX_PACKED {
+            return Err("The file is too large for an extension".into());
+        }
+        self.add_packed(profile, &std::fs::read(path).map_err(|e| e.to_string())?, None)
+    }
+
+    /// The same for the bytes of such a file. One that was fetched as the extension `meant` has to
+    /// be signed as that.
+    ///
+    /// # Errors
+    ///
+    /// Says to the user why it cannot be used.
+    pub(crate) fn add_packed(&self, profile: &Profile, bytes: &[u8], meant: Option<&str>) -> Result<String, String> {
+        if profile.mode() == ProfileMode::ReadOnly {
+            return Err("The profile is read-only".into());
+        }
+        let copies = profile.path().ok_or("This window keeps no extensions")?.join(COPIES);
+        let dir: PathBuf = copies.join(random_id().ok_or(NO_ID)?);
+        std::fs::create_dir_all(&copies).and_then(|_| std::fs::create_dir(&dir)).map_err(|e| e.to_string())?;
+        let dir = dir.canonicalize().map_err(|e| e.to_string())?;
+        let added = package::unpack(bytes, &dir).map_err(|e| format!("The file cannot be used: {e}")).and_then(|id| {
+            if meant.is_some() && id.as_deref() != meant {
+                return Err("Not added: what came is not signed as this extension".into());
             }
-            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-            let copies = profile.path().ok_or("This window keeps no extensions")?.join(COPIES);
-            let dir: PathBuf = copies.join(random_id().ok_or_else(no_id)?);
-            std::fs::create_dir_all(&copies).and_then(|_| std::fs::create_dir(&dir)).map_err(|e| e.to_string())?;
-            let dir = dir.canonicalize().map_err(|e| e.to_string())?;
-            match package::unpack(&bytes, &dir) {
-                Ok(id) => (dir, id, true),
-                Err(e) => {
-                    remove_copy(profile, &dir);
-                    return Err(format!("The file cannot be used: {e}"));
-                }
-            }
-        };
+            self.install(profile, &dir, id, true, meant.is_some())
+        });
+        added.inspect_err(|_| remove_copy(profile, &dir))
+    }
+
+    /// Whether there is one with this name, on or off.
+    pub(crate) fn has(&self, id: &str) -> bool {
+        let inner = self.lock();
+        inner.all.iter().any(|e| e.id == id) || inner.broken.iter().any(|b| b.0.get("id").and_then(Json::text) == Some(id))
+    }
+
+    fn install(&self, profile: &Profile, dir: &Path, id: Option<String>, copied: bool, shop: bool) -> Result<String, String> {
         let install = || {
             // Only unpack can establish a publisher ID. A manifest key is public.
-            let id = id.or_else(random_id).filter(|id| is_id(id)).ok_or_else(no_id)?;
-            let mut e = Extension::read(id, &dir, &self.languages)?;
+            let id = id.or_else(random_id).filter(|id| is_id(id)).ok_or(NO_ID)?;
+            let mut e = Extension::read(id, dir, &self.languages)?;
             let _editing = self.editing.lock().unwrap_or_else(PoisonError::into_inner);
             let mut inner = self.snapshot();
             if inner.all.len() + inner.broken.len() >= MOST {
@@ -407,16 +431,22 @@ impl Extensions {
             }
             if inner.all.iter().any(|o| o.id == e.id || o.dir == e.dir)
                 || inner.broken.iter().any(|b| b.0.get("id").and_then(Json::text) == Some(e.id.as_str())) {
-                return Err("This extension is already installed".to_owned());
+                return Err(self.tr("This extension is already installed", "Diese Erweiterung ist schon installiert").to_owned());
             }
-            e.copied = copied;
+            (e.copied, e.shop) = (copied, shop);
             let name = e.manifest.name.clone();
             inner.all.push(Arc::new(e));
             self.publish(inner, profile, None)?;
             Ok(name)
         };
-        let name = install().inspect_err(|_| if copied { remove_copy(profile, &dir) }).map_err(|why| format!("Not added: {why}"))?;
-        Ok(format!("{name} is there, and off. Allow it below to turn it on"))
+        let name = install().map_err(|why: String| format!("{}: {why}", self.tr("Not added", "Nicht hinzugefügt")))?;
+        Ok(format!("{name} {}", self.tr("is there, and off. Allow it below to turn it on", "ist da, aber aus. Unten erlauben, um sie einzuschalten")))
+    }
+
+    /// The words for the user, who reads German or English.
+    fn tr(&self, en: &'static str, de: &'static str) -> &'static str {
+        let german = self.languages.first().and_then(|l| l.split('-').next()).is_some_and(|l| l.eq_ignore_ascii_case("de"));
+        if german { de } else { en }
     }
 
     /// Takes a form of `about:settings`: what to do, for which one, and more words. `None` if there
@@ -443,26 +473,27 @@ impl Extensions {
                     return Some(format!("Extension removed but storage could not be deleted: {why}"));
                 }
             }
-            return Some("Extension removed, with what it had stored".into());
+            return Some(self.tr("Extension removed, with what it had stored", "Erweiterung und ihre Daten entfernt").into());
         }
         let e = Arc::make_mut(inner.all.iter_mut().find(|e| e.id == id)?);
         let name = e.manifest.name.clone();
         let says = match what {
             "allow" => {
                 (e.on, e.allowed) = (true, e.wants());
-                format!("{name} is on. Pages that are open get it when they are loaded again")
+                format!("{name} {}", self.tr("is on. Pages that are open get it when they are loaded again", "ist an. Offene Seiten bekommen sie beim nächsten Laden"))
             }
             "forget" => {
                 e.set_granted(&[]);
-                format!("{name} has only what it wanted from the start")
+                format!("{name} {}", self.tr("has only what it wanted from the start", "darf nur noch, was sie anfangs wollte"))
             }
             "off" => {
                 e.on = false;
-                format!("{name} is off")
+                format!("{name} {}", self.tr("is off", "ist aus"))
             }
             "private" => {
                 e.private = !e.private;
-                format!("{name} is {} private windows", if e.private { "on in" } else { "off in" })
+                let now = if e.private { self.tr("is on in private windows", "ist in privaten Fenstern an") } else { self.tr("is off in private windows", "ist in privaten Fenstern aus") };
+                format!("{name} {now}")
             }
             "sites" => {
                 let clean = |s: &str| {
@@ -471,7 +502,8 @@ impl Extensions {
                 };
                 let sites: Vec<String> = more.split([' ', ',']).map(clean).filter(|s| !s.is_empty() && s.len() < 254).take(200).collect();
                 e.sites = (!sites.is_empty()).then_some(sites);
-                format!("{name} is on {}", e.sites.as_ref().map_or("all sites that it wants".into(), |s| s.join(", ")))
+                let sites = e.sites.as_ref().map_or_else(|| self.tr("all sites that it wants", "allen gewünschten Websites").to_owned(), |s| s.join(", "));
+                format!("{name} {} {sites}", self.tr("is on", "ist aktiv auf"))
             }
             _ => return None,
         };
@@ -515,59 +547,138 @@ impl Extensions {
         self.section_in(false)
     }
 
-    /// The settings panel in the window's language.
+    /// The settings panel in the window's language: how to add one, and a card for each.
     pub(crate) fn section_in(&self, german: bool) -> String {
         let tr = |en, de| if german { de } else { en };
-        let button = |what: &str, id: &str, label: &str| {
-            format!("<form method=get action=\"{FORM}\" style=\"display:inline\"><input type=hidden name=extension value={what}><input type=hidden name=extension-id value={id}><button>{label}</button></form> ")
-        };
         let mut out = format!(
-            "<h2>{}</h2><p>{}</p>{}{}",
+            "<h2>{}</h2><div id=ext-drop><form method=get action=\"{FORM}\" class=ext-store><input type=hidden name=extension value=store><input type=hidden name=extension-id value=new>\
+             <label for=ext-from><b>{}</b></label><span class=ext-row><input id=ext-from name=extension-from autocomplete=off placeholder=\"{}\"><button class=primary>{}</button></span></form>\
+             <div class=ext-local><span>{}</span><span class=actions>{}{}</span></div></div><p><small>{}</small></p>",
             tr("Extensions", "Erweiterungen"),
-            tr("Try an extension from a folder, .zip or .crx file. Some features may be unavailable.",
-               "Erweiterungen aus einem Ordner oder einer .zip- oder .crx-Datei ausprobieren. Einige Funktionen sind noch nicht verfügbar."),
-            button("folder", "new", tr("Choose a folder", "Ordner auswählen")),
-            button("file", "new", tr("Choose a file", "Datei auswählen"))
+            tr("Chrome Web Store address or extension ID", "Adresse im Chrome Web Store oder ID der Erweiterung"),
+            "https://chromewebstore.google.com/detail/\u{2026}",
+            tr("Get extension", "Erweiterung laden"),
+            tr("Or drop a folder, .zip or .crx file here", "Oder einen Ordner, eine .zip- oder .crx-Datei hierher ziehen"),
+            button("folder", "new", "", tr("Choose a folder", "Ordner auswählen")),
+            button("file", "new", "", tr("Choose a file", "Datei auswählen")),
+            tr("A new extension stays off until you have seen what it may do and allowed it. Some features may be unavailable.",
+               "Eine neue Erweiterung bleibt aus, bis du gesehen hast, was sie darf, und es erlaubst. Einige Funktionen sind noch nicht verfügbar.")
         );
-        let inner = self.lock();
-        for e in &inner.all {
-            let m = &e.manifest;
-            out.push_str(&format!("<h3>{} {}</h3><p>{}</p>", escape(&m.name), escape(&m.version), escape(&m.description)));
-            let later = says(&e.granted.iter().filter(|g| Pattern::parse(g).is_none()).cloned().collect::<Vec<_>>(), sites_of(&e.granted));
-            let does: String = means(m).iter().chain(&later).map(|w| format!("<li>{}", escape(w))).collect();
-            if e.on {
-                out.push_str(&format!("<p>It is on. It may:</p><ul>{does}</ul>{}", button("off", &e.id, "Turn off")));
-            } else {
-                out.push_str(&format!("<p><b>May {} do this?</b></p><ul>{does}</ul>{}", escape(&m.name), button("allow", &e.id, "Allow, and turn on")));
-            }
-            out.push_str(&button("private", &e.id, if e.private { "Turn off in private windows" } else { "Allow in private windows" }));
-            out.push_str(&button("remove", &e.id, "Remove"));
-            if !e.granted.is_empty() {
-                out.push_str(&button("forget", &e.id, "Take back what it has asked for later"));
-            }
-            if e.on {
-                for (page, label) in [(&m.popup, "popup"), (&m.options, "options")] {
-                    if page.is_some() {
-                        out.push_str(&button(label, &e.id, &format!("Open its {label}")));
-                    }
-                }
-            }
-            out.push_str(&format!(
-                "<form method=get action=\"{FORM}\"><input type=hidden name=extension value=sites><input type=hidden name=extension-id value={}><p><label>Only on these sites (empty: all that it wants)<br><input name=extension-sites size=48 value=\"{}\"></label> <button>{}</button></p></form>",
-                e.id,
-                escape(&e.sites.as_ref().map(|s| s.join(", ")).unwrap_or_default()),
-                tr("Confirm site access", "Websitezugriff bestätigen")
-            ));
-            if !m.missing.is_empty() {
-                out.push_str(&format!("<p><small>It also wants what is not there, so parts of it will not work: {}.</small></p>", escape(&m.missing.join(", "))));
-            }
+        let (all, broken) = {
+            let inner = self.lock();
+            (inner.all.clone(), inner.broken.clone())
+        };
+        if all.is_empty() && broken.is_empty() {
+            out.push_str(&format!("<p class=none>{}</p>", tr("No extensions installed.", "Keine Erweiterungen installiert.")));
         }
-        for (line, why) in &inner.broken {
+        // What waits for an answer comes first.
+        let (asks, others): (Vec<_>, Vec<_>) = all.iter().partition(|e| asks(e));
+        for e in asks.into_iter().chain(others) {
+            out.push_str(&card(e, german));
+        }
+        for (line, why) in &broken {
             let of = |name: &str| line.get(name).and_then(Json::text).unwrap_or_default();
-            out.push_str(&format!("<p>The one in {} cannot be used: {}. {}</p>", escape(of("dir")), escape(why), button("remove", of("id"), "Remove")));
+            out.push_str(&format!(
+                "<article class=ext><div class=ext-head><span class=ext-icon aria-hidden=true>!</span><div class=ext-name><h3>{}</h3><p><small>{}<br>{}</small></p></div><div class=actions>{}</div></div></article>",
+                tr("This extension cannot be used", "Diese Erweiterung ist nicht verwendbar"),
+                escape(of("dir")), escape(why), button("remove", of("id"), "danger", tr("Remove", "Entfernen"))
+            ));
         }
         out
     }
+}
+
+/// Whether the user has to say first what it may do: it is new, or wants more than it did.
+fn asks(e: &Extension) -> bool {
+    !e.on && !e.is_as_allowed() || !e.on && e.allowed.is_empty()
+}
+
+fn button(what: &str, id: &str, class: &str, label: &str) -> String {
+    let class = if class.is_empty() { String::new() } else { format!(" class={class}") };
+    format!("<form method=get action=\"{FORM}\"><input type=hidden name=extension value={what}><input type=hidden name=extension-id value={}><button{class}>{label}</button></form>", escape(id))
+}
+
+/// Its picture, or the first letter of its name.
+fn icon(e: &Extension) -> String {
+    use base64::Engine;
+    let m = &e.manifest.whole;
+    let all = [m.get("icons"), m.get("action").and_then(|a| a.get("default_icon"))];
+    let found = all.into_iter().flatten().filter_map(super::host::picture_of).find_map(|name| {
+        let (kind, bytes, _) = e.answer(&format!("/{name}"))?;
+        (kind.starts_with("image/") && bytes.len() <= MAX_ICON).then(|| format!("data:{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
+    });
+    match found {
+        Some(url) => format!("<img class=ext-icon alt=\"\" width=40 height=40 src=\"{url}\">"),
+        None => format!("<span class=ext-icon aria-hidden=true>{}</span>", escape(&e.manifest.name.chars().next().unwrap_or('?').to_uppercase().to_string())),
+    }
+}
+
+/// What the settings show of one.
+fn card(e: &Extension, german: bool) -> String {
+    let tr = |en, de| if german { de } else { en };
+    let m = &e.manifest;
+    let name = escape(&m.name);
+    let asks = asks(e);
+    let (state, class) = if e.on { (tr("On", "An"), " on") } else if asks { (tr("Needs your OK", "Wartet auf Erlaubnis"), " waits") } else { (tr("Off", "Aus"), "") };
+    let mut main = String::new();
+    if e.on {
+        for (page, what, label) in [(&m.popup, "popup", tr("Open its popup", "Popup öffnen")), (&m.options, "options", tr("Open its options", "Optionen öffnen"))] {
+            if page.is_some() {
+                main.push_str(&button(what, &e.id, "", label));
+            }
+        }
+        main.push_str(&button("off", &e.id, "", tr("Turn off", "Ausschalten")));
+    } else if !asks {
+        main.push_str(&button("allow", &e.id, "primary", tr("Turn on", "Einschalten")));
+    }
+    main.push_str(&button("remove", &e.id, "danger", tr("Remove", "Entfernen")));
+    let mut out = format!(
+        "<article class=\"ext{}\"><div class=ext-head>{}<div class=ext-name><h3>{name} <small>{}</small> <span class=\"state{class}\">{state}</span></h3><p>{}</p></div><div class=actions>{main}</div></div>",
+        if asks { " asks" } else { "" }, icon(e), escape(&m.version), escape(&m.description)
+    );
+    let later = says(&e.granted.iter().filter(|g| Pattern::parse(g).is_none()).cloned().collect::<Vec<_>>(), sites_of(&e.granted), german);
+    let may: Vec<String> = means(m, german).into_iter().chain(later).collect();
+    let may = if may.is_empty() {
+        format!("<p>{}</p>", tr("It needs no special access.", "Sie braucht keinen besonderen Zugriff."))
+    } else {
+        format!("<ul>{}</ul>", may.iter().map(|w| format!("<li>{}", escape(w))).collect::<String>())
+    };
+    let missing = if m.missing.is_empty() {
+        String::new()
+    } else {
+        format!("<p><small>{} {}.</small></p>", tr("It also wants what is not there, so parts of it will not work:", "Sie will auch, was es hier nicht gibt. Teile davon funktionieren nicht:"), escape(&m.missing.join(", ")))
+    };
+    if asks {
+        out.push_str(&format!(
+            "<div class=ext-ask><p><b>{}</b></p>{may}{missing}{}</div>",
+            if german { format!("Darf {name} das?") } else { format!("May {name} do this?") },
+            button("allow", &e.id, "primary", tr("Allow, and turn on", "Erlauben und einschalten"))
+        ));
+    }
+    out.push_str(&format!("<details><summary>{}</summary>", tr("Details and site access", "Details und Websitezugriff")));
+    if !asks {
+        out.push_str(&format!("<p><b>{}</b></p>{may}{missing}", tr("It may:", "Sie darf:")));
+    }
+    out.push_str(&format!(
+        "<form method=get action=\"{FORM}\"><input type=hidden name=extension value=sites><input type=hidden name=extension-id value={}><p class=field><label><b>{}</b><input name=extension-sites value=\"{}\" placeholder=\"{}\"></label></p><button>{}</button></form>",
+        e.id,
+        tr("Only on these sites", "Nur auf diesen Websites"),
+        escape(&e.sites.as_ref().map(|s| s.join(", ")).unwrap_or_default()),
+        tr("All that it wants", "Alle, die sie will"),
+        tr("Confirm site access", "Websitezugriff bestätigen")
+    ));
+    out.push_str("<div class=actions>");
+    out.push_str(&button("private", &e.id, "", if e.private { tr("Turn off in private windows", "In privaten Fenstern ausschalten") } else { tr("Allow in private windows", "In privaten Fenstern erlauben") }));
+    if !e.granted.is_empty() {
+        out.push_str(&button("forget", &e.id, "", tr("Take back what it has asked for later", "Später Erlaubtes zurücknehmen")));
+    }
+    let from = match (e.shop, e.copied) {
+        (true, _) => "Chrome Web Store".to_owned(),
+        (_, true) => tr("a file, copied into the profile", "einer Datei, ins Profil kopiert").to_owned(),
+        _ => escape(&e.dir.to_string_lossy()),
+    };
+    out.push_str(&format!("</div><p class=ext-facts><small>{} {from}<br>ID: {}</small></p></details></article>", tr("From:", "Aus:"), e.id));
+    out
 }
 
 /// The sites that patterns among these rights mean; `None` is all.
@@ -578,41 +689,45 @@ fn sites_of(rights: &[String]) -> Option<Vec<String>> {
 /// What the user allows if an extension gets these rights, in plain words.
 pub fn means_of(rights: &[String]) -> Vec<String> {
     let names: Vec<String> = rights.iter().filter(|r| Pattern::parse(r).is_none()).cloned().collect();
-    let mut out = says(&names, sites_of(rights));
+    let mut out = says(&names, sites_of(rights), false);
     // Nothing is given away without a word.
-    out.extend(names.iter().filter(|n| says(std::slice::from_ref(n), Some(Vec::new())).is_empty()).map(|n| format!("use \u{201c}{n}\u{201d}")));
+    out.extend(names.iter().filter(|n| says(std::slice::from_ref(n), Some(Vec::new()), false).is_empty()).map(|n| format!("use \u{201c}{n}\u{201d}")));
     out
 }
 
 /// What the user allows, in plain words.
-fn means(m: &Manifest) -> Vec<String> {
-    let mut out = says(&m.permissions, m.sites());
+fn means(m: &Manifest, german: bool) -> Vec<String> {
+    let mut out = says(&m.permissions, m.sites(), german);
     if m.background.is_some() {
-        out.push("run in the background when something happens that it waits for".into());
+        out.push(if german { "im Hintergrund laufen, wenn etwas passiert, worauf sie wartet" } else { "run in the background when something happens that it waits for" }.into());
     }
     out
 }
 
-fn says(permissions: &[String], sites: Option<Vec<String>>) -> Vec<String> {
+fn says(permissions: &[String], sites: Option<Vec<String>>, german: bool) -> Vec<String> {
+    let tr = |en: &str, de: &str| if german { de.to_owned() } else { en.to_owned() };
     let mut out = Vec::new();
     match sites {
-        None => out.push("read and change everything on every site you visit, also what you type there".into()),
-        Some(sites) if !sites.is_empty() => out.push(format!("read and change everything on {}, also what you type there", sites.join(", "))),
+        None => out.push(tr("read and change everything on every site you visit, also what you type there", "auf jeder Website, die du besuchst, alles lesen und ändern, auch was du dort eingibst")),
+        Some(sites) if !sites.is_empty() => {
+            let sites = sites.join(", ");
+            out.push(if german { format!("auf {sites} alles lesen und ändern, auch was du dort eingibst") } else { format!("read and change everything on {sites}, also what you type there") });
+        }
         Some(_) => {}
     }
     for p in permissions {
         out.extend(match p.as_str() {
-            "tabs" => Some("see the address and the title of all tabs".into()),
-            "activeTab" => Some("read and change the page in front when you choose the extension in the menu".into()),
-            "contextMenus" => Some("add entries to the menu of the secondary button".into()),
-            "notifications" => Some("show notifications".into()),
-            "clipboardRead" => Some("read what you have copied, at any time".into()),
-            "clipboardWrite" => Some("change what you have copied, at any time".into()),
-            "webRequest" => Some("see what the pages of its sites load".into()),
-            "webRequestAuthProvider" => Some("sign in to its sites when they ask for a name and a password".into()),
-            "declarativeNetRequest" => Some("keep pages from loading what it does not want".into()),
-            "idle" => Some("know whether you are using the computer".into()),
-            "storage" => Some("keep data of its own in the profile".into()),
+            "tabs" => Some(tr("see the address and the title of all tabs", "Adresse und Titel aller Tabs sehen")),
+            "activeTab" => Some(tr("read and change the page in front when you choose the extension in the menu", "die Seite im Vordergrund lesen und ändern, wenn du die Erweiterung auswählst")),
+            "contextMenus" => Some(tr("add entries to the menu of the secondary button", "Einträge zum Kontextmenü hinzufügen")),
+            "notifications" => Some(tr("show notifications", "Mitteilungen anzeigen")),
+            "clipboardRead" => Some(tr("read what you have copied, at any time", "jederzeit lesen, was du kopiert hast")),
+            "clipboardWrite" => Some(tr("change what you have copied, at any time", "jederzeit ändern, was du kopiert hast")),
+            "webRequest" => Some(tr("see what the pages of its sites load", "sehen, was die Seiten ihrer Websites laden")),
+            "webRequestAuthProvider" => Some(tr("sign in to its sites when they ask for a name and a password", "sich bei ihren Websites anmelden, wenn diese Name und Passwort verlangen")),
+            "declarativeNetRequest" => Some(tr("keep pages from loading what it does not want", "verhindern, dass Seiten etwas laden, was sie nicht will")),
+            "idle" => Some(tr("know whether you are using the computer", "wissen, ob du den Computer benutzt")),
+            "storage" => Some(tr("keep data of its own in the profile", "eigene Daten im Profil speichern")),
             _ => None,
         });
     }
@@ -745,4 +860,30 @@ fn the_list_worker_serializes_changes_without_locking_out_readers() {
     resume.send(()).unwrap();
     assert_eq!(finished.recv_timeout(timeout).unwrap(), (worker, 1));
     assert_eq!(list.address_of(1).as_deref(), Some("https://a.test/"));
+}
+
+#[test]
+fn the_settings_show_each_extension_with_its_picture_and_what_it_asks() {
+    let dir = std::env::temp_dir().join(format!("leanium-cards-{}", random_id().unwrap()));
+    std::fs::create_dir(&dir).unwrap();
+    let manifest = r#"{"manifest_version":3,"name":"<b>Cards","version":"1.2","description":"About <i>","icons":{"48":"a.png"},"permissions":["tabs","nativeMessaging"],"action":{"default_popup":"p.html"}}"#;
+    std::fs::write(dir.join("manifest.json"), manifest).unwrap();
+    std::fs::write(dir.join("a.png"), b"abc").unwrap();
+    let (profile, list) = (Profile::ephemeral(), Extensions::default());
+    assert!(list.section().contains("No extensions installed."));
+    list.add(&profile, &dir).unwrap();
+    let id = list.lock().all[0].id.clone();
+    let asks = list.section();
+    for part in ["data:image/png;base64,YWJj", "&lt;b&gt;Cards", "About &lt;i&gt;", "Allow, and turn on", "see the address and the title of all tabs", "nativeMessaging", "Needs your OK"] {
+        assert!(asks.contains(part), "{part}");
+    }
+    assert!(!asks.contains("<b>Cards") && !asks.contains("Open its popup"));
+    let german = list.section_in(true);
+    assert!(german.contains("Erlauben und einschalten") && german.contains("Adresse und Titel aller Tabs sehen") && !german.contains("May "));
+    list.change(&profile, "allow", &id, "").unwrap();
+    assert!(list.section().contains(">Turn off<") && list.section().contains("Open its popup") && !list.section().contains("Allow, and turn on"));
+    // It was allowed once, and wants nothing new.
+    list.change(&profile, "off", &id, "").unwrap();
+    assert!(list.section().contains(">Turn on<") && !list.section().contains("Allow, and turn on"));
+    std::fs::remove_dir_all(dir).unwrap();
 }

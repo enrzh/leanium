@@ -156,6 +156,26 @@ fn a_button_has_a_page_below_it_or_beside_the_tabs() {
 }
 
 #[test]
+fn a_button_says_something_else_for_a_tab() {
+    let mut s = set(&extension("badges", r#","permissions":["tabs"]"#));
+    s.call("action.setBadgeText", r#"{"text":"all"}"#);
+    s.call("action.setBadgeText", r#"{"text":"6","tabId":6}"#);
+    s.call("action.setTitle", r#"{"title":"Six","tabId":6}"#);
+    assert_eq!((s.h.buttons()[0].badge.as_str(), s.h.buttons()[0].title.as_str()), ("all", "badges"));
+    assert!(s.call("action.getBadgeText", r#"{"tabId":6}"#).1.contains(r#""value":"6""#));
+    assert!(s.call("action.getBadgeText", "{}").1.contains(r#""value":"all""#));
+    assert!(s.call("action.getTitle", r#"{"tabId":6}"#).1.contains("Six"));
+    assert!(s.call("action.getPopup", "{}").1.contains("/p.html"));
+    assert!(s.call("action.setBadgeText", r#"{"text":"x","tabId":77}"#).1.contains("No tab"));
+    let tab = |id, url: &str, active| Tab { id, window: 1, pages: [id * 10, 0], url: url.into(), active, ..Tab::default() };
+    s.h.set_tabs(1, true, vec![tab(5, "https://a.test/x", false), tab(6, "https://b.test/", true)], s.now);
+    assert_eq!((s.h.buttons()[0].badge.as_str(), s.h.buttons()[0].title.as_str()), ("6", "Six"));
+    // It was about the page that was there.
+    s.h.set_tabs(1, true, vec![tab(5, "https://a.test/x", false), tab(6, "https://b.test/next", true)], s.now);
+    assert_eq!((s.h.buttons()[0].badge.as_str(), s.h.buttons()[0].title.as_str()), ("all", "badges"));
+}
+
+#[test]
 fn a_picture_of_a_page_needs_a_click_or_the_right_for_it() {
     let mut s = set(&extension("snap", ALL));
     // The site of a script is no right for a picture, and neither is "tabs".
@@ -912,4 +932,24 @@ fn a_missing_manifest_script_does_not_strand_late_injections() {
     s.h.tick(s.now + Duration::from_secs(61));
     assert!(s.h.asked.is_empty());
     assert_eq!(s.sent().iter().filter(|(_, t)| t.contains("timed out")).count(), 3);
+}
+
+#[test]
+fn requests_wait_for_a_background_that_begins() {
+    use lean_shell::blocker::{Sight, Step};
+    for (rights, looks) in [(r#","permissions":["webRequest"],"host_permissions":["https://a.test/*"]"#, true), (r#","host_permissions":["https://a.test/*"]"#, false)] {
+        let e = extension("begins", rights);
+        let mut s = Set { h: Host::new(false), now: Instant::now() };
+        let now = s.now;
+        s.h.set_extensions(vec![e], now, |_| Some("{}".into()));
+        assert_eq!(s.h.looks_at_requests(), looks);
+        s.h.begun(X, 99, now);
+        assert_eq!(s.h.looks_at_requests(), looks);
+        let sight = Sight { number: 3, page: 50, by: String::new(), url: "https://a.test/".into(), kind: "document", method: "GET".into(), step: Step::Ends(200) };
+        s.h.saw(&sight, now, 0.0);
+        assert!(!s.sent().iter().any(|(_, t)| t.contains("onCompleted")), "not before it can hear");
+        s.back(r#"{"do":"listen","name":"webRequest.onCompleted"}"#);
+        s.back(r#"{"do":"ready"}"#);
+        assert_eq!(s.sent().iter().any(|(p, t)| *p == 99 && t.contains("onCompleted")), looks);
+    }
 }

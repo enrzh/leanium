@@ -489,6 +489,9 @@ impl Browser {
 
     /// The user has dropped them.
     pub fn files_dropped(&mut self, paths: &[PathBuf], at: (f32, f32), mods: Mods, now: Instant) {
+        if self.takes_extensions(paths, at, now) {
+            return;
+        }
         self.files_over(paths, at, mods, now);
         if self.dragging.going.as_ref().is_some_and(|g| !g.own) {
             self.drop_drag(now);

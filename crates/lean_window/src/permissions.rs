@@ -198,26 +198,33 @@ impl Permissions {
         self.0.len() != before
     }
 
-    /// The same with what a button of [`Permissions::list`] sends.
+    /// The same with what a button of [`Permissions::list_in`] sends.
     pub fn forget_named(&mut self, what: &str) -> bool {
         let found = what.split_once(' ').and_then(|(kind, origin)| Some((Kind::named(kind)?, origin)));
         found.is_some_and(|(kind, origin)| self.forget(origin, kind))
     }
 
+    #[cfg(test)]
+    fn list(&self) -> String {
+        self.list_in(false)
+    }
+
     /// The part of `about:settings` with the answers there are.
-    pub fn list(&self) -> String {
+    pub fn list_in(&self, german: bool) -> String {
+        let tr = |en, de| if german { de } else { en };
+        let title = tr("What sites may do", "Was Websites dürfen");
         if self.0.is_empty() {
-            return String::new();
+            return format!("<h2>{title}</h2><p class=none>{}</p>", tr("No site has asked for anything that you have answered.", "Noch keine Website hat eine Antwort von dir."));
         }
         let rows = self.0.iter().rev().map(|(origin, kind, allowed, _)| {
-            let says = if *allowed { "allowed" } else { "blocked" };
-            let (origin, kind) = (escape(origin), kind.name());
+            let (says, class) = if *allowed { (tr("allowed", "erlaubt"), " on") } else { (tr("blocked", "blockiert"), "") };
+            let (origin, title, kind) = (escape(origin), kind.title(german), kind.name());
             format!(
-                "<p>{origin}: {kind} {says} <form method=get action=\"{FORM}\" style=\"display:inline\">\
-                 <input type=hidden name={FORGET} value=\"{kind} {origin}\"><button>Reset</button></form></p>"
+                "<form method=get action=\"{FORM}\" class=row><span>{origin}<br><small>{title}</small></span><span class=actions><span class=\"state{class}\">{says}</span>\
+                 <input type=hidden name={FORGET} value=\"{kind} {origin}\"><button>{}</button></span></form>", tr("Reset", "Zurücksetzen")
             )
         });
-        format!("<h2>Permissions of sites</h2>{}", rows.collect::<String>())
+        format!("<h2>{title}</h2>{}", rows.collect::<String>())
     }
 
     fn to_bytes(&self) -> Vec<u8> {

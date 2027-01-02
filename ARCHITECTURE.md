@@ -322,13 +322,18 @@ opened empty, has a `location`. A window with a size comes to the front.
 
 ## Extensions
 
-Written, with small tests of single parts run; not built or tried as a whole. An extension with manifest version 3 comes from a folder
-or a file that the user picks in `about:settings`. It is off until the user has read and allowed what it may do.
+Built and tried as a whole with small extensions made for it: `an_extension_works_as_a_whole_and_after_a_restart` and the
+others in `crates/lean_window/tests/extensions.rs`, in one process and with page processes. Extensions that others
+have written are not part of the tests. An extension with manifest version 3 comes from the Chrome Web Store (its address
+or ID), or from a folder, `.zip` or `.crx` that the user picks or drops, all in `about:settings`. It is off until the user
+has read and allowed what it may do.
 
 - `lean_window::ext` reads and keeps them. `ext::host::Host` holds what they ask for and hear, and knows no
   window: it takes JSON that pages have sent, weighs each word, as page processes are not trusted, and gives back
   `Order`s, which `browser/extend.rs` carries out. Ordinary windows share one host and private ones another; an
   extension is in private windows only if the user lets it.
+- `ext::market` fetches from the store only after the user's click, without cookies, over https, and up to a limit of
+  size. What comes has to be signed as the extension that was meant. The tests use a store of their own on this machine.
 - Script (`lean_shell/src/session/world.js`) has the interfaces in a world of its own in pages and frames. The
   browser says which document speaks and what address it has, not the page. A right that is not granted does not work.
 - The background is a hidden page that ends after 30 seconds of rest and wakes for what it listens to.
@@ -341,8 +346,21 @@ or a file that the user picks in `about:settings`. It is off until the user has 
 
 Rights that work: `storage`, `unlimitedStorage`, `tabs`, `activeTab`, `scripting`, `alarms`, `contextMenus`,
 `webNavigation`, `webRequest`, `webRequestAuthProvider`, `declarativeNetRequest`, `idle`, `notifications`,
-`offscreen`, `sidePanel`, `clipboardRead`, `clipboardWrite`. The settings name others that an extension wants. Not there:
-`nativeMessaging`, a store and updates of extensions, Digest logins, and logins for WebSockets.
+`offscreen`, `sidePanel`, `clipboardRead`, `clipboardWrite`. The settings name others that an extension wants.
+Also there without a right: `runtime`, `i18n`, `action`, `commands`, `permissions`, `windows`, `extension` and
+`management.getSelf`.
+
+Not there: `nativeMessaging`, `cookies`, `downloads`, `history`, `bookmarks`, `identity`, `debugger`, `proxy`, `privacy`,
+`tabGroups`, `sessions`, `topSites`, `tts`, `devtools`, updates of extensions, `tabs.duplicate`, `move`, `group`,
+`goBack` and `goForward`, `webRequest` that blocks or changes (but for `onAuthRequired`), Digest logins, and logins for
+WebSockets. In `declarativeNetRequest` there is no redirect, no change of headers, no `regexFilter`, and no condition on
+methods or tabs. There, but without effect, so that extensions do not fail: colors of the badge, `action.enable` and
+`disable`, and listeners for headers in `webRequest`, `runtime.onMessageExternal`, `onSuspend` and
+`onUpdateAvailable`, and `webNavigation.onErrorOccurred`, `onCreatedNavigationTarget` and `onHistoryStateUpdated`.
+`action.openPopup` is refused, `setIcon` takes paths only, and alarms end with the browser.
+
+The settings (`settings.rs`, `.css`, `.js`) are one page with a list of parts at the side; a form brings the user back to
+the part that it was sent from.
 
 ## Media
 

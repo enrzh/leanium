@@ -141,11 +141,13 @@ impl Host {
 
     // ----- what pages ask for -----
 
-    /// Whether any extension wants to be told of requests.
+    /// Whether any extension wants to be told of requests. One whose background has yet to begin may
+    /// want it, and hears then of what was asked for meanwhile.
     pub fn looks_at_requests(&self) -> bool {
         let is_one = |n: &String| n.starts_with("webRequest.");
         let has = |id: &str| self.extensions.iter().any(|e| e.id == id && e.has("webRequest"));
-        self.states.iter().any(|(id, s)| s.heeds.iter().any(is_one) && has(id)) || self.heeds.iter().any(|((_, id), names)| names.iter().any(is_one) && has(id))
+        let begins = |s: &State| matches!(s.back, Back::Asked(_) | Back::Starting(..));
+        self.states.iter().any(|(id, s)| (begins(s) || s.heeds.iter().any(is_one)) && has(id)) || self.heeds.iter().any(|((_, id), names)| names.iter().any(is_one) && has(id))
     }
 
     /// What extensions are told of a request in any case.

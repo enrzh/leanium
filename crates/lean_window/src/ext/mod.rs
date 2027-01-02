@@ -8,6 +8,7 @@ pub mod host;
 pub mod installed;
 pub mod json;
 pub mod manifest;
+pub mod market;
 pub mod pattern;
 pub mod rules;
 pub(crate) mod store;

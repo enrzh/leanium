@@ -99,9 +99,10 @@ fn in_pane(id: u64) -> Option<(panes::Which, u64)> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct TabNumber(u64);
 
+/// From one on: extensions take a zero for no tab.
 impl Default for TabNumber {
     fn default() -> TabNumber {
-        static LAST: AtomicU64 = AtomicU64::new(0);
+        static LAST: AtomicU64 = AtomicU64::new(1);
         TabNumber(LAST.fetch_add(1, Ordering::Relaxed))
     }
 }

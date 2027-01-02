@@ -225,3 +225,21 @@ fn a_frame_that_goes_is_told() {
     assert_eq!(all.iter().filter(|f| f.2).count(), 3, "{all:?}");
     assert_eq!(there.len(), 1, "{all:?}");
 }
+
+#[test]
+fn what_is_answered_at_once_gets_to_the_function_that_asks_too() {
+    let page = "<title>-</title><script>
+        const said = [];
+        const note = (name) => (value) => { said.push(name + ':' + (value?.os ?? value)); if (said.length === 5) document.title = said.join(); };
+        chrome.runtime.getPlatformInfo(note('os'));
+        chrome.runtime.setUninstallURL('https://a.test/', note('bye'));
+        chrome.action.setBadgeBackgroundColor({ color: '#f00' }, note('color'));
+        chrome.action.isEnabled(1, note('on'));
+        chrome.runtime.getPlatformInfo().then(note('later'));
+    </script>";
+    let world = World { own: true, text: r#"{"own":true,"id":"abc","key":"k1","manifest":{"name":"T"}}"#.into() };
+    let (title, _) = run_world(page, world, &[], |s, _| s.title() != "-");
+    let mut said: Vec<&str> = title.split(',').collect();
+    said.sort_unstable();
+    assert_eq!(said, ["bye:undefined", "color:undefined", "later:mac", "on:true", "os:mac"]);
+}
