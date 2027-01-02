@@ -180,6 +180,8 @@ struct State {
     popup: Option<String>,
     title: Option<String>,
     badge: String,
+    /// What the button says and has on it for single tabs, until they are on another page.
+    of_tabs: Vec<(u64, String, Option<String>, Option<String>)>,
     /// Tabs where the user has used it, and the address there: `activeTab`.
     lent: Vec<(u64, String)>,
     /// The picture of the button, if script has chosen another one.
@@ -448,6 +450,8 @@ impl Host {
         self.fronts.retain(|_, id| self.tabs.iter().any(|t| t.id == *id));
         gone.into_iter().for_each(|p| self.gone(p));
         for s in self.states.values_mut() {
+            // So is what the button says of a tab.
+            s.of_tabs.retain(|(id, url, ..)| self.tabs.iter().any(|t| t.id == *id && t.url == *url));
             // It is lent for this page only.
             s.lent.retain(|(id, url)| self.tabs.iter().any(|t| t.id == *id && same_site(&t.url, url)));
         }
@@ -967,7 +971,23 @@ impl Host {
             "action.setBadgeText" | "action.setTitle" | "action.setPopup" => {
                 let info = arg(0);
                 let of = |name: &str| info.get(name).and_then(Json::text).map(|t| t.chars().filter(|c| !c.is_control()).take(100).collect::<String>());
+                // With a tab it is for that alone. A page below the button is the same for all.
+                let tab = match info.get("tabId").filter(|t| name != "action.setPopup" && **t != Json::Null) {
+                    Some(id) => Some(meant(self, Some(id))?),
+                    None => None,
+                };
                 let Some(s) = self.states.get_mut(&e.id) else { return done };
+                if let Some(tab) = tab {
+                    let at = s.of_tabs.iter().position(|t| t.0 == tab.id).unwrap_or_else(|| {
+                        s.of_tabs.push((tab.id, tab.url.clone(), None, None));
+                        s.of_tabs.len() - 1
+                    });
+                    match name {
+                        "action.setBadgeText" => s.of_tabs[at].2 = of("text").map(|t| t.chars().take(6).collect()),
+                        _ => s.of_tabs[at].3 = of("title").filter(|t| !t.trim().is_empty()),
+                    }
+                    return done;
+                }
                 match name {
                     "action.setBadgeText" => s.badge = of("text").unwrap_or_default().chars().take(6).collect(),
                     "action.setTitle" => s.title = of("title").filter(|t| !t.trim().is_empty()),
@@ -975,6 +995,14 @@ impl Host {
                     _ => s.popup = of("popup").map(|p| file_name(p.strip_prefix(&e.address("")).unwrap_or(&p)).unwrap_or_default()),
                 }
                 done
+            }
+            "action.getBadgeText" | "action.getTitle" | "action.getPopup" => {
+                let tab = arg(0).get("tabId").and_then(Json::number);
+                Ok(Came::Now(Json::Text(match name {
+                    "action.getBadgeText" => self.badge_of(&e.id, tab),
+                    "action.getTitle" => self.title_of(e, tab),
+                    _ => self.popup_of(e).map(|p| e.address(&p)).unwrap_or_default(),
+                })))
             }
             // Only the user opens it.
             "action.openPopup" => Err("the popup opens with a click only".into()),
@@ -1292,7 +1320,8 @@ impl Host {
         for e in &self.extensions {
             let Some(s) = self.states.get(&e.id) else { continue };
             if plain && e.manifest.whole.get("action").is_some() {
-                let badge = if s.badge.trim().is_empty() { String::new() } else { format!(" ({})", s.badge) };
+                let badge = self.badge_of(&e.id, self.seen_in(self.window));
+                let badge = if badge.trim().is_empty() { String::new() } else { format!(" ({badge})") };
                 out.push(Item { extension: e.id.clone(), id: None, label: format!("{}{badge}", e.manifest.name) });
             }
             for m in s.entries.iter().take(30) {
@@ -1428,6 +1457,7 @@ mod windows;
 use requests::Rules;
 use services::Beside;
 mod frames;
+pub(crate) use panes::picture_of;
 pub use panes::{Button, Pane};
 pub use logins::LoginAsk;
 pub use notices::{Notice, Said};

@@ -24,9 +24,15 @@ impl Sites {
         Self(String::from_utf8_lossy(&bytes).lines().filter(|s| valid(s)).take(LIMIT).map(str::to_owned).collect())
     }
 
-    pub fn clear(&mut self, profile: &Profile) {
+    /// How many there are.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Forgets all sites. False if the profile still has them.
+    pub fn clear(&mut self, profile: &Profile) -> bool {
         self.0.clear();
-        let _ = profile.remove_own(FILE);
+        profile.remove_own(FILE).is_ok()
     }
 
     pub fn has(&self, address: &str) -> bool {

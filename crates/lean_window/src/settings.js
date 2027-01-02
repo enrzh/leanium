@@ -3,6 +3,8 @@
     const byId = id => document.getElementById(id);
     const filter = byId('filter');
     const buttons = document.querySelectorAll('nav button');
+    const headings = document.querySelectorAll('.group');
+    let shown = 'all';
     const sections = Array.from(document.querySelectorAll('section'), node => ({
         node,
         group: node.getAttribute('data-category'),
@@ -13,8 +15,8 @@
 
     function show(group) {
         const query = filter.value.trim().toLowerCase();
-        let any = false;
-        let general = false;
+        const there = new Set();
+        shown = group;
         for (const section of sections) {
             const match = (group === 'all' || group === section.group) && section.text.includes(query);
             if (section.visible !== match) {
@@ -27,16 +29,18 @@
                 }
             }
             section.node.style.display = match ? 'block' : 'none';
-            any = any || match;
-            general = general || (match && section.group === 'general');
+            if (match) there.add(section.group);
         }
         for (const button of buttons) {
             const active = !query && button.getAttribute('data-group') === group;
             button.className = active ? 'selected' : '';
             button.setAttribute('aria-pressed', String(active));
         }
-        byId('preferences').style.display = general ? 'block' : 'none';
-        byId('empty').style.display = any ? 'none' : 'block';
+        // With one part alone its name is in the list beside it already.
+        for (const heading of headings) {
+            heading.style.display = group === 'all' && there.has(heading.getAttribute('data-heading')) ? 'block' : 'none';
+        }
+        byId('empty').style.display = there.size > 0 ? 'none' : 'block';
         byId('clear').style.display = filter.value ? 'inline-block' : 'none';
     }
 
@@ -63,8 +67,32 @@
             window.scrollTo(0, 0);
         });
     }
-    show('all');
+    // What a button does makes the page anew. It comes back at the part where the user is.
+    function keepPlace(form) {
+        if (shown === 'all' || form.elements.section || form.id === 'preferences' || form.id === 'edit' || form.querySelector('[name=default-browser]')) return;
+        const place = document.createElement('input');
+        place.type = 'hidden';
+        place.name = 'section';
+        place.value = shown;
+        form.appendChild(place);
+    }
+    document.addEventListener('submit', event => keepPlace(event.target), true);
+    byId('forget').addEventListener('click', () => keepPlace(byId('forget-rules')), true);
+    const start = document.documentElement.getAttribute('data-start');
+    show(start && document.querySelector('nav [data-group=' + start + ']') ? start : 'all');
     byId('tools').className = 'ready';
+
+    // The window takes the files itself. This only says that it will.
+    const drop = byId('ext-drop');
+    if (drop) {
+        let over = 0;
+        const mark = on => { drop.className = on ? 'over' : ''; };
+        const files = event => Array.from(event.dataTransfer ? event.dataTransfer.types : []).includes('Files');
+        document.addEventListener('dragenter', event => { if (files(event)) { over++; mark(true); } });
+        document.addEventListener('dragleave', () => { over = Math.max(0, over - 1); if (over === 0) mark(false); });
+        document.addEventListener('dragover', event => { if (files(event)) event.preventDefault(); });
+        document.addEventListener('drop', event => { event.preventDefault(); over = 0; mark(false); });
+    }
 })();
 
 // The window accepts a single field from its own page, after user activation.
@@ -179,6 +207,19 @@
             }
         });
     }
+    // A click fills the field in, as if it had been typed.
+    const chips = document.querySelectorAll('[data-search]');
+    const engine = preferences.querySelector('[name=search]');
+    const mark = () => { for (const chip of chips) chip.setAttribute('aria-pressed', String(chip.getAttribute('data-search') === engine.value.trim())); };
+    for (const chip of chips) {
+        chip.addEventListener('click', () => {
+            engine.value = chip.getAttribute('data-search');
+            engine.dispatchEvent(new Event('input', { bubbles: true }));
+            send('flush', 'search');
+        });
+    }
+    engine.addEventListener('input', mark);
+    mark();
     // Ask this page before leaving so queued input precedes the close decision.
     window.addEventListener('beforeunload', () => {
         if (preferences.contains(document.activeElement)) document.activeElement.blur();

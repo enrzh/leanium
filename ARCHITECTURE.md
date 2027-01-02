@@ -322,13 +322,19 @@ opened empty, has a `location`. A window with a size comes to the front.
 
 ## Extensions
 
-Written, with small tests of single parts run; not built or tried as a whole. An extension with manifest version 3 comes from a folder
-or a file that the user picks in `about:settings`. It is off until the user has read and allowed what it may do.
+Built and tried as a whole with small extensions made for it: `an_extension_works_as_a_whole_and_after_a_restart` and the
+others in `crates/lean_window/tests/extensions.rs`, in one process and with page processes. Extensions that others
+have written are not part of the tests; uBlock Origin Lite was once fetched from the real store and turned on by
+hand. Over a thousand of its rules cannot be used here, and what it blocks was not looked at. An extension with manifest version 3 comes from the Chrome Web Store (its address
+or ID), or from a folder, `.zip` or `.crx` that the user picks or drops, all in `about:settings`. It is off until the user
+has read and allowed what it may do.
 
 - `lean_window::ext` reads and keeps them. `ext::host::Host` holds what they ask for and hear, and knows no
   window: it takes JSON that pages have sent, weighs each word, as page processes are not trusted, and gives back
   `Order`s, which `browser/extend.rs` carries out. Ordinary windows share one host and private ones another; an
   extension is in private windows only if the user lets it.
+- `ext::market` fetches from the store only after the user's click, without cookies, over https, and up to a limit of
+  size. What comes has to be signed as the extension that was meant. The tests use a store of their own on this machine.
 - Script (`lean_shell/src/session/world.js`) has the interfaces in a world of its own in pages and frames. The
   browser says which document speaks and what address it has, not the page. A right that is not granted does not work.
 - The background is a hidden page that ends after 30 seconds of rest and wakes for what it listens to.
@@ -337,12 +343,29 @@ or a file that the user picks in `about:settings`. It is off until the user has 
 - Requests: `lean_shell::blocker` refuses by `declarativeNetRequest` rules and tells `webRequest` what it saw.
   Blocking is there only for `onAuthRequired` (`lean_net::login`): Basic, on allowed hosts, never for a proxy.
 - Shortcuts go by the key, and by its place where the keyboard has other letters.
-- Kept in the profile: storage, rules, registered scripts, and what the user has allowed.
+- Kept in the profile: storage, rules, registered scripts, and what the user has allowed. One that wants more when it is
+  read again, also a background it did not have, is off until that is allowed
+  (`a_background_that_comes_later_has_to_be_allowed`). Sites and interfaces are kept apart. An old list had them in one, where
+  names could have come without being read; of those only harmless ones still count, and the user is asked once for the rest
+  (`an_old_list_with_names_among_its_sites_allows_none_of_them`).
 
 Rights that work: `storage`, `unlimitedStorage`, `tabs`, `activeTab`, `scripting`, `alarms`, `contextMenus`,
 `webNavigation`, `webRequest`, `webRequestAuthProvider`, `declarativeNetRequest`, `idle`, `notifications`,
-`offscreen`, `sidePanel`, `clipboardRead`, `clipboardWrite`. The settings name others that an extension wants. Not there:
-`nativeMessaging`, a store and updates of extensions, Digest logins, and logins for WebSockets.
+`offscreen`, `sidePanel`, `clipboardRead`, `clipboardWrite`. The settings name others that an extension wants.
+Also there without a right: `runtime`, `i18n`, `action`, `commands`, `permissions`, `windows`, `extension` and
+`management.getSelf`.
+
+Not there: `nativeMessaging`, `cookies`, `downloads`, `history`, `bookmarks`, `identity`, `debugger`, `proxy`, `privacy`,
+`userScripts`, `tabGroups`, `sessions`, `topSites`, `tts`, `devtools`, updates of extensions, `tabs.duplicate`, `move`, `group`,
+`goBack` and `goForward`, `webRequest` that blocks or changes (but for `onAuthRequired`), Digest logins, and logins for
+WebSockets. In `declarativeNetRequest` there is no redirect, no change of headers, no `regexFilter`, and no condition on
+methods or tabs. There, but without effect, so that extensions do not fail: colors of the badge, `action.enable` and
+`disable`, and listeners for headers in `webRequest`, `runtime.onMessageExternal`, `onSuspend` and
+`onUpdateAvailable`, and `webNavigation.onErrorOccurred`, `onCreatedNavigationTarget` and `onHistoryStateUpdated`.
+`action.openPopup` is refused, `setIcon` takes paths only, and alarms end with the browser.
+
+The settings (`settings.rs`, `.css`, `.js`) are one page with a list of parts at the side; a form brings the user back to
+the part that it was sent from.
 
 ## Media
 

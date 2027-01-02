@@ -21,6 +21,11 @@ pub const WORKS: [&str; 17] = [
 pub const ZONE: &str = ".extension.invalid";
 /// The document around the script in the background.
 pub const BACKGROUND: &str = "_background";
+/// Stands among what the user has allowed for a script in the background. No interface in
+/// [`WORKS`] has this name. Lists from before it was kept do not have it, so the user is asked once.
+const BEHIND: &str = "background";
+/// Interfaces that lead to nothing of the user: an old list may allow them, see [`allowed_in`].
+const HARMLESS: [&str; 3] = ["storage", "unlimitedStorage", "alarms"];
 /// Rights that the user has given one later.
 pub const MAX_GRANTED: usize = 200;
 /// Longest file of an extension.
@@ -40,6 +45,16 @@ pub fn is_id(text: &str) -> bool {
     text.len() == 32 && text.bytes().all(|b| (b'a'..=b'p').contains(&b))
 }
 
+/// What a saved list says that the user has allowed: the sites, and the interfaces with [`BEHIND`].
+/// Old lists have all in one, and among the sites also what was none and nobody has read. Which
+/// names there are true cannot be told, so only harmless ones count and the user is asked once.
+pub(super) fn allowed_in(mut sites: Vec<String>, rights: Option<Vec<String>>) -> Vec<String> {
+    let rights = rights.unwrap_or_else(|| sites.iter().filter(|s| HARMLESS.contains(&s.as_str())).cloned().collect());
+    sites.retain(|s| Pattern::parse(s).is_some());
+    sites.extend(rights.into_iter().filter(|r| r == BEHIND || WORKS.contains(&r.as_str())));
+    sites
+}
+
 /// The host of a web address, without its port.
 fn host_of(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
@@ -57,6 +72,8 @@ pub struct Extension {
     pub dir: PathBuf,
     /// The folder is a copy in the profile, which goes with it.
     pub copied: bool,
+    /// It came from the store.
+    pub shop: bool,
     /// The user has turned it on.
     pub on: bool,
     /// Also in private windows.
@@ -98,17 +115,22 @@ impl Extension {
                 translations.entry(name.to_ascii_lowercase()).or_insert_with(|| message.to_owned());
             }
         }
-        Ok(Extension { translations: translations.into(), id, dir, copied: false, on: false, private: false, sites: None, allowed: Vec::new(), granted: Vec::new(), granted_hosts: Vec::new(), manifest, messages, locale })
+        Ok(Extension { translations: translations.into(), id, dir, copied: false, shop: false, on: false, private: false, sites: None, allowed: Vec::new(), granted: Vec::new(), granted_hosts: Vec::new(), manifest, messages, locale })
     }
 
-    /// Everything that it may do if the user lets it.
+    /// Everything that it may do if the user lets it, as the settings show it: interfaces, sites,
+    /// and [`BEHIND`]. This is kept as what the user has allowed, so nothing is in it that they
+    /// have not read.
     pub fn wants(&self) -> Vec<String> {
         let m = &self.manifest;
-        let mut all = m.permissions.clone();
-        all.extend(m.whole.texts("host_permissions"));
+        let mut sites = m.whole.texts("host_permissions");
         for script in m.whole.get("content_scripts").map(Json::items).unwrap_or_default() {
-            all.extend(script.texts("matches"));
+            sites.extend(script.texts("matches"));
         }
+        sites.retain(|s| Pattern::parse(s).is_some());
+        let mut all = m.permissions.clone();
+        all.extend(sites);
+        all.extend(m.background.is_some().then(|| BEHIND.to_owned()));
         all.sort();
         all.dedup();
         all
@@ -385,6 +407,8 @@ pub(crate) fn joined<F: FnOnce(usize) -> Option<Json>>(all: impl IntoIterator<It
 /// A file in a folder, and in no other place that a link leads to.
 fn read_in(dir: &Path, name: &str, most: u64) -> Option<Vec<u8>> {
     let path = dir.join(name).canonicalize().ok().filter(|p| p.starts_with(dir))?;
+    // Opening anything else may wait without end.
+    std::fs::metadata(&path).ok().filter(std::fs::Metadata::is_file)?;
     let file = std::fs::File::open(path).ok()?;
     let there = file.metadata().ok().filter(|m| m.is_file() && m.len() <= most)?;
     let mut bytes = Vec::with_capacity(there.len() as usize);

@@ -5,7 +5,7 @@
 mod writes;
 
 use std::cell::RefCell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -23,12 +23,16 @@ use crate::ext::commands::Keys;
 use crate::ext::host::{frame_of, top, Host, Item, Order, Tab as Seen, Under};
 use crate::ext::installed::{owner, BACKGROUND, ZONE};
 use crate::ext::json::Json;
+use crate::ext::market;
 use crate::ext::rules::{list, Rule, MAX_FILTER, MAX_RULES};
 use crate::ext::store::Extensions;
 use crate::page::{Inbox, PageEvent, PageHandle, PageId};
 
 /// What a key writes with nothing held, and what the one at its place writes on an American keyboard.
 pub(super) type Bare = (Option<String>, Option<char>);
+
+/// Extensions that are dropped at once.
+const MOST_DROPPED: usize = 10;
 
 /// What a house has of extensions.
 pub(super) struct State {
@@ -138,7 +142,7 @@ impl Browser {
             }
             self.tell_tabs(now);
         }
-        let buttons = x.host.borrow().buttons();
+        let buttons = x.host.borrow().buttons_in(self.window);
         self.tend_buttons(buttons);
         if x.host.borrow().has_orders() {
             // They are for another window.
@@ -527,6 +531,7 @@ impl Browser {
             "" => return false,
             "folder" => self.choose_file(Wanted::ExtensionFolder),
             "file" => self.choose_file(Wanted::Extension),
+            "store" => self.fetch_extension(index, of("extension-from")),
             "popup" => {
                 let item = Item { extension: id.to_owned(), id: None, label: String::new() };
                 self.choose_extension(&item, &Under::default(), now);
@@ -546,11 +551,49 @@ impl Browser {
                     let kept = self.house.extend.host.borrow_mut().unwritten(now, true);
                     self.keep_stored(kept);
                 }
-                let (what, id, sites) = (what.to_owned(), id.to_owned(), of("extension-sites").to_owned());
+                let more = match what {
+                    // The button has always said what it is for.
+                    "allow" => Some(of("extension-seen")).filter(|s| !s.is_empty()).unwrap_or("?"),
+                    _ => of("extension-sites"),
+                };
+                let (what, id, more) = (what.to_owned(), id.to_owned(), more.to_owned());
                 self.write_settings(index, move |list, profile| {
-                    list.change(profile, &what, &id, &sites).ok_or_else(|| "There is no such extension".into())
+                    list.change(profile, &what, &id, &more).ok_or_else(|| "There is no such extension".into())
                 });
             }
+        }
+        true
+    }
+
+    /// The user wants one from the store, and has named it.
+    fn fetch_extension(&mut self, index: usize, from: &str) {
+        let german = self.home_store().german;
+        let tr = |en: &str, de: &str| if german { de.to_owned() } else { en.to_owned() };
+        let Some(id) = market::id_in(from) else {
+            return self.tell(tr("This is no address of an extension in the Chrome Web Store, and no ID", "Das ist keine Adresse einer Erweiterung im Chrome Web Store und keine ID"));
+        };
+        if self.shared.extensions.has(&id) {
+            return self.tell(tr("This extension is already installed", "Diese Erweiterung ist schon installiert"));
+        }
+        self.tell(tr("Getting the extension\u{2026}", "Erweiterung wird geladen\u{2026}"));
+        self.write_fetched(index, id);
+    }
+
+    /// Whether these files are extensions that the user has dropped on the settings. They are added
+    /// then, and no page gets them.
+    pub(super) fn takes_extensions(&mut self, paths: &[PathBuf], at: (f32, f32), now: Instant) -> bool {
+        let is_one = |p: &PathBuf| {
+            let packed = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip") || e.eq_ignore_ascii_case("crx"));
+            packed && p.is_file() || p.join("manifest.json").is_file()
+        };
+        let on_settings = self.shown().is_some_and(|s| s.info.url == "about:settings");
+        if !on_settings || at.1 < self.top() || paths.is_empty() || paths.len() > MOST_DROPPED || !paths.iter().all(is_one) {
+            return false;
+        }
+        self.files_left();
+        self.home_store().open_at.set("extensions");
+        for path in paths {
+            self.add_extension(path, now);
         }
         true
     }

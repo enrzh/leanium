@@ -548,14 +548,14 @@ impl Filters {
             ));
         }
         out.push_str(&format!(
-            "</div><form method=get action=\"{FORM}\"><p><label>{}<br><input name=filter-add aria-describedby=list-error placeholder=\"https://\"></label><small class=danger id=list-error role=alert></small></p><p><button>{}</button></p></form>",
+            "</div><form method=get action=\"{FORM}\" class=line><label class=field><b>{}</b><input name=filter-add aria-describedby=list-error placeholder=\"https://\"></label><button>{}</button><small class=error id=list-error role=alert></small></form>",
             tr("Another list", "Weitere Liste"), tr("Add list", "Liste hinzufügen")
         ));
         let button = |key: &str, value: &str, label: &str| {
             format!("<form method=get action=\"{FORM}\"><input type=hidden name={key} value=\"{}\"><button>{label}</button></form>", escape(value))
         };
         for l in state.lists.iter().filter(|l| KNOWN.iter().all(|k| k.1 != l.from)) {
-            out.push_str(&format!("<p>{}<br><small>{}</small></p>{}", escape(&l.from), standing(l, now()), button("filter-remove", &l.place.to_string(), tr("Remove", "Entfernen"))));
+            out.push_str(&format!("<div class=row><span>{}<br><small>{}</small></span>{}</div>", escape(&l.from), standing(l, now()), button("filter-remove", &l.place.to_string(), tr("Remove", "Entfernen"))));
         }
         out.push_str(&button("filter-file", "open", tr("Take a list from a file", "Liste aus Datei laden")));
         let custom = state.lists.iter().any(|l| !l.is_file() && KNOWN.iter().all(|k| k.1 != l.from));
@@ -565,7 +565,7 @@ impl Filters {
             if show { "" } else { " style=\"display:none\"" },
             button("filter-look", "now", tr("Fetch the lists now", "Listen jetzt aktualisieren"))));
         for site in &state.off {
-            out.push_str(&format!("<p>{} {}</p>{}", tr("Off for", "Deaktiviert für"), escape(site), button("filter-site", site, tr("Turn on again", "Wieder aktivieren"))));
+            out.push_str(&format!("<div class=row><span>{} {}</span>{}</div>", tr("Off for", "Deaktiviert für"), escape(site), button("filter-site", site, tr("Turn on again", "Wieder aktivieren"))));
         }
         out
     }

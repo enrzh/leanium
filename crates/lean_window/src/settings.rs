@@ -148,6 +148,8 @@ pub(crate) struct Store {
     /// The client keeps its startup identity until the next launch.
     pub active_agent: lean_net::UserAgent,
     pub german: bool,
+    /// The part of the settings that is shown when they are loaded next, if that is not all.
+    pub open_at: std::cell::Cell<&'static str>,
     pub default_browser: Option<bool>,
     pub bookmarks: Bookmarks,
     pub visits: Visits,
@@ -163,6 +165,43 @@ pub(crate) struct Store {
     /// None if this program cannot have any.
     pub updates: Option<Arc<Updates>>,
 }
+
+/// The parts of `about:settings`, in the order of the page: the name, and what the user reads.
+const GROUPS: [(&str, &str, &str); 8] = [
+    ("general", "General", "Allgemein"),
+    ("appearance", "Appearance", "Darstellung"),
+    ("privacy", "Privacy & Security", "Datenschutz & Sicherheit"),
+    ("extensions", "Extensions", "Erweiterungen"),
+    ("permissions", "Site Permissions", "Websiteberechtigungen"),
+    ("passwords", "Passwords & Autofill", "Passwörter & Ausfüllen"),
+    ("agents", "Agent Use", "Agent Use"),
+    ("advanced", "Advanced", "Erweitert"),
+];
+
+/// A picture for each of them: lines on a field of 16 by 16.
+fn sign(group: &str) -> String {
+    let lines = match group {
+        "all" => "M2 4h12M2 8h12M2 12h12",
+        "general" => "M2 5h5M11 5h3M9 3v4M2 11h3M9 11h5M7 9v4",
+        "appearance" => "M8 2v2M8 12v2M2 8h2M12 8h2M4 4l1 1M11 11l1 1M12 4l-1 1M5 11l-1 1M6 8a2 2 0 1 0 4 0a2 2 0 1 0 -4 0",
+        "privacy" => "M8 2l5 2v4c0 3-2 5-5 6c-3-1-5-3-5-6V4z",
+        "extensions" => "M3 5h3V4a1.5 1.5 0 0 1 3 0v1h3v3h1a1.5 1.5 0 0 1 0 3h-1v3H3z",
+        "permissions" => "M5 7V5a3 3 0 0 1 6 0v2M3 7h10v7H3zM8 10v1",
+        "passwords" => "M2 11a3 3 0 1 0 6 0a3 3 0 1 0 -6 0M7 9l6-6M11 5l2 2",
+        "agents" => "M3 6h10v7H3zM8 6V3M6 9v1M10 9v1",
+        _ => "M5 4L1 8l4 4M11 4l4 4l-4 4M9 3L7 13",
+    };
+    format!("<svg width=16 height=16 viewBox=\"0 0 16 16\" fill=none stroke=currentColor stroke-width=1.4 stroke-linecap=round stroke-linejoin=round aria-hidden=true><path d=\"{lines}\"/></svg>")
+}
+
+/// Search engines that are a click away. The first is the one without a choice.
+const ENGINES: [(&str, &str); 5] = [
+    ("DuckDuckGo", "https://html.duckduckgo.com/html/?q=%s"),
+    ("Google", "https://www.google.com/search?q=%s"),
+    ("Bing", "https://www.bing.com/search?q=%s"),
+    ("Startpage", "https://www.startpage.com/sp/search?query=%s"),
+    ("Ecosia", "https://www.ecosia.org/search?q=%s"),
+];
 
 /// The page where a bookmark is changed: this, and its address as a query value.
 pub(crate) const EDIT_BOOKMARK: &str = "about:bookmarks?edit=";
@@ -203,6 +242,7 @@ impl Store {
             active_agent: settings.as_ref().map(|s| s.user_agent).unwrap_or_default(),
             settings: settings.unwrap_or_default(),
             german: false,
+            open_at: Default::default(),
             default_browser: None,
             bookmarks: marks.unwrap_or_default(),
             visits: Visits::load(profile),
@@ -270,6 +310,11 @@ impl Store {
         }
     }
 
+    /// The settings come back at this part of them once.
+    pub fn come_back_to(&self, group: &str) {
+        self.open_at.set(GROUPS.iter().find(|g| g.0 == group).map_or("", |g| g.0));
+    }
+
     fn browser_section(&self) -> String {
         let (yes, no, button, unavailable) = if self.german {
             (
@@ -288,7 +333,7 @@ impl Store {
         };
         match self.default_browser {
             Some(true) => format!("<p>{yes}</p>"),
-            Some(false) => format!("<form method=get action=\"{FORM}\"><p>{no} <button name=default-browser value=yes>{button}</button></p></form>"),
+            Some(false) => format!("<form method=get action=\"{FORM}\" class=row><span>{no}</span><button name=default-browser value=yes>{button}</button></form>"),
             None if cfg!(target_os = "macos") => format!("<p>{unavailable}</p>"),
             None => String::new(),
         }
@@ -338,27 +383,20 @@ impl Store {
             tr("Changes are saved automatically.", "Änderungen werden automatisch gespeichert.")
         };
         let mut html = format!(
-            "<!doctype html><html lang={}><meta charset=utf-8><meta name=viewport content=\"width=device-width, initial-scale=1\"><title>{title}</title>{STYLE}<style>{}</style>\
-             <main><header><h1>{title}</h1><p class=note><small>{note}</small></p><div id=tools>\
+            "<!doctype html><html lang={} data-start=\"{}\"><meta charset=utf-8><meta name=viewport content=\"width=device-width, initial-scale=1\"><title>{title}</title>{STYLE}<style>{}</style>\
+             <main><header><h1>{title}</h1><div id=tools>\
              <input id=filter aria-label=\"{search}\" placeholder=\"{search}\" autocomplete=off>\
              <button id=clear type=button>{}</button><nav aria-label=\"{title}\">",
-            tr("en", "de"), include_str!("settings.css"), tr("Clear search", "Suche löschen")
+            tr("en", "de"), self.open_at.take(), include_str!("settings.css"), tr("Clear search", "Suche löschen")
         );
-        for (group, label) in [
-            ("all", tr("All", "Alle")),
-            ("general", tr("General", "Allgemein")),
-            ("privacy", tr("Privacy", "Datenschutz")),
-            ("data", tr("Saved data", "Daten")),
-            ("agents", tr("Agent Use", "Agent Use")),
-            ("system", tr("Browser", "Browser")),
-        ] {
+        for (group, en, de) in std::iter::once(("all", "All settings", "Alle Einstellungen")).chain(GROUPS) {
             if group == "agents" && !agents {
                 continue;
             }
-            html.push_str(&format!("<button type=button data-group={group}>{label}</button>"));
+            html.push_str(&format!("<button type=button data-group={group}>{}<span>{}</span></button>", sign(group), escape(tr(en, de))));
         }
         html.push_str(&format!(
-            "</nav></div></header><div><div id=empty role=status style=\"display:none\"><h2>{}</h2><p>{}</p></div>\
+            "</nav></div><p class=note><small>{note}</small></p></header><div id=panels><div id=empty role=status style=\"display:none\"><h2>{}</h2><p>{}</p></div>\
              <form id=preferences method=get action=\"{FORM}ignore\">",
             tr("No settings found", "Keine Einstellungen gefunden"),
             tr("Try another term or clear the search.", "Versuche einen anderen Begriff oder lösche die Suche.")
@@ -372,7 +410,7 @@ impl Store {
         let tr = |en, de| if self.german { de } else { en };
         let field = |label: &str, name: &str, value: Option<&str>, hint: &str| {
             format!(
-                "<p class=field><label><b>{label}</b><br><input name={name} aria-describedby={name}-error value=\"{}\" placeholder=\"{}\"></label><small class=danger role=alert id={name}-error></small></p>",
+                "<p class=field><label><b>{label}</b><input name={name} aria-describedby={name}-error value=\"{}\" placeholder=\"{}\"></label><small class=error role=alert id={name}-error></small></p>",
                 escape(value.unwrap_or("")),
                 escape(hint)
             )
@@ -392,6 +430,14 @@ impl Store {
         zoom.push_str("</select></label></p>");
 
         let mut html = self.settings_header(!agents.is_empty());
+        let heading = |group: &str| {
+            let (_, en, de) = GROUPS.iter().find(|g| g.0 == group).copied().unwrap_or_default();
+            format!("<p class=group data-heading={group} aria-hidden=true>{}</p>", escape(tr(en, de)))
+        };
+        // What opens another page, or asks for something: a word about it, and the button.
+        let action = |words: &str, name: &str, label: &str| {
+            format!("<form method=get action=\"{FORM}\" class=row><span>{words}</span><input type=hidden name={name} value=yes><button>{label}</button></form>")
+        };
         // The page sends only the edited control. A plain Enter must never clear rules.
         let section = |group: &str, keywords: &str, content: &str| {
             if content.is_empty() {
@@ -400,41 +446,46 @@ impl Store {
                 format!("<section data-category={group} data-keywords=\"{keywords}\">{content}</section>")
             }
         };
+        html.push_str(&heading("general"));
+        let engines: String = ENGINES.iter().map(|(name, url)| format!("<button type=button class=chip data-search=\"{}\">{name}</button>", escape(url))).collect();
         html.push_str(&section("general", "search engine suggestions suchmaschine vorschläge", &format!(
-            "<h2>{}</h2>{}<p><small>{}</small></p>{}",
+            "<h2>{}</h2>{}<div class=hint><small>{}</small><span class=chips>{engines}</span></div>{}",
             tr("Search", "Suche"),
             field(tr("Search engine", "Suchmaschine"), "search", s.search.as_deref(), tr("Browser default", "Browserstandard")),
-            tr("Use %s for the search term, e.g. https://example.org/?q=%s", "Für den Suchbegriff %s einsetzen, z. B. https://example.org/?q=%s"),
+            tr("Use %s for the search term, or take one of these:", "Für den Suchbegriff %s einsetzen, oder eine davon nehmen:"),
             toggle("suggestions", s.suggestions == Some(true), tr("Send typing to the search engine for suggestions", "Eingaben für Vorschläge an die Suchmaschine senden"))
         )));
         html.push_str(&section("general", "startup home tabs startseite", &format!(
-            "<h2>{}</h2>{}{}<p><small>{}</small></p>",
+            "<h2>{}</h2>{}{}<p class=hint><small>{}</small></p>",
             tr("On startup", "Beim Start"),
             field(tr("Start page", "Startseite"), "start-page", s.start_page.as_deref(), tr("New tab", "Neuer Tab")),
             toggle("restore-tabs", s.restore_tabs, tr("Reopen the last tabs", "Letzte Tabs wieder öffnen")),
             tr("Encrypted profiles also keep each tab’s history and eligible text entries.",
                "In verschlüsselten Profilen bleiben auch der Tab-Verlauf und geeignete Texteingaben erhalten.")
         )));
-        html.push_str(&section("general", "zoom bookmarks lesezeichen", &format!(
-            "<h2>{}</h2>{zoom}{}", tr("Appearance", "Darstellung"),
-            toggle("bookmark-bar", s.bookmark_bar, tr("Show bookmark bar", "Lesezeichenleiste anzeigen"))
-        )));
-        html.push_str(&section("general", "user agent user-agent browser identity browserkennung kennung chrome safari", &self.identity_section()));
         let rules = s.translation_rules.len();
         html.push_str(&section("general", "language translation sprache übersetzen", &format!(
-            "<h2>{}</h2>{}<p><label><input type=checkbox name=forget-translations value=yes> {} ({rules})</label> <button type=button class=danger id=forget>{}</button></p>",
+            "<h2>{}</h2>{}<p class=row><label><input type=checkbox name=forget-translations value=yes> {} ({rules})</label> <button type=button class=danger id=forget>{}</button></p>",
             tr("Translation", "Übersetzung"),
             toggle("offers", !s.no_offers, tr("Offer on-device translation into my first Mac language (macOS 26+)",
                 "Lokale Übersetzung in meine erste Mac-Sprache anbieten (macOS 26+)")),
             tr("Clear all always and never rules", "Alle Immer- und Nie-Regeln löschen"),
             tr("Delete rules", "Regeln löschen")
         )));
-        html.push_str(&section("general", "webgl processes prozesse", &format!(
-            "<h2>{}</h2><p><small>{}</small></p>{}{}",
-            tr("Advanced", "Erweitert"), tr("Changes apply after restarting Leanium.", "Änderungen gelten nach einem Neustart von Leanium."),
+        html.push_str(&heading("appearance"));
+        html.push_str(&section("appearance", "zoom bookmarks lesezeichen", &format!(
+            "<h2>{}</h2>{zoom}{}", tr("Window and pages", "Fenster und Seiten"),
+            toggle("bookmark-bar", s.bookmark_bar, tr("Show bookmark bar", "Lesezeichenleiste anzeigen"))
+        )));
+        html.push_str(&heading("advanced"));
+        html.push_str(&section("advanced", "user agent user-agent browser identity browserkennung kennung chrome safari", &self.identity_section()));
+        html.push_str(&section("advanced", "webgl processes prozesse engine", &format!(
+            "<h2>{}</h2>{}{}<p class=hint><small>{}</small></p>",
+            tr("Engine", "Engine"),
             toggle("page-processes", s.page_processes.unwrap_or(PAGE_PROCESSES),
                 tr("Use a separate process for each page (experiment)", "Jede Seite in einem eigenen Prozess öffnen (Experiment)")),
-            toggle("webgl", s.webgl.unwrap_or(lean_shell::WEBGL_SUPPORTED), tr("WebGL on Apple silicon", "WebGL auf Apple Silicon"))
+            toggle("webgl", s.webgl.unwrap_or(lean_shell::WEBGL_SUPPORTED), tr("WebGL on Apple silicon", "WebGL auf Apple Silicon")),
+            tr("Changes apply after restarting Leanium.", "Änderungen gelten nach einem Neustart von Leanium.")
         )));
         html.push_str(&format!(
             "</form><form id=edit method=get action=\"{FORM}edit\"><input type=hidden id=setting></form>\
@@ -442,23 +493,44 @@ impl Store {
         ));
 
         // Keep independently submitted forms outside the preferences form.
-        html.push_str(&section("privacy", "permissions berechtigungen seitenrechte", &self.permissions.list()));
-        html.push_str(&section("privacy", "privacy datenschutz werbung tracker filter", &self.filters.section_in(self.german)));
-        html.push_str(&section("data", "addresses adressen", addresses));
-        html.push_str(&section("data", "passwords passwörter", &self.password_list()));
-        html.push_str(&section("data", "bookmarks lesezeichen import", &self.bookmark_list()));
-        html.push_str(&section("data", "history verlauf", &self.visit_list()));
-        html.push_str(&section("agents", "agent agents agenten ki ai skill skills import automation", agents));
         let browser = self.browser_section();
         if !browser.is_empty() {
-            html.push_str(&section("system", "default browser standardbrowser", &format!(
+            html.push_str(&section("general", "default browser standardbrowser", &format!(
                 "<h2>{}</h2>{browser}", tr("Default browser", "Standardbrowser")
             )));
         }
+        html.push_str(&section("general", "bookmarks lesezeichen import", &self.bookmark_list()));
         if let Some(updates) = &self.updates {
-            html.push_str(&section("system", "updates aktualisierung", &updates.section()));
+            html.push_str(&section("general", "updates aktualisierung", &updates.section()));
         }
-        html.push_str(&section("system", "extensions erweiterungen", &self.extensions.section_in(self.german)));
+        html.push_str(&section("appearance", "zoom sites websites", &if self.zooms.len() > 0 {
+            action(&format!("<b>{}</b> ({})", tr("Zoom of single sites", "Zoom einzelner Websites"), self.zooms.len()), "clear-zooms", tr("Reset", "Zurücksetzen"))
+        } else {
+            String::new()
+        }));
+        html.push_str(&heading("privacy"));
+        html.push_str(&section("privacy", "privacy datenschutz werbung tracker filter ads", &self.filters.section_in(self.german)));
+        html.push_str(&section("privacy", "history verlauf", &self.visit_list()));
+        html.push_str(&heading("extensions"));
+        html.push_str(&section("extensions", "extensions erweiterungen add-ons plugins crx store", &self.extensions.section_in(self.german)));
+        html.push_str(&heading("permissions"));
+        let mut rights = self.permissions.list_in(self.german);
+        if self.quiet.len() > 0 {
+            rights.push_str(&action(&format!("{} ({})", tr("Muted sites", "Stummgeschaltete Websites"), self.quiet.len()), "clear-muted", tr("Unmute all", "Alle wieder laut")));
+        }
+        html.push_str(&section("permissions", "permissions berechtigungen seitenrechte camera kamera microphone mikrofon location standort notifications mitteilungen", &rights));
+        html.push_str(&heading("passwords"));
+        html.push_str(&section("passwords", "passwords passwörter", &self.password_list()));
+        html.push_str(&section("passwords", "addresses adressen autofill", addresses));
+        if !agents.is_empty() {
+            html.push_str(&heading("agents"));
+        }
+        html.push_str(&section("agents", "agent agents agenten ki ai skill skills import automation", agents));
+        html.push_str(&section("advanced", "about version über profile profil", &format!(
+            "<h2>{}</h2><p class=row><span>Leanium</span><span>{}</span></p><p class=row><span>{}</span><span>{}</span></p>",
+            tr("About", "Über"), env!("CARGO_PKG_VERSION"), tr("Profile", "Profil"),
+            if self.temporary { tr("Kept for this session only", "Gilt nur für diese Sitzung") } else { tr("Saved on this Mac", "Auf diesem Mac gespeichert") }
+        )));
         html.push_str("</div></main><script>");
         html.push_str(include_str!("settings.js"));
         html.push_str("</script></html>");
@@ -467,18 +539,20 @@ impl Store {
 
     fn address_list(&self) -> String {
         let (title, open) = if self.german { ("Adressen", "Adressen verwalten") } else { ("Addresses", "Manage addresses") };
-        format!("<h2>{title}</h2><form method=get action=\"{FORM}\"><button name=addresses value=open>{open}</button></form>")
+        format!("<form method=get action=\"{FORM}\" class=row><span><b>{title}</b></span><button name=addresses value=open>{open}</button></form>")
     }
 
     fn bookmark_list(&self) -> String {
+        let show = if self.german { "Anzeigen" } else { "Show" };
         let (title, hint, import) = if self.german {
             ("Lesezeichen", "Zum Import die HTML-Datei des anderen Browsers auswählen.", "Lesezeichen importieren")
         } else {
             ("Bookmarks", "To import bookmarks, choose the HTML file exported by another browser.", "Import a file")
         };
         format!(
-            "<h2>{title} ({})</h2><p>{hint}</p><form method=get action=\"{FORM}\">\
-             <input type=hidden name=import value=bookmarks><button>{import}</button></form>",
+            "<h2>{title} ({})</h2><div class=row><small>{hint}</small><div class=actions><form method=get action=\"{FORM}\">\
+             <input type=hidden name=bookmarks value=open><button>{show}</button></form><form method=get action=\"{FORM}\">\
+             <input type=hidden name=import value=bookmarks><button>{import}</button></form></div></div>",
             self.bookmarks.len()
         )
     }
@@ -490,8 +564,8 @@ impl Store {
             ("History", "Show the list", "Delete all history")
         };
         format!(
-            "<h2>{title} ({})</h2><form method=get action=\"{FORM}\"><input type=hidden name=history value=open><button>{open}</button></form>\
-             <form method=get action=\"{FORM}\"><input type=hidden name=clear-history value=yes><button class=danger>{delete}</button></form>",
+            "<div class=row><span><b>{title}</b> ({})</span><div class=actions><form method=get action=\"{FORM}\"><input type=hidden name=history value=open><button>{open}</button></form>\
+             <form method=get action=\"{FORM}\"><input type=hidden name=clear-history value=yes><button class=danger>{delete}</button></form></div></div>",
             self.visits.len()
         )
     }
@@ -513,12 +587,12 @@ impl Store {
             count => format!("{count} {}", tr("saved.", "gespeichert.")),
         };
         let mut out = format!(
-            "<h2>{title}</h2><p>{says}</p><form method=get action=\"{FORM}\"><input type=hidden name=passwords value=open><button>{}</button></form>",
+            "<form method=get action=\"{FORM}\" class=row><span><b>{title}</b><br><small>{says}</small></span><input type=hidden name=passwords value=open><button>{}</button></form>",
             tr("Show the list", "Passwörter anzeigen")
         );
         if p.is_broken() || !p.all().is_empty() || !p.never().is_empty() {
             out.push_str(&format!(
-                "<form method=get action=\"{FORM}\"><p><label><input type=checkbox name=clear-passwords value=yes> {}</label> <button class=danger>{}</button></p></form>",
+                "<form method=get action=\"{FORM}\" class=row><label><input type=checkbox name=clear-passwords value=yes> {}</label> <button class=danger>{}</button></form>",
                 tr("All passwords, and the sites never asked about", "Alle Passwörter und Websites, für die nie gefragt wird"),
                 tr("Delete all", "Alle löschen")
             ));
@@ -729,6 +803,30 @@ mod tests {
         assert!(page(true).contains("data-group=agents") && page(true).contains("data-category=agents"));
         assert!(page(true).contains("name=skill value=folder") && page(true).contains("No skills imported."));
         assert!(!page(false).contains("data-group=agents") && !page(false).contains("name=skill "));
+    }
+
+    #[test]
+    fn the_settings_have_all_parts_and_come_back_at_one() {
+        let mut store = Store::default();
+        for german in [false, true] {
+            store.german = german;
+            let page = crate::pages::percent_decode(&store.settings_page());
+            for (group, en, de) in GROUPS {
+                assert!(page.contains(&format!("data-group={group}>")) && page.contains(&format!("data-heading={group} ")), "{group}");
+                assert!(page.contains(&format!("data-category={group} ")), "{group} is empty");
+                assert!(page.contains(&format!("<span>{}</span>", escape(if german { de } else { en }))));
+            }
+            assert!(page.contains("name=extension value=store") && page.contains("name=extension-from"));
+            assert!(page.contains(if german { "Erweiterung laden" } else { "Get extension" }));
+        }
+        store.come_back_to("extensions");
+        assert!(crate::pages::percent_decode(&store.settings_page()).contains("data-start=\"extensions\""));
+        assert!(crate::pages::percent_decode(&store.settings_page()).contains("data-start=\"\""), "once");
+        store.come_back_to("\"><script>");
+        assert!(crate::pages::percent_decode(&store.settings_page()).contains("data-start=\"\""));
+        for (_, url) in ENGINES {
+            assert!(url.starts_with("https://") && url.contains("%s"));
+        }
     }
 
     #[test]

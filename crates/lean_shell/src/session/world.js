@@ -244,13 +244,21 @@
   // What only the pages of the extension itself have.
   const assignOwn = function (chrome, runtime, { method, event, rights, send, makePort, config, logins }) {
     const none = () => event('none');
+    // What is answered here: to the function that is the last argument, or with a promise.
+    const known = (value) => (...args) => {
+      const back = args.at(-1);
+      if (typeof back !== 'function') return Promise.resolve(value);
+      Promise.resolve().then(() => back(value));
+      return undefined;
+    };
+    const quiet = known(undefined);
     let ports = 0;
     Object.assign(runtime, {
       onInstalled: event('runtime.onInstalled'), onStartup: event('runtime.onStartup'),
       onSuspend: none(), onUpdateAvailable: none(), onMessageExternal: none(), onConnectExternal: none(),
       openOptionsPage: method('runtime.openOptionsPage'),
-      setUninstallURL: async () => {},
-      getPlatformInfo: async () => ({ os: 'mac', arch: 'arm64', nacl_arch: 'arm' }),
+      setUninstallURL: quiet,
+      getPlatformInfo: (back) => known({ os: 'mac', arch: 'arm64', nacl_arch: 'arm' })(back),
       getContexts: method('runtime.getContexts'),
       ContextType: { TAB: 'TAB', POPUP: 'POPUP', BACKGROUND: 'BACKGROUND', OFFSCREEN_DOCUMENT: 'OFFSCREEN_DOCUMENT', SIDE_PANEL: 'SIDE_PANEL' },
       reload: method('runtime.reload'),
@@ -291,13 +299,12 @@
     // Each page sees itself: another one may be in another process.
     chrome.extension.getViews = ({ type } = {}) => (config.back === true || (type !== undefined && type !== 'tab') ? [] : [window]);
     chrome.extension.getBackgroundPage = () => (config.back === true ? window : null);
-    const quiet = async () => {};
     chrome.action = {
       setBadgeText: method('action.setBadgeText'), setTitle: method('action.setTitle'), setPopup: method('action.setPopup'),
       // Only a file of the extension: what it has drawn itself stays unseen.
       setIcon: (info, back) => (info?.path === undefined ? quiet(back) : method('action.setIcon')({ path: info.path }, back)),
       setBadgeBackgroundColor: quiet, setBadgeTextColor: quiet, enable: quiet, disable: quiet,
-      getBadgeText: async () => '', getTitle: async () => '', isEnabled: async () => true, openPopup: method('action.openPopup'),
+      getBadgeText: method('action.getBadgeText'), getTitle: method('action.getTitle'), getPopup: method('action.getPopup'), isEnabled: known(true), openPopup: method('action.openPopup'),
       onClicked: event('action.onClicked'),
     };
     chrome.permissions = {

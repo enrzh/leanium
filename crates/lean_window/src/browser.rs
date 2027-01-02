@@ -235,6 +235,8 @@ pub struct Options {
     pub saver: Option<Saver>,
     /// The clipboard, for pictures and for pages that may read it.
     pub pasteboard: Option<clipboard::Pasteboard>,
+    /// Where extensions of the Chrome Web Store come from, for tests; see [`crate::ext::market::ADDRESS`].
+    pub extension_store: Option<String>,
     /// Opens what other programs are for, such as `mailto:`; without it nothing does.
     pub opener: Option<Opener>,
     /// Tells of the network, to load again what did not come; without it nothing does.
@@ -303,6 +305,7 @@ impl Default for Options {
             folders: None,
             saver: None,
             pasteboard: None,
+            extension_store: None,
             opener: None,
             network: None,
             notifier: None,
