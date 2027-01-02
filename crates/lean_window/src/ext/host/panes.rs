@@ -83,7 +83,7 @@ impl Host {
 
     /// The same for a window, where the tab in front may have a text of its own on them.
     pub fn buttons_in(&self, window: u64) -> Vec<Button> {
-        let tab = self.fronts.get(&window).map(|id| *id as f64);
+        let tab = self.seen_in(window);
         let of = |e: &Arc<Extension>| {
             let action = e.manifest.whole.get("action")?;
             let s = self.states.get(&e.id)?;
@@ -97,6 +97,11 @@ impl Host {
             })
         };
         self.extensions.iter().filter_map(of).collect()
+    }
+
+    /// The tab that the user sees in a window, also if it has a page of an extension.
+    pub(super) fn seen_in(&self, window: u64) -> Option<f64> {
+        self.tabs.iter().find(|t| t.window == window && t.active).map(|t| t.id as f64)
     }
 
     /// What is on the button: for this tab, if script has said something for it, or for all.

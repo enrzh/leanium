@@ -1320,7 +1320,7 @@ impl Host {
         for e in &self.extensions {
             let Some(s) = self.states.get(&e.id) else { continue };
             if plain && e.manifest.whole.get("action").is_some() {
-                let badge = self.badge_of(&e.id, self.front().map(|t| t.id as f64));
+                let badge = self.badge_of(&e.id, self.seen_in(self.window));
                 let badge = if badge.trim().is_empty() { String::new() } else { format!(" ({badge})") };
                 out.push(Item { extension: e.id.clone(), id: None, label: format!("{}{badge}", e.manifest.name) });
             }

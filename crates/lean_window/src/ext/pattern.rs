@@ -152,6 +152,11 @@ impl Pattern {
         }
     }
 
+    /// Whether it means the hosts below that of [`Pattern::site`] too.
+    pub fn is_below(&self) -> bool {
+        matches!(self.host, Host::Below(_))
+    }
+
     /// The host as the user reads it, or `None` for all sites.
     pub fn site(&self) -> Option<&str> {
         match &self.host {

@@ -84,9 +84,9 @@ impl ContentScript {
         let is = |name: &str| script.get(name).is_some_and(Json::is_true);
         Ok(ContentScript {
             matches: patterns(script, "matches"),
-            excludes: patterns(script, excludes),
-            globs: globs(script, "include_globs"),
-            no_globs: globs(script, "exclude_globs"),
+            excludes: if script.texts(excludes).len() > MAX_LIST { return Err(format!("there is too much in {excludes}")) } else { patterns(script, excludes) },
+            globs: globs(script, "include_globs")?,
+            no_globs: globs(script, "exclude_globs")?,
             js: files(script, "js")?,
             css: files(script, "css")?,
             when: When::parse(script.get(when).and_then(Json::text)),
@@ -167,8 +167,13 @@ fn patterns(of: &Json, name: &str) -> Vec<Pattern> {
     of.texts(name).iter().take(MAX_LIST).filter_map(|p| Pattern::parse(p)).collect()
 }
 
-fn globs(of: &Json, name: &str) -> Vec<String> {
-    of.texts(name).into_iter().filter(|g| g.len() <= 2000).take(MAX_LIST).collect()
+/// None is left out: the script would be in pages where it is not wanted.
+fn globs(of: &Json, name: &str) -> Result<Vec<String>, String> {
+    let all = of.texts(name);
+    if all.len() > MAX_LIST || all.iter().any(|g| g.len() > 2000) {
+        return Err(format!("there is too much in {name}"));
+    }
+    Ok(all)
 }
 
 fn files(of: &Json, name: &str) -> Result<Vec<String>, String> {
@@ -308,6 +313,11 @@ mod tests {
         assert!(some.is_for("https://a.test/page1") && some.is_for("https://a.test/other") && some.is_for("https://a.test/pages#secret"));
         assert!(!some.is_for("https://a.test/pge") && !some.is_for("https://a.test/page?secret") && !some.is_for("https://a.test/"));
         assert!(!some.is_for("https://b.test/page"), "they only take away");
+        for name in ["include_globs", "exclude_globs", "exclude_matches"] {
+            let many = vec![format!("\"{}\"", "*://a.test/*"); MAX_LIST + 1].join(",");
+            let text = format!(r#"{{"matches":["*://a.test/*"],"js":["a.js"],"{name}":[{many}]}}"#);
+            assert!(ContentScript::parse(&Json::parse(&text).unwrap(), ["exclude_matches", "", "", "", ""]).is_err(), "{name}: none is left out without a word");
+        }
     }
 
     #[test]

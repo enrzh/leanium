@@ -394,12 +394,12 @@ impl Browser {
             return false;
         }
         let mut store = self.home_store();
-        if key == "clear-zooms" {
-            store.zooms.clear(self.home_profile());
-        } else {
-            store.quiet.clear(self.home_profile());
-        }
+        let gone = if key == "clear-zooms" { store.zooms.clear(self.home_profile()) } else { store.quiet.clear(self.home_profile()) };
+        let german = store.german;
         drop(store);
+        if !gone {
+            self.tell(if german { "Nur bis zum Beenden: Das Profil lässt sich nicht ändern" } else { "Only until you quit: the profile cannot be changed" }.into());
+        }
         (self.waker)();
         true
     }

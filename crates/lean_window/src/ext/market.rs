@@ -37,7 +37,8 @@ pub fn id_in(text: &str) -> Option<String> {
     if !url.host_str().is_some_and(|h| SHOPS.contains(&h)) {
         return None;
     }
-    url.path_segments()?.find(|part| is_id(part)).map(str::to_owned)
+    // The name that people read comes before it, and may look like one.
+    url.path_segments()?.filter(|part| is_id(part)).last().map(str::to_owned)
 }
 
 /// The version that the store is told.
@@ -137,6 +138,7 @@ mod tests {
             format!("https://chromewebstore.google.com/detail/{ID}?hl=de&x=1#y"),
             format!("chromewebstore.google.com/detail/some-name/{ID}/reviews"),
             format!("https://chrome.google.com/webstore/detail/some-name/{ID}"),
+            format!("https://chromewebstore.google.com/detail/{}/{ID}", "a".repeat(32)),
         ] {
             assert_eq!(id_in(&text).as_deref(), Some(ID), "{text}");
         }

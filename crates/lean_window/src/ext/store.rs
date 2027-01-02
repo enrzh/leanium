@@ -478,6 +478,10 @@ impl Extensions {
         let e = Arc::make_mut(inner.all.iter_mut().find(|e| e.id == id)?);
         let name = e.manifest.name.clone();
         let says = match what {
+            // `more` is what the user has read there; it may be another one by now.
+            "allow" if !more.is_empty() && more != seen(e) => {
+                return Some(self.tr("Not turned on: it wants something else by now. Please look again", "Nicht eingeschaltet: Sie will inzwischen etwas anderes. Bitte noch einmal ansehen").into());
+            }
             "allow" => {
                 (e.on, e.allowed) = (true, e.wants());
                 format!("{name} {}", self.tr("is on. Pages that are open get it when they are loaded again", "ist an. Offene Seiten bekommen sie beim nächsten Laden"))
@@ -593,6 +597,19 @@ fn asks(e: &Extension) -> bool {
     !e.on && !e.is_as_allowed() || !e.on && e.allowed.is_empty()
 }
 
+/// What the user reads of one before they allow it, as a word for the form.
+fn seen(e: &Extension) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut all = DefaultHasher::new();
+    (e.wants(), &e.dir, &e.granted).hash(&mut all);
+    format!("{:016x}", all.finish())
+}
+
+/// The button that turns one on.
+fn allow(e: &Extension, label: &str) -> String {
+    button("allow", &e.id, "primary", label).replacen("<button", &format!("<input type=hidden name=extension-seen value={}><button", seen(e)), 1)
+}
+
 fn button(what: &str, id: &str, class: &str, label: &str) -> String {
     let class = if class.is_empty() { String::new() } else { format!(" class={class}") };
     format!("<form method=get action=\"{FORM}\"><input type=hidden name=extension value={what}><input type=hidden name=extension-id value={}><button{class}>{label}</button></form>", escape(id))
@@ -629,15 +646,15 @@ fn card(e: &Extension, german: bool) -> String {
         }
         main.push_str(&button("off", &e.id, "", tr("Turn off", "Ausschalten")));
     } else if !asks {
-        main.push_str(&button("allow", &e.id, "primary", tr("Turn on", "Einschalten")));
+        main.push_str(&allow(e, tr("Turn on", "Einschalten")));
     }
     main.push_str(&button("remove", &e.id, "danger", tr("Remove", "Entfernen")));
     let mut out = format!(
         "<article class=\"ext{}\"><div class=ext-head>{}<div class=ext-name><h3>{name} <small>{}</small> <span class=\"state{class}\">{state}</span></h3><p>{}</p></div><div class=actions>{main}</div></div>",
         if asks { " asks" } else { "" }, icon(e), escape(&m.version), escape(&m.description)
     );
-    let later = says(&e.granted.iter().filter(|g| Pattern::parse(g).is_none()).cloned().collect::<Vec<_>>(), sites_of(&e.granted), german);
-    let may: Vec<String> = means(m, german).into_iter().chain(later).collect();
+    let later = says(&e.granted.iter().filter(|g| Pattern::parse(g).is_none()).cloned().collect::<Vec<_>>(), sites_of(&e.granted, german), german);
+    let may: Vec<String> = means(e, german).into_iter().chain(later).collect();
     let may = if may.is_empty() {
         format!("<p>{}</p>", tr("It needs no special access.", "Sie braucht keinen besonderen Zugriff."))
     } else {
@@ -652,7 +669,7 @@ fn card(e: &Extension, german: bool) -> String {
         out.push_str(&format!(
             "<div class=ext-ask><p><b>{}</b></p>{may}{missing}{}</div>",
             if german { format!("Darf {name} das?") } else { format!("May {name} do this?") },
-            button("allow", &e.id, "primary", tr("Allow, and turn on", "Erlauben und einschalten"))
+            allow(e, tr("Allow, and turn on", "Erlauben und einschalten"))
         ));
     }
     out.push_str(&format!("<details><summary>{}</summary>", tr("Details and site access", "Details und Websitezugriff")));
@@ -682,22 +699,33 @@ fn card(e: &Extension, german: bool) -> String {
 }
 
 /// The sites that patterns among these rights mean; `None` is all.
-fn sites_of(rights: &[String]) -> Option<Vec<String>> {
-    rights.iter().filter_map(|r| Pattern::parse(r)).map(|p| p.site().map(str::to_owned)).collect()
+fn sites_of(rights: &[String], german: bool) -> Option<Vec<String>> {
+    let mut all = rights.iter().filter_map(|r| Pattern::parse(r)).map(|p| {
+        let site = p.site()?;
+        Some(match (p.is_below(), german) {
+            (false, _) => site.to_owned(),
+            (true, false) => format!("all sites of {site}"),
+            (true, true) => format!("allen Websites von {site}"),
+        })
+    }).collect::<Option<Vec<_>>>()?;
+    all.sort();
+    all.dedup();
+    Some(all)
 }
 
 /// What the user allows if an extension gets these rights, in plain words.
 pub fn means_of(rights: &[String]) -> Vec<String> {
     let names: Vec<String> = rights.iter().filter(|r| Pattern::parse(r).is_none()).cloned().collect();
-    let mut out = says(&names, sites_of(rights), false);
+    let mut out = says(&names, sites_of(rights, false), false);
     // Nothing is given away without a word.
     out.extend(names.iter().filter(|n| says(std::slice::from_ref(n), Some(Vec::new()), false).is_empty()).map(|n| format!("use \u{201c}{n}\u{201d}")));
     out
 }
 
 /// What the user allows, in plain words.
-fn means(m: &Manifest, german: bool) -> Vec<String> {
-    let mut out = says(&m.permissions, m.sites(), german);
+fn means(e: &Extension, german: bool) -> Vec<String> {
+    let m = &e.manifest;
+    let mut out = says(&m.permissions, sites_of(&e.wants(), german), german);
     if m.background.is_some() {
         out.push(if german { "im Hintergrund laufen, wenn etwas passiert, worauf sie wartet" } else { "run in the background when something happens that it waits for" }.into());
     }
@@ -728,6 +756,12 @@ fn says(permissions: &[String], sites: Option<Vec<String>>, german: bool) -> Vec
             "declarativeNetRequest" => Some(tr("keep pages from loading what it does not want", "verhindern, dass Seiten etwas laden, was sie nicht will")),
             "idle" => Some(tr("know whether you are using the computer", "wissen, ob du den Computer benutzt")),
             "storage" => Some(tr("keep data of its own in the profile", "eigene Daten im Profil speichern")),
+            "scripting" => Some(tr("run script and styles in the pages that it may change", "in Seiten, die sie ändern darf, Skripte und Stile ausführen")),
+            "webNavigation" => Some(tr("know when pages of its sites are loaded", "wissen, wann Seiten ihrer Websites geladen werden")),
+            "offscreen" => Some(tr("have a page that is not seen", "eine unsichtbare Seite öffnen")),
+            "sidePanel" => Some(tr("show a page beside the others", "eine Seite neben den anderen anzeigen")),
+            "alarms" => Some(tr("do something at set times", "zu festen Zeiten etwas tun")),
+            "unlimitedStorage" => Some(tr("keep more data than others", "mehr Daten speichern als andere")),
             _ => None,
         });
     }
@@ -886,4 +920,38 @@ fn the_settings_show_each_extension_with_its_picture_and_what_it_asks() {
     list.change(&profile, "off", &id, "").unwrap();
     assert!(list.section().contains(">Turn on<") && !list.section().contains("Allow, and turn on"));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn only_what_the_user_has_read_is_allowed() {
+    let dir = std::env::temp_dir().join(format!("leanium-seen-{}", random_id().unwrap()));
+    std::fs::create_dir(&dir).unwrap();
+    let write = |rights: &str| std::fs::write(dir.join("manifest.json"), format!(r#"{{"manifest_version":3,"name":"Seen","version":"1","permissions":[{rights}],"host_permissions":["https://*.a.test/*","https://b.test/*"]}}"#)).unwrap();
+    write(r#""offscreen""#);
+    let (profile, list) = (Profile::ephemeral(), Extensions::default());
+    list.add(&profile, &dir).unwrap();
+    let id = list.lock().all[0].id.clone();
+    let page = list.section();
+    assert!(page.contains("on all sites of a.test, b.test, also") && page.contains("have a page that is not seen"));
+    let first = seen(&list.lock().all[0]);
+    assert!(page.contains(&format!("name=extension-seen value={first}>")));
+    // Another one is there by now.
+    list.change(&profile, "remove", &id, "").unwrap();
+    write(r#""offscreen","tabs""#);
+    list.add(&profile, &dir).unwrap();
+    let id = list.lock().all[0].id.clone();
+    assert!(list.change(&profile, "allow", &id, &first).unwrap().contains("Not turned on") && !list.lock().all[0].on);
+    let now = seen(&list.lock().all[0]);
+    list.change(&profile, "allow", &id, &now).unwrap();
+    assert!(list.lock().all[0].on);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn each_right_has_words() {
+    for right in super::installed::WORKS {
+        for german in [false, true] {
+            assert_eq!(says(&[right.to_owned()], Some(Vec::new()), german).len(), 1, "{right}");
+        }
+    }
 }

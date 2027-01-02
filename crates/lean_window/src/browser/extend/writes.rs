@@ -154,6 +154,7 @@ impl Browser {
                     let t = &self.tabs[index];
                     let going = t.loading.as_ref().map(|l| &l.url);
                     if going.or(t.shown.as_ref().map(|s| &s.info.url)).is_some_and(|u| u == "about:settings") {
+                        self.home_store().open_at.set("extensions");
                         self.load(index, Navigation::to("about:settings"), Kind::Replace, now);
                     }
                 }

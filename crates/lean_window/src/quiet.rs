@@ -29,9 +29,10 @@ impl Sites {
         self.0.len()
     }
 
-    pub fn clear(&mut self, profile: &Profile) {
+    /// Forgets all sites. False if the profile still has them.
+    pub fn clear(&mut self, profile: &Profile) -> bool {
         self.0.clear();
-        let _ = profile.remove_own(FILE);
+        profile.remove_own(FILE).is_ok()
     }
 
     pub fn has(&self, address: &str) -> bool {

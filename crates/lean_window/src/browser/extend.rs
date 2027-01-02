@@ -551,9 +551,14 @@ impl Browser {
                     let kept = self.house.extend.host.borrow_mut().unwritten(now, true);
                     self.keep_stored(kept);
                 }
-                let (what, id, sites) = (what.to_owned(), id.to_owned(), of("extension-sites").to_owned());
+                let more = match what {
+                    // The button has always said what it is for.
+                    "allow" => Some(of("extension-seen")).filter(|s| !s.is_empty()).unwrap_or("?"),
+                    _ => of("extension-sites"),
+                };
+                let (what, id, more) = (what.to_owned(), id.to_owned(), more.to_owned());
                 self.write_settings(index, move |list, profile| {
-                    list.change(profile, &what, &id, &sites).ok_or_else(|| "There is no such extension".into())
+                    list.change(profile, &what, &id, &more).ok_or_else(|| "There is no such extension".into())
                 });
             }
         }

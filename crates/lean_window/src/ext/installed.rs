@@ -387,6 +387,8 @@ pub(crate) fn joined<F: FnOnce(usize) -> Option<Json>>(all: impl IntoIterator<It
 /// A file in a folder, and in no other place that a link leads to.
 fn read_in(dir: &Path, name: &str, most: u64) -> Option<Vec<u8>> {
     let path = dir.join(name).canonicalize().ok().filter(|p| p.starts_with(dir))?;
+    // Opening anything else may wait without end.
+    std::fs::metadata(&path).ok().filter(std::fs::Metadata::is_file)?;
     let file = std::fs::File::open(path).ok()?;
     let there = file.metadata().ok().filter(|m| m.is_file() && m.len() <= most)?;
     let mut bytes = Vec::with_capacity(there.len() as usize);
